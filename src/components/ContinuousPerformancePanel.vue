@@ -692,6 +692,16 @@ defineExpose({ reload: () => load(true) });
 .integrated-ui .save-note:empty{display:block;visibility:hidden}
 .uv-quick-button{display:flex;align-items:center;justify-content:space-between;gap:4px;width:100%;min-width:0;min-height:var(--performance-control-h);padding-inline:7px;font-size:12px;white-space:nowrap}
 .uv-quick-button b{font-size:11px}
+.integrated-ui .parameter-summary:not(.system-managed-summary):lang(ja){grid-template-columns:31% 39% 30%}
+.integrated-ui .parameter-summary:lang(ja)>div{padding-inline:2px}
+.integrated-ui .parameter-summary .frequency-heading:lang(ja){gap:4px;white-space:nowrap}
+.integrated-ui .parameter-summary .frequency-heading:lang(ja) .turbo-badge{padding-inline:2px}
+.integrated-ui :is(.auto-core-row,.uv-manual-bottom-row):lang(ja) .smt-button{padding-inline:5px;gap:2px}
+/* Keep intrinsic dropdown widths inside the four equal columns at 720p. */
+.integrated-ui .auto-core-row .core-choice{grid-template-columns:minmax(0,1fr)}
+.integrated-ui :is(.auto-core-row,.uv-manual-bottom-row) :deep(.dd){min-width:0;max-width:100%}
+.integrated-ui :is(.auto-core-row,.uv-manual-bottom-row):lang(ja) :deep(.dd-trigger){padding-inline:5px;gap:3px}
+.integrated-ui :is(.auto-core-row,.uv-manual-bottom-row):lang(ja) .uv-quick-button{padding-inline:4px;gap:2px}
 :is(.auto-core-row,.uv-manual-bottom-row) .uv-quick-button:lang(en){
   flex-direction:column;justify-content:center;gap:1px;padding:2px;line-height:1.15;
 }

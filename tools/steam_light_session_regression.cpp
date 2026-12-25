@@ -19,7 +19,11 @@ std::atomic<bool> g_focusIsolationGameOpen{},g_exitRequested{},g_controllerFront
 struct FocusLightIsolationTicket{int intent=1,power=1,sharedPower=1,logSerial=1;};
 std::atomic<std::shared_ptr<const FocusLightIsolationTicket>> g_focusLightIsolationTicket;
 bool focusLightNoGameQualified(ULONGLONG,const int*){return !g_focusIsolationGameOpen;}
-bool focusLightIsolationCurrent(){return !g_focusIsolationGameOpen;}
+bool hostReadDeferred=false;
+bool focusLightIsolationCurrent(bool* deferred=nullptr){
+ if(deferred)*deferred=hostReadDeferred;
+ return !hostReadDeferred&&!g_focusIsolationGameOpen;
+}
 bool radialHasInputOwner(){return false;}bool customSteamLibraryInputSuppressed(){return false;}
 bool demand=true; std::string mode; bool gamepadUiOutputIsolationEligible(){return demand;}bool steamLightGamepadUiProbeCanIdle(){return true;}
 std::string persona="disabled";
@@ -77,6 +81,33 @@ int main(int argc,char** argv){
  mode=argv[1];deck=mode!="other";
  g_focusLightIsolationTicket.store(std::make_shared<FocusLightIsolationTicket>());
  auto ui=steamLightGamepadUiChanged;
+ if(mode=="deck-busy"||mode=="deck-close"||mode=="deck-expired"||mode=="deck-session"){
+   available=true;ui();run();
+   const auto on=g_steamLightGamepadIntent.load();
+   assert(on&&on->enabled&&on->lease->nativeOnly&&steamLightGamepadAttemptActive());
+   const auto deadline=on->lease->acknowledgedDeadline.load();
+   on->lease->hostBusyWindows=1;
+   tick+=1553;hostReadDeferred=true;
+   if(mode=="deck-close")demand=false;
+   if(mode=="deck-expired")tick=deadline;
+   if(mode=="deck-session")++g_focusSessionSequence;
+   ui();
+   if(mode=="deck-busy"){
+     assert(!job&&g_steamLightGamepadIntent.load()==on&&on->lease->acknowledgedDeadline==deadline);
+     assert(!steamLightGamepadIntentCurrent(on));
+     tick+=19;hostReadDeferred=false;ui();
+     auto next=g_steamLightGamepadIntent.load();
+     assert(job&&next!=on&&next->enabled&&next->lease==on->lease&&next->proof==on->proof);
+     run();assert(calls==2&&next->lease->acknowledgedDeadline>deadline);
+     demand=false;ui();
+   }
+   assert(job&&!g_steamLightGamepadIntent.load()->enabled);
+   run();assert(lastReceipt.at("reason")=="navigation-released");
+   assert(lastReceipt.at("hostBusyWindows")==1);
+   assert(lastReceipt.at("releaseCause")==(mode=="deck-expired"?"ticket-revoked":
+       mode=="deck-session"?"session-changed":"ui-demand-ended"));
+   std::cout<<mode<<" PASS\n";return 0;
+ }
  if(mode.starts_with("wire-")){
    available=true;deck=false;ui();run();
    auto lease=g_steamLightGamepadLeaseState.load();

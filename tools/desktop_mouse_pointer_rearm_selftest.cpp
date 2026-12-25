@@ -8,6 +8,11 @@
 // The production sampler, source fence and pump run with modeled policy and output leaves.
 using namespace ymcc::desktopMouse;
 using ULONGLONG = unsigned long long;
+// Pointer-only fixture has no Sony device.
+namespace ymcc::sonydual {
+namespace desktop { inline bool allows(bool sony,std::uint64_t){return !sony;} }
+inline bool currentReport(std::uint64_t,std::uint64_t,std::uint64_t){return false;}
+}
 struct FixtureContext {
     std::uint64_t desktopSafety=1,desktopBoundary=1,desktopDeckToken=1,desktopFocusEpoch=0;
     bool exclusiveDesktop=true,pointerOnly=false;

@@ -1414,6 +1414,9 @@ internal sealed class HostDiagnosticLog
     private static readonly HashSet<string> GateFreeFaultEvents = new(StringComparer.Ordinal)
     {
         "oem.power-boundary", "oem.power-boundary-summary", "oem.power-hook-unavailable",
+        "source.banked-maximum.observed", // First verified maximum per source generation, not RPM.
+        "source.banked-maximum.failed", "source.op3-gate.observed",
+        "source.banked-hold.observed", "source.banked-hold.repaired", "source.banked-hold.failed",
         "power.remote-resource-settlement", // One terminal receipt per exact import; never polling.
         "open.gpd-win4-refused", // Original virtual Open returned false; only emitted on failure.
         "power.fault-locked",
@@ -7583,6 +7586,8 @@ internal sealed partial class RealHcBackend : IDisposable
                 throw new RetiredHeartbeatAdmission();
             if (activeCurveDuties is null) return;
             EnsureHcSessionReadyForControl();
+            if (SourceControlConnected && currentVerificationEpoch is long leasedEpoch)
+                VerifyHeldBankedTarget(leasedEpoch);
         }
         finally { if (entered) Monitor.Exit(hardwareGate); }
     }
@@ -16291,7 +16296,7 @@ internal sealed partial class FanHostEngine : IDisposable
             try
             {
                 // HC has no device-independent ownership readback contract.
-                // Heartbeat therefore validates only the live Host/HC session;
+                // Only the pinned banked source also verifies its held setpoint;
                 // it never claims that an OEM tool took over from a transient
                 // EC, WMI or ACPI read result.
                 realBackend?.VerifyLeasedCurveSession(admittedLease.ExpiresAtMonoMs, admittedEpoch);

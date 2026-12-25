@@ -200,7 +200,7 @@ struct FocusTargetSnapshot{};static FocusTargetSnapshot g_pendingSummonTarget;
 static bool focusMainWindowIsForeground(){return false;}
 static FocusTargetSnapshot focusCaptureForegroundTarget(){return {};}
 static ymcc::DefaultSummonHold g_defaultSummonHold;
-static struct { ULONGLONG readContinuityGeneration=1; } g_inputCaptureGamepadSnapshot;
+static struct { ULONGLONG readContinuityGeneration=1,summonPress=0; } g_inputCaptureGamepadSnapshot;
 static ULONGLONG g_summonGeneration=0;
 static bool nativeDefaultSummonTry(const FocusTargetSnapshot&,const WindowKeyIntent&){++legacyCounts[0];++g_summonGeneration;return true;}
 static void focusBeginReturnToPreviousWindow(ULONGLONG){++legacyCounts[1];}

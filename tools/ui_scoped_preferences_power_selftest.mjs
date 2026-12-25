@@ -228,8 +228,31 @@ for(const key of ['changeWallpaper','changeWallpaperDownloads','changeDownloadCp
  assert.equal(steamSlots.get(key),'integration',key);
 for(const key of ['changeOptiClientLink','changeControllerCursorHide','changeMenuGameIdRepair'])
  assert.equal(steamSlots.get(key),'library',key);
-const steamHandlers = new Set(['changeOptiClientLink','changeControllerCursorHide','changeMenuGameIdRepair','changeSteamIntegrationPreference','reconcileSteamIntegrationPreferences','selectSteamSettingsSection','changeWallpaperPauseOnBattery','changeWallpaperDownloads','changeDownloadCpuThreshold','canUseWallpaperDownloadPreferences','reconcileWallpaperDownloadPreferences','changeWallpaper']);
+const steamHandlers = new Set(['changeControllerToast','changeOptiClientLink','changeControllerCursorHide','changeMenuGameIdRepair','changeSteamIntegrationPreference','reconcileSteamIntegrationPreferences','selectSteamSettingsSection','changeWallpaperPauseOnBattery','changeWallpaperDownloads','changeDownloadCpuThreshold','canUseWallpaperDownloadPreferences','reconcileWallpaperDownloadPreferences','changeWallpaper']);
 const steamCode = ts.transpile(steam.statements.filter(n=>ts.isFunctionDeclaration(n)&&steamHandlers.has(n.name?.text)).map(n=>n.getText(steam)).join('\n'),{target:ts.ScriptTarget.ES2022});
+assert.equal(steamSlots.get('changeControllerToast'),'library');
+for(const mode of ['hide','show','idle','logged-out','retired','left-page','wrong-reply','failed','restart','repeat']){
+ const calls=[],notes=[];let cues=0,finish;
+ const state={known:true,running:true,pid:777,birth:'1',observedAccount:mode==='logged-out'?undefined:42};
+ const ctx={steamActive:true,steamSettingsSection:'library',steamSectionFeedbackEpoch:0,isUiVisible:()=>true,
+  controllerToastBusy:{value:false},steamUiState:{value:state},steamStateStale:{value:false},showNotice:s=>notes.push(s),
+  captureSharedPowerPublicationPermit:()=>({wire:{powerScope:[1,0,0],powerPublicationRevision:8},current:()=>true}),
+  steamSettings:{setControllerToast:(value,wire)=>{calls.push([value,wire]);return new Promise(resolve=>finish=()=>resolve({
+    ok:mode!=='failed',via:'live',enabled:mode==='wrong-reply'?!value.enabled:value.enabled}));}}};
+ const change=runInNewContext(steamCode+'\nchangeControllerToast',ctx);
+ assert.equal(calls.length,0);
+ const pending=change(mode==='show'?'show':mode==='idle'?'':'hide',()=>cues++);
+ if(mode==='repeat')await change('show',()=>cues++);
+ if(mode==='left-page')ctx.steamSectionFeedbackEpoch++;
+ if(mode==='restart')ctx.steamUiState.value={...state,birth:'2'};
+ if(mode==='retired')ctx.steamActive=false;
+ finish?.();await pending;
+ assert.equal(calls.length,Number(!['logged-out','idle'].includes(mode)));
+ if(calls.length)assert.deepEqual(JSON.parse(JSON.stringify(calls[0])),[{enabled:mode==='show',pid:777,birth:'1',account:42},{powerScope:[1,0,0],powerPublicationRevision:8}]);
+ assert.equal(cues,Number(['hide','show','repeat'].includes(mode)));
+ assert.equal(ctx.controllerToastBusy.value,false);
+ console.log('PASS Steam controller toast '+mode);
+}
 for(const mode of ['denied','current','retired','left-page']){
  let ready=mode!=='denied',writes=0,cues=0,finish;
  const ctx={steamActive:true,steamSettingsSection:steamSlots.get('changeWallpaper'),steamSectionFeedbackEpoch:0,isUiVisible:()=>true,

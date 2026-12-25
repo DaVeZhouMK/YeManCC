@@ -38,7 +38,29 @@ struct DiagnosticLogMaintenanceResult {
 // stream between stop acknowledgement, deletion and restoration. No settings save,
 // external-host flag, timer, device stop or restart belongs in this transaction.
 class DiagnosticLogMaintenance {
+    // Only post-capture maintenance. Never take operationMx_ from export:
+    // doing so could turn an otherwise admitted delete into a busy response.
+    struct Evidence {
+        unsigned long long completed{}, gyroPaused{}, virtualPaused{}, unacknowledged{},
+            deleteAttempts{}, deleteErrors{}, restoreFailures{};
+        bool inProgress{};
+    };
+    std::mutex evidenceMx_;
+    Evidence evidence_;
 public:
+    std::string exportEvidenceLine() {
+        Evidence e;
+        {
+            std::lock_guard<std::mutex> lock(evidenceMx_);
+            e = evidence_;
+        }
+        return "logMaintenanceV1=" + std::to_string(e.completed) + "," +
+            std::to_string(e.gyroPaused) + "," + std::to_string(e.virtualPaused) + "," +
+            std::to_string(e.unacknowledged) + "," + std::to_string(e.deleteAttempts) + "," +
+            std::to_string(e.deleteErrors) + "," + std::to_string(e.restoreFailures) + "," +
+            (e.inProgress ? "1\n" : "0\n");
+    }
+
     template<class Current, class Capture, class Stop, class Acknowledge, class Clear, class Restore, class... Writers>
     DiagnosticLogMaintenanceResult run(std::mutex& gateMx, Current current, Capture capture,
             Stop stop, Acknowledge acknowledge, Clear clear, Restore restore, Writers&... writerMutexes) {
@@ -51,6 +73,10 @@ public:
         try { result.original = capture(); result.captured = true; }
         catch (const std::exception& e) { result.pauseError = e.what(); return result; }
         catch (...) { result.pauseError = "capture-failed"; return result; }
+        {
+            std::lock_guard<std::mutex> lock(evidenceMx_);
+            evidence_.inProgress = true;
+        }
         // Restore even if stop only partly succeeded or acknowledgement failed.
         try {
             if (!stop() || !acknowledge()) result.pauseError = "stop-not-acknowledged";
@@ -81,6 +107,18 @@ public:
             if (!result.restored) result.restoreError = "original-gates-not-restored";
         } catch (const std::exception& e) { result.restoreError = e.what(); }
         catch (...) { result.restoreError = "restore-failed"; }
+        {
+            std::lock_guard<std::mutex> lock(evidenceMx_);
+            auto& e = evidence_;
+            ++e.completed;
+            e.gyroPaused += result.pauseAcknowledged && result.original.gyro;
+            e.virtualPaused += result.pauseAcknowledged && result.original.virtualGamepad;
+            e.unacknowledged += !result.pauseAcknowledged;
+            e.deleteAttempts += result.deleteAttempted;
+            e.deleteErrors += result.deleteAttempted && !result.deleteError.empty();
+            e.restoreFailures += !result.restored;
+            e.inProgress = false;
+        }
         return result;
     }
 private:
@@ -89,7 +127,7 @@ private:
 
 enum class CurrentLogDirectory { data, app, sleep, webview };
 struct CurrentLogSpec { const char* name; CurrentLogDirectory directory; };
-inline constexpr std::array<CurrentLogSpec, 18> currentDiagnosticLogSpecs = {{
+inline constexpr std::array<CurrentLogSpec, 19> currentDiagnosticLogSpecs = {{
     {"gyro-motion.log", CurrentLogDirectory::data}, {"virtual-gamepad.log", CurrentLogDirectory::data},
     {"focus-trace.log", CurrentLogDirectory::data}, {"app.log", CurrentLogDirectory::app},
     {"native-lifecycle.log", CurrentLogDirectory::app}, {"native-detail.log", CurrentLogDirectory::app},
@@ -99,7 +137,8 @@ inline constexpr std::array<CurrentLogSpec, 18> currentDiagnosticLogSpecs = {{
     {"frontend-errors.log", CurrentLogDirectory::webview}, {"frontend-trace.log", CurrentLogDirectory::webview},
     {"frontend-trace-detail.log", CurrentLogDirectory::webview}, {"webview-failures.log", CurrentLogDirectory::webview},
     {"gyro-motion-samples.log", CurrentLogDirectory::data},
-    {"virtual-gamepad-samples.log", CurrentLogDirectory::data}
+    {"virtual-gamepad-samples.log", CurrentLogDirectory::data},
+    {"virtual-gamepad-frames.log", CurrentLogDirectory::data}
 }};
 struct DiagnosticLogDirectories { std::filesystem::path data, app, sleep, webview; };
 

@@ -588,7 +588,7 @@ if args.component_scope=='all':
         begin=native_text.index(start)
         timing_parts.append(native_text[begin:native_text.index(stop,begin)])
     (out/'static_wake_timing_binding.inc').write_text(''.join(timing_parts),encoding='utf-8')
-    assert native_text.count('if(!parseArmed(text,inv,armedNames,deviceError,&armedLines,&armedNodes))problem("devices",deviceError);')==1,'collection must bind the same actual armed parser'
+    assert native_text.count('if(!parseArmed(text,inv,armedNames,deviceError,&armedLines,&armedNodes,&inv.unresolvedBases))problem("devices",deviceError);')==1,'collection must bind the same actual armed parser'
     (out/'static_wake_parser_binding.inc').write_text(static_wake_parser_binding(native_text,source),encoding='utf-8')
     run_start='inline Json run(bool restore,std::function<bool()> canceled,HANDLE revocationEvent=nullptr,SwScanJournal* prior=nullptr) {'
     run_end='\n}}} // namespace'

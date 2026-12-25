@@ -24,18 +24,34 @@ export function fallbackGrid(){steamGrid.value=bundledGrid;}
 export const modes = ['steam','video','image'] as const;
 export type Mode = typeof modes[number];
 const key = 'ymcc.wallpaper.modes.v1';
-type Profile = {mode:Mode; steam:number; image:number; steamPause:boolean; imagePause:boolean; follow:boolean};
+const defaultShades = { veil:80, railShade:90, cardShade:95 };
+export type ShadeKey = keyof typeof defaultShades;
+function shadeValue(value:unknown,key:ShadeKey) {
+  return typeof value==='number' && Number.isInteger(value) && value>=0 && value<=100 ? value : defaultShades[key];
+}
+type Profile = typeof defaultShades & {mode:Mode; steam:number; image:number; steamPause:boolean; imagePause:boolean; follow:boolean};
 function read():Profile|null {
   try {
     const p = JSON.parse(localStorage.getItem(key)||'null');
     if (!p || !modes.includes(p.mode)) return null;
     const valid=(n:number)=>[0,10,15,30].includes(n);
-    return {mode:p.mode, steam:valid(p.steam)?p.steam:15, image:valid(p.image)?p.image:15,
+    return {mode:p.mode, veil:shadeValue(p.veil,'veil'), railShade:shadeValue(p.railShade,'railShade'),
+      cardShade:shadeValue(p.cardShade,'cardShade'), steam:valid(p.steam)?p.steam:15, image:valid(p.image)?p.image:15,
       steamPause:p.steamPause!==false, imagePause:p.imagePause!==false, follow:p.follow===true};
   } catch { return null; }
 }
 const saved=read();
-export const profile=ref<Profile>(saved??{mode:'steam',steam:15,image:15,steamPause:true,imagePause:true,follow:false});
+export const profile=ref<Profile>(saved??{...defaultShades,mode:'steam',steam:15,image:15,steamPause:true,imagePause:true,follow:false});
+// Only the draft is transient. Commit through the existing wallpaper profile.
+export const shadeDraft=shallowRef<{key:ShadeKey;value:number}|null>(null);
+export function wallpaperShade(key:ShadeKey) {
+  return shadeDraft.value?.key===key ? shadeDraft.value.value : profile.value[key];
+}
+if(typeof document!=='undefined') {
+  for(const key of Object.keys(defaultShades) as ShadeKey[]) {
+    watch(()=>wallpaperShade(key), n=>document.documentElement.style.setProperty('--wall-'+key,String(n/100)),{immediate:true});
+  }
+}
 export const wallMode=computed(()=>profile.value.mode);
 export const fixed=shallowRef<BackgroundState|null>(null);
 let chosen=!!saved;

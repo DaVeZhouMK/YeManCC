@@ -52,6 +52,9 @@ struct PageState {
     json negativeBrowserRows;
     PageNegative negativeProof=PageNegative::NoProof;
     std::string loggedPath;
+    std::string launcherPath;
+    std::string delayedChildAt;
+    bool duplicateLauncher=false,lateLauncher=false;
     bool pathStale=false,pathConflict=false,pathRemoved=false,pathDuplicate=false,pathWrongCard=false;
     bool existingHostWire=false,touchFollowupWire=false;
     bool runningBeforeBrowser=false;
@@ -175,6 +178,15 @@ template<class Process> static int projectHostInspection(const HostInspection&,c
 }
 using facts::exactGameId;
 #include "page-browser-match.inc"
+namespace SleepSteamRecovery {
+// The projected tracker uses birth FILETIME 9 and the fixed local second
+// 14:11:05. Keep the launch bound deterministic on hosts in other zones.
+static std::string localSecond(ULONGLONG value){
+    if(value<9||value>540000009ULL)return {};
+    const auto sec=5+(value-9)/10000000ULL;
+    return std::string("2026-12-14 14:11:")+(sec<10?"0":"")+std::to_string(sec);
+}
+}
 #include "page-negative-facts.inc"
 enum class HostRowObservationKind { ShapeRejected, RegistrationFiltered, Inspected };
 static bool nativeSteamQamSelectionCurrent(const NativeSteamQamOrigin&){return pageState->selected;}
@@ -485,10 +497,19 @@ static json menuNativePageExercise(PageState& s,NativeSteamQamOrigin::Source sou
         if(!count||!WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,s.image.data(),static_cast<int>(s.image.size()),exe.data(),count,nullptr,nullptr))
             return refused("fixture-invalid-target");
         const auto add=[&](std::uint64_t id,const std::string& image){
-            return std::string(s.pathStale?"[2026-12-14 14:11:02] ":"[2026-12-14 14:11:05] ")+
+            return (s.delayedChildAt.empty()?std::string(s.pathStale?"[2026-12-14 14:11:02] ":"[2026-12-14 14:11:05] "):
+                "["+s.delayedChildAt+"] ")+
                 "AppID "+std::to_string(id)+" adding PID 500 as a tracked process \"\""+image+"\" -steam -lang zh\"\r\n";
         };
         auto bytes=add(full,s.loggedPath);
+        if(!s.launcherPath.empty()){
+            const auto launcher=[&](unsigned pid){
+                return "[2026-12-14 14:11:05] AppID "+std::to_string(full)+" adding PID "+std::to_string(pid)+
+                    " as a tracked process \"\""+s.launcherPath+"\"\"\r\n";
+            };
+            bytes=s.lateLauncher?bytes+launcher(501):launcher(501)+bytes;
+            if(s.duplicateLauncher)bytes=launcher(502)+bytes;
+        }
         if(s.pathDuplicate)bytes+=add(pageOtherNativeApp,s.loggedPath);
         if(s.pathConflict)bytes+=add(full,"D:\\Else\\game.exe");
         if(s.pathRemoved)bytes+="[2026-12-14 14:11:06] Remove "+std::to_string(full)+" from running list\r\n";
@@ -1177,6 +1198,100 @@ static int menuNativePageFixture(int argc,char**argv){
     changed.browser=PageBrowser::Ready;changed.focus=PageChange::DuringPublication;
     existing("win5-path-switch-game-during-wait",changed,Source::Foreground,1,0,0,"steam-menu-game-context-changed",1);
     existing("win5-path-no-page-fallback",badPath,Source::YmccGame,0,0,0,"steam-menu-game-not-tracked");
+    // ROG: script logged at birth, full Type2 game registered 8-9s later.
+    // Only a matching, already-present receiver gets this physical press.
+    PageState delayed;delayed.shortcut=false;delayed.native=false;
+    delayed.negativeProof=PageNegative::SelectedPid;
+    delayed.image=LR"(c:\games\Yakuza 4 Remastered\yakuza4.exe)";
+    delayed.loggedPath=R"(C:\games\Yakuza 4 Remastered\Yakuza4.exe)";
+    delayed.launcherPath=R"(C:\Windows\system32\wscript.exe)";
+    delayed.delayedChildAt="2026-12-14 14:11:14";
+    existing("late-script-child-9s",delayed,Source::Foreground,1,1,1,"");
+    changed=delayed;changed.delayedChildAt="2026-12-14 14:11:20";
+    existing("late-script-child-cap",changed,Source::Foreground,1,1,1,"");
+    changed.delayedChildAt="2026-12-14 14:11:21";refusePath("late-script-over-cap",changed);
+    changed=delayed;changed.native=true;refusePath("late-script-no-retail",changed);
+    changed=delayed;changed.launcherPath.clear();refusePath("late-script-no-anchor",changed);
+    changed=delayed;changed.launcherPath=R"(C:\games\another.exe)";refusePath("late-script-not-launcher",changed);
+    changed=delayed;changed.lateLauncher=true;refusePath("late-script-anchor-after-child",changed);
+    changed=delayed;changed.duplicateLauncher=true;refusePath("late-script-ambiguous-anchor",changed);
+    changed=delayed;changed.pathConflict=true;refusePath("late-script-conflict",changed);
+    changed=delayed;changed.pathRemoved=true;refusePath("late-script-removed",changed);
+    changed=delayed;changed.pathDuplicate=true;refusePath("late-script-two-cards",changed);
+    changed=delayed;changed.heldRegistration=PageShortcutRegistration::ShortLogical;refusePath("late-script-short-id",changed);
+    changed=delayed;changed.image=LR"(c:\other\yakuza4.exe)";refusePath("late-script-wrong-parent",changed);
+    changed=delayed;changed.image=LR"(c:\游戏\yakuza4.exe)";changed.loggedPath=R"(C:\??\Yakuza4.exe)";
+    refusePath("late-script-no-lossy-path",changed);
+    changed=delayed;changed.hostCommand=PageHostCommand::Invalid;
+    existing("late-script-invalid-host",changed,Source::Foreground,1,0,0,"steam-menu-game-not-tracked");
+    changed=delayed;changed.initial=PageInitial::HeldDuplicate;
+    existing("late-script-ambiguous-host",changed,Source::Foreground,2,0,0,"steam-menu-game-overlay-not-unique");
+    changed=delayed;changed.focus=PageChange::AtDispatch;
+    existing("late-script-focus-loss",changed,Source::Foreground,1,1,0,"transport-gate-revoked");
+    existing("late-script-no-page",delayed,Source::YmccGame,0,0,0,"steam-menu-game-not-tracked");
+    // AppID 4115450: Steam records the child with an absolute drive and an
+    // interior parent segment. Only the exact current foreground host may act.
+    PageState pbz;pbz.shortcut=false;pbz.negativeProof=PageNegative::SelectedPid;
+    pbz.image=LR"(d:\steamlibrary\steamapps\common\pbz\platform\steam\pbz.exe)";
+    pbz.loggedPath=R"(D:\SteamLibrary\steamapps\common\PBZ\steam\..\platform\steam\PBZ.exe)";
+    existing("pbz-retail-parent",pbz,Source::Foreground,1,1,1,"");
+    changed=pbz;changed.loggedPath="D:/SteamLibrary/steamapps/common/PBZ/steam/../platform/steam/PBZ.exe";
+    existing("pbz-forward-slash",changed,Source::Foreground,1,1,1,"");
+    changed=pbz;changed.image=LR"(D:\SteamLibrary\steamapps\common\PBZ\steam\PBZ.exe)";
+    refusePath("pbz-launcher-not-child",changed);
+    changed=pbz;changed.loggedPath[0]='E';refusePath("pbz-other-drive",changed);
+    changed=pbz;changed.loggedPath=R"(D:\..\SteamLibrary\steamapps\common\PBZ\platform\steam\PBZ.exe)";
+    refusePath("pbz-beyond-root",changed);
+    changed=pbz;changed.loggedPath=R"(D:\SteamLibrary\steamapps\common\PBZ\??\..\platform\steam\PBZ.exe)";
+    refusePath("pbz-lossy-component",changed);
+    changed=pbz;changed.pathStale=true;refusePath("pbz-stale",changed);
+    changed=pbz;changed.pathRemoved=true;refusePath("pbz-removed",changed);
+    changed=pbz;changed.pathWrongCard=true;refusePath("pbz-other-card",changed);
+    changed=pbz;changed.pathConflict=true;refusePath("pbz-conflict",changed);
+    changed=pbz;changed.native=false;refusePath("pbz-not-retail",changed);
+    changed=pbz;changed.hostCommand=PageHostCommand::Invalid;
+    existing("pbz-invalid-host",changed,Source::Foreground,1,0,0,"steam-menu-game-not-tracked");
+    changed=pbz;changed.focus=PageChange::AtDispatch;
+    existing("pbz-focus-lost",changed,Source::Foreground,1,1,0,"transport-gate-revoked");
+    existing("pbz-no-page",pbz,Source::YmccGame,0,0,0,"steam-menu-game-not-tracked");
+    // 2026-12-24 AppID 3717330: normalize IDs/times to this held host.
+    PageState leaf;leaf.shortcut=false;leaf.negativeProof=PageNegative::SelectedPid;
+    leaf.image=LR"(C:\Steam\steamapps\common\Yakuza Kiwami R\runtime\media\YakuzaKiwami_R.exe)";
+    leaf.launcherPath=R"(c:\steam\steamapps\common\Yakuza Kiwami R\runtime\media\startup.exe)";
+    leaf.loggedPath="YakuzaKiwami_R.exe";
+    existing("retail-leaf-sibling",leaf,Source::Foreground,1,1,1,"");
+    changed=leaf;changed.loggedPath=".\\YakuzaKiwami_R.exe";
+    existing("retail-leaf-dot-sibling",changed,Source::Foreground,1,1,1,"");
+    changed=leaf;changed.launcherPath.clear();refusePath("retail-leaf-alone",changed);
+    changed=leaf;changed.launcherPath="D:\\Other\\startup.exe";refusePath("retail-leaf-other-folder",changed);
+    changed=leaf;changed.loggedPath="Other.exe";refusePath("retail-leaf-other-file",changed);
+    changed=leaf;changed.duplicateLauncher=true;refusePath("retail-leaf-ambiguous",changed);
+    changed=leaf;changed.lateLauncher=true;refusePath("retail-leaf-late",changed);
+    changed=leaf;changed.pathStale=true;refusePath("retail-leaf-stale",changed);
+    changed=leaf;changed.pathRemoved=true;refusePath("retail-leaf-removed",changed);
+    changed=leaf;changed.pathConflict=true;refusePath("retail-leaf-conflict",changed);
+    changed=leaf;changed.pathWrongCard=true;refusePath("retail-leaf-other-card",changed);
+    changed=leaf;changed.native=false;refusePath("retail-leaf-shortcut",changed);
+    changed=leaf;changed.hostCommand=PageHostCommand::Invalid;
+    existing("retail-leaf-host-mismatch",changed,Source::Foreground,1,0,0,"steam-menu-game-not-tracked");
+    changed=leaf;changed.focus=PageChange::AtDispatch;
+    existing("retail-leaf-focus-lost",changed,Source::Foreground,1,1,0,"transport-gate-revoked");
+    existing("retail-leaf-no-page",leaf,Source::YmccGame,0,0,0,"steam-menu-game-not-tracked");
+    // Retail launcher handoff: the new foreground PID logs only a flag.
+    PageState handoff=leaf;
+    handoff.image=LR"(C:\Steam\Assassin's Creed Shadows\ACShadows.exe)";
+    handoff.launcherPath=R"(c:\Steam\Assassin's Creed Shadows\ACShadows.exe)";
+    handoff.loggedPath="-uplay_steam_mode";
+    handoff.duplicateLauncher=true; // Both earlier launch PIDs name the identical image.
+    existing("retail-uplay-same-image",handoff,Source::Foreground,1,1,1,"");
+    changed=handoff;changed.launcherPath.clear();refusePath("retail-uplay-flag-alone",changed);
+    changed=handoff;changed.launcherPath="D:\\Other\\ACShadows.exe";refusePath("retail-uplay-other-image",changed);
+    changed=handoff;changed.pathRemoved=true;refusePath("retail-uplay-removed",changed);
+    changed=handoff;changed.pathConflict=true;refusePath("retail-uplay-conflict",changed);
+    changed=handoff;changed.loggedPath="-other";refusePath("retail-uplay-other-flag",changed);
+    changed=handoff;changed.pathWrongCard=true;refusePath("retail-uplay-wrong-card",changed);
+    changed=handoff;changed.hostCommand=PageHostCommand::Invalid;
+    existing("retail-uplay-host-mismatch",changed,Source::Foreground,1,0,0,"steam-menu-game-not-tracked");
     existing("relative-launcher-exact-native-host",{.negativeProof=PageNegative::Relative},Source::Foreground,1,1,1,"");
     existing("relative-launcher-refuse-other-app",{.negativeProof=PageNegative::RelativeOtherApp},Source::Foreground,0,0,0,"steam-menu-game-not-tracked");
     existing("relative-launcher-refuse-other-root",{.negativeProof=PageNegative::RelativeWrongRoot},Source::Foreground,0,0,0,"steam-menu-game-not-tracked");

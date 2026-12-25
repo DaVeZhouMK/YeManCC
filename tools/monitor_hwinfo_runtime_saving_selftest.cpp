@@ -30,7 +30,21 @@ int wmain(int argc,wchar_t** argv){
     const auto check=[&](bool ok,const char* name){
         ++checks;failed+=!ok;std::cout<<(ok?"PASS ":"FAIL ")<<name<<'\n';
     };
+    using Images=SensorJournalOperations;
+    check(Images::expectedImage(11484648)==verifiedSensorImage&&!Images::supportsFallbacks(11484648),"legacy policy stays separate");
+    check(Images::expectedImage(11552232)==Images::previousImage&&Images::supportsFallbacks(11552232),"8.60 stays supported");
+    check(Images::expectedImage(12694504)==Images::currentImage&&Images::supportsFallbacks(12694504),"8.70 selective policy");
+    check(!Images::expectedImage(12694505)&&!Images::supportsFallbacks(12694505),"unknown size rejected");
     using enum SensorRuntime;
+    Fixture residency;
+    residency.put(Fixture::ro+4,2u);
+    const auto residencyProof=residency.proof();
+    unsigned rowCount=0;
+    check(residencyProof&&sensorRuntimeFromView(residency.bytes.data(),residency.bytes.size(),*residencyProof,false,3000,false,&rowCount)==Publishing&&rowCount==1,
+        "C-state rows remain a live contradiction, with a count for settings");
+    residency.put(Fixture::ro+4,0u);
+    check(residencyProof&&sensorRuntimeFromView(residency.bytes.data(),residency.bytes.size(),*residencyProof,false,3000,false,&rowCount)==Suppressed&&rowCount==0,
+        "a cleared group cannot inherit old diagnostics");
     Fixture selective;
     const auto setFallback=[&](unsigned row,unsigned kind,unsigned id,const char* label,const char* unit,double value=1.0){
         const auto at=Fixture::ro+row*Fixture::rs;

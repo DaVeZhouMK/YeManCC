@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { prefs as appearance, uiText } from "@/locale/render";
 import { ref, computed, nextTick, onBeforeUnmount, onMounted, useId } from 'vue';
-import { focusGamepadElement, getGamepadPopupPlacement } from '@/gamepad/focus';
+import { focusGamepadElement, getGamepadPopupPlacement, getGamepadViewportSafeArea } from '@/gamepad/focus';
 import { gamepadTargetInCurrentLayer, isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
 import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, sameKeyFeedbackScope, sendKeyFeedback } from '@/bridge/keyFeedback';
 
@@ -210,6 +210,13 @@ function computePosition() {
   const scale = getGlobalUiScale();
   const menuWidth = getMenuWidth(r.width, scale);
   let placement = getGamepadPopupPlacement(r, menuWidth, 360 * scale, 6 * scale);
+  if(!placement.above && (props.popupClass==='screen-rotation-list'||props.popupClass==='screen-rate-list')){
+    const room=r.top-getGamepadViewportSafeArea().top-6*scale;
+    if(room>=140*scale){
+      const {left,width}=placement.style;
+      placement={above:true,style:{position:'fixed',left,width,bottom:(innerHeight-r.top+6*scale)+'px',maxHeight:room+'px'}};
+    }
+  }
   if(props.popupClass==='game-speed-list' && r.top>140){
     placement={above:true,style:{position:'fixed',left:r.left+'px',width:r.width+'px',bottom:(innerHeight-r.top+7)+'px',maxHeight:(r.top-16)+'px'}}
   }

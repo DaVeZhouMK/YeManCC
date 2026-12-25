@@ -148,7 +148,9 @@ export function startRadialHost(router:Router){
       (check, signal) => readPower(signal, () => fanActions.read(check)),
       emptyRadialFan, next => ({ fan: next }));
   }
-  const frame=(s:Session)=>({settings:s.settings,tdp:s.tdp,performance:s.performance,fan:s.fan,input:s.input,utilities:s.utilities,levels:s.levels,feedback:s.settings.feedback});
+  const frame=(s:Session)=>({
+    theme:typeof document==='undefined'?undefined:document.documentElement.dataset.theme,
+    settings:s.settings,tdp:s.tdp,performance:s.performance,fan:s.fan,input:s.input,utilities:s.utilities,levels:s.levels,feedback:s.settings.feedback});
   const matches=(data:Identity)=>!!session&&session.wheelId===data.wheelId&&session.nonce===data.nonce;
   const identity=(s:Identity)=>({wheelId:s.wheelId,nonce:s.nonce});
   function retireSession(){const s=session;session=null;pendingPad=null;stopHeartbeat();s?.powerRead.abort();return s;}

@@ -7,7 +7,7 @@ import {spawnSync} from 'node:child_process';
 const out=process.argv[2];
 assert(out&&path.isAbsolute(out)&&!fs.existsSync(out),'Supply a fresh absolute evidence directory');
 const inputs=['native/main.cpp','native/sleep_power_state.h','deps/json/json.hpp','tools/fixtures/power_policy_write_scope.cpp','tools/power_policy_write_scope_selftest.mjs',
- 'native/sleep_power_revocation.h','native/sleep_power_observation.h'];
+ 'native/sleep_power_revocation.h','native/sleep_power_observation.h','native/cpu_policy_observation.h','native/cpu_latency_policy.h'];
 const bytes=new Map(inputs.map(file=>[file,fs.readFileSync(file)]));
 const sha=value=>createHash('sha256').update(value).digest('hex');
 const main=bytes.get('native/main.cpp').toString('utf8');
@@ -20,7 +20,7 @@ const sections={
  lease:part('static bool beginHardwareWriteLease(', 'static bool isPowerRegistryPath('),
  capture:part('[[maybe_unused]] static bool captureSharedPowerLifecycle(', '[[maybe_unused]] static ymcc::sleeppower::RevocationMirrors::Registration observeSharedPowerRevocation('),
  observe:part('[[maybe_unused]] static ymcc::sleeppower::RevocationMirrors::Registration observeSharedPowerRevocation(',
-  'static ymcc::sleeppower::remote::NativeRemoteRuntime& sharedNativeRemotePowerRuntime() noexcept {'),
+  'static void recordFanWritePowerRejection('),
  registry:part('    ipc_on("registry.writePowerBatch",', '    const auto deleteRegistryValue ='),
  active:part('    ipc_on("power.setActiveScheme",','    ipc_on("power.activeScheme",'),
 };

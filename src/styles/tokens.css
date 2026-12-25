@@ -34,39 +34,52 @@
   --theme-gradient: linear-gradient(135deg, #08111f 0%, #0b1016 55%, #062437 100%);
 }
 
+:root[data-theme='blue-black'] {
+  --text:#e8eef5;
+  --text-dim:#9eafc3;
+  --accent:#42b4ff;
+  --border:#afcee124;
+}
+
 :root[data-theme='red-black'] {
-  --theme-gradient: linear-gradient(140deg, #160e16, #100d13 58%, #2c1420);
-  --bg-solid: #120e13;
-  --bg-panel: rgba(24, 18, 25, .97);
-  --bg-input: #281c25;
-  --bg-nav: rgba(18, 14, 20, .98);
-  --text: #f6edf1;
-  --text-dim: #bba8b2;
-  --accent: #f16b82;
-  --accent-2: #e8ad67;
-  --dc-accent: var(--accent-2);
-  --danger: #ff8a81;
-  --text-on-accent: #280d17;
-  --focus-ring: 0 0 0 2px var(--accent), 0 0 12px color-mix(in srgb, var(--accent) 32%, transparent);
+  --theme-gradient: linear-gradient(140deg, #151a22, #090c12 58%, #16151c);
+  --bg-solid: #090c12;
+  --bg-panel: #11151c;
+  --bg-input: #1b2029;
+  --bg-nav: #0c1017;
+  --text: #fff7ef;
+  --text-dim: #c8c5c7;
+  --accent: #ff453c;
+  --accent-2: #ffad38;
+  --dc-accent: #ffca39;
+  --danger: #ff6563;
+  --text-on-accent: #140504;
+  --radius-card: 3px;
+  --radius-ctrl: 3px;
+  --signal: #ff7035;
+  --counter: #62f9b1;
+  --readout: #fff13e;
 }
 
-/* Keep the saved cyberpunk id; its yellow theme now uses restrained gold. */
 :root[data-theme='cyberpunk'] {
-  --theme-gradient: linear-gradient(140deg, #17140c, #100f0c 58%, #2b2313);
-  --bg-solid: #11100c;
-  --bg-panel: rgba(23, 21, 16, .97);
-  --bg-input: #282419;
-  --bg-nav: rgba(17, 16, 12, .98);
-  --text: #f4f0e4;
-  --text-dim: #beb39a;
-  --accent: #efc65b;
-  --accent-2: #dea36c;
-  --dc-accent: var(--accent-2);
-  --danger: #f08477;
-  --text-on-accent: #251d0b;
-  --focus-ring: 0 0 0 2px var(--accent), 0 0 12px color-mix(in srgb, var(--accent) 30%, transparent);
+  --theme-gradient: linear-gradient(140deg, #161f27, #090e14 58%, #192028);
+  --bg-solid: #090e14;
+  --bg-panel: #111920;
+  --bg-input: #1c2830;
+  --bg-nav: #0b1118;
+  --text: #f7f8ef;
+  --text-dim: #acb6bc;
+  --accent: #ffe739;
+  --accent-2: #53ebf4;
+  --dc-accent: #53ebf4;
+  --danger: #ff6373;
+  --text-on-accent: #0d1113;
+  --radius-card: 2px;
+  --radius-ctrl: 2px;
+  --signal: #ffe739;
+  --counter: #56e6f0;
+  --readout: #65ebf4;
 }
-
 
 html,
 body,
@@ -193,9 +206,13 @@ input[type='range'] {
   color: var(--accent-2);
 }
 
+/* Heavy regional subsets, OFL: ../assets/mincho/LICENSE.txt. Loaded on selection only. */
+@font-face{font-family:"YMCC Mincho JP";src:url('../assets/mincho/jp.woff2') format('woff2');font-weight:100 900;font-display:swap}
+@font-face{font-family:"YMCC Mincho SC";src:url('../assets/mincho/sc.woff2') format('woff2');font-weight:100 900;font-display:swap}
+html:lang(ja) body{font-family:"Yu Gothic UI","Meiryo UI","Microsoft YaHei UI",sans-serif}
 html[data-face] body,html[data-face] :is(button,input,select,textarea){font-family:var(--face)!important}
-html:lang(zh-CN) :is(.type-row strong,.seg-main,.control-button,.nav-label){white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis}
-html:lang(zh-CN) :is(.card-title,.toggle-label,.settings-section-tabs button) {
+html:is(:lang(zh-CN),:lang(ja)) :is(.type-row strong,.seg-main,.control-button,.nav-label){white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis}
+html:is(:lang(zh-CN),:lang(ja)) :is(.card-title,.toggle-label,.settings-section-tabs button) {
   word-break: keep-all;
   overflow-wrap: anywhere;
 }

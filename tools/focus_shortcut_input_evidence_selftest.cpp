@@ -28,6 +28,8 @@
 #include "virtual_output_status.h"
 using json=nlohmann::json;
 namespace ymcc::touchhaptic {struct SourceToken {};}
+#include "controller_hid_source_lane.h"
+#include "neptune_gamepad.h"
 #include "actual_controller_diagnostic_types.inc"
 struct DiagnosticBinding {
  unsigned long long session=7,originalUiToken=9,power=3,birth=55;
@@ -123,7 +125,13 @@ struct PhysicalSnapshot {
 };
 }
 static struct DiagnosticIdle {bool peekPhysical(ymcc::idle::PhysicalSnapshot&){return false;}} g_inputIdleActivity;
-static void appendDomainLog(const char*,const char*,const json& row){if(diagnostic::domainThrows)throw std::runtime_error("keyboard sink");diagnostic::keyboardRows.push_back(row);}
+// The current focusShortcutInputScope has one writer. A virtual-gamepad
+// mirror exists only in legacy archives; catch both a wrong lane and duplicates.
+static void appendDomainLog(const char* lane,const char* event,const json& row){
+ if(diagnostic::domainThrows)throw std::runtime_error("keyboard sink");
+ if(std::string(lane)!="focus"||std::string(event)!="focus-shortcut-input")throw std::runtime_error("wrong keyboard lane");
+ diagnostic::keyboardRows.push_back(row);
+}
 #define GetLastError diagnostic::getError
 #define SetLastError diagnostic::setError
 #define GetTickCount64 diagnostic::tick
@@ -219,7 +227,7 @@ static void diagnosticBoundaryCases(){
  diagnostic::check(diagnostic::rows.size()==1&&diagnostic::events==std::vector<std::string>{"controller-isolation-boundary"}&&diagnostic::reads==0&&diagnostic::keyboardRows.empty(),"independent-keyboard-gate");
  diagnostic::check(diagnostic::rows[0]["summonGeneration"]==81&&diagnostic::rows[0]["phase"]=="before-decision"&&diagnostic::rows[0]["gamePid"]==777&&!diagnostic::rows[0]["keyReleaseProven"].get<bool>(),"boundary-session-game-correlation");
  g_keyboardModifierEventGate=true;diagnosticCall([]{focusShortcutInputEvidence("show-returned",81,true);});
- diagnostic::check(diagnostic::rows.size()==2&&diagnostic::reads==1&&diagnostic::keyboardRows.size()==2,"existing-keyboard-gate-preserved");
+ diagnostic::check(diagnostic::rows.size()==2&&diagnostic::reads==1&&diagnostic::keyboardRows.size()==1&&diagnostic::keyboardRows[0]["phase"]=="show-returned","existing-keyboard-gate-preserved");
  controller.visibleStatus=E_FAIL;controller.boundsStatus=E_FAIL;
  diagnosticCall([]{controllerIsolationSummonEvidence("show-returned",81,true);});
  diagnostic::check(diagnostic::rows.back()["webview"]["visible"].is_null()&&diagnostic::rows.back()["webview"]["bounds"].is_null(),"webview-getter-failure-unknown");
@@ -268,9 +276,9 @@ static void diagnosticWrapperCompatibilityCases(){
   diagnosticCall([]{focusShortcutInputEvidence("show-returned",81,true);});
   diagnostic::check(diagnostic::rows.empty(),"compatibility-helper-port-has-no-side-effects");
   diagnostic::check(diagnostic::reads==(keyboardGate?2u:0u),"compatibility-original-keyboard-gate");
-  diagnostic::check(diagnostic::keyboardRows.size()==(keyboardGate&&failure==0?4u:0u),"compatibility-original-mirror-count");
+  diagnostic::check(diagnostic::keyboardRows.size()==(keyboardGate&&failure==0?2u:0u),"compatibility-single-focus-writer-count");
   diagnostic::check(g_focusShortcutEvidenceFailures.load()==(keyboardGate&&failure?2u:0u),"compatibility-original-failure-accounting");
-  if(keyboardGate&&failure==0)diagnostic::check(diagnostic::keyboardRows[0]["phase"]=="before-decision"&&diagnostic::keyboardRows[2]["phase"]=="show-returned"&&diagnostic::keyboardRows[0]["summonGeneration"]==81,"compatibility-original-phase-generation");
+  if(keyboardGate&&failure==0)diagnostic::check(diagnostic::keyboardRows[0]["phase"]=="before-decision"&&diagnostic::keyboardRows[1]["phase"]=="show-returned"&&diagnostic::keyboardRows[1]["summonGeneration"]==81&&diagnostic::keyboardRows[0]["summonGeneration"]==81,"compatibility-original-phase-generation");
  }
 }
 int main(int argc,char** argv){
@@ -654,7 +662,8 @@ static ymcc::idle::Accumulator g_inputIdleActivity;
 static void actualFocusBeginReturnToPreviousWindow(ULONGLONG);
 static void actualBringToFront(HWND,bool,std::optional<bool>);
 static void focusClearSession(bool retainFloatingPresentation=false);
-static bool focusLightIsolationCurrent();
+static bool focusLightIsolationCurrent(bool* deferred=nullptr);
+static bool deckLightKeepConfirmedOn(const std::shared_ptr<const FocusLightIsolationTicket>&){return false;}
 static bool focusLightMayRefocus(ULONGLONG);
 static bool msiNativeForegroundUiEligible();
 static std::atomic<bool> g_msiNativeForegroundObserverActive{true};
@@ -1631,7 +1640,7 @@ static void isolationCoalescedReady(){
 }
 static void lightStaleIntentFastRelease(){
  for(const bool steamAttempt:{false,true}){
-  const auto current=steamAttempt?steamLightGamepadAttemptActive:focusLightIsolationCurrent;
+  const auto current=[&]{return steamAttempt?steamLightGamepadAttemptActive():focusLightIsolationCurrent();};
   for(const bool changeDuringQualification:{false,true}){
    startLight();fake::exerciseSteamLease=true;focusLightRecheckOnUi();
    const auto lease=g_steamLightGamepadLeaseState.load();

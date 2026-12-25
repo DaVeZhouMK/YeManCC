@@ -33,7 +33,7 @@ try{
  const state=globalThis.__radialRelease;
  const routing=await load(`export * from './src/router';export * from './src/radial/availability';export * from './src/radial/testingState';export {residentNavigationRoutes} from './src/bridge/residentNavigation';export {defaultRadialSettings,normalizeRadialSettings} from './src/radial/model';`,{
   'vue-router':`export const createWebHashHistory=()=>({});export const createRouter=options=>({options,beforeEach:guard=>globalThis.__radialRelease.guards.push(guard)});`,
-  './bridge/customSteamLibrary':`export const CUSTOM_STEAM_LIBRARY_ROUTE='/custom-steam-library';export const CUSTOM_STEAM_LIBRARY_INTEGRATION_ENABLED=false;`,
+  './bridge/customSteamLibraryRoute':`export const CUSTOM_STEAM_LIBRARY_ROUTE='/custom-steam-library';export const CUSTOM_STEAM_LIBRARY_INTEGRATION_ENABLED=false;`,
  });
  check('feature ships behind explicit runtime testing opt-in',routing.RADIAL_USER_AVAILABLE===true&&!routing.isRadialTestingEnabled());
  const channels=['enabled','monitorHold','fullScreenHold','feedback'];

@@ -15,6 +15,7 @@ SIGNATURES = [
     'static bool detailedLogFlagEnabled(const std::wstring& path) {',
     'static void domainLogsLoadConfig() {',
     'static void domainLogsSaveConfig() {',
+    'static std::string exportGateTimelineSection() {',
     'static void domainLogGateRecord(const char* source, bool enabled) {',
     'static void inputHostCostFlagSync() {',
     'static void rotateOneLogFile(const std::wstring& path, unsigned long long maxBytes) {',
@@ -109,12 +110,13 @@ static std::wstring fan_host_state_dir() { return g_fixtureRoot; }
 static std::string W2U(const std::wstring& v) { return std::string(v.begin(), v.end()); }
 static unsigned long long kLogMaxBytes = 5ull * 1024 * 1024;
 static FixtureWriterMutex g_domainLogMx;
-static ymcc::logging::BufferedDomainLog g_domainLogStreams[5];
+static ymcc::logging::BufferedDomainLog g_domainLogStreams[6];
 static std::atomic<bool> g_domainLogEnabled[2] = {false, false};
 static std::atomic<bool> g_sensorDetailLogging{false}, g_fanLogEnabled{false};
 static std::wstring g_fanLogFile;
 static std::mutex g_domainLogGateTimelineMx;
-static std::vector<std::string> g_domainLogGateTimeline;
+static std::vector<std::pair<std::string, ULONGLONG>> g_domainLogGateTimeline;
+static ULONGLONG g_domainLogGateTrimmed = 0;
 static bool g_domainLogGateKnown = false, g_domainLogGateLast = false;
 static json fixtureSettings = json::object(), baseRows = json::array();
 static unsigned settingsWrites = 0;
@@ -155,7 +157,7 @@ static void reset(const fspath::path& root, const wchar_t* name) {
     g_exportRoot = (root/L"exports").wstring(); fspath::create_directories(g_exportRoot);
     fixtureSettings = json::object(); baseRows = json::array(); settingsWrites=0;
     g_domainLogEnabled[0]=false; g_domainLogEnabled[1]=false; g_sensorDetailLogging=false; g_fanLogEnabled=false;
-    g_domainLogGateKnown=false; g_domainLogGateLast=false; g_domainLogGateTimeline.clear();
+    g_domainLogGateKnown=false; g_domainLogGateLast=false; g_domainLogGateTimeline.clear(); g_domainLogGateTrimmed=0;
     kLogMaxBytes = 5ull * 1024 * 1024;
 }
 static void flag(std::string_view content) {
@@ -268,6 +270,37 @@ int wmain(int argc, wchar_t** argv) {
     check("setter-explicit-on-unifies-derived-gates",domainSet({{"domain","virtual"},{"enabled",true}})["ok"]==true && g_domainLogEnabled[0] && g_domainLogEnabled[1] && g_sensorDetailLogging && g_fanLogEnabled);
     check("setter-explicit-off-unifies-derived-gates",domainSet({{"domain","gyro"},{"enabled",false}})["ok"]==true && !g_domainLogEnabled[0] && !g_domainLogEnabled[1] && !g_sensorDetailLogging && !g_fanLogEnabled && !fspath::exists(fspath::path(g_fixtureRoot)/L"input-host-cost-enabled.flag"));
     const auto saves=settingsWrites;fanSet(json::object());check("fan-getter-missing-enabled-remains-read-only",settingsWrites==saves && !g_domainLogEnabled[1]);
+    reset(root,L"idle-borrow");domainSet({{"domain","virtual"},{"enabled",true}});
+    {
+        json idle={{"emptyChannelMaskV1",3},{"keyboardModifiers",{{"mask",5}}},{"samples",json::array({1,2,3})}};
+        const auto saved=idle;
+        auto marker=idle.find("emptyChannelMaskV1");
+        const auto* mods=&idle.at("keyboardModifiers");
+        appendDomainLogRecord("virtual","input-idle-window",idle);
+        check("idle-writer-restores-borrowed-tree",idle==saved && &idle.at("keyboardModifiers")==mods && marker.value()==3);
+        appendDomainLog("virtual","input-idle-window",idle);
+        idle["writerPid"]=0;idle["time"]="producer";idle["event"]="foreign";
+        const auto collision=idle;
+        appendDomainLogRecord("virtual","input-idle-window",idle);
+        flushDomainLogs();
+        const auto samples=readRows(fspath::path(g_fixtureRoot)/L"virtual-gamepad-samples.log");
+        check("idle-same-envelope-and-conflict-fallback",samples.size()==3 && samples[0]==samples[1] &&
+            samples[0].at("event")=="input-idle-window" && samples[0].at("keyboardModifiers")==*mods &&
+            samples[2].at("producerWriterPid")==0 && samples[2].at("event")=="input-idle-window" && idle==collision);
+        idle=saved;
+        idle["invalid"]=std::string(1,'\xff');
+        const auto invalid=idle;
+        appendDomainLogRecord("virtual","input-idle-window",idle);
+        check("idle-restored-after-invalid-utf8",idle==invalid);
+        idle=saved;
+        bool threw=false;
+        try {
+            ymcc::logging::withIdleEnvelope(idle,[](json& row){
+                row["writerPid"]=1;row["writerEnvelopeSchema"]=1;throw 1;
+            });
+        } catch(int) {threw=true;}
+        check("idle-restored-after-partial-decoration",threw && idle==saved);
+    }
     reset(root,L"rows");domainSet({{"domain","virtual"},{"enabled",true}});
     for(int i=0;i<1000;++i)appendDomainLog("virtual","fixture-sample",{{"index",i},{"original",{{"value",i*2}}}});
     check("domain-writer-reuses-open-stream",g_domainLogStreams[1].isOpen() && g_domainLogStreams[1].pendingRows()<16);
@@ -283,6 +316,39 @@ int wmain(int argc, wchar_t** argv) {
     reset(root,L"failure");domainSet({{"domain","virtual"},{"enabled",true}});appendDomainLog("virtual","fixture-sample",{{"ok",true}});appendDomainLog("virtual","fixture-result",{{"ok",false}});
     check("explicit-failure-flushes-itself-and-prior-tail",readRows(fspath::path(g_fixtureRoot)/L"virtual-gamepad.log").size()==2 && g_domainLogStreams[1].pendingRows()==0);
     appendDomainLog("virtual","pipe-timeout",{{"detail","fixture"}});check("error-event-flushes-immediately",readRows(fspath::path(g_fixtureRoot)/L"virtual-gamepad.log").size()==3 && g_domainLogStreams[1].pendingRows()==0);
+    {
+        reset(root,L"frame-split");
+        const auto framePath=fspath::path(g_fixtureRoot)/L"virtual-gamepad-frames.log";
+        const auto eventsPath=fspath::path(g_fixtureRoot)/L"virtual-gamepad.log";
+        const char* ev="input-host-frame-evidence";
+        json frame={{"formatVersion",2},{"diagnosticOnly",true},{"diagnosticRecoveryReoffer",false},
+                    {"snapshotReason","periodic"},{"frameScopeSchema",1}};
+        appendDomainLog("virtual",ev,frame);
+        check("frame-gate-off",!fspath::exists(framePath));
+        domainSet({{"domain","virtual"},{"enabled",true}});
+        appendDomainLog("virtual",ev,frame);
+        auto single=domainExport({{"domain","virtual"}});
+        check("frame-only-export",single["ok"]==true && !fspath::exists(eventsPath) &&
+              readRows(fspath::path(single["path"].get<std::string>())).size()==1);
+        for(const auto& patch:std::vector<json>{{{"ok",false}},{{"success",false}},{{"frameScopeSchema",true}},
+                  {{"snapshotReason","state-change"}},{{"frameTopologyOnlyV1",true}},{{"diagnosticRecoveryReoffer",true}}}){
+            auto other=frame;other.update(patch);appendDomainLog("virtual",ev,other);
+        }
+        appendDomainLog("virtual","input-capture-ui-cost",{{"sample",true}});
+        auto all=domainExport({{"domain","virtual"}});
+        const auto merged=readRows(fspath::path(all["path"].get<std::string>()));
+        check("frame-and-events-and-cost-export",merged.size()==8 && readRows(eventsPath).size()==6 &&
+              readRows(framePath).size()==1 && merged[6]["event"]=="input-capture-ui-cost" && merged[7]["event"]==ev);
+        ymcc::logging::replayEpoch::Snapshot saved;
+        {std::ofstream f(framePath.wstring()+L".1");f<<"old";}
+        const auto cleared=domainClear({{"domain","virtual"}});
+        {ymcc::logging::replayEpoch::Replay replay(saved);appendDomainLog("virtual",ev,frame);}
+        check("frame-retired-before-deferred-replay",cleared["ok"]==true && !fspath::exists(framePath) &&
+              !fspath::exists(framePath.wstring()+L".1") && !fspath::exists(eventsPath));
+        appendDomainLog("virtual",ev,frame);
+        domainSet({{"domain","virtual"},{"enabled",false}});
+        check("frame-off-flush-close",readRows(framePath).size()==1 && !g_domainLogStreams[5].isOpen());
+    }
     reset(root,L"export");domainSet({{"domain","virtual"},{"enabled",true}});appendDomainLog("virtual","fixture-sample",{{"tail",true}});auto exported=domainExport({{"domain","virtual"}});
     check("single-domain-export-flushes-partial-batch",exported["ok"]==true && readRows(fspath::path(exported["path"].get<std::string>())).size()==1);
     g_exportRoot=(root/L"missing-export-parent"/L"nested").wstring();auto failedExport=domainExport({{"domain","virtual"}});
@@ -326,6 +392,148 @@ int wmain(int argc, wchar_t** argv) {
     appendDomainLog("virtual","third-process",{{"value",10}});flushDomainLogs(true);
     std::ifstream third(partialPath);unsigned lineCount=0;for(std::string line;std::getline(third,line);)++lineCount;third.close();
     check("buffered-clean-reopen-adds-no-empty-row",lineCount==3);
+    reset(root,L"gyro-mirror");
+    focusSink::flushNativeLifecycleLogs(true);
+    g_domainLogEnabled[0]=true; g_domainLogEnabled[1]=true;
+    for(bool ok : {false,true})
+        focusSink::appendNativeLifecycleLog("browser-rtss-exclusion-repair",{{"ok",ok}});
+    focusSink::flushNativeLifecycleLogs(true); flushDomainLogs(true);
+    const auto mirrorDir=fspath::path(g_fixtureRoot);
+    const auto repairRows=readRows(mirrorDir/L"native-lifecycle.log");
+    check("browser-repair-retains-resident-failure-and-success",repairRows.size()==2 &&
+        repairRows[0].at("event")=="browser-rtss-exclusion-repair" && repairRows[0].at("ok")==false &&
+        repairRows[1].at("event")=="browser-rtss-exclusion-repair" && repairRows[1].at("ok")==true);
+    check("browser-repair-is-not-a-gyro-pair",!fspath::exists(mirrorDir/L"gyro-motion.log"));
+    mirrorLifecycleToDomains("input-source-readback-pair",json::object());
+    mirrorLifecycleToDomains("gyro-sleep",json::object());
+    flushDomainLogs(true);
+    const auto pairRows=readRows(mirrorDir/L"gyro-motion.log");
+    check("gyro-real-pair-and-sleep-remain",pairRows.size()==2 &&
+          pairRows[0].at("event")=="input-source-readback-pair" && pairRows[1].at("event")=="gyro-sleep");
+    // The real flush closes detail only. Release the fixture resident handle
+    // before switching its artificial app-data root.
+    focusSink::g_nativeLifecycleLog.close();
+    reset(root,L"domain-overlap");
+    g_domainLogEnabled[0]=true; g_domainLogEnabled[1]=true;
+    const auto overlapDir=fspath::path(g_fixtureRoot);
+    focusSink::appendNativeLifecycleLog("input-host-xinput-plane",{{"phase","stop"},{"connectedMask",3}});
+    focusSink::appendNativeLifecycleLog("fxsound-auto-repair",{{"ok",false}});
+    focusSink::appendNativeLifecycleLog("network-acceleration-pair-maintenance",{{"ok",false}});
+    focusSink::appendNativeLifecycleLog("hidhide.msi-auxiliary-repair",{{"ok",false}});
+    focusSink::flushNativeLifecycleLogs(true); flushDomainLogs(true);
+    const auto residentOverlap=readRows(overlapDir/L"native-lifecycle.log");
+    const auto virtualOverlap=readRows(overlapDir/L"virtual-gamepad.log");
+    const auto detailOverlap=readRows(overlapDir/L"native-detail.log");
+    check("xinput-plane-retains-resident-and-virtual",residentOverlap.size()>=2 &&
+        residentOverlap[0].at("event")=="input-host-xinput-plane" && virtualOverlap.size()==2 &&
+        virtualOverlap[0].at("event")=="input-host-xinput-plane" && virtualOverlap[0].at("connectedMask")==3);
+    check("repair-and-network-receipts-keep-own-lanes",residentOverlap.size()>=2 &&
+        residentOverlap[1].at("event")=="fxsound-auto-repair" && virtualOverlap.size()==2 &&
+        virtualOverlap[1].at("event")=="hidhide.msi-auxiliary-repair" &&
+        std::any_of(detailOverlap.begin(),detailOverlap.end(),[](const json& r){
+            return r.at("event")=="network-acceleration-pair-maintenance";}));
+    check("xinput-plane-and-unrelated-pairs-not-gyro",!fspath::exists(overlapDir/L"gyro-motion.log"));
+    for(const char* e : {"lane-change","plane-lane","repair-pair","sensor-repair","paired","unpaired"})
+        mirrorLifecycleToDomains(e,json::object());
+    flushDomainLogs(true);
+    check("real-lane-pair-and-independent-sensor-matches",readRows(overlapDir/L"gyro-motion.log").size()==6);
+    focusSink::g_nativeLifecycleLog.close();
+    reset(root,L"quarantine-split");
+    g_domainLogEnabled[0]=true; g_domainLogEnabled[1]=true;
+    const auto splitDir=fspath::path(g_fixtureRoot);
+    for(const auto* event:{"input-host-quarantine-endpoint-probe","input-host-quarantine-restore-held"}){
+        focusSink::appendNativeLifecycleLog(event,{{"connectedMask",1}});
+        for(int i=0;i<32;++i)focusSink::appendNativeLifecycleLog(event,{{"connectedMask",1}});
+        focusSink::appendNativeLifecycleLog(event,{{"connectedMask",2}});
+    }
+    focusSink::flushNativeLifecycleLogs(true);flushDomainLogs(true);
+    const auto repeatRows=readRows(splitDir/L"virtual-gamepad-samples.log");
+    const auto edgeRows=readRows(splitDir/L"virtual-gamepad.log");
+    check("quarantine-mirror-keeps-first-and-change",edgeRows.size()==4 &&
+        std::all_of(edgeRows.begin(),edgeRows.end(),[](const json& r){return r.at("quarantineRepeatSample")==false;}));
+    check("quarantine-repeats-in-samples-without-periodic-clock",repeatRows.size()==64 &&
+        std::all_of(repeatRows.begin(),repeatRows.end(),[](const json& r){
+            return r.at("quarantineRepeatSample")==true && !r.contains("domainEncodeTickV1");}));
+    check("quarantine-original-lanes-preserved",readRows(splitDir/L"native-lifecycle.log").size()==4 &&
+        readRows(splitDir/L"native-detail.log").size()==64);
+    for(const auto& row:std::vector<json>{json::object(),{{"quarantineRepeatSample",1}},
+        {{"quarantineRepeatSample",true},{"ok",false}},{{"quarantineRepeatSample",true},{"success","true"}}})
+        appendDomainLog("virtual","input-host-quarantine-endpoint-probe",row);
+    appendDomainLog("virtual","input-host-quarantine-cleared",{{"quarantineRepeatSample",true}});
+    flushDomainLogs(true);
+    check("quarantine-uncertain-and-failed-stay-events",readRows(splitDir/L"virtual-gamepad.log").size()==9 &&
+        readRows(splitDir/L"virtual-gamepad-samples.log").size()==64);
+    focusSink::g_nativeLifecycleLog.close();
+    reset(root,L"switch-wait-split");
+    g_domainLogEnabled[0]=true; g_domainLogEnabled[1]=true;
+    const auto switchDir=fspath::path(g_fixtureRoot);
+    const char* auditEvent="input-host-switch-audit";
+    for(int i=0;i<9;++i){
+        focusSink::appendNativeLifecycleLog(auditEvent,{{"beat","dequeue"},{"waitedMs",i},{"deferCount",i}});
+        focusSink::appendNativeLifecycleLog("input-host-switch-settle",{{"deferMs",90-i},{"settleMs",100}});
+        focusSink::appendNativeLifecycleLog("input-host-player-start-work",{{"action","consuming"}});
+    }
+    focusSink::appendNativeLifecycleLog(auditEvent,{{"beat","reject"},{"terminal",true}});
+    focusSink::appendNativeLifecycleLog(auditEvent,{{"beat","dequeue"},{"waitedMs",10},{"deferCount",10}});
+    focusSink::flushNativeLifecycleLogs(true);flushDomainLogs(true);
+    const auto waitSamples=readRows(switchDir/L"virtual-gamepad-samples.log");
+    const auto waitEvents=readRows(switchDir/L"virtual-gamepad.log");
+    check("switch-wait-repeat-split-and-no-periodic-time",waitSamples.size()==24 &&
+        std::all_of(waitSamples.begin(),waitSamples.end(),[](const json& r){
+            return r.at("switchWaitSample")==true && !r.contains("domainEncodeTickV1");}));
+    check("switch-first-reject-and-rearm-resident",waitEvents.size()==5 && waitEvents[3].at("beat")=="reject" &&
+        waitEvents[4].at("beat")=="dequeue" && readRows(switchDir/L"native-lifecycle.log").size()==5 &&
+        readRows(switchDir/L"native-detail.log").size()==24);
+    for(const auto& row:std::vector<json>{
+        {{"beat","enqueue"},{"switchWaitSample",true}},{{"beat","throttled"},{"switchWaitSample",true}},
+        {{"beat","enqueue"},{"switchWaitSample",1}},{{"beat","enqueue"},{"switchWaitSample",true},{"ok",false}},
+        {{"beat","dequeue"},{"switchWaitSample",true},{"waitedMs",-1},{"deferCount",0}},
+        {{"beat","throttled"},{"switchWaitSample",true},{"terminal",true}},{{"beat","reject"},{"switchWaitSample",true}}})
+        appendDomainLog("virtual",auditEvent,row);
+    flushDomainLogs(true);
+    check("switch-keep-failure-malformed-and-terminal",readRows(switchDir/L"virtual-gamepad.log").size()==10 &&
+        readRows(switchDir/L"virtual-gamepad-samples.log").size()==26);
+    focusSink::g_nativeLifecycleLog.close();
+    reset(root,L"cli-read-conflicts");
+    const auto cliDir=fspath::path(g_fixtureRoot);
+    const json cliRead={{"writerReadSettlementV1","dev-list"},{"phase","settled"},
+        {"reason","exact-owned-CLI-root-and-subtree-exited"}};
+    const auto offerCli=[&](json extra){
+        auto row=cliRead;row.update(extra);
+        focusSink::appendNativeLifecycleLog("hidhide-cli-writer",row);
+    };
+    offerCli(json::object());
+    offerCli({{"ok",false}});
+    offerCli({{"success",1}});
+    offerCli({{"writerResidentSettlementV1","normal-nonzero-exit"}});
+    offerCli({{"writerNormalCommandV1","dev-list"}});
+    focusSink::flushNativeLifecycleLogs(true);
+    const auto cliLow=readRows(cliDir/L"native-lifecycle.log");
+    check("cli-conflicting-read-retained-with-detail-off",cliLow.size()==4 &&
+        cliLow[0].at("ok")==false && cliLow[1].at("success")==1 &&
+        cliLow[2].contains("writerResidentSettlementV1") && cliLow[3].contains("writerNormalCommandV1") &&
+        !fspath::exists(cliDir/L"native-detail.log") && !fspath::exists(cliDir/L"virtual-gamepad.log"));
+    g_domainLogEnabled[1]=true;
+    for(const char* cmd:{"dev-list","app-list","cloak-state","inv-state"})
+        offerCli({{"writerReadSettlementV1",cmd},{"success",true}});
+    offerCli({{"success",false}});
+    focusSink::flushNativeLifecycleLogs(true);flushDomainLogs(true);
+    check("cli-clean-reads-detail-conflict-resident-and-all-mirrored",
+        readRows(cliDir/L"native-detail.log").size()==4 && readRows(cliDir/L"native-lifecycle.log").size()==5 &&
+        readRows(cliDir/L"virtual-gamepad.log").size()==5);
+    reset(root,L"gate-clock");
+    check("no-invented-empty-clock",exportGateTimelineSection().find("virtualGateTicksV1=")==std::string::npos);
+    for(int i=0;i<65;++i) {
+        domainLogGateRecord("fixture",i%2==0);
+        domainLogGateRecord("duplicate",i%2==0);
+    }
+    const auto section=exportGateTimelineSection();
+    const auto marker=section.find("virtualGateTicksV1=1,");
+    check("gate-retains-64-distinct-observations",marker!=std::string::npos &&
+          g_domainLogGateTimeline.size()==64 && section.find("duplicate")==std::string::npos &&
+          section.find(" off fixture")<section.find(" on fixture"));
+    check("gate-one-tick-per-retained-row",marker!=std::string::npos &&
+          std::count(section.begin()+marker,section.end(),',')==65);
     reset(root,L"unwritable");g_domainLogEnabled[1]=true;g_fixtureRoot=(root/L"missing-writer-parent"/L"nested").wstring();bool survived=true;try{appendDomainLog("virtual","fixture-sample",{{"x",1}});}catch(...){survived=false;}check("writer-io-failure-never-changes-caller-control-flow",survived && !g_domainLogStreams[1].isOpen());
     flushDomainLogs(true);unsigned failures=0;for(const auto& c:checks)if(!c["pass"].get<bool>())++failures;
     std::cout<<json({{"checks",checks},{"failures",failures},{"scope","EXTRACTED_REAL_LOG_STARTUP_IPC_AND_DOMAIN_WRITER_FIXTURE_SETTINGS_AND_PATHS_ONLY"}}).dump(2)<<std::endl;

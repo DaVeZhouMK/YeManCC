@@ -29,7 +29,7 @@ import { isRadialTestingEnabled } from './radial/testingState';
 import {
   CUSTOM_STEAM_LIBRARY_INTEGRATION_ENABLED,
   CUSTOM_STEAM_LIBRARY_ROUTE,
-} from './bridge/customSteamLibrary';
+} from './bridge/customSteamLibraryRoute';
 // Unified three-way display page; legacy RtssView source remains untouched.
 const RtssView = () => import('./views/MonitorOutputView.vue');
 const PowerView = () => import('./views/PowerView.vue');

@@ -1336,7 +1336,48 @@ await test('display startup preserves current resolution and rejects inverted mo
   assert.deepEqual(reopened.global.display,desired,label)
   transitions.push(label)
  }
- return {cases:cases.map(row=>row.name),inherited,transitions,realMonitorWrites:0};
+ const panelRecovery=[]
+ for(const id of m.BOOT_MODE_IDS){
+  // Win5: 1080p120 is saved, but the current output only offers up to 60 Hz.
+  // A skipped boot must not rewrite that choice or prevent the next boot.
+  let durable
+  const live=mode(1920,1080,60,0),wanted=mode(1920,1080,120,0)
+  const desired={brightness:61,resolution:'1920x1080',hz:'120'}
+  for(const available of [false,true]){
+   const a=await runtimeBundle(out),q=a.ports
+   const boot='fixture-windows-boot-'+(available?2:1)
+   try{
+    if(durable)Object.assign(q.settings,JSON.parse(durable))
+    q.settings.input.startupObservedBoot=boot
+    q.hooks.bootIdentity=()=>boot
+    q.state.displayModes={current:live.id,modes:[23,24,29,30,50,59,60,...(available?[120]:[])].map(hz=>mode(1920,1080,hz,0))}
+    q.hooks.bootDisplaySnapshot=()=>({brightness:available?61:18,resolution:'1920x1080',hz:'60'})
+    const stop=await q.startAppPowerWatch()
+    try{
+     if(!durable){
+      const doc=a.model.createBootModeDocument(await a.boot.captureBootModeSnapshot())
+      for(const scene of Object.values(doc.scenes))delete scene.overrides.display
+      doc.boot=id;doc.bootEnabled=true;doc.global.display=structuredClone(desired)
+      q.settings.extensions.bootModes=doc
+     }
+     await a.boot.restoreSelectedBootMode()
+     await a.boot.restoreSelectedBootMode()
+     const {document, startupResult}=await a.boot.loadBootModes({overviewOnly:true})
+     const row=startupResult?.modules?.display
+     assert.equal(q.settings.extensions.bootModesActiveBoot,boot,id)
+     assert.equal(document.current,id)
+     assert.deepEqual(document.global.display,desired,id)
+     assert.deepEqual(document.activeSnapshot.display,{...desired,hz:available?'120':'60'},id)
+     assert.equal(row?.state,available?'active':'skipped',id)
+     if(!available)assert.match(row.detail,/23\/24\/29\/30\/50\/59\/60 Hz/)
+     assert.deepEqual(q.calls.filter(c=>c.op==='display.set').map(c=>c.value.id),available?[wanted.id]:[],id)
+     durable=JSON.stringify(q.settings)
+     panelRecovery.push({id,available,state:row.state})
+    }finally{stop()}
+   }finally{a.boot.cancelBootModeLaunches();a.boot.cancelBootModeDeferredMouse()}
+  }
+ }
+ return {cases:cases.map(row=>row.name),inherited,transitions,panelRecovery,realMonitorWrites:0};
 });
 await test('actual display platform rejects invented brightness and retains saved but inactive power-plan receipts',async ready=>{
  assert(!process.argv.includes('--display-owner-before')||process.argv.includes('--display-boot-owner-native'),'Display before control requires its native scope');
@@ -6031,7 +6072,42 @@ await test('boot claim never adopts startup grants added during Steam preparatio
  return rows;
 });
 await test('one shared startup list honors timing, revoked permissions and overlapping paths',async()=>{
- for(const fromLibrary of [true,false]){
+ // An earlier process may have marked the boot active without a final module receipt.
+ for(const mode of m.BOOT_MODE_IDS)for(const state of ['incomplete','normal','not-active']){
+  const prior=await linkedSteamFixture(),q=prior.ports;
+  try{
+   const doc=q.settings.extensions.bootModes,boot=q.settings.input.startupObservedBoot;
+   Object.assign(doc,{current:mode,boot:mode,bootEnabled:mode!=='global',revision:2});
+   Object.assign(q.settings.extensions,{bootModesAppliedBoot:boot,bootModesActiveBoot:boot,bootModesClaimWriteId:'prior',
+    bootModesStartupResult:{schema:1,mode,boot,sourceRevision:0,revision:0,status:'partial',
+     applied:[],skipped:[],pending:['本次开机预设已领取，应用结果尚未确认']}});
+   if(state==='normal')Object.assign(q.settings.extensions.bootModesStartupResult,{revision:1,modules:{},pending:['other wait']});
+   if(state==='not-active')delete q.settings.extensions.bootModesActiveBoot;
+   const before=structuredClone(q.settings);
+   await prior.boot.restoreSelectedBootMode();
+   const evidence=prior.boot.getBootModeStartupEvidence();
+   assert.equal(evidence.outcome,'already-claimed');
+   assert.equal(evidence.stage,state==='incomplete'?'claim:active-unconfirmed':'claim',mode+' '+state);
+   assert.deepEqual(q.settings,before);
+   assert(!q.calls.some(c=>c.op==='app.launch'||c.op==='startup.steam'));
+  }finally{prior.boot.cancelBootModeLaunches();}
+ }
+ // The Steam handoff can finish after startup evidence has been exported.
+ const delayed=await linkedSteamFixture();
+ try{
+  const {ports:q,boot}=delayed;
+  q.settings.extensions.bootModes.global.audioOptimization.enabled=true;
+  q.state.steamUi={known:true,running:false};
+  await boot.restoreSelectedBootMode();
+  const finished=boot.getBootModeStartupEvidence();
+  assert.equal(finished.outcome,'active-marked');
+  assert.equal(finished.stage,'active-boot');
+  q.state.steamUi=structuredClone(readyLinkedSteam);
+  await q.emitMemoryIpc('steam.uiStateChanged',{});
+  assert.equal(q.settings.extensions.bootModesStartupResult.modules.audioOptimization.state,'active');
+  assert.deepEqual(boot.getBootModeStartupEvidence(),finished,'delayed FxSound cannot rewrite a finished startup trace');
+ }finally{delayed.boot.cancelBootModeLaunches();}
+ for(const fromLibrary of [true,false])for(const latePath of ['c:/FIXTURE/APP.EXE','C:/fixture/./app.exe','C:/fixture/old/../app.exe','C:/fixture//app.exe']){
   const a=await linkedSteamFixture(),q=a.ports;
   try{
    q.state.steamUi={known:true,running:false};
@@ -6039,7 +6115,7 @@ await test('one shared startup list honors timing, revoked permissions and overl
    q.state.commonApps={ok:true,fixed:{steamscale:{enabled:false,token:'off'},steamcheat:{enabled:false,token:'off'}},custom};
    await a.boot.restoreSelectedBootMode();
    assert.equal(q.settings.extensions.bootModesStartupResult.modules.softwareLaunch.state,'waiting');
-   custom.push({id:'late',name:'app',exe:'c:/FIXTURE/APP.EXE',enabled:false,token:'off'});
+   custom.push({id:'late',name:'app',exe:latePath,enabled:false,token:'off'});
    q.state.steamUi=structuredClone(readyLinkedSteam);
    await q.emitMemoryIpc('steam.uiStateChanged',{});
    await q.emitMemoryIpc('steam.uiStateChanged',{});

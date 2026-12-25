@@ -4555,6 +4555,419 @@ class GyroReceiptAgeEvidenceTests(unittest.TestCase):
 
 
 class VirtualLaneComparisonTests(unittest.TestCase):
+    def test_periodic_and_capture_prefixes_keep_rotations_and_roles_separate(self):
+        from verify_log_decision_summary import verify_neptune_streams,verify_periodic_sample_counts
+        fixture=GyroSampleLaneComparisonTests()
+        raw=json.dumps(fixture.row()).encode()+b'\r\n'
+        capture='input-capture.jsonl'
+        perf='virtual-gamepad-samples.log'
+        with fixture_directory() as folder:
+            paths=[];archives=[]
+            def add(suffix,data,alias=False):
+                path=Path(folder)/f'volume-{len(paths)}.zip'
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',fixture.manifest(writerProcessCreation100ns=str(100+len(paths))))
+                    for base in (capture,perf):
+                        z.writestr(base+suffix,data)
+                        if alias:
+                            z.writestr((base+suffix).upper(),data)
+                    if len(paths)==1:
+                        z.writestr(fixture.SAMPLE,data)
+                paths.append(path)
+                archives.append(audit_zip(path,{'baseEvents':[]}))
+            add('.prev',raw)
+            add('',raw*2)
+            add('.1',raw*2)
+            add('',raw[:-1])
+            add('.previous',raw*3,True)
+            add('',raw*3)
+            report=dict(archives=archives,periodicSampleProjectionVersion=4,neptuneStreamReplayVersion=3)
+            periodic=verify_periodic_sample_counts(report,paths[::-1])
+            motion=verify_neptune_streams(report,paths[::-1])
+            self.assertEqual((periodic['state'],motion['state']),('verified','verified'))
+            for i,ar in enumerate(archives):
+                sha=ar['zipSha256']
+                for base,view in ((capture,motion['captureVolumeByArchiveV1'].get(sha,{})),
+                                  (perf,periodic['writersByArchiveV1'][sha].get('sampleVolumeV1',{}))):
+                    if i not in (1,2,5):
+                        self.assertNotIn('sharedSamplePrefixesV1',view)
+                        continue
+                    hit,=view['sharedSamplePrefixesV1']
+                    self.assertEqual(hit['sourceInputIndex'],{1:0,2:1,5:2}[i])
+                    self.assertEqual(hit['sourceMember'],base+{1:'.prev',2:'',5:'.1'}[i])
+                    self.assertEqual(hit['remainingBytes'],0 if i==2 else len(raw))
+                    self.assertEqual(hit['prefixSha256'],hashlib.sha256(raw if i==1 else raw*2).hexdigest())
+
+    def test_capture_prefix_multiple_cuts_keep_first_suffix_locator_and_later_groups(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        fixture=GyroSampleLaneComparisonTests()
+        name='input-capture.jsonl'
+        def line(t):
+            return json.dumps(dict(kind='device-wake',writerPid=37,writerProcessCreation100ns='101',t=t)).encode()+b'\n'
+        # The third archive supplies a size boundary but NOT a matching prefix.
+        # A later group must still include rows on both sides of that cut.
+        a,b,c,d,e=map(line,range(11,16))
+        with fixture_directory() as folder:
+            paths=[];archives=[]
+            for i,raw in enumerate((a,a+b,b+b+c,a+b+c+d+e+e[:-1],a+b)):
+                path=Path(folder)/f'cut-{i}.zip'
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',fixture.manifest(writerProcessCreation100ns='101'))
+                    z.writestr(name,raw)
+                paths.append(path)
+                archives.append(audit_zip(path,{'baseEvents':[]}))
+            replay=verify_neptune_streams(dict(archives=archives,neptuneStreamReplayVersion=3),paths[::-1])
+            self.assertEqual(replay['state'],'verified')
+            view=replay['captureVolumeByArchiveV1'][archives[3]['zipSha256']]
+            hit,=view['sharedSamplePrefixesV1']
+            self.assertEqual(hit['sharedBytes'],len(a+b))
+            suffix=hit['remainingVolumeV1']['physicalVolumeV1']
+            self.assertEqual(suffix['unterminatedTailBytes'],len(e)-1)
+            cell,=suffix['groups']
+            self.assertEqual((cell['kind'],cell['rows'],cell['bytes']),('device-wake',3,len(c+d+e)))
+            self.assertEqual(cell['first']['line'],3)
+            self.assertEqual(cell['first']['rawLineSha256'],hashlib.sha256(c).hexdigest())
+            self.assertEqual(view['members'][name]['physicalVolumeV1']['groups'][0]['rows'],5)
+
+    def test_periodic_suffix_uses_target_writer_not_source_subtraction(self):
+        from verify_log_decision_summary import verify_neptune_streams,verify_periodic_sample_counts
+        fixture=GyroSampleLaneComparisonTests()
+        def line(birth):
+            return json.dumps(dict(fixture.row(),writerProcessCreation100ns=birth,
+                                    kind='sample',event='input-capture-ui-cost')).encode()+b'\r\n'
+        prefix=line('101')*2+line('102')
+        with fixture_directory() as folder:
+            paths=[];archives=[]
+            for i,raw in enumerate((prefix,prefix+b'\n[]\n'+line('102')+line('101')+b'{',prefix+b'\n[]\n')):
+                path=Path(folder)/f'suffix-{i}.zip'
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',fixture.manifest(writerProcessCreation100ns=str(101+i)))
+                    for member in ('input-capture.jsonl','virtual-gamepad-samples.log'):
+                        z.writestr(member,raw)
+                paths.append(path)
+                archives.append(audit_zip(path,{'baseEvents':[]}))
+            report=dict(archives=archives,periodicSampleProjectionVersion=4,neptuneStreamReplayVersion=3)
+            periodic=verify_periodic_sample_counts(report,paths[::-1])
+            capture=verify_neptune_streams(report,paths[::-1])
+            for i in (1,2):
+                sha=archives[i]['zipSha256']
+                for view,own,other,event in (
+                    (capture['captureVolumeByArchiveV1'][sha],'export-writer','same-pid-other-birth','sample'),
+                    (periodic['writersByArchiveV1'][sha]['sampleVolumeV1'],'exportWriter','otherWriter','input-capture-ui-cost')):
+                    hit,=view['sharedSamplePrefixesV1']
+                    suffix=hit['remainingVolumeV1']
+                    self.assertEqual(suffix['nonObjectOrBlankBytes'],5 if i==1 else 4)
+                    if event=='sample':
+                        physical=suffix['physicalVolumeV1']
+                        self.assertEqual(physical['unclassifiedCompleteBytes'],4)
+                        self.assertEqual(physical['unterminatedTailBytes'],int(i==1))
+                        self.assertEqual(len(physical['groups']),2 if i==1 else 0)
+                        if i==1:
+                            refs={g['reportedWriter']:g['first'] for g in physical['groups']}
+                            self.assertEqual(refs[own]['byteOffset'],len(prefix)+4)
+                            self.assertEqual(refs[own]['line'],6)
+                            self.assertEqual(refs[other]['rawLineSha256'],hashlib.sha256(line('101')).hexdigest())
+                    else:
+                        self.assertNotIn('physicalVolumeV1',suffix)
+                    if i==2:
+                        self.assertEqual(suffix['byWriter'],{})
+                    else:
+                        self.assertEqual(suffix['byWriter'][own][event],dict(rows=1,physicalLineBytes=len(line('102'))))
+                        self.assertEqual(suffix['byWriter'][other][event],dict(rows=1,physicalLineBytes=len(line('101'))))
+
+    def test_virtual_frame_prefix_uses_bound_bytes_across_writers(self):
+        from verify_log_decision_summary import verify_periodic_sample_counts
+        fixture=GyroSampleLaneComparisonTests()
+        frame=dict(fixture.row(),event='input-host-frame-evidence',diagnosticOnly=True,
+                   formatVersion=2,snapshotReason='periodic',frameScopeSchema=1,diagnosticRecoveryReoffer=False)
+        raw=json.dumps(frame).encode()+b'\r\n'
+        name='virtual-gamepad.log'
+        with fixture_directory() as folder:
+            paths=[];archives=[]
+            def add(data,member=name):
+                path=Path(folder)/f'frame-{len(paths)}.zip'
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',fixture.manifest(
+                        writerProcessCreation100ns=str(100+len(paths))))
+                    z.writestr(member,data)
+                paths.append(path)
+                archives.append(audit_zip(path,{'baseEvents':[]}))
+            add(raw)
+            add(raw+raw)
+            add(raw+raw+raw,name+'.1')
+            add(raw.replace(b'\r\n',b'\n')+raw)
+            add(raw,'virtual-gamepad-frames.log')
+            add(raw[:-1])
+            add(raw+raw+raw)
+            result=verify_periodic_sample_counts(dict(archives=archives,periodicSampleProjectionVersion=4),paths[::-1])
+            self.assertEqual(result['state'],'verified')
+            views=[result['virtualFrameSnapshotsV1'][ar['zipSha256']] for ar in archives]
+            self.assertEqual(views[1]['sharedFramePrefixesV1'][0]['sharedBytes'],len(raw))
+            for index in (2,6):
+                hit,=views[index]['sharedFramePrefixesV1']
+                self.assertEqual((hit['sourceInputIndex'],hit['sharedBytes'],hit['frameRows']),(1,2*len(raw),2))
+                self.assertEqual(hit['prefixSha256'],hashlib.sha256(raw+raw).hexdigest())
+            for index in (0,3,4,5):
+                self.assertNotIn('sharedFramePrefixesV1',views[index])
+
+    def test_virtual_frame_handoff_split_and_legacy(self):
+        from verify_log_decision_summary import verify_periodic_sample_counts
+        from build_joint_log_handoff import capture_diagnostics
+        fixture = GyroSampleLaneComparisonTests()
+        frame = dict(fixture.row(),event='input-host-frame-evidence',diagnosticOnly=True,
+                     formatVersion=2,snapshotReason='periodic',frameScopeSchema=1,diagnosticRecoveryReoffer=False)
+        with fixture_directory() as folder:
+            path = Path(folder)/'frame-split.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',fixture.manifest())
+                z.writestr('virtual-gamepad.log.1','\n'.join(map(json.dumps,[
+                    frame,dict(frame,ok=False),dict(frame,success=False),dict(frame,ok=0)])))
+                z.writestr('virtual-gamepad-frames.log','\n'.join(map(json.dumps,[
+                    frame,dict(frame,ok=False),dict(frame,snapshotReason='state-change'),fixture.row()])))
+                z.writestr('virtual-gamepad-frames.log.1',json.dumps(dict(frame,writerPid=38)))
+                z.writestr('nested/virtual-gamepad-frames.log',json.dumps(frame))
+            ar = audit_zip(path,{'baseEvents':[]})
+            result = verify_periodic_sample_counts(dict(archives=[ar],periodicSampleProjectionVersion=4),[path])
+            self.assertEqual(result['state'],'verified')
+            row = dict(laneAssessmentV1=dict(memberReads='reported-complete'))
+            capture_diagnostics(row,dict(archiveSha256=ar['zipSha256']),dict(
+                archiveIntegrity=dict(state='verified'),periodicSampleCounts=result))
+            view=row['virtualFrameSnapshotsV1']
+            self.assertEqual(view['rotated']['exportWriter'],{'periodic':2,'explicit-failure':2})
+            self.assertEqual(view['firstExportWriterV1']['explicit-failure']['line'],2)
+            separate=view['dedicatedV1']
+            self.assertEqual(separate['active']['exportWriter'],{'periodic':1})
+            self.assertEqual(separate['rotated']['otherWriter'],{'periodic':1})
+            self.assertEqual(separate['unexpectedRows'],3)
+            self.assertEqual(separate['unexpectedByWriterV1']['exportWriter'],
+                             {'explicit-failure':1,'unverified':1,'non-frame':1})
+            with zipfile.ZipFile(path) as z:
+                for reason,ref in separate['firstUnexpectedV1']['exportWriter'].items():
+                    raw=z.read(ref['member']).splitlines(keepends=True)[ref['line']-1]
+                    self.assertEqual(ref['snapshotKind'],reason)
+                    self.assertEqual(hashlib.sha256(raw).hexdigest(),ref['rawLineSha256'])
+            self.assertEqual(separate['firstExportWriterV1']['periodic']['member'],'virtual-gamepad-frames.log')
+
+    def test_virtual_frame_handoff_noncanonical_members(self):
+        from verify_log_decision_summary import _virtual_frame_snapshots
+        from collections import Counter
+        frame=dict(GyroSampleLaneComparisonTests().row(),event='input-host-frame-evidence',diagnosticOnly=True,
+                   formatVersion=2,snapshotReason='periodic',frameScopeSchema=1,diagnosticRecoveryReoffer=False)
+        with fixture_directory() as folder:
+            with zipfile.ZipFile(Path(folder)/'names.zip','x') as z:
+                for name in ('VIRTUAL-GAMEPAD.LOG','VIRTUAL-GAMEPAD-FRAMES.LOG','virtual-gamepad-frames.log.2',
+                             'virtual-gamepad-frames.log.prev','virtual-gamepad-frames.log.previous',
+                             'virtual-gamepad.log.2','virtual-gamepad.1.log','virtual-gamepad.log.previous'):
+                    z.writestr(name,json.dumps(frame))
+                result=_virtual_frame_snapshots(z,Counter(n.casefold() for n in z.namelist()),None,1024**2)
+                self.assertEqual(result['excludedNoncanonicalV1'],3)
+                self.assertEqual(result['rotated']['unresolved'],{'periodic':1})
+                view=result['dedicatedV1']
+                self.assertEqual(view['excludedNoncanonicalV1'],2)
+                self.assertNotIn('active',view)
+                self.assertTrue(view['incompleteRead'])
+                self.assertEqual(view['rotated']['unresolved'],{'periodic':2})
+
+    def test_virtual_frame_handoff_separates_writers_and_ambiguous_rotations(self):
+        from verify_log_decision_summary import verify_periodic_sample_counts
+        from build_joint_log_handoff import capture_diagnostics
+        fixture = GyroSampleLaneComparisonTests()
+        frame = dict(fixture.row(),event='input-host-frame-evidence',diagnosticOnly=True,
+                     formatVersion=2,snapshotReason='state-change',diagnosticRecoveryReoffer=False)
+        periodic = dict(frame,snapshotReason='periodic',frameScopeSchema=1)
+        with fixture_directory() as folder:
+            path = Path(folder)/'frame-writers.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',fixture.manifest())
+                z.writestr('virtual-gamepad.log','\n'.join(map(json.dumps,[
+                    frame,periodic,dict(frame,frameTopologyOnlyV1=True),dict(periodic,frameScopeSchema=True),
+                    dict(frame,writerProcessCreation100ns='123'),dict(frame,writerEnvelopeSchema=False)])))
+                recovery=json.dumps(dict(frame,diagnosticRecoveryReoffer=True,note=chr(0x65e5)),ensure_ascii=False)
+                z.writestr('virtual-gamepad.log.1','{}\r\n'+recovery+'\r\n{')
+                for name in ('nested/virtual-gamepad.log','virtual-gamepad.log.2','VIRTUAL-GAMEPAD.LOG.2'):
+                    z.writestr(name,json.dumps(frame))
+            ar = audit_zip(path,{'baseEvents':[]})
+            result = verify_periodic_sample_counts(dict(archives=[ar],periodicSampleProjectionVersion=4),[path])
+            self.assertEqual(result['state'],'verified')
+            row = dict(laneAssessmentV1=dict(memberReads='reported-complete'))
+            capture_diagnostics(row,dict(archiveSha256=ar['zipSha256']),dict(
+                archiveIntegrity=dict(state='verified'),periodicSampleCounts=result))
+            view=row['virtualFrameSnapshotsV1']
+            sizes=view['physicalLineBytesV1']
+            self.assertEqual(sizes['active']['exportWriter']['periodic'],len(json.dumps(periodic).encode())+1)
+            last=json.dumps(dict(frame,writerEnvelopeSchema=False)).encode()
+            self.assertEqual(sizes['active']['unresolved']['state-change'],len(last))
+            self.assertEqual(sizes['rotated']['exportWriter']['recovery-reoffer'],len(recovery.encode())+2)
+            self.assertEqual(view['firstExportWriterV1']['recovery-reoffer']['byteOffset'],4)
+            with zipfile.ZipFile(path) as z:
+                for kind,ref in view['firstExportWriterV1'].items():
+                    raw=z.read(ref['member'])
+                    line=raw.split(b'\n')[ref['line']-1]+b'\n'
+                    self.assertEqual(line,raw[ref['byteOffset']:ref['byteOffset']+ref['byteLength']])
+                    self.assertEqual(hashlib.sha256(line).hexdigest(),ref['rawLineSha256'])
+                    self.assertEqual(sizes[ref['lane']]['exportWriter'][kind],len(line))
+            self.assertEqual(set(view['firstExportWriterV1']),{'state-change','periodic','topology-only','unverified','recovery-reoffer'})
+            self.assertEqual(view['active']['exportWriter'],{'state-change':1,'periodic':1,'topology-only':1,'unverified':1})
+            self.assertEqual(view['active']['otherWriter'],{'state-change':1})
+            self.assertEqual(view['active']['unresolved'],{'state-change':1})
+            self.assertEqual(view['rotated']['exportWriter'],{'recovery-reoffer':1})
+            self.assertEqual(view['excludedAmbiguousOccurrences'],2)
+            self.assertTrue(view['incompleteRead'])
+
+    def test_joint_volume_separates_repeats_from_periodic_clocks_and_unknowns(self):
+        from verify_log_decision_summary import verify_periodic_sample_counts
+        from build_joint_log_handoff import capture_diagnostics
+        fixture=GyroSampleLaneComparisonTests()
+        name='virtual-gamepad-samples.log'
+        def line(event,**fields):
+            r=dict(fixture.row(),event=event,domainEncodeTickV1=400)
+            r.update(fields)
+            return json.dumps(r).encode()+b'\r\n'
+        wait=line('input-host-switch-audit',beat='enqueue',switchWaitSample=True)
+        quarantine=line('input-host-quarantine-endpoint-probe',quarantineRepeatSample=True)
+        other=line('input-host-quarantine-restore-held',quarantineRepeatSample=True,writerPid=99)
+        invalid=(line('quarantine-repeat')+line('switch-wait-repeat')+
+                 line('input-host-switch-audit',beat='reject',switchWaitSample=True)+
+                 line('input-host-quarantine-endpoint-probe',quarantineRepeatSample=True,ok=False))
+        cost=line('input-capture-ui-cost')
+        with fixture_directory() as folder:
+            paths=[]; archives=[]
+            for i,data in enumerate((wait,wait+quarantine+other+invalid+cost)):
+                p=Path(folder)/f'repeat-{i}.zip'
+                with zipfile.ZipFile(p,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',fixture.manifest())
+                    z.writestr(name,data)
+                    z.writestr('virtual-gamepad.log.1',wait+quarantine+other+invalid)
+                    z.writestr('gyro-motion-samples.log',quarantine)
+                paths.append(p)
+                archives.append(audit_zip(p,{'baseEvents':[]}))
+            result=verify_periodic_sample_counts(dict(archives=archives,periodicSampleProjectionVersion=4),paths)
+            self.assertEqual(result['state'],'verified')
+            row=dict(laneAssessmentV1=dict(memberReads='reported-complete'))
+            capture_diagnostics(row,dict(archiveSha256=archives[1]['zipSha256'],inputIndex=1),
+                dict(archiveIntegrity=dict(state='verified'),periodicSampleCounts=result))
+            view=row['periodicWritersV1']['sampleVolumeV1']
+            self.assertNotIn('virtualFrameSnapshotsV1',row)
+            legacy=row['periodicWritersV1']['eventFileRepeatsV1']
+            self.assertFalse(legacy['incompleteRead'])
+            old=legacy['members']['virtual-gamepad.log.1']
+            self.assertEqual(old['exportWriter']['switch-wait-repeat']['rows'],1)
+            self.assertEqual(old['exportWriter']['quarantine-repeat']['first']['byteOffset'],len(wait))
+            self.assertEqual(old['otherWriter']['quarantine-repeat']['physicalLineBytes'],len(other))
+            self.assertEqual(sum(c['rows'] for g in old.values() for c in g.values()),3)
+            groups=view['members'][name]['byWriter']
+            own=groups['exportWriter']
+            self.assertEqual(groups['otherWriter']['quarantine-repeat']['physicalLineBytes'],len(other))
+            self.assertEqual(own['otherObject']['rows'],4)
+            self.assertEqual(own['input-capture-ui-cost']['bytesByEncodeTickV1'],dict(atStart=len(cost)))
+            self.assertEqual(view['members']['gyro-motion-samples.log']['byWriter']['exportWriter']['otherObject']['rows'],1)
+            event_groups=archives[1]['commonEvidence']['domainWriterEnvelopeEvidence']['virtualPeriodicVolumeV1'][name]
+            for key,raw in [('switch-wait-repeat',wait),('quarantine-repeat',quarantine)]:
+                self.assertEqual(own[key],dict(rows=1,physicalLineBytes=len(raw)))
+                self.assertEqual(event_groups['reported-tuple-match'][key]['physicalLineBytes'],len(raw))
+            suffix,=[v['remainingVolumeV1'] for v in view['sharedSamplePrefixesV1']
+                     if 'remainingVolumeV1' in v and v['remainingVolumeV1']['byWriter']]
+            self.assertNotIn('switch-wait-repeat',suffix['byWriter']['exportWriter'])
+            self.assertEqual(suffix['byWriter']['exportWriter']['quarantine-repeat'],own['quarantine-repeat'])
+            self.assertEqual(sum(c['physicalLineBytes'] for g in groups.values() for c in g.values()),len(data))
+
+    def test_periodic_encode_tick_is_not_window_time_or_other_writer(self):
+        from verify_log_decision_summary import verify_periodic_sample_counts
+        fixture=GyroSampleLaneComparisonTests()
+        name='virtual-gamepad-samples.log'
+        event='input-capture-tick-cost'
+        def line(**patch):
+            row=dict(fixture.row(),event=event,windowMs=999,sampleTickMs=444)
+            row.update(patch)
+            return json.dumps(row).encode()+b'\r\n'
+        groups=dict(beforeStart=line(domainEncodeTickV1=0),atStart=line(domainEncodeTickV1=400),
+                    afterStart=line(domainEncodeTickV1=401),unreported=line(),
+                    invalid=line(domainEncodeTickV1=True)+line(domainEncodeTickV1=2**64))
+        with fixture_directory() as folder:
+            path=Path(folder)/'periodic-clock.zip'
+            data=b''.join(groups.values())+line(writerPid=38,domainEncodeTickV1=1)+line(event='input-idle-window',domainEncodeTickV1=2)
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',fixture.manifest())
+                z.writestr(name,data)
+            ar=audit_zip(path,{'baseEvents':[]})
+            result=verify_periodic_sample_counts(dict(archives=[ar],periodicSampleProjectionVersion=4),[path])
+            cells=result['writersByArchiveV1'][ar['zipSha256']]['sampleVolumeV1']['members'][name]['byWriter']
+            self.assertEqual(cells['exportWriter'][event]['bytesByEncodeTickV1'],{k:len(v) for k,v in groups.items()})
+            self.assertNotIn('bytesByEncodeTickV1',cells['otherWriter'][event])
+            self.assertNotIn('bytesByEncodeTickV1',cells['exportWriter']['input-idle-window'])
+
+    def test_periodic_volume_keeps_crossing_idle_and_gyro_sample_clocks_separate(self):
+        from verify_log_decision_summary import verify_periodic_sample_counts
+        fixture=GyroSampleLaneComparisonTests()
+        def idle(a,b,**patch):
+            row=dict(fixture.row(),event='input-idle-window',windowStartTick=a,windowEndTick=b,
+                     windowMs=b-a,domainEncodeTickV1=1)
+            row.update(patch)
+            return json.dumps(row).encode()+b'\r\n'
+        groups=dict(beforeStart=idle(300,400),fromStart=idle(400,500),crossesStart=idle(390,440),
+                    zeroDuration=idle(400,400),invalid=idle(True,500)+idle(395,415,windowMs=10),
+                    unterminated=idle(399,401).rstrip())
+        raw=b''.join(groups.values())
+        gyro=json.dumps(fixture.row(sampleTickMs=400,domainEncodeTickV1=999)).encode()
+        name='virtual-gamepad-samples.log'
+        with fixture_directory() as folder:
+            path=Path(folder)/'periodic-window.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',fixture.manifest())
+                z.writestr(name,raw)
+                z.writestr(fixture.SAMPLE,gyro)
+            ar=audit_zip(path,{'baseEvents':[]})
+            result=verify_periodic_sample_counts(dict(archives=[ar],periodicSampleProjectionVersion=4),[path])
+            members=result['writersByArchiveV1'][ar['zipSha256']]['sampleVolumeV1']['members']
+            view=members[name]['byWriter']['exportWriter']['input-idle-window']
+            self.assertEqual(view['bytesByIdleWindowV1'],{k:len(v) for k,v in groups.items()})
+            ref=view['firstCrossingV1']
+            self.assertEqual((ref['line'],ref['msBeforeStart'],ref['msAfterStart']),(3,10,40))
+            self.assertEqual(ref['rawLineSha256'],hashlib.sha256(groups['crossesStart']).hexdigest())
+            status=members[fixture.SAMPLE]['byWriter']['exportWriter']['gyro-status-second']
+            self.assertEqual(status['bytesBySampleTickV1'],dict(atStart=len(gyro)))
+            self.assertNotIn('bytesByEncodeTickV1',status)
+
+    def test_periodic_handoff_counts_writer_birth_separately_across_rotations(self):
+        from verify_log_decision_summary import verify_periodic_sample_counts
+        from build_joint_log_handoff import capture_diagnostics
+        fixture = GyroSampleLaneComparisonTests()
+        with fixture_directory() as folder:
+            path = Path(folder)/'periodic-writers.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',fixture.manifest())
+                z.writestr(fixture.SAMPLE,json.dumps(fixture.row()))
+                z.writestr(fixture.SAMPLE+'.1','\n'.join([json.dumps(dict(fixture.row(),writerProcessCreation100ns='123')),
+                    json.dumps(dict(fixture.row(),writerPid=38)),'{"writerPid":37}','{']))
+                z.writestr('nested/'+fixture.SAMPLE,json.dumps(fixture.row()))
+            ar = audit_zip(path,{'baseEvents':[]})
+            report = dict(archives=[ar],periodicSampleProjectionVersion=4)
+            result = verify_periodic_sample_counts(report,[path])
+            self.assertEqual(result['state'],'verified')
+            def handoff(sha,check):
+                row = dict(laneAssessmentV1=dict(memberReads='reported-complete'))
+                capture_diagnostics(row,dict(archiveSha256=sha),dict(archiveIntegrity=dict(state='verified'),
+                                    periodicSampleCounts=check))
+                return row
+            view = handoff(ar['zipSha256'],result)['periodicWritersV1']['sinks']
+            self.assertEqual(view[fixture.SAMPLE]['active']['exportWriter'],1)
+            self.assertEqual(view[fixture.SAMPLE]['rotated'],dict(validRows=3,exportWriter=0,otherWriter=2,unresolved=1))
+            self.assertTrue(view[fixture.SAMPLE]['incompleteRead'])
+            volume=handoff(ar['zipSha256'],result)['periodicWritersV1']['sampleVolumeV1']['members']
+            self.assertEqual(set(volume),{fixture.SAMPLE,fixture.SAMPLE+'.1'})
+            length=len(json.dumps(fixture.row()).encode())
+            self.assertEqual(volume[fixture.SAMPLE]['byWriter']['exportWriter']['gyro-status-second'],
+                             dict(rows=1,physicalLineBytes=length,bytesBySampleTickV1=dict(unreported=length)))
+            prior=volume[fixture.SAMPLE+'.1']
+            self.assertEqual(prior['nonObjectOrBlankBytes'],1)
+            self.assertEqual(prior['byWriter']['otherWriter']['gyro-status-second']['rows'],2)
+            self.assertEqual(prior['byWriter']['unresolved']['otherObject']['rows'],1)
+            self.assertNotIn('active',view['virtual-gamepad-samples.log'])
+            self.assertNotIn('periodicWritersV1',handoff('0'*64,result))
+            self.assertNotIn('periodicWritersV1',handoff(ar['zipSha256'],dict(result,state='incomplete-or-mismatch')))
+            ar['commonEvidence']['sampleSinkActivityV1']['sinks'][fixture.SAMPLE]['observedExportWriterRows']=9
+            self.assertNotIn('writersByArchiveV1',verify_periodic_sample_counts(report,[path]))
+
     def test_zip_recount_rejects_consistent_but_wrong_counts(self):
         from log_lane_audit import lane_audit_decision_summary, audit_input_counts
         from verify_log_decision_summary import verify_report_lane_counts, verify_periodic_sample_counts
@@ -4690,6 +5103,37 @@ class VirtualLaneComparisonTests(unittest.TestCase):
         event = view['events']['input-capture-tick-cost']
         self.assertIn('no-readable-event-member',event['comparisonGaps'])
         self.assertIsNone(event['confirmedMixedRows'])
+
+    def test_frame_lane_reports_nonperiodic_rows_and_replays_writer(self):
+        from verify_log_decision_summary import verify_lane_finding_locations
+        fixture=GyroSampleLaneComparisonTests()
+        name='virtual-gamepad-frames.log.1'
+        frame=dict(fixture.row(),event='input-host-frame-evidence',diagnosticOnly=True,
+                   formatVersion=2,snapshotReason='periodic',frameScopeSchema=1,diagnosticRecoveryReoffer=False)
+        edge=dict(frame,snapshotReason='state-change')
+        del edge['frameScopeSchema']
+        rows=[frame,edge,dict(frame,ok=False),dict(frame,writerPid=39,success=False),
+              dict(frame,frameScopeSchema=True),dict(frame,event='input-idle-window',writerEnvelopeSchema=False)]
+        with fixture_directory() as folder:
+            path=Path(folder)/'frame-lanes.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',fixture.manifest())
+                z.writestr(name,'\r\n'.join(map(json.dumps,rows)))
+                z.writestr('nested/'+name,json.dumps(edge))
+                z.writestr('virtual-gamepad.log',json.dumps(edge))
+            report=audit_zip(path,{'baseEvents':[]})
+            hits=[v for v in report['violations'] if v['kind']=='virtual-event-in-periodic-frames']
+            self.assertEqual([(v['reportedWriterRelation'],v['exampleLines']) for v in hits],
+                             [('export-writer',[2,3,5]),('other-writer',[4]),('writer-unresolved',[6])])
+            def replay():
+                return verify_lane_finding_locations({'archives':[report]},[path])['countsByState']
+            self.assertEqual(replay(),{'verified-rule-and-bytes':5})
+            hits[1]['reportedWriterRelation']='export-writer'
+            self.assertEqual(replay()['lane-writer-relation-mismatch'],1)
+            del hits[1]['reportedWriterRelation']
+            self.assertEqual(replay()['missing-virtual-writer-relation'],1)
+            hits[0]['event']='input-idle-window'
+            self.assertEqual(replay()['lane-rule-mismatch'],3)
 
     def test_wrong_sample_locations_separate_reported_writer_relations(self):
         from verify_log_decision_summary import verify_lane_finding_locations
@@ -4882,6 +5326,801 @@ class SleepFactWriterCoverageTests(unittest.TestCase):
         self.assertNotIn('sequenceRange',coverage.evidence())
 
 
+class IsolationWriterInventoryTests(unittest.TestCase):
+    def test_isolation_budget_matches_export_operation_and_writer_before_counts(self):
+        from verify_log_decision_summary import verify_foreground_wait_lanes
+        fixture=GyroSampleLaneComparisonTests()
+        op=json.loads(fixture.manifest().split('exportOperation=')[1])
+        receipt=AuditTests.hidhide_budget_receipt()
+        receipt.update(writerProcessCreation100ns=fixture.BIRTH,
+            evidenceScope='current-Native-receipt-diagnostics;not-live-power-file-write-or-device-proof')
+        stats=receipt['stats']
+        stats.update(scope='entered-failed-receipt-destructors;not-all-HidHide-call-failures',
+            windowScope='last-observed-power-at-receipt;not-live-export-power-or-request-start',
+            admissionProvesFileWrite=False,exceptionsCoverSinkFailures=False,
+            wholeCallFailureHistoryComplete=False,physicalReturnProven=False)
+        with fixture_directory() as folder:
+            def read(label,wrapper=receipt,operation=op,alias=False):
+                path=Path(folder)/(label+'.zip')
+                doc=dict(exportOperation=operation)
+                if wrapper is not None:
+                    doc['hidHideFailureReceiptEvidence']=wrapper
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',fixture.manifest())
+                    z.writestr('native-lifecycle.log',json.dumps(dict(event='hidhide.command-failed',
+                        pid=37,writerProcessCreation100ns='123')))
+                    z.writestr('log-export-availability.json',json.dumps(doc))
+                    if alias:
+                        z.writestr('LOG-EXPORT-AVAILABILITY.JSON','{}')
+                sha=hashlib.sha256(path.read_bytes()).hexdigest()
+                view=verify_foreground_wait_lanes(dict(archives=[dict(zipSha256=sha)]),[path])
+                self.assertEqual(view['state'],'verified')
+                item=view['byArchiveSha256'][sha]
+                self.assertEqual(item['isolationWriterRowsV1']['groups'][0]['reportedWriter'],'same-pid-other-birth')
+                return item['isolationReceiptBudgetV1']
+            self.assertEqual(read('budget')['counts']['budgetOmissions'],49968)
+            self.assertEqual(read('busy',dict(receipt,stats=dict(stats,snapshotAvailable=False,reason='busy'))),dict(state='busy'))
+            self.assertEqual(read('absent',None),dict(state='unreported'))
+            self.assertEqual(read('alias',alias=True),dict(state='availability-ambiguous'))
+            self.assertEqual(read('old',dict(receipt,writerProcessCreation100ns='123')),dict(state='receipt-writer-unverified'))
+            self.assertEqual(read('changed',operation=dict(op,ordinal='2',id='37-400-2')),dict(state='operation-unverified'))
+            self.assertEqual(read('scope',dict(receipt,stats=dict(stats,physicalReturnProven=True))),dict(state='scope-unverified'))
+            self.assertEqual(read('equation',dict(receipt,stats=dict(stats,budgetOmissions=0))),dict(state='reported-stats-with-issues'))
+            self.assertEqual(read('saturated',dict(receipt,stats=dict(stats,counterSaturated=True)))['state'],'saturated')
+
+
+    def test_update_manifest_start_and_outcome_are_distinct(self):
+        from verify_log_decision_summary import verify_foreground_wait_lanes
+        fixture=GyroSampleLaneComparisonTests()
+        start=dict(pid=37,writerProcessCreation100ns=fixture.BIRTH,event='update-manifest-start',
+                   request=1,attempt=1,background=False,route='raw',proxyMode='default',budgetMs=4500,elapsedMs=10)
+        end=dict(start,event='update-manifest',outcome='request-failed',elapsedMs=15,code=12029,
+                 manifestCodeDomainV1='winhttp-text',manifestPhaseV1='send')
+        del end['budgetMs']
+        with fixture_directory() as folder:
+            path=Path(folder)/'attempts.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',fixture.manifest())
+                z.writestr('native-lifecycle.log','\n'.join(map(json.dumps,[end,dict(end,request=2,pid=38),
+                    dict(end,request=3,route='api'),dict(end,request=4,elapsedMs=9),dict(end,request=5)])))
+                z.writestr('native-lifecycle.log.1','\r\n'.join(map(json.dumps,[start,start,dict(start,request=2),
+                    dict(start,request=3),dict(start,request=4),dict(start,budgetMs=True),
+                    dict(start,budgetMs=40000),dict(start,attempt=0),dict(start,outcome='accepted')])))
+            sha=hashlib.sha256(path.read_bytes()).hexdigest()
+            verified=verify_foreground_wait_lanes(dict(archives=[dict(zipSha256=sha)]),[path])
+            info=verified['updateRowsByArchiveV1'][sha]
+            self.assertEqual(info['exportWriterRows'],{'update-manifest':4,'update-manifest-start':9})
+            attempts=info['manifestAttemptsV1']
+            self.assertEqual(attempts['invalidRows'],4)
+            req={r['request']:r for r in attempts['requests']}
+            self.assertEqual(req[1]['starts'][0]['rows'],2)
+            self.assertEqual(req[1]['starts'][0]['firstRow']['member'],'native-lifecycle.log.1')
+            self.assertEqual(req[1]['pairsV1'],[dict(attempt=1,state='paired',elapsedDeltaMs=5)])
+            self.assertEqual(req[2]['pairsV1'],[dict(attempt=1,state='start-only')])
+            for n in (3,4):
+                self.assertEqual(req[n]['pairsV1'],[dict(attempt=1,state='conflicting')])
+            self.assertEqual(req[5]['pairsV1'],[dict(attempt=1,state='outcome-only')])
+
+    def test_update_manifest_request_limit_independent_of_rotation_order(self):
+        from verify_log_decision_summary import _manifest_attempt,_manifest_pairs
+        base=dict(event='update-manifest-start',attempt=1,route='raw',proxyMode='default',
+                  background=True,budgetMs=4500,elapsedMs=5)
+        starts=[dict(base,request=n) for n in range(1,46)]
+        outcomes=[dict(event='update-manifest',request=n,attempt=1,route='raw',proxyMode='default',
+                       background=True,outcome='accepted',code=0,elapsedMs=100) for n in range(1,46)]
+        rows=starts+starts+outcomes
+        for order in (rows,rows[::-1],rows[::2]+rows[1::2]):
+            view=dict(requests={},invalidRows=0,omittedRows=0)
+            for i,row in enumerate(order):
+                _manifest_attempt(view,row,'native-lifecycle.log',i+1,0,json.dumps(row).encode())
+            self.assertEqual(sorted(view['requests']),list(range(1,9))+list(range(22,46)))
+            self.assertEqual(view['omittedRows'],39)
+            for item in view['requests'].values():
+                _manifest_pairs(item)
+                self.assertEqual(item['starts'][0]['rows'],2)
+                self.assertEqual(item['pairsV1'],[dict(attempt=1,state='paired',elapsedDeltaMs=95)])
+
+    def test_manifest_stops_require_matching_attempt_and_no_error_code(self):
+        from verify_log_decision_summary import _manifest_attempt,_manifest_pairs
+        for reason in ('retired-cache','retired-power-or-exit','held-manual-priority','held-background','cancelled-pool'):
+            start=dict(event='update-manifest-start',request=1,attempt=1,background=reason.startswith('held-'),
+                       route='api',proxyMode='automatic',budgetMs=4500,elapsedMs=2)
+            stop=dict(start,event='update-manifest',elapsedMs=25,outcome=reason,code=0,
+                      manifestPhaseV1=None,manifestCodeDomainV1='none')
+            del stop['budgetMs']
+            view=dict(requests={},invalidRows=0,omittedRows=0)
+            for i,r in enumerate((stop,start,dict(stop,code=12029),dict(stop,attempt=0))):
+                _manifest_attempt(view,r,'native-lifecycle.log',i+1,0,json.dumps(r).encode())
+            self.assertEqual(view['invalidRows'],2)
+            item=view['requests'][1]
+            _manifest_pairs(item)
+            self.assertEqual(item['pairsV1'],[dict(attempt=1,state='paired',elapsedDeltaMs=23,guardStopV1=reason)])
+
+    def test_update_manifest_code_domains_are_not_guessed(self):
+        from verify_log_decision_summary import _manifest_attempt
+        view=dict(requests={},invalidRows=0,omittedRows=0)
+        old=dict(request=1,background=False,route='raw',outcome='request-failed',attempt=1,
+                 proxyMode='default',elapsedMs=20,code=503)
+        status=dict(old,manifestCodeDomainV1='http-status-text',manifestPhaseV1=None)
+        transport=dict(old,manifestCodeDomainV1='winhttp-text',manifestPhaseV1='send')
+        for i,row in enumerate((old,status,transport,dict(status,code=12029),dict(status,manifestPhaseV1='body'),
+                                dict(transport,manifestPhaseV1=None),dict(transport,outcome='accepted'),
+                                dict(old,manifestCodeDomainV1='http-status-text'),dict(old,manifestPhaseV1='send'))):
+            _manifest_attempt(view,row,'native-lifecycle.log',i+1,0,json.dumps(row).encode())
+        self.assertEqual(view['invalidRows'],6)
+        item=view['requests'][1]
+        self.assertEqual(item['state'],'conflicting')
+        self.assertEqual([r.get('manifestCodeDomainV1') for r in item['observations']],
+                         [None,'http-status-text','winhttp-text'])
+
+    def test_update_manifest_attempts_do_not_join_other_writers_or_claim_recovery(self):
+        from verify_log_decision_summary import verify_foreground_wait_lanes
+        fixture=GyroSampleLaneComparisonTests()
+        row=dict(event='update-manifest',pid=37,writerProcessCreation100ns=fixture.BIRTH,
+                 request=5,background=True,route='raw',outcome='timeout',attempt=1,code=0,
+                 proxyMode='default',elapsedMs=4516,url='private')
+        success=dict(row,route='api',outcome='accepted',attempt=2,proxyMode='automatic',elapsedMs=5156)
+        hold=dict(row,request=1,route='admission',outcome='idle-scope',attempt=0,proxyMode='none')
+        with fixture_directory() as folder:
+            path=Path(folder)/'requests.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',fixture.manifest())
+                z.writestr('native-lifecycle.log','\r\n'.join(map(json.dumps,[
+                    success,hold,dict(row,request=True),dict(row,pid=38),dict(success,request=6),
+                    dict(row,request=7),dict(row,request=7,background=False),
+                    dict(row,request=8,proxyMode='private'),dict(row,event='http-request-failed')])))
+                z.writestr('native-lifecycle.log.1','\n'.join(map(json.dumps,[
+                    row,row,dict(row,request=6,writerProcessCreation100ns='123'),
+                    *[dict(row,request=i) for i in range(100,150)]])))
+            sha=hashlib.sha256(path.read_bytes()).hexdigest()
+            result=verify_foreground_wait_lanes(dict(archives=[dict(zipSha256=sha)]),[path])
+            view=result['updateRowsByArchiveV1'][sha]['manifestAttemptsV1']
+            self.assertNotIn('private',json.dumps(view))
+            self.assertEqual(view['invalidRows'],2)
+            self.assertEqual(len(view['requests']),32)
+            self.assertEqual(view['omittedRows'],22)
+            req={r['request']:r for r in view['requests']}
+            self.assertEqual(req[1]['observations'][0]['outcome'],'idle-scope')
+            self.assertEqual(req[7]['state'],'conflicting')
+            self.assertEqual([x['attempt'] for x in req[6]['observations']],[2])
+            steps=req[5]['observations']
+            self.assertEqual([x['attempt'] for x in steps],[1,2])
+            self.assertEqual([x['proxyMode'] for x in steps],['default','automatic'])
+            self.assertEqual(steps[0]['rows'],2)
+            self.assertEqual(steps[1]['elapsedMs'],5156)
+            with zipfile.ZipFile(path) as z:
+                for step in steps:
+                    ref=step['firstRow']
+                    raw=z.read(ref['member'])[ref['byteOffset']:ref['byteOffset']+ref['byteLength']]
+                    self.assertEqual(hashlib.sha256(raw).hexdigest(),ref['rawLineSha256'])
+                    self.assertEqual(json.loads(raw)['attempt'],step['attempt'])
+
+    def test_update_writer_evidence_keeps_generic_http_separate(self):
+        from verify_log_decision_summary import verify_foreground_wait_lanes
+        fixture=GyroSampleLaneComparisonTests()
+        row=dict(event='update-manifest',pid=37,writerProcessCreation100ns=fixture.BIRTH,
+                 request=2,background=False,route='api',outcome='timeout',attempt=2,code=0,url='private')
+        http=dict(row,event='http-request-failed',deadlineExpired=True)
+        raw='\r\n'.join(map(json.dumps,[row,row,dict(row,writerProcessCreation100ns='123'),http,
+            dict(http,pid=38),dict(row,event='update-transfer',outcome='received',route=1),
+            dict(row,route='private',outcome='private',background=1),dict(row,event='update-transfer-extra')])).encode()
+        with fixture_directory() as folder:
+            path=Path(folder)/'update.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',fixture.manifest())
+                z.writestr('native-lifecycle.log',raw)
+                z.writestr('native-detail.log.1',raw)
+                z.writestr('NATIVE-DETAIL.LOG.1',raw)
+                z.writestr('nested/native-lifecycle.log',raw)
+            sha=hashlib.sha256(path.read_bytes()).hexdigest()
+            view=verify_foreground_wait_lanes(dict(archives=[dict(zipSha256=sha)]),[path])
+            self.assertEqual(view['state'],'verified')
+            info=view['updateRowsByArchiveV1'][sha]
+            self.assertNotIn('private',json.dumps(info))
+            self.assertEqual(info['excludedAmbiguousMembers'],1)
+            self.assertEqual(info['exportWriterRows'],{'update-manifest':3,'update-transfer':1,'http-request-failed':1})
+            self.assertFalse(info['httpAttributionProven'])
+            self.assertEqual(sum(g['rows'] for g in info['groups']),7)
+            for g in info['groups']:
+                ref=g['firstRow']
+                line=raw[ref['byteOffset']:ref['byteOffset']+ref['byteLength']]
+                self.assertEqual(line,raw.splitlines(keepends=True)[ref['line']-1])
+                self.assertEqual(hashlib.sha256(line).hexdigest(),ref['rawLineSha256'])
+                if g['rows']==2:
+                    self.assertEqual(g['observation'],'timeout')
+                    self.assertEqual(g['firstRow']['request'],2)
+                if g['event']=='http-request-failed':
+                    self.assertNotIn('request',ref)
+                    self.assertEqual(g['observation'],'missing')
+
+    def test_update_install_refusal_and_cleanup_are_separate_from_transfers(self):
+        from verify_log_decision_summary import verify_foreground_wait_lanes
+        fixture=GyroSampleLaneComparisonTests()
+        base=dict(event='update-install-rejected',pid=37,writerProcessCreation100ns=fixture.BIRTH,
+                  operationId='private',reasonV1='version-check',attempt=123)
+        cleanup=dict(base,event='update-staging-cleanup-pending')
+        rows=[base,dict(base,reasonV1='package-url'),dict(base,archiveRunV1=1),dict(base,pid=38),
+              cleanup,dict(cleanup,cleanupPendingV1=True),dict(cleanup,cleanupPendingV1=1)]
+        with fixture_directory() as folder:
+            path=Path(folder)/'install.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',fixture.manifest())
+                z.writestr('native-lifecycle.log','\n'.join(map(json.dumps,rows)))
+            sha=hashlib.sha256(path.read_bytes()).hexdigest()
+            info=verify_foreground_wait_lanes(dict(archives=[dict(zipSha256=sha)]),[path])['updateRowsByArchiveV1'][sha]
+            groups=[g for g in info['groups'] if g['reportedWriter']=='export-writer']
+            self.assertEqual(info['exportWriterEvidenceV1']['updateRows'],6)
+            self.assertEqual(sorted(g['observation'] for g in groups),
+                             ['legacy-pending','pending','unclassified','unclassified','version-check'])
+            self.assertIn('installScopeV1',info)
+            self.assertNotIn('private',json.dumps(info))
+            self.assertNotIn('transferObservationsV1',info)
+            self.assertNotIn('archiveStagesV1',info)
+            self.assertFalse(any('attempt' in g['firstRow'] for g in groups))
+
+    def test_update_rejections_are_bounded_categories_not_transfers(self):
+        from verify_log_decision_summary import verify_foreground_wait_lanes
+        fixture=GyroSampleLaneComparisonTests()
+        base=dict(event='update-download-rejected',pid=37,writerProcessCreation100ns=fixture.BIRTH,
+                  background=False,cacheOnly=False,reasonV1='digest-format',url='private',attempt=123)
+        rows=[base,dict(base,background=True),dict(base,cacheOnly=True),dict(base,pid=38),
+              dict(base,reasonV1='operation-lock-unavailable'),
+              dict(base,reasonV1=['private']),dict(base,background=0),dict(base,transferRunV1=1)]
+        with fixture_directory() as folder:
+            path=Path(folder)/'preflight.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',fixture.manifest())
+                z.writestr('native-lifecycle.log','\n'.join(map(json.dumps,rows)))
+            sha=hashlib.sha256(path.read_bytes()).hexdigest()
+            info=verify_foreground_wait_lanes(dict(archives=[dict(zipSha256=sha)]),[path])['updateRowsByArchiveV1'][sha]
+            self.assertEqual(info['exportWriterEvidenceV1']['updateRows'],7)
+            groups=[g for g in info['groups'] if g['reportedWriter']=='export-writer']
+            self.assertEqual(sorted(g['rows'] for g in groups),[1,1,1,1,3])
+            self.assertEqual(sum(g['rows'] for g in groups if g['observation']=='operation-lock-unavailable'),1)
+            self.assertEqual(sum(g['rows'] for g in groups if g['observation']=='unclassified'),3)
+            self.assertIn('preflightScopeV1',info)
+            self.assertNotIn('transferObservationsV1',info)
+            self.assertNotIn('private',json.dumps(info))
+            self.assertFalse(any('attempt' in g['firstRow'] for g in groups))
+
+    def test_update_transfer_rows_are_not_manifest_requests(self):
+        from verify_log_decision_summary import verify_foreground_wait_lanes
+        fixture=GyroSampleLaneComparisonTests()
+        base=dict(event='update-transfer',pid=37,writerProcessCreation100ns=fixture.BIRTH,
+                  background=True,url='private',operationId='private')
+        attempt=dict(base,attempt=1,route=0,proxyMode='automatic',outcome='switch-proxy',
+                     code=12029,status=0,elapsedMs=123,resumeBytes=4000)
+        end=dict(base,outcome='cache-miss',cacheOnly=True)
+        rows=[attempt]*17+[dict(attempt,proxyMode='default',route=2,outcome='received',code=0,status=200),
+              dict(attempt,route=3,outcome='attempt-ended',status=416,resumeBytes=0),
+              end,dict(end,outcome='paused'),dict(end,outcome='failed',cacheOnly=False)]
+        bad=[dict(attempt,**patch) for patch in (dict(attempt=True),dict(route=False),dict(route=4),
+             dict(proxyMode='private'),dict(code=1223),dict(status=200),dict(elapsedMs=-1),
+             dict(resumeBytes=2**53),dict(cacheOnly=False),dict(outcome=['private']))]
+        bad.extend([dict(end,cacheOnly=False),dict(end,outcome='paused',background=False),dict(end,attempt=1)])
+        with fixture_directory() as folder:
+            path=Path(folder)/'transfers.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',fixture.manifest())
+                z.writestr('native-lifecycle.log.1','\r\n'.join(map(json.dumps,rows[:17])))
+                z.writestr('native-lifecycle.log','\n'.join(map(json.dumps,rows[17:]+bad+[
+                    dict(attempt,writerProcessCreation100ns='123'),dict(end,pid=38)])))
+            sha=hashlib.sha256(path.read_bytes()).hexdigest()
+            result=verify_foreground_wait_lanes(dict(archives=[dict(zipSha256=sha)]),[path])
+            info=result['updateRowsByArchiveV1'][sha]
+            self.assertNotIn('manifestAttemptsV1',info)
+            self.assertNotIn('private',json.dumps(info))
+            t=info['transferObservationsV1']
+            self.assertEqual((t['attemptRows'],t['endRows'],t['invalidRows']),(19,3,len(bad)))
+            self.assertEqual(t['routeProxyRows'],{'0:automatic':17,'2:default':1,'3:automatic':1})
+            self.assertEqual(t['nonzeroOffsetRows'],18)
+            self.assertEqual(t['omittedExamples'],6)
+            self.assertEqual(t['attemptRows']+t['endRows']+t['invalidRows'],info['exportWriterRows']['update-transfer'])
+            self.assertEqual([e['ref']['line'] for e in t['examples']],list(range(1,5))+list(range(11,18))+list(range(1,6)))
+            with zipfile.ZipFile(path) as z:
+                for e in t['examples']:
+                    ref=e['ref']
+                    data=z.read(ref['member'])
+                    raw=data[ref['byteOffset']:ref['byteOffset']+ref['byteLength']]
+                    self.assertEqual(raw,data.splitlines(keepends=True)[ref['line']-1])
+                    self.assertEqual(hashlib.sha256(raw).hexdigest(),ref['rawLineSha256'])
+                    self.assertEqual(json.loads(raw)['outcome'],e['outcome'])
+
+    def test_update_transfer_package_verification_is_not_installation(self):
+        from verify_log_decision_summary import verify_foreground_wait_lanes
+        fixture=GyroSampleLaneComparisonTests()
+        base=dict(event='update-transfer',pid=37,writerProcessCreation100ns=fixture.BIRTH,
+                  background=False,operationId='private',url='private',outcome='package-verified')
+        sources=('complete-cache','partial-cache','recovery-cache','attempt-loop')
+        rows=[dict(base,transferRunV1=i,packageSourceV1=s,cacheOnly=i!=4) for i,s in enumerate(sources,1)]
+        interrupted=dict(base,transferRunV1=5,cacheOnly=False,outcome='power-interrupted')
+        bad=[dict(rows[0],packageSourceV1=s) for s in (None,True,'private','attempt-loop')]
+        bad.extend([dict(interrupted,packageSourceV1='complete-cache'),dict(interrupted,transferRunV1=True),
+                    dict(rows[0],attempt=1),dict(rows[0],writerProcessCreation100ns='123')])
+        with fixture_directory() as folder:
+            path=Path(folder)/'terminal.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',fixture.manifest())
+                z.writestr('native-lifecycle.log','\n'.join(map(json.dumps,rows+[interrupted]+bad)))
+            sha=hashlib.sha256(path.read_bytes()).hexdigest()
+            result=verify_foreground_wait_lanes(dict(archives=[dict(zipSha256=sha)]),[path])
+            info=result['updateRowsByArchiveV1'][sha]['transferObservationsV1']
+            self.assertNotIn('private',json.dumps(info))
+            self.assertEqual(info['packageSourcesV1'],dict.fromkeys(sources,1))
+            self.assertEqual(info['outcomes'],{'package-verified':4,'power-interrupted':1})
+            self.assertEqual((info['attemptRows'],info['endRows'],info['invalidRows']),(0,5,7))
+            self.assertEqual(info['runEvidenceV1']['runs'][2]['firstEnd']['packageSourceV1'],'recovery-cache')
+
+    def test_update_transfer_end_stages_keep_outcome_and_scope(self):
+        from verify_log_decision_summary import verify_foreground_wait_lanes
+        fixture=GyroSampleLaneComparisonTests()
+        base=dict(event='update-transfer',pid=37,writerProcessCreation100ns=fixture.BIRTH,
+                  background=True,cacheOnly=False,transferRunV1=1,outcome='failed',error='private')
+        rows=[base,dict(base,transferStageV1='hash-mismatch',transferRunV1=2),
+              dict(base,transferStageV1='transport',outcome='paused',transferRunV1=3),
+              dict(base,transferStageV1='partial-cache',cacheOnly=True,outcome='power-interrupted',transferRunV1=4)]
+        bad=[dict(base,transferStageV1=s) for s in (None,True,'private',[])]
+        bad.extend([dict(base,transferStageV1='transport',cacheOnly=True),
+                    dict(base,transferStageV1='package-hash',outcome='package-verified',packageSourceV1='attempt-loop'),
+                    dict(base,transferStageV1='transport',transferRunV1=True)])
+        with fixture_directory() as folder:
+            path=Path(folder)/'end-stages.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',fixture.manifest())
+                z.writestr('native-lifecycle.log','\n'.join(map(json.dumps,rows+bad)))
+            sha=hashlib.sha256(path.read_bytes()).hexdigest()
+            report=verify_foreground_wait_lanes(dict(archives=[dict(zipSha256=sha)]),[path])
+            t=report['updateRowsByArchiveV1'][sha]['transferObservationsV1']
+            self.assertEqual(t['endStagesV1'],{'failed':{'unreported':1,'hash-mismatch':1},
+                'paused':{'transport':1},'power-interrupted':{'partial-cache':1}})
+            self.assertEqual(t['invalidRows'],len(bad))
+            self.assertNotIn('private',json.dumps(t))
+            self.assertEqual(t['runEvidenceV1']['runs'][1]['firstEnd']['transferStageV1'],'hash-mismatch')
+
+    def test_update_transfer_loop_count_and_retained_results(self):
+        from verify_log_decision_summary import verify_foreground_wait_lanes, _transfer_attempt_coverage
+        fixture=GyroSampleLaneComparisonTests()
+        base=dict(event='update-transfer',pid=37,writerProcessCreation100ns=fixture.BIRTH,background=False)
+        def end(run,n,stage='transport'):
+            return dict(base,transferRunV1=run,outcome='failed',cacheOnly=False,
+                        attemptsStartedV1=n,transferStageV1=stage)
+        def attempt(run,n):
+            return dict(base,transferRunV1=run,outcome='received',attempt=n,route=0,proxyMode='automatic',
+                        code=0,status=200,elapsedMs=1,resumeBytes=0)
+        rows=[end(1,3),attempt(1,1),attempt(1,3),end(2,1),attempt(2,1),
+              end(3,0,'attempt-setup'),end(4,1),attempt(4,2),end(5,1),end(5,1),
+              end(6,2),attempt(6,1),attempt(6,1),end(7,9),*[attempt(7,i) for i in range(1,10)],
+              end(8,2**53-1),dict(base,transferRunV1=9,cacheOnly=True,outcome='package-verified',
+                                  packageSourceV1='partial-cache',attemptsStartedV1=0)]
+        invalid=[end(10,True),end(10,-1),end(10,2**53),end(10,0),end(10,1,'complete-cache'),
+                 dict(attempt(10,1),attemptsStartedV1=1),dict(rows[-1],attemptsStartedV1=1,transferRunV1=10)]
+        with fixture_directory() as folder:
+            path=Path(folder)/'attempt-coverage.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',fixture.manifest())
+                z.writestr('native-lifecycle.log','\n'.join(map(json.dumps,rows+invalid)))
+            sha=hashlib.sha256(path.read_bytes()).hexdigest()
+            result=verify_foreground_wait_lanes(dict(archives=[dict(zipSha256=sha)]),[path])
+            view=result['updateRowsByArchiveV1'][sha]['transferObservationsV1']
+            self.assertEqual(view['invalidRows'],len(invalid))
+            groups=view['runEvidenceV1']['runs']
+            coverage=[g['attemptCoverageV1'] for g in groups]
+            self.assertEqual([w['state'] for w in coverage],['gaps','all-observed','no-attempts',
+                'count-conflict','ambiguous-end','repeated-attempt','index-limit','gaps','no-attempts','run-unverified'])
+            self.assertTrue(coverage[0]['finalResultObserved'])
+            self.assertEqual(coverage[0]['unobserved'],1)
+            self.assertEqual(coverage[7]['unobserved'],2**53-1)
+            self.assertEqual(_transfer_attempt_coverage({'attempts':{}},True),dict(state='incomplete'))
+
+    def test_transfer_end_stage_crosschecks_attempt_result(self):
+        from verify_log_decision_summary import _transfer_run_summary,_transfer_run_row
+        def relation(stage,final=None,partial=False):
+            index=dict(runs={},omittedRows=0)
+            end=dict(background=False,attemptsStartedV1=2,outcome='failed',transferStageV1=stage)
+            _transfer_run_row(index,1,end)
+            _transfer_run_row(index,1,dict(background=False,attempt=1,outcome='switch-proxy',
+                              route=0,resumeBytes=0,proxyMode='automatic',resumeStageV1='zero-offset'))
+            if final:
+                _transfer_run_row(index,1,dict(background=False,attempt=2,outcome=final,
+                                  route=0,resumeBytes=0,proxyMode='default',resumeStageV1='zero-offset'))
+            run=_transfer_run_summary(index,partial=partial)['runs'][0]
+            return run['attemptCoverageV1'].get('finalResultRelationV1'),run['attempts'][0]['nextAttempt']
+        self.assertEqual(relation('transport'),('ended-before-result-log','not-observed'))
+        self.assertEqual(relation('transport','received'),('stage-conflict','run-unverified'))
+        self.assertEqual(relation('hash-mismatch','received'),('received-before-check','observed'))
+        self.assertEqual(relation('package-finalize','attempt-ended'),('stage-conflict','run-unverified'))
+        self.assertEqual(relation('hash-mismatch')[0],'not-observed')
+        self.assertEqual(relation('attempt-setup','received')[0],'setup-boundary-unknown')
+        self.assertEqual(relation('transport','received',True),(None,'incomplete'))
+
+    def test_update_mismatch_before_verified_retry(self):
+        from verify_log_decision_summary import verify_foreground_wait_lanes
+        fixture=GyroSampleLaneComparisonTests()
+        base=dict(event='update-transfer',pid=37,writerProcessCreation100ns=fixture.BIRTH,background=False)
+        end=dict(base,cacheOnly=False,outcome='package-verified',packageSourceV1='attempt-loop',
+                 attemptsStartedV1=2,packageMismatchV1=[1,1])
+        received=dict(base,attempt=1,route=0,proxyMode='automatic',outcome='received',
+                      status=200,code=0,resumeBytes=0,elapsedMs=10)
+        rows=[dict(end,transferRunV1=n) for n in (1,2,3)]
+        rows.extend([dict(received,transferRunV1=1),dict(received,transferRunV1=1,attempt=2),
+                     dict(received,transferRunV1=2,outcome='attempt-ended',status=503)])
+        invalid=[dict(end,transferRunV1=4,packageMismatchV1=pair) for pair in (
+            [True,1],[1,True],[1,2],[0,1],[2,1],[1,3],[-1,0],None,'private',[]) ]
+        invalid.append(dict(received,transferRunV1=4,packageMismatchV1=[0,0]))
+        with fixture_directory() as folder:
+            path=Path(folder)/'mismatches.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',fixture.manifest())
+                z.writestr('native-lifecycle.log','\n'.join(map(json.dumps,rows+invalid)))
+            sha=hashlib.sha256(path.read_bytes()).hexdigest()
+            result=verify_foreground_wait_lanes(dict(archives=[dict(zipSha256=sha)]),[path])
+            view=result['updateRowsByArchiveV1'][sha]['transferObservationsV1']
+            self.assertNotIn('private',json.dumps(view))
+            self.assertEqual(view['invalidRows'],len(invalid))
+            self.assertEqual([g['attemptCoverageV1'].get('mismatchRelationV1') for g in
+                view['runEvidenceV1']['runs']],['received-before-mismatch','result-conflict','result-not-observed',None])
+
+    def test_transfer_disposition_is_not_a_retry_decision(self):
+        from verify_log_decision_summary import _transfer_observation
+        from collections import Counter
+        view=dict(attemptRows=0,invalidRows=0,routeProxyRows=Counter(),runBindingRowsV1=Counter(),
+                  outcomes=Counter(),examples=[])
+        row=dict(transferRunV1=4,background=True,attempt=1,route=1,proxyMode='automatic',
+                 outcome='attempt-ended',code=13,status=503,elapsedMs=1,resumeBytes=0)
+        def observe(**changes):
+            return _transfer_observation(view,dict(row,**changes),'native-lifecycle.log',1,0,b'{}')
+        self.assertEqual(observe()['attemptDispositionV1'],'unreported')
+        for kind in ('local-failure','restart-required','retryable','nonretryable'):
+            self.assertEqual(observe(attemptDispositionV1=kind)['attemptDispositionV1'],kind)
+        for kind in (True,[],None,'private'):
+            self.assertIsNone(observe(attemptDispositionV1=kind))
+        self.assertIsNone(observe(attemptDispositionV1='retryable',outcome='received'))
+        self.assertIsNone(observe(attemptDispositionV1='retryable',transferRunV1=False))
+        self.assertEqual((view['attemptRows'],view['invalidRows']),(5,6))
+        self.assertNotIn('private',json.dumps(view))
+    def test_transfer_policy_does_not_infer_range_acceptance(self):
+        from verify_log_decision_summary import _transfer_observation
+        from collections import Counter
+        base=dict(background=False,transferRunV1=4,attempt=2,route=0,resumeBytes=1048576,
+                  proxyMode='default',outcome='attempt-ended',attemptDispositionV1='restart-required',
+                  status=206,code=13,elapsedMs=12,resumeStageV1='range-unconfirmed',resumePolicyV1='official-prefix')
+        def read(row):
+            view=dict(invalidRows=0,attemptRows=0,nonzeroOffsetRows=0,routeProxyRows=Counter(),
+                      runBindingRowsV1=Counter(),outcomes=Counter(),examples=[])
+            return _transfer_observation(view,row,'native-lifecycle.log',1,0,b'{}')
+        self.assertEqual(read(base)['resumeStageV1'],'range-unconfirmed')
+        self.assertEqual(read(dict(base,route=1,resumePolicyV1='strict-switch'))['resumePolicyV1'],'strict-switch')
+        local=dict(base,resumePolicyV1='local-only',resumeStageV1='local-verified',status=0,code=0,outcome='received')
+        del local['attemptDispositionV1']
+        self.assertIsNotNone(read(local))
+        self.assertIsNone(read(dict(local,resumePolicyV1='ordinary')))
+        for patch in (dict(attempt=1),dict(route=1),dict(resumeBytes=0,resumeStageV1='zero-offset'),
+                      dict(resumePolicyV1=[]),dict(resumePolicyV1='local-only'),dict(transferRunV1=True),
+                      dict(outcome='failed',cacheOnly=False),dict(resumeStageV1='invalid')):
+            self.assertIsNone(read(dict(base,**patch)))
+        del base['resumePolicyV1']
+        self.assertNotIn('resumePolicyV1',read(base))
+
+    def test_transfer_followup_compares_observations_not_retry_policy(self):
+        from verify_log_decision_summary import _transfer_run_row,_transfer_run_summary
+        def observe(disposition='restart-required',second=0,stage='attempt-result',count=2,
+                    repeat=False,partial=False,mismatch=False):
+            first=dict(background=False,outcome='attempt-ended',attempt=1,route=1,proxyMode='default',
+                       resumeBytes=4,resumeStageV1='range-unconfirmed',attemptDispositionV1=disposition)
+            end=dict(background=False,outcome='failed',attemptsStartedV1=count,transferStageV1=stage)
+            if mismatch:
+                first.update(outcome='received',resumeStageV1='metadata-saved')
+                del first['attemptDispositionV1']
+                end.update(packageMismatchV1=dict(count=1,lastAttempt=1))
+            items=[end,first]
+            if second is not None:
+                after=dict(first,attempt=2,resumeBytes=second,route=0,
+                           resumeStageV1='zero-offset' if not second else 'metadata-saved',outcome='received')
+                after.pop('attemptDispositionV1',None)
+                items.insert(0,after)
+                if repeat:
+                    items.append(after)
+            index=dict(runs={},omittedRows=0)
+            for item in items:
+                _transfer_run_row(index,1,item)
+            run=_transfer_run_summary(index,partial=partial)['runs'][0]
+            return run['attempts'][0],run['attemptCoverageV1']
+        for offset,state in [(0,'to-zero'),(4,'unchanged'),(3,'decreased'),(5,'increased')]:
+            observed,_=observe(second=offset)
+            self.assertEqual(observed['offsetChangeV1'],state)
+            self.assertTrue(observed['routeChanged'])
+        self.assertEqual(observe(mismatch=True)[0]['followupBasisV1'],'last-package-mismatch')
+        self.assertEqual(observe('retryable',None,count=1)[0]['nextAdmissionV1'],'none')
+        self.assertEqual(observe('retryable',None)[0]['nextAdmissionV1'],'started-without-retained-result')
+        self.assertEqual(observe('local-failure',None,'local-result',1)[1]['finalResultRelationV1'],'local-result-observed')
+        self.assertEqual(observe('retryable',None,'local-result',1)[0]['nextAttempt'],'run-unverified')
+        for kwargs in (dict(repeat=True),dict(partial=True),dict(count=1)):
+            self.assertNotIn('offsetChangeV1',observe(**kwargs)[0])
+
+    def test_transfer_run_never_binds_legacy_or_reused_pid(self):
+        from verify_log_decision_summary import verify_foreground_wait_lanes
+        fixture=GyroSampleLaneComparisonTests()
+        base=dict(event='update-transfer',pid=37,writerProcessCreation100ns=fixture.BIRTH,
+                  background=False,operationId='private',request=91)
+        attempt=dict(base,attempt=1,route=0,proxyMode='default',outcome='received',
+                     code=0,status=200,elapsedMs=12,resumeBytes=0)
+        end=dict(base,outcome='failed',cacheOnly=False)
+        rows=[dict(attempt,transferRunV1=1),dict(end,transferRunV1=1),dict(attempt,transferRunV1=2),
+              dict(end,transferRunV1=2,writerProcessCreation100ns='123'),end,
+              *[dict(end,transferRunV1=k) for k in (0,True,-1,2**53,'1',None)]]
+        with fixture_directory() as folder:
+            path=Path(folder)/'run.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',fixture.manifest())
+                z.writestr('native-lifecycle.log','\n'.join(map(json.dumps,rows)))
+            sha=hashlib.sha256(path.read_bytes()).hexdigest()
+            result=verify_foreground_wait_lanes(dict(archives=[dict(zipSha256=sha)]),[path])
+            t=result['updateRowsByArchiveV1'][sha]['transferObservationsV1']
+            self.assertEqual(t['runBindingRowsV1'],dict(reported=3,legacy=1,unbound=1,invalid=5))
+            self.assertEqual([e['transferRunV1'] for e in t['examples'] if 'transferRunV1' in e],[1,1,2])
+            self.assertNotIn('private',json.dumps(t))
+            self.assertTrue(all('request' not in e for e in t['examples']))
+
+    def test_transfer_switch_requires_unique_adjacent_attempt_in_same_run(self):
+        from verify_log_decision_summary import verify_foreground_wait_lanes
+        fixture=GyroSampleLaneComparisonTests()
+        first=dict(event='update-transfer',pid=37,writerProcessCreation100ns=fixture.BIRTH,
+                   background=False,attempt=1,route=1,proxyMode='default',outcome='switch-proxy',
+                   code=12029,status=0,elapsedMs=12,resumeBytes=1024)
+        second=dict(first,attempt=2,proxyMode='automatic',outcome='received',code=0,status=206)
+        tail=[dict(first,transferRunV1=i) for i in range(1,21)]
+        head=[dict(second,transferRunV1=i) for i in (1,5,6,6,8,9)]
+        head.extend([dict(second,transferRunV1=7,attempt=3),dict(second,transferRunV1=8,attempt=True),
+                     dict(second,transferRunV1=9,attempt=3,background=True),
+                     dict(second,transferRunV1=10,route=2,resumeBytes=0,proxyMode='default'),
+                     dict(second,transferRunV1=11,writerProcessCreation100ns='123'),second])
+        head.extend(dict(second,transferRunV1=20,attempt=i) for i in range(2,13))
+        with fixture_directory() as folder:
+            for reverse in (False,True):
+                path=Path(folder)/f'run-{reverse}.zip'
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',fixture.manifest())
+                    parts=[('native-lifecycle.log',head),('native-lifecycle.log.1',tail)]
+                    for name,rows in parts[::-1] if reverse else parts:
+                        z.writestr(name,'\n'.join(map(json.dumps,rows)))
+                sha=hashlib.sha256(path.read_bytes()).hexdigest()
+                result=verify_foreground_wait_lanes(dict(archives=[dict(zipSha256=sha)]),[path])
+                index=result['updateRowsByArchiveV1'][sha]['transferObservationsV1']['runEvidenceV1']
+                groups={g['transferRunV1']:g for g in index['runs']}
+                self.assertEqual(list(groups),list(range(5,21)))
+                self.assertEqual(index['omittedRows'],5)
+                self.assertEqual(groups[20]['omittedAttemptRows'],4)
+                self.assertEqual([a['first']['attempt'] for a in groups[20]['attempts']],list(range(5,13)))
+                for run,state in [(5,'observed'),(6,'ambiguous'),(7,'not-observed'),(8,'run-unverified'),
+                                  (9,'run-unverified'),(10,'observed'),(11,'not-observed')]:
+                    entry=groups[run]['attempts'][0]
+                    self.assertEqual(entry['nextAttempt'],state)
+                    if state=='observed':
+                        self.assertEqual((entry['proxyChanged'],entry['routeChanged'],entry['sameOffset']),
+                                         (run==5,run==10,run==5))
+                    else:
+                        self.assertNotIn('proxyChanged',entry)
+
+    def test_transfer_resume_stage_separates_local_from_http(self):
+        from verify_log_decision_summary import verify_foreground_wait_lanes
+        fixture=GyroSampleLaneComparisonTests()
+        first=dict(event='update-transfer',pid=37,writerProcessCreation100ns=fixture.BIRTH,
+                   background=False,attempt=1,route=1,proxyMode='default',outcome='switch-proxy',
+                   code=12029,status=0,elapsedMs=12,resumeBytes=1024,resumeStageV1='range-unconfirmed')
+        rows=[]
+        cases=[('local-verified',0,'received',1024,'local-only'),
+               ('length-complete',416,'received',1024,'observed'),
+               ('metadata-saved',206,'attempt-ended',1024,'observed'),
+               ('range-validated',206,'attempt-ended',1024,'observed'),
+               ('zero-offset',200,'received',0,'observed'),
+               ('metadata-saved',200,'received',1024,'stage-invalid'),
+               ('range-validated',206,'received',1024,'stage-invalid'),
+               (['private'],206,'received',1024,'stage-invalid'),
+               (None,0,'received',1024,'transport-unknown')]
+        for i,(stage,status,outcome,offset,_) in enumerate(cases,1):
+            one=dict(first,transferRunV1=i)
+            two=dict(one,attempt=2,proxyMode='automatic',status=status,code=0,outcome=outcome,resumeBytes=offset)
+            if stage is None:
+                del two['resumeStageV1']
+            else:
+                two['resumeStageV1']=stage
+            rows.extend([one,two])
+        with fixture_directory() as folder:
+            path=Path(folder)/'resume-stage.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',fixture.manifest())
+                z.writestr('native-lifecycle.log','\n'.join(map(json.dumps,rows)))
+            sha=hashlib.sha256(path.read_bytes()).hexdigest()
+            result=verify_foreground_wait_lanes(dict(archives=[dict(zipSha256=sha)]),[path])
+            t=result['updateRowsByArchiveV1'][sha]['transferObservationsV1']
+            self.assertNotIn('private',json.dumps(t))
+            self.assertEqual(t['resumeStagesV1']['invalid'],3)
+            self.assertEqual(sum(t['resumeStagesV1'].values()),18)
+            self.assertEqual(len(t['runEvidenceV1']['runs']),len(cases))
+            for group,case in zip(t['runEvidenceV1']['runs'],cases):
+                entry=group['attempts'][0]
+                self.assertEqual(entry['nextAttempt'],case[-1])
+                self.assertEqual('proxyChanged' in entry,case[-1]=='observed')
+
+    def test_archive_stage_is_not_a_transfer_or_independent_duration(self):
+        from verify_log_decision_summary import verify_foreground_wait_lanes
+        fixture=GyroSampleLaneComparisonTests()
+        row=dict(event='update-archive',pid=37,writerProcessCreation100ns=fixture.BIRTH,stage='validate',
+                 reader='unicode',reason='ambiguous-name',result='ok',elapsedMs=201,operationId='private')
+        unsafe='Update package archive entries are unsafe'
+        fail='Failed to extract update package'
+        missing='UPDATE_ARCHIVE_READER_UNAVAILABLE'
+        rows=[row,dict(row,reason='tool-unavailable'),dict(row,result=missing),dict(row,result=unsafe),
+              dict(row,reader='tar',reason='tar'),dict(row,stage='extract',elapsedMs=508),
+              dict(row,stage='extract',result=fail),dict(row,stage='extract',result=unsafe),
+              dict(row,writerProcessCreation100ns='123'),dict(row,pid=38)]
+        bad=[dict(row,**patch) for patch in (dict(result='private'),dict(reason=['private']),dict(elapsedMs=True),
+             dict(reader='tar'),dict(result=fail),dict(stage='extract',result=missing))]
+        with fixture_directory() as folder:
+            path=Path(folder)/'archive-stage.zip'
+            raw='\r\n'.join(map(json.dumps,rows+bad)).encode()
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',fixture.manifest())
+                z.writestr('native-lifecycle.log.1',raw)
+                z.writestr('nested/native-lifecycle.log',raw)
+            sha=hashlib.sha256(path.read_bytes()).hexdigest()
+            result=verify_foreground_wait_lanes(dict(archives=[dict(zipSha256=sha)]),[path])
+            info=result['updateRowsByArchiveV1'][sha]
+            self.assertEqual(info['exportWriterEvidenceV1']['state'],'updateRowsObserved')
+            self.assertEqual(info['archiveStagesV1']['byStage'],{
+                'validate':{'ok':3,'reader-unavailable':1,'unsafe':1},
+                'extract':{'ok':1,'extract-failed':1,'unsafe':1},'unclassified':{'unclassified':len(bad)}})
+            self.assertNotIn('transferObservationsV1',info)
+            self.assertNotIn('manifestAttemptsV1',info)
+            self.assertNotIn('private',json.dumps(info))
+            refs=[g['firstRow'] for g in info['groups'] if g['reportedWriter']=='export-writer']
+            self.assertEqual(len(refs),9)
+            for ref in refs:
+                part=raw[ref['byteOffset']:ref['byteOffset']+ref['byteLength']]
+                self.assertEqual(ref['rawLineSha256'],hashlib.sha256(part).hexdigest())
+                if 'stage' in ref:
+                    self.assertEqual(ref['elapsedMs'],json.loads(part)['elapsedMs'])
+
+    def test_archive_runs_require_unique_consistent_stages(self):
+        from verify_log_decision_summary import verify_foreground_wait_lanes
+        fixture=GyroSampleLaneComparisonTests()
+        base=dict(event='update-archive',pid=37,writerProcessCreation100ns=fixture.BIRTH,stage='validate',
+                  reader='tar',reason='tar',result='ok',elapsedMs=12)
+        first=[dict(base,archiveRunV1=i) for i in range(1,19)]
+        last=[dict(base,archiveRunV1=i,stage='extract',elapsedMs=18) for i in range(1,19)]
+        for observation in (first[5],last[5]):
+            observation.update(reader='unicode',reason='extract-fallback')
+        first[-1]['writerProcessCreation100ns']='123'
+        last[-2]['pid']=38
+        last[-3]['elapsedMs']=11
+        last[-4].update(reader='unicode',reason='ambiguous-name')
+        first[-5]['result']='Update package archive entries are unsafe'
+        first[-6]['elapsedMs']=True
+        last[-8]['result']='Failed to extract update package'
+        last.append(last[-7])
+        first.extend([base,dict(base,archiveRunV1=0),dict(base,archiveRunV1=True)])
+        with fixture_directory() as folder:
+            for partial in (False,True):
+                path=Path(folder)/f'stage-{partial}.zip'
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',fixture.manifest())
+                    z.writestr('native-lifecycle.log','\n'.join(map(json.dumps,last)))
+                    z.writestr('native-lifecycle.log.1','\r\n'.join(map(json.dumps,first))+('\n{' if partial else ''))
+                sha=hashlib.sha256(path.read_bytes()).hexdigest()
+                v=verify_foreground_wait_lanes(dict(archives=[dict(zipSha256=sha)]),[path])
+                index=v['updateRowsByArchiveV1'][sha]['archiveStagesV1']['runEvidenceV1']
+                self.assertEqual(index['bindingRows'],dict(legacy=1,invalid=1,unbound=1,reported=35))
+                self.assertEqual(index['omittedRows'],4)
+                runs={g['archiveRunV1']:g for g in index['runs']}
+                self.assertEqual(list(runs),list(range(3,19)))
+                for n,state in enumerate(('paired','ambiguous','incomplete','inconsistent','inconsistent',
+                                          'clock-regression','validate-only','extract-only'),11):
+                    self.assertEqual(runs[n]['state'],'incomplete' if partial else state)
+                    self.assertEqual(runs[n].get('betweenObservationsMs'),6 if n==11 and not partial else None)
+                self.assertEqual(runs[11]['extract']['result'],'extract-failed')
+                self.assertEqual(runs[6]['state'],'incomplete' if partial else 'paired')
+                self.assertEqual(runs[6]['validate']['reason'],'extract-fallback')
+                self.assertEqual(runs[6]['extract']['reader'],'unicode')
+
+    def test_partial_native_members_block_update_correlations_not_observations(self):
+        from verify_log_decision_summary import verify_foreground_wait_lanes
+        fixture=GyroSampleLaneComparisonTests()
+        base=dict(pid=37,writerProcessCreation100ns=fixture.BIRTH,background=False,elapsedMs=10,attempt=1,
+                  proxyMode='default')
+        start=dict(base,event='update-manifest-start',request=2,route='raw',budgetMs=4500)
+        end=dict(base,event='update-manifest',request=2,route='raw',outcome='request-failed',code=0,elapsedMs=30)
+        retry=dict(base,event='update-transfer',transferRunV1=2,route=1,outcome='switch-proxy',
+                   code=12029,status=0,resumeBytes=4096)
+        other=dict(retry,attempt=2,proxyMode='automatic',code=0,status=206,outcome='received')
+        raw='\r\n'.join(map(json.dumps,[start,retry,other,end]))
+        with fixture_directory() as folder:
+            for i,extra in enumerate([{}, {'native-detail.log':'{'}, {'native-lifecycle.log.prev':'[]'},
+                    {'NATIVE-DETAIL.LOG.1':raw}, {'native-detail.log':raw,'NATIVE-DETAIL.LOG':raw},
+                    {'nested/native-detail.log':'{'}, {'native-detail.log':' \r\n'}]):
+                path=Path(folder)/f'incomplete-{i}.zip'
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',fixture.manifest())
+                    z.writestr('native-lifecycle.log',raw)
+                    for member,data in extra.items():
+                        z.writestr(member,data)
+                sha=hashlib.sha256(path.read_bytes()).hexdigest()
+                v=verify_foreground_wait_lanes(dict(archives=[dict(zipSha256=sha)]),[path])
+                result=v['updateRowsByArchiveV1'][sha]
+                partial=i in (1,2,3,4)
+                self.assertEqual(result['exportWriterEvidenceV1']['partialRead'],partial)
+                self.assertEqual(result['exportWriterRows']['update-transfer'],2)
+                pair=result['manifestAttemptsV1']['requests'][0]['pairsV1'][0]
+                self.assertEqual(pair['state'],'incomplete' if partial else 'paired')
+                self.assertEqual(pair.get('elapsedDeltaMs'),None if partial else 20)
+                first=result['transferObservationsV1']['runEvidenceV1']['runs'][0]['attempts'][0]
+                self.assertEqual(first['nextAttempt'],'incomplete' if partial else 'observed')
+                self.assertEqual(first.get('proxyChanged'),None if partial else True)
+
+    def test_update_visibility_distinguishes_old_http_from_current_attempt(self):
+        from verify_log_decision_summary import verify_foreground_wait_lanes
+        fixture=GyroSampleLaneComparisonTests()
+        http=dict(event='http-request-failed',pid=37,writerProcessCreation100ns=fixture.BIRTH)
+        old=dict(http,writerProcessCreation100ns='123')
+        transfer=dict(http,event='update-transfer',outcome='failed')
+        with fixture_directory() as folder:
+            for i,(state,rows,count,current) in enumerate([
+                    ('otherWritersOnly',[old,dict(http,pid=38)],0,0),
+                    ('genericHttpOnly',[old,http],0,1),
+                    ('updateRowsObserved',[old,http,transfer],1,1),
+                    ('unresolvedRows',[old,dict(http,pid=True)],0,0),
+                    ('writerUnavailable',[transfer],0,0)]):
+                path=Path(folder)/f'update-{i}.zip'
+                with zipfile.ZipFile(path,'x') as z:
+                    if state!='writerUnavailable':
+                        z.writestr('YeManCC-export-manifest.txt',fixture.manifest())
+                    z.writestr('native-lifecycle.log','\n'.join(map(json.dumps,rows))+('\n{' if i==1 else ''))
+                sha=hashlib.sha256(path.read_bytes()).hexdigest()
+                view=verify_foreground_wait_lanes(dict(archives=[dict(zipSha256=sha)]),[path])
+                evidence=view['updateRowsByArchiveV1'][sha]['exportWriterEvidenceV1']
+                self.assertEqual((evidence['state'],evidence['updateRows'],evidence['genericHttpRows']),
+                                 (state,count,current))
+                self.assertEqual(evidence['partialRead'],i==1)
+
+    def test_isolation_inventory_uses_pid_birth_and_preserves_original_lines(self):
+        from verify_log_decision_summary import verify_foreground_wait_lanes
+        fixture=GyroSampleLaneComparisonTests()
+        event='hidhide.command-failed'
+        row=dict(event=event,pid=37,writerProcessCreation100ns=fixture.BIRTH,output='private')
+        raw='\r\n'.join(map(json.dumps,[row,dict(row,pid=38),dict(row,writerProcessCreation100ns='123'),
+            dict(row,writerProcessCreation100ns=None),dict(row,event='hidhide-cli-writer'),
+            dict(row,event='native-foreground-isolation',phase='other')])).encode()
+        with fixture_directory() as folder:
+            for alias in (False,True):
+                path=Path(folder)/f'isolation-{alias}.zip'
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',fixture.manifest())
+                    if alias:
+                        z.writestr('YEMANCC-EXPORT-MANIFEST.TXT',fixture.manifest())
+                    z.writestr('native-lifecycle.log',raw)
+                    z.writestr('native-detail.log.1',json.dumps(row))
+                    z.writestr('native-lifecycle.log.1',raw)
+                    z.writestr('NATIVE-LIFECYCLE.LOG.1',raw)
+                    z.writestr('nested/native-lifecycle.log',raw)
+                sha=hashlib.sha256(path.read_bytes()).hexdigest()
+                view=verify_foreground_wait_lanes(dict(archives=[dict(zipSha256=sha)]),[path])
+                self.assertEqual(view['state'],'verified')
+                inventory=view['byArchiveSha256'][sha]['isolationWriterRowsV1']
+                self.assertNotIn('private',json.dumps(inventory))
+                self.assertEqual(inventory['excludedAmbiguousMembers'],1)
+                groups=inventory['groups']
+                self.assertEqual(sum(g['rows'] for g in groups),7)
+                active={g['reportedWriter']:g['rows'] for g in groups if g['event']==event and g['volume']=='active'}
+                self.assertEqual(active,{'export-writer-unresolved':3,'writer-unresolved':1} if alias else
+                    {'export-writer':1,'other-writer':1,'same-pid-other-birth':1,'writer-unresolved':1})
+                with zipfile.ZipFile(path) as z:
+                    for g in groups:
+                        ref=g['firstRow']
+                        data=z.read(ref['member'])
+                        part=data[ref['byteOffset']:ref['byteOffset']+ref['byteLength']]
+                        self.assertEqual(part,data.splitlines(keepends=True)[ref['line']-1])
+                        self.assertEqual(hashlib.sha256(part).hexdigest(),ref['rawLineSha256'])
+
+
 class GyroSampleLaneComparisonTests(unittest.TestCase):
     BIRTH = '134393820000419716'
     EVENT = 'gyro-motion.log'
@@ -4918,6 +6157,1464 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
         return (report['commonEvidence']['gyroSampleLaneComparison'],
                 [finding for finding in report['violations'] if finding['kind'] == self.KIND], report['files'])
 
+    def test_gyro_admission_pairs_bind_bytes_writer_and_start(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        from build_joint_log_handoff import capture_diagnostics
+        def line(n,t,**fields):
+            return json.dumps(dict(self.row(gyroStatusAdmissionV1=n,sampleTickMs=t),**fields)).encode()+b'\n'
+        with fixture_directory() as folder:
+            paths,archives=[],[]
+            def add(data,birth=self.BIRTH):
+                n=len(paths)+1
+                path=Path(folder)/f'pair-{n}.zip'
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',self.manifest(id=f'37-6000-{n}',
+                               ordinal=str(n),startedTickMs='6000',writerProcessCreation100ns=birth))
+                    z.writestr(self.SAMPLE+'.1',data)
+                paths.append(path)
+                archives.append(audit_zip(path,{'baseEvents':[]}))
+            a,b,c,d=line(1,1000),line(2,2000),line(3,3000),line(4,4000)
+            add(a+c+line(5,7000))
+            add(a+b+d)
+            add(line(1,1000,extra=True)+b)
+            add(line(2,2100))
+            add(b+b'bad\n')
+            add(line(2,2000,writerProcessCreation100ns='123'),'123')
+            archives.append(archives[0])
+            def verify():
+                return verify_neptune_streams(dict(archives=archives,neptuneStreamReplayVersion=3),paths[::-1])
+            result=verify()
+            self.assertEqual(result['state'],'verified')
+            pairs={(p['inputIndex'],p['otherInputIndex']):p for p in result['gyroAdmissionPairsV1']['pairs']}
+            self.assertEqual(set(pairs),{(0,1),(0,2),(0,3),(1,2),(1,3),(2,3)})
+            p=pairs[0,1]
+            self.assertEqual((p['state'],p['identicalOrdinals']),('compared',1))
+            self.assertEqual(p['leftInteriorSeenInRight']['count'],1)
+            example,=p['leftInteriorSeenInRight']['examples']
+            self.assertEqual((example['ordinal'],example['byteOffset'],example['rawLineSha256']),
+                             (2,len(a),hashlib.sha256(b).hexdigest()))
+            self.assertEqual(p['rightInteriorSeenInLeft']['examples'][0]['ordinal'],3)
+            self.assertEqual(pairs[0,2]['state'],'conflicting-copies')
+            self.assertEqual(pairs[0,3]['state'],'clock-or-cadence-conflict')
+            lo,hi=pairs[0,3]['conflictRowsV1']
+            self.assertEqual((lo['ordinal'],hi['ordinal']),(2,3))
+            self.assertEqual([lo['archiveSha256'],hi['archiveSha256']],
+                             [archives[i]['zipSha256'] for i in (3,0)])
+            self.assertEqual(lo['rawLineSha256'],hashlib.sha256(line(2,2100)).hexdigest())
+            self.assertEqual(hi['byteOffset'],len(a))
+            for key in ((0,2),(0,3)):
+                self.assertNotIn('leftInteriorSeenInRight',pairs[key])
+            def handoff(index,sha):
+                row=dict(laneAssessmentV1=dict(memberReads='reported-complete'))
+                capture_diagnostics(row,dict(inputIndex=index,archiveSha256=sha),
+                    dict(archiveIntegrity=dict(state='verified'),neptuneStreams=dict(result,replayVersion=3)))
+                return row.get('gyroAdmissionPairsV1')
+            self.assertEqual(len(handoff(0,p['archiveSha256'])['pairs']),3)
+            self.assertIsNone(handoff(1,p['archiveSha256']))
+            archives[0]['commonEvidence']['gyroStatusAdmissionsV1']['interiorMissing']=0
+            self.assertNotIn('gyroAdmissionPairsV1',verify())
+
+    def test_gyro_admission_cross_queue_requires_same_writer_and_qualified_cut(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        from build_joint_log_handoff import capture_diagnostics
+        with fixture_directory() as folder:
+            paths=[];archives=[]
+            def add(due,tick,start,rows,birth=self.BIRTH):
+                n=len(paths)+1
+                path=Path(folder)/f'cross-queue-{n}.zip'
+                manifest=self.manifest(id=f'37-{start}-{n}',ordinal=str(n),startedTickMs=str(start),
+                                       writerProcessCreation100ns=birth)
+                q=AuditTests.capture_queue_receipt(0)['inputCaptureQueueEvidence']
+                q.update(schema='ymcc.input-capture-queue-export/2',writerLifetimeKnown=True,
+                         writerProcessCreation100ns=birth,snapshotTickKnown=True,snapshotTickMs=tick,
+                         activeDrainBatches=0,drainBatchesStarted=0,rowsTakenByDrains=0,
+                         evictionsTakenByDrains=0,evictionsSinceLastDrainOrReset=0,
+                         drainCounterLimit=(1<<53)-1,drainCounterSaturated=False,
+                         scope='current-Native-queue-and-drain-batches;not-row-completion-or-file-delivery')
+                if due is not None:
+                    q['gyroStatusDueV1']=due
+                data=b''.join(json.dumps(dict(self.row(gyroStatusAdmissionV1=i,sampleTickMs=i*1000),
+                    writerProcessCreation100ns=birth)).encode()+b'\n' for i in rows)
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',manifest)
+                    z.writestr('log-export-availability.json',json.dumps(dict(
+                        exportOperation=json.loads(manifest.split('exportOperation=')[1]),inputCaptureQueueEvidence=q)))
+                    z.writestr(self.SAMPLE,data)
+                paths.append(path)
+                archives.append(audit_zip(path,{'baseEvents':[]}))
+            add(3,2500,1500,[1])
+            add(4,4500,4100,[2,3,4])
+            add(3,3000,1600,[1])
+            add(2,2500,1800,[1])
+            add(None,2500,1700,[1])
+            add(3,2500,1500,[1],'123')
+            add(1,5500,5000,[1])
+            for order in (archives,archives[::-1]):
+                result=verify_neptune_streams(dict(archives=order,neptuneStreamReplayVersion=3),paths[::-1])
+                self.assertEqual(result['state'],'verified')
+                pairs=result['gyroAdmissionPairsV1']['pairs']
+                def pair(i,j):
+                    return next(p for p in pairs if {p['archiveSha256'],p['otherArchiveSha256']}==
+                                {archives[k]['zipSha256'] for k in (i,j)})
+                self.assertEqual(len(pairs),15)
+                rollback=pair(1,6)
+                self.assertEqual(rollback['state'],'queue-counter-regression')
+                self.assertNotIn('leftInteriorSeenInRight',rollback)
+                self.assertEqual([(r['archiveSha256'],r['snapshotTickMs'],r['gyroStatusDueV1'])
+                                  for r in rollback['queueSnapshotsV1']],
+                                 [(archives[1]['zipSha256'],4500,4),(archives[6]['zipSha256'],5500,1)])
+                self.assertEqual(pair(0,3)['state'],'compared')  # same tick: no order
+                self.assertEqual(pair(4,6)['state'],'compared')  # absent counter
+                self.assertEqual(pair(2,1)['state'],'compared')  # increasing
+                p=pair(0,1)
+                self.assertEqual(p['state'],'cross-queue-clock-conflict')
+                self.assertNotIn('leftInteriorSeenInRight',p)
+                conflict=p['queueConflictV1']
+                self.assertEqual(conflict['snapshot']['archiveSha256'],archives[0]['zipSha256'])
+                self.assertEqual(conflict['status']['archiveSha256'],archives[1]['zipSha256'])
+                self.assertEqual((conflict['status']['line'],conflict['status']['ordinal']),(2,3))
+                with zipfile.ZipFile(paths[1]) as z:
+                    ref=conflict['status']
+                    raw=z.read(ref['member'])[ref['byteOffset']:ref['byteOffset']+ref['byteLength']]
+                    self.assertEqual(hashlib.sha256(raw).hexdigest(),ref['rawLineSha256'])
+                for i in (2,3,4):
+                    self.assertEqual(pair(i,1)['state'],'compared')
+                row=dict(laneAssessmentV1=dict(memberReads='reported-complete'))
+                capture_diagnostics(row,dict(inputIndex=p['inputIndex'],archiveSha256=p['archiveSha256']),
+                    dict(archiveIntegrity=dict(state='verified'),neptuneStreams=dict(result,replayVersion=3)))
+                self.assertIn(p,row['gyroAdmissionPairsV1']['pairs'])
+                row=dict(laneAssessmentV1=dict(memberReads='reported-complete'))
+                capture_diagnostics(row,dict(inputIndex=rollback['inputIndex'],archiveSha256=rollback['archiveSha256']),
+                    dict(archiveIntegrity=dict(state='verified'),neptuneStreams=dict(result,replayVersion=3)))
+                self.assertIn(rollback,row['gyroAdmissionPairsV1']['pairs'])
+
+    def test_gyro_admission_queue_boundary_is_asymmetric_and_writer_bound(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        from build_joint_log_handoff import capture_diagnostics
+        from steamdeck_field_fixture import neptune_receipt_join,NeptuneImuFootprint,capture_queue_snapshot
+        with fixture_directory() as folder:
+            paths=[];archives=[];sd=[]
+            def add(due,tick,*,wrong=False):
+                n=len(paths)+1
+                path=Path(folder)/f'queue-cut-{n}.zip'
+                manifest=self.manifest(id=f'37-1500-{n}',ordinal=str(n),startedTickMs='1500')
+                op=json.loads(manifest.split('exportOperation=')[1])
+                q=AuditTests.capture_queue_receipt(0)['inputCaptureQueueEvidence']
+                q.update(schema='ymcc.input-capture-queue-export/2',writerLifetimeKnown=True,
+                         writerProcessCreation100ns='123' if wrong else self.BIRTH,snapshotTickKnown=True,
+                         snapshotTickMs=tick,activeDrainBatches=0,drainBatchesStarted=0,rowsTakenByDrains=0,
+                         evictionsTakenByDrains=0,evictionsSinceLastDrainOrReset=0,gyroStatusDueV1=due,
+                         drainCounterLimit=(1<<53)-1,drainCounterSaturated=False,
+                         scope='current-Native-queue-and-drain-batches;not-row-completion-or-file-delivery')
+                data=b''.join(json.dumps(self.row(gyroStatusAdmissionV1=i,sampleTickMs=i*1000)).encode()+b'\r\n'
+                              for i in (1,2,3))
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',manifest)
+                    z.writestr('log-export-availability.json',json.dumps(dict(exportOperation=op,inputCaptureQueueEvidence=q)))
+                    z.writestr(self.SAMPLE,data)
+                paths.append(path)
+                archives.append(audit_zip(path,{'baseEvents':[]}))
+                if not wrong:
+                    with zipfile.ZipFile(path) as z:
+                        writer=(37,self.BIRTH)
+                        queue=capture_queue_snapshot(z,writer,op)
+                        sd.append(neptune_receipt_join(z,writer,1500,NeptuneImuFootprint(),queue=queue)['gyroAdmissionQueueV1'])
+            add(1,2500)
+            add(2,2000)
+            add(1,2000)
+            add(3,2500)
+            add(3,2500,wrong=True)
+            report=dict(archives=archives,neptuneStreamReplayVersion=3)
+            result=verify_neptune_streams(report,paths[::-1])
+            self.assertEqual(result['state'],'verified')
+            views=result['gyroAdmissionQueuesV1']
+            self.assertNotIn(archives[-1]['zipSha256'],views)
+            for i,expected in enumerate(sd):
+                sha=archives[i]['zipSha256']
+                row=dict(laneAssessmentV1=dict(memberReads='reported-complete'))
+                capture_diagnostics(row,dict(inputIndex=i,archiveSha256=sha),
+                    dict(archiveIntegrity=dict(state='verified'),neptuneStreams=dict(result,replayVersion=3)))
+                self.assertEqual(row['gyroAdmissionQueueV1'],expected)
+                self.assertEqual(views[sha],expected)
+            self.assertEqual(set(sd[0]['byRelation']),{'counted-before','higher-before','higher-after'})
+            self.assertIn('counted-tied',sd[1]['byRelation'])
+            self.assertIn('higher-tied',sd[2]['byRelation'])
+            self.assertEqual(sd[3]['state'],'clock-conflict')
+            ref=sd[3]['byRelation']['counted-after-tick-conflict']['first']
+            self.assertEqual((ref['ordinal'],ref['line']),(3,3))
+            self.assertTrue(all(3 not in (p['inputIndex'],p['otherInputIndex'])
+                                for p in result['gyroAdmissionPairsV1']['pairs']))
+
+    def test_gyro_admission_replay_and_handoff_reject_false_gaps(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        from build_joint_log_handoff import capture_diagnostics
+        from steamdeck_field_fixture import neptune_receipt_join, NeptuneImuFootprint
+        def line(n,t,**kw):
+            return json.dumps(dict(self.row(gyroStatusAdmissionV1=n,sampleTickMs=t),**kw)).encode()+b'\r\n'
+        a,b,c=line(4,1000),line(6,3000),line(7,4000)
+        manifest=self.manifest(id='37-3500-1',startedTickMs='3500')
+        with fixture_directory() as folder:
+            path=Path(folder)/'admissions.zip'
+            def audit(before,after,extra=()):
+                with zipfile.ZipFile(path,'w') as z:
+                    z.writestr('YeManCC-export-manifest.txt',manifest)
+                    z.writestr(self.SAMPLE,after)
+                    z.writestr(self.SAMPLE+'.1',before)
+                    for name,data in extra:z.writestr(name,data)
+                return audit_zip(path,{'baseEvents':[]})
+            def replay(report):
+                return verify_neptune_streams(dict(archives=[report],neptuneStreamReplayVersion=3),[path])
+            def handoff(verified,sha):
+                row=dict(laneAssessmentV1=dict(memberReads='reported-complete'))
+                capture_diagnostics(row,dict(inputIndex=0,archiveSha256=sha),
+                    dict(archiveIntegrity=dict(state='verified'),neptuneStreams=dict(verified,replayVersion=3)))
+                return row.get('gyroStatusAdmissionsV1')
+            # A legacy event discriminator can hide an ordinal between two
+            # canonical rows. Never infer a gap or index that alias as Native.
+            for key in (b'eventName',b'kind',b'type'):
+                alias=line(5,2000).replace(b'"event":',b'"'+key+b'":')
+                for canonical in (b'',a+b):
+                    mixed=audit(canonical,alias)
+                    expected=dict(state='incomplete-carriers',coverage=dict(aliasStatusRows=1,markedAliasRows=1))
+                    self.assertEqual(mixed['commonEvidence'].get('gyroStatusAdmissionsV1'),expected)
+                    with zipfile.ZipFile(path) as z:
+                        sd=neptune_receipt_join(z,(37,self.BIRTH),3500,NeptuneImuFootprint())
+                    self.assertEqual(sd.get('gyroStatusAdmissionsV1'),expected)
+                    self.assertEqual(handoff(replay(mixed),mixed['zipSha256']),expected)
+            report=audit(a+b,b+c+line(5,2000,writerPid=38))
+            sha=report['zipSha256']
+            view=report['commonEvidence']['gyroStatusAdmissionsV1']
+            self.assertEqual((view['interiorMissing'],view['uniqueAfterStart'],view['rows']['identicalCopies']),(1,1,1))
+            with zipfile.ZipFile(path) as z:
+                sd=neptune_receipt_join(z,(37,self.BIRTH),3500,NeptuneImuFootprint())
+            self.assertEqual(sd['gyroStatusAdmissionsV1'],view)
+            result=replay(report)
+            self.assertEqual(result['state'],'verified')
+            self.assertEqual(handoff(result,sha),view)
+            view['interiorMissing']=0
+            self.assertIsNone(handoff(replay(report),sha))
+            del report['commonEvidence']['gyroStatusAdmissionsV1']
+            self.assertEqual(replay(report)['state'],'incomplete-or-mismatch')
+            # The SD reader visits .1 before active, while replay follows the
+            # ZIP directory. A repeated alternative is not another conflict.
+            alternate=line(4,2000)
+            for before,after in ((a+a,alternate),(alternate,a+a),(a+alternate,a+alternate)):
+                mixed=audit(before,after)
+                expected=mixed['commonEvidence']['gyroStatusAdmissionsV1']
+                self.assertEqual(expected['state'],'conflicting-copies')
+                self.assertEqual(expected['rows']['conflictingCopies'],1)
+                self.assertEqual(expected['rows']['identicalCopies'],expected['rows']['marked']-2)
+                with zipfile.ZipFile(path) as z:
+                    sd=neptune_receipt_join(z,(37,self.BIRTH),3500,NeptuneImuFootprint())
+                self.assertEqual(sd['gyroStatusAdmissionsV1'],expected)
+                verified=replay(mixed)
+                self.assertEqual(handoff(verified,mixed['zipSha256']),expected)
+                self.assertEqual(verified['gyroAdmissionConflictsV1'][mixed['zipSha256']],sd['gyroAdmissionConflictV1'])
+                expected['rows']['conflictingCopies']+=1
+                self.assertEqual(replay(mixed)['state'],'incomplete-or-mismatch')
+            for before,after,extra,state in [(a,b,[(self.SAMPLE.upper(),c)],'incomplete-carriers'),
+                    (a,b+b'bad\n',[],'incomplete-carriers'),(a,b+line(5,2000,writerPid=None),[],'incomplete-carriers'),
+                    (a,b,[('gyro-motion.log.prev',b'bad\n[]\n')],'incomplete-carriers'),
+                    (a,b,[('gyro-motion.log',b'{}')],'incomplete-carriers'),
+                    (a,line(4,2000),[],'conflicting-copies'),(a,line(8,3000),[],'cadence-conflict'),
+                    (a,line(5,900),[],'tick-order-conflict')]:
+                report=audit(before,after,extra)
+                view=report['commonEvidence']['gyroStatusAdmissionsV1']
+                self.assertEqual(view['state'],state)
+                self.assertNotIn('interiorMissing',view)
+                if not any(name==self.SAMPLE.upper() for name,_ in extra):
+                    with zipfile.ZipFile(path) as z:
+                        sd=neptune_receipt_join(z,(37,self.BIRTH),3500,NeptuneImuFootprint())
+                    self.assertEqual(sd['gyroStatusAdmissionsV1'],view)
+                checked=replay(report)
+                self.assertEqual(checked['state'],'verified')
+                if state=='incomplete-carriers':
+                    self.assertNotIn('gyroAdmissionConflictsV1',checked)
+                    continue
+                sha=report['zipSha256']
+                pair=checked['gyroAdmissionConflictsV1'][sha]
+                self.assertEqual(sd['gyroAdmissionConflictV1'],pair)
+                self.assertEqual(pair['state'],state)
+                self.assertEqual(len(pair['rows']),2)
+                with zipfile.ZipFile(path) as z:
+                    for ref in pair['rows']:
+                        start=ref['byteOffset']
+                        raw=z.read(ref['member'])[start:start+ref['byteLength']]
+                        self.assertEqual(hashlib.sha256(raw).hexdigest(),ref['rawLineSha256'])
+                        self.assertEqual(json.loads(raw)['gyroStatusAdmissionV1'],ref['ordinal'])
+                projected=dict(laneAssessmentV1=dict(memberReads='reported-complete'))
+                capture_diagnostics(projected,dict(inputIndex=0,archiveSha256=sha),
+                    dict(archiveIntegrity=dict(state='verified'),neptuneStreams=dict(checked,replayVersion=3)))
+                self.assertEqual(projected['gyroAdmissionConflictV1'],pair)
+                view['state']='observed'
+                self.assertNotIn('gyroAdmissionConflictsV1',replay(report))
+
+    def test_neptune_legacy_selected_bytes_across_exports(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        from build_joint_log_handoff import capture_diagnostics
+        cap = dict(kind='controller-family-imu',family='neptune-hid',writerPid=37,
+                   writerProcessCreation100ns=self.BIRTH,powerGeneration=1,rawGeneration=2,
+                   capturedAt=80,t=100,sampleAgeMs=19)
+        raw = json.dumps(cap).encode()+b'\n'
+        other = json.dumps(dict(cap,writerProcessCreation100ns='123')).encode()+b'\n'
+        with fixture_directory() as folder:
+            paths, archives = [], []
+            for i,data in enumerate((raw+other+raw,b'{}\n'+raw*2,raw*2+b'{}\n',raw+raw[:-1]+b'\r\n')):
+                path = Path(folder)/f'legacy-{i}.zip'
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                    z.writestr('input-capture.jsonl' if i!=2 else 'input-capture.jsonl.prev',data)
+                    z.writestr('nested/input-capture.jsonl',raw*2)
+                paths.append(path)
+                archives.append(audit_zip(path,{'baseEvents':[]}))
+            def replay(items):
+                return verify_neptune_streams(dict(archives=items,neptuneStreamReplayVersion=3),paths[::-1])
+            result = replay(archives)
+            self.assertEqual(result['state'],'verified')
+            sha = archives[0]['zipSha256']
+            view = result['captureSequencesV1'][sha]
+            member, = view['members']
+            self.assertEqual(member['selectedSha256'],hashlib.sha256(raw*2).hexdigest())
+            self.assertEqual((member['selectedRows'],member['missingRevSeq']),(2,2))
+            self.assertEqual(member['otherInputIndices'],[1,2])
+            self.assertEqual(replay([archives[0]]*2)['captureSequencesV1'][sha]['members'][0]['otherInputIndices'],[])
+            row = dict(laneAssessmentV1=dict(memberReads='reported-complete'))
+            capture_diagnostics(row,dict(inputIndex=0,archiveSha256=sha,neptuneMotionV1=dict(statusRows={})),
+                                dict(archiveIntegrity=dict(state='verified'),neptuneStreams=dict(result,replayVersion=3)))
+            self.assertEqual(row['neptuneMotionV1']['captureSequencesV1'],view)
+            next(m for m in archives[0]['files'] if m['file']=='input-capture.jsonl')['neptuneCaptureV1']['bad']=True
+            self.assertNotIn('captureSequencesV1',replay(archives))
+
+    def test_neptune_frames_without_gyro_or_imu_keep_bound_witnesses(self):
+        from verify_log_decision_summary import verify_periodic_sample_counts
+        from build_joint_log_handoff import capture_diagnostics
+        source=dict(powerGeneration=1,topologyGeneration=3,readAttemptSequence=1,
+                    live=True,inputSource='neptune-hid',snapshotKnown=True,readContextStable=True,
+                    admittedMask=0,neptuneReadV1=[2,80,4,0])
+        frame=dict(self.row(),event='input-host-frame-evidence',pid=37,source=source,
+                   hostActive=True,powerGeneration=1,observedTick=110,formatVersion=2,diagnosticOnly=True,
+                   diagnosticRecoveryReoffer=False,snapshotReason='periodic',frameScopeSchema=1)
+        cap='input-capture.jsonl'
+        raw=json.dumps(frame).encode()+b'\r\n'
+        prior=json.dumps(dict(frame,writerPid=38)).encode()+b'\n'
+        with fixture_directory() as folder:
+            for i,(entries,state) in enumerate([([], 'missing'),([(cap,b'')],'empty'),
+                    ([(cap,b'{}\n')],'listed'),([(cap,b''),(cap.upper(),b'{}')],'ambiguous')]):
+                path=Path(folder)/f'inventory-{i}.zip'
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                    z.writestr('virtual-gamepad-frames.log.1',prior+raw+raw)
+                    z.writestr('virtual-gamepad.log',json.dumps(dict(frame,pid=38)))
+                    z.writestr('nested/'+cap,b'{}')
+                    z.writestr('native-detail.log',raw)
+                    for name,data in entries:
+                        z.writestr(name,data)
+                ar=audit_zip(path,{'baseEvents':[]})
+                result=verify_periodic_sample_counts(dict(archives=[ar],periodicSampleProjectionVersion=4),[path])
+                row=dict(laneAssessmentV1=dict(memberReads='reported-complete'))
+                capture_diagnostics(row,dict(inputIndex=0,archiveSha256=ar['zipSha256']),
+                    dict(archiveIntegrity=dict(state='verified'),periodicSampleCounts=result))
+                view=row['virtualFrameSnapshotsV1']['neptuneFrameInventoryV1']
+                self.assertEqual(view['captureMembers'],{cap:state,cap+'.prev':'missing',
+                                                         cap+'.1':'missing',cap+'.previous':'missing'})
+                self.assertEqual(view['byLane'],dict(dedicatedFrame=dict(keyReported=2),eventFileFrame=dict(invalid=1)))
+                ref=view['firstByStateV1']['dedicatedFrame']['keyReported']
+                self.assertEqual((ref['line'],ref['byteOffset'],ref['byteLength']),(2,len(prior),len(raw)))
+                self.assertEqual(ref['rawLineSha256'],hashlib.sha256(raw).hexdigest())
+                self.assertFalse(view['partial'])
+
+    def test_deck_frame_clock_without_status_imu_or_read_marker(self):
+        from verify_log_decision_summary import verify_periodic_sample_counts
+        from build_joint_log_handoff import capture_diagnostics
+        source=dict(powerGeneration=1,topologyGeneration=3,readAttemptSequence=1,readStartedTick=395,
+                    live=True,inputSource='neptune-hid',snapshotKnown=True,readContextStable=True,readCompletionAgeMs=5)
+        frame=dict(self.row(),event='input-host-frame-evidence',pid=37,source=source,frameCopiesV1=1,
+                   hostActive=True,powerGeneration=1,observedTick=400,formatVersion=2,diagnosticOnly=True,
+                   diagnosticRecoveryReoffer=False,snapshotReason='periodic',frameScopeSchema=1)
+        raw=json.dumps(frame).encode()+b'\r\n'
+        ignored=[dict(frame,observedTick=401),dict(frame,writerProcessCreation100ns='999'),
+                 dict(frame,source=dict(source,live=False)),dict(frame,source=dict(source,readAttemptSequence=True))]
+        with fixture_directory() as folder:
+            path=Path(folder)/'legacy-clock.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                z.writestr('virtual-gamepad.log.previous',raw+b'\n'.join(json.dumps(r).encode() for r in ignored))
+                z.writestr('virtual-gamepad-frames.log',json.dumps(dict(frame,source=dict(source,readCompletionAgeMs=6)))+'\n{')
+                z.writestr('native-detail.log',raw)
+            ar=audit_zip(path,{'baseEvents':[]})
+            result=verify_periodic_sample_counts(dict(archives=[ar],periodicSampleProjectionVersion=4),[path])
+            row=dict(laneAssessmentV1=dict(memberReads='reported-complete'))
+            capture_diagnostics(row,dict(inputIndex=0,archiveSha256=ar['zipSha256']),
+                dict(archiveIntegrity=dict(state='verified'),periodicSampleCounts=result))
+            frames=row['virtualFrameSnapshotsV1']
+            self.assertNotIn('neptuneFrameInventoryV1',frames)
+            view=frames['neptuneReadClockV1']
+            self.assertTrue(view['partial'])
+            self.assertEqual(view['byLane'],dict(eventFileFrame=dict(restored=1),dedicatedFrame=dict(ageMismatch=1)))
+            ref=view['firstByState']['eventFileFrame']['restored']
+            self.assertEqual(ref['rawLineSha256'],hashlib.sha256(raw).hexdigest())
+
+    def test_config_comparisons_are_member_local_and_bounded(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        base=dict(kind='sample',writerPid=37,writerProcessCreation100ns=self.BIRTH,
+                  controllerMotion=dict(calibrationOwner='neptune-session'))
+        config=dict(enabled=False,motionRuntimeEnabled=True,virtualTargetEnabled=True,targetGyroEnabled=False,
+                    motionActionEnabled=True,motionEnabled=True,virtualTargetPersona='private',motionMode='off',
+                    motionTrigger='lt',targetStick='right',gyroProvider='g',accelProvider='a')
+        def sample(t,**patch):
+            return dict(base,t=t,busTick=t,testLaneConfig=dict(config,**patch))
+        samples=[sample(1),dict(sample(2),writerPid=38),dict(base,t=3,busTick=3),
+                 sample(4,virtualTargetPersona='private2'),sample(5,virtualTargetPersona='private2'),
+                 sample(6,enabled=1),sample(7),sample(7,motionMode='private3'),sample(8),
+                 dict(base,t=6,busTick=9),sample(10),*[sample(t,enabled=bool(t%2)) for t in range(11,23)],sample(401)]
+        raw='\r\n'.join(map(json.dumps,samples)).encode()
+        name='input-capture.jsonl'
+        with fixture_directory() as folder:
+            path=Path(folder)/'changes.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                z.writestr(name+'.prev',json.dumps(sample(0,enabled=True)))
+                z.writestr(name,raw)
+            ar=audit_zip(path,{'baseEvents':[]})
+            result=verify_neptune_streams(dict(archives=[ar],neptuneStreamReplayVersion=3),[path])
+            changes=result['sampleContextV1'][ar['zipSha256']]['configComparisonsV1']
+            self.assertNotIn('private',json.dumps(changes))
+            self.assertEqual(changes[name+'.prev']['changedPairs'],0)
+            view=changes[name]
+            self.assertEqual(view['changedPairs'],13)
+            self.assertEqual(view['unchangedPairs'],1)
+            self.assertEqual(view['changedFields'],dict(virtualTargetPersona=1,enabled=12))
+            self.assertEqual(view['omittedExamples'],5)
+            self.assertEqual(len(view['examples']),8)
+            first=view['examples'][0]
+            self.assertEqual(first['fields'],['virtualTargetPersona'])
+            self.assertEqual((first['before']['line'],first['after']['line']),(1,4))
+            self.assertEqual((first['before']['busTick'],first['after']['busTick']),(1,4))
+            for ref in (first['before'],first['after']):
+                line=raw[ref['byteOffset']:ref['byteOffset']+ref['byteLength']]
+                self.assertEqual(hashlib.sha256(line).hexdigest(),ref['rawLineSha256'])
+
+    def test_config_comparisons_respect_context_eviction_not_drain_time(self):
+        from verify_log_decision_summary import NeptuneMatchedCapture
+        writer=dict(writerPid=37,writerProcessCreation100ns=self.BIRTH)
+        cfg=dict(enabled=False,motionRuntimeEnabled=True,virtualTargetEnabled=True,targetGyroEnabled=False,
+                 motionActionEnabled=True,motionEnabled=True,virtualTargetPersona='fixture',motionMode='off',
+                 motionTrigger='lt',targetStick='right',gyroProvider='g',accelProvider='a')
+        def sample(t,on):
+            return dict(writer,t=t,busTick=t,kind='sample',testLaneConfig=dict(cfg,enabled=on))
+        for patch,expected in [(dict(t=None),1),(dict(t=None,writerPid=38),2),(dict(t=401),2)]:
+            rows=[sample(1,False),dict(sample(5,False),**patch),sample(2,True),sample(3,False)]
+            raw=b'\n'.join(json.dumps(r).encode() for r in rows)
+            obs=NeptuneMatchedCapture(400)
+            obs.controller_rows('input-capture.jsonl',raw,enumerate(rows,1),('37',self.BIRTH))
+            self.assertEqual(obs.config_comparisons['input-capture.jsonl']['changedPairs'],expected)
+        notice=dict(writer,kind='sample-queue-drop',dropped=3,t=401,reason='diagnostic-writer-backlog')
+        for patch,reason in [({},'contextDropUnknown'),(dict(contextSlotsDroppedV1=1),'contextDropReported'),
+                (dict(contextSlotsDroppedV1=0),None),(dict(contextSlotsDroppedV1=False),'contextDropUnknown'),
+                (dict(contextSlotsDroppedV1=4),'contextDropUnknown'),(dict(writerPid=38),None),
+                (dict(contextSlotsDroppedV1=0,dropped=True),'contextDropUnknown')]:
+            rows=[sample(1,False),dict(notice,**patch),sample(2,True),sample(3,False)]
+            raw='\r\n'.join(map(json.dumps,rows)).encode()
+            obs=NeptuneMatchedCapture(400)
+            name='input-capture.jsonl'
+            obs.controller_rows(name,raw,enumerate(rows,1),('37',self.BIRTH))
+            view=obs.config_comparisons[name]
+            self.assertEqual(view['changedPairs'],1 if reason else 2)
+            self.assertEqual(view['breaks'],{reason:1} if reason else {})
+            if reason:
+                self.assertEqual(view['afterDropV1']['windowStatesV1'],{'configWithoutRefresh':1})
+                ref=view['firstBreakV1'][reason]
+                self.assertEqual(ref['line'],2)
+                self.assertEqual(ref['rawLineSha256'],hashlib.sha256(raw.splitlines(keepends=True)[1]).hexdigest())
+                self.assertEqual(view['examples'][0]['before']['line'],3)
+
+    def test_invalid_sample_tick_breaks_only_bound_config_windows(self):
+        from verify_log_decision_summary import NeptuneMatchedCapture
+        writer=dict(writerPid=37,writerProcessCreation100ns=self.BIRTH)
+        notice=dict(writer,kind='sample-queue-drop',dropped=1,t=99,reason='diagnostic-writer-backlog')
+        sample=dict(writer,kind='sample',busTick=1,connected=True,inputSource='neptune-hid',
+                    controllerMotion=dict(seqV1=1))
+        for patch in ({},dict(t=False),dict(t=-1),dict(t=2**64),dict(t='1')):
+            bad=dict(sample,**patch)
+            rows=[notice,dict(bad,writerPid=38),dict(sample,t=401),bad]
+            raw=b'\r\n'.join(json.dumps(r).encode() for r in rows)
+            obs=NeptuneMatchedCapture(400)
+            name='input-capture.jsonl'
+            obs.controller_rows(name,raw,enumerate(rows,1),('37',self.BIRTH))
+            view=obs.config_comparisons[name]
+            self.assertEqual(view['breaks']['invalidSampleTick'],1)
+            ref=view['firstBreakV1']['invalidSampleTick']
+            self.assertEqual(ref['line'],4)
+            self.assertEqual(ref['rawLineSha256'],hashlib.sha256(raw.splitlines()[-1]).hexdigest())
+            self.assertEqual(view['afterDropV1']['windowStatesV1'],{'incompleteRead':1})
+            self.assertEqual(view['afterDropV1']['examples'][0]['refreshEnd'],'invalid-sample-tick')
+            self.assertEqual([obs.sample_counts[k] for k in ('markedRows','invalidClock','afterExportStart')],[2,1,1])
+
+    def test_config_windows_use_even_unlisted_invalid_ranges(self):
+        from log_lane_audit import load_rows
+        from verify_log_decision_summary import NeptuneMatchedCapture
+        notice=dict(kind='sample-queue-drop',writerPid=37,writerProcessCreation100ns=self.BIRTH,
+                    reason='diagnostic-writer-backlog',dropped=2,t=120)
+        data=(json.dumps(notice).encode()+b'\n{\n[]\n')*40
+        rows,quality=load_rows(data,compact_quality=True)
+        self.assertLess(len(quality['invalidRows']),40)
+        obs=NeptuneMatchedCapture(400)
+        obs.controller_rows('input-capture.jsonl',data,rows,('37',self.BIRTH),quality=quality)
+        view=obs.config_comparisons['input-capture.jsonl']
+        self.assertEqual(view['breaks']['unreadableRange'],40)
+        self.assertEqual(view['afterDropV1']['windowStatesV1'],{'incompleteRead':40})
+        self.assertEqual(view['afterDropV1']['omittedExamples'],32)
+
+    def test_unreadable_capture_lines_break_config_and_drop_windows(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        writer=dict(writerPid=37,writerProcessCreation100ns=self.BIRTH)
+        config=dict(enabled=False,motionRuntimeEnabled=True,virtualTargetEnabled=True,targetGyroEnabled=False,
+                    motionActionEnabled=True,motionEnabled=True,virtualTargetPersona='fixture',motionMode='off',
+                    motionTrigger='lt',targetStick='right',gyroProvider='g',accelProvider='a')
+        def sample(n):
+            return json.dumps(dict(writer,kind='sample',t=n,busTick=n,testLaneConfig=dict(config,enabled=bool(n%2)),
+                                   controllerMotion=dict(calibrationOwner='neptune-session'))).encode()
+        drop=json.dumps(dict(writer,kind='sample-queue-drop',dropped=2,t=405,reason='diagnostic-writer-backlog')).encode()
+        name='input-capture.jsonl'
+        parts=[sample(1),b' ',sample(2),b'{',sample(3),drop,b'[]',sample(4),sample(5),drop,b'\xff']
+        data=b'\r\n'.join(parts)
+        with fixture_directory() as folder:
+            path=Path(folder)/'gaps.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                z.writestr(name,data)
+            ar=audit_zip(path,{'baseEvents':[]})
+            result=verify_neptune_streams(dict(archives=[ar],neptuneStreamReplayVersion=3),[path])
+            view=result['sampleContextV1'][ar['zipSha256']]['configComparisonsV1'][name]
+            self.assertEqual(view['changedPairs'],2)
+            self.assertEqual(view['breaks']['unreadableRange'],3)
+            self.assertEqual(view['afterDropV1']['windowStatesV1'],dict(incompleteRead=2))
+            self.assertEqual(view['afterDropV1']['withLaterConfig'],0)
+            self.assertEqual(view['firstBreakV1']['unreadableRange']['line'],4)
+            self.assertEqual(view['firstBreakV1']['unreadableRange']['rawLineSha256'],
+                             hashlib.sha256(b'{\r\n').hexdigest())
+            self.assertEqual([e['end'] for e in view['afterDropV1']['examples']],['unreadable-range']*2)
+
+    def test_config_drop_without_any_retained_config_still_has_coverage(self):
+        from verify_log_decision_summary import NeptuneMatchedCapture
+        writer=dict(writerPid=37,writerProcessCreation100ns=self.BIRTH)
+        sample=dict(writer,kind='sample',t=1,busTick=1,controllerMotion=dict(calibrationOwner='neptune-session'))
+        notice=dict(writer,kind='sample-queue-drop',dropped=4,t=405,reason='diagnostic-writer-backlog')
+        rows=[sample,notice,dict(sample,t=2,busTick=2),notice,dict(notice,contextSlotsDroppedV1=2),
+              dict(sample,t=3,busTick=3),dict(sample,t=401,busTick=4),dict(sample,t=5,busTick=5,writerPid=38)]
+        obs=NeptuneMatchedCapture(400)
+        name='input-capture.jsonl.prev'
+        raw='\n'.join(map(json.dumps,rows)).encode()
+        obs.controller_rows(name,raw,enumerate(rows,1),('37',self.BIRTH))
+        coverage=obs.config_comparisons[name]['afterDropV1']
+        self.assertEqual(coverage['notices'],3)
+        self.assertEqual(coverage['windowStatesV1'],dict(noEligibleSample=1,samplesWithoutConfig=2))
+        self.assertEqual(coverage['withoutConfigRows'],2)
+        self.assertEqual(coverage['withLaterConfig'],0)
+        self.assertEqual(coverage['examples'][-1]['notice']['line'],5)
+        self.assertEqual([e['withoutConfigRows'] for e in coverage['examples']],[1,0,1])
+        self.assertEqual([e['end'] for e in coverage['examples']],['next-notice','next-notice','member-end'])
+        self.assertEqual(coverage['examples'][2]['reason'],'contextDropReported')
+        self.assertEqual(coverage['examples'][0]['reason'],'contextDropUnknown')
+
+    def test_drop_config_is_not_a_complete_deck_refresh(self):
+        from verify_log_decision_summary import NeptuneMatchedCapture
+        writer=dict(writerPid=37,writerProcessCreation100ns=self.BIRTH)
+        cfg=dict(enabled=False,motionRuntimeEnabled=True,virtualTargetEnabled=True,targetGyroEnabled=False,
+                 motionActionEnabled=True,motionEnabled=True,virtualTargetPersona='private',motionMode='off',
+                 motionTrigger='lt',targetStick='right',gyroProvider='g',accelProvider='a')
+        axis=dict(sourceSha256='',sourceScope='scope',validationScope='test',provider='winrt',legacyFieldOverride=False)
+        recipe=dict(gyro=dict(axis,id='g'),accel=dict(axis,id='a'),admissionIndependent=True)
+        full=dict(writer,kind='sample',testLaneConfig=cfg,deckContextRefreshV1=True,
+                  hcSelectorCandidate=dict(resolved=False,providerBindingProven=False,effectiveRecipeReceipt=recipe),
+                  hcMatrixCandidate=dict(resolved=False,providerBindingProven=False,recipeReceipt=recipe))
+        drop=dict(writer,kind='sample-queue-drop',dropped=2,t=402,reason='diagnostic-writer-backlog',contextSlotsDroppedV1=1)
+        rows=[drop,dict(writer,kind='sample',testLaneConfig=cfg,t=1,busTick=1),
+              dict(full,t=2,busTick=2,deckContextRefreshV1=1),dict(full,t=3,busTick=3,writerPid=38),
+              dict(full,t=4,busTick=4,deckRefreshReasonV1='revision'),drop,dict(full,t=401,busTick=5),
+              drop,dict(full,t=5,busTick=6)]
+        raw='\r\n'.join(map(json.dumps,rows)).encode()
+        obs=NeptuneMatchedCapture(400)
+        name='input-capture.jsonl'
+        obs.controller_rows(name,raw,enumerate(rows,1),('37',self.BIRTH))
+        view=obs.config_comparisons[name]['afterDropV1']
+        self.assertEqual((view['withLaterConfig'],view['withLaterRefresh'],view['withoutRefreshRows']),(2,2,2))
+        first,second,last=view['examples']
+        self.assertEqual(first['config']['line'],2)
+        self.assertEqual(first['refresh']['line'],5)
+        self.assertEqual(first['refreshReason'],'revision')
+        self.assertEqual(last['refreshReason'],'unreported')
+        self.assertEqual(view['refreshReasonsV1'],{'revision':1,'unreported':1})
+        self.assertEqual(view['windowStatesV1'],dict(noEligibleSample=1,validatedRefresh=2))
+        self.assertEqual(first['withoutRefreshRows'],2)
+        self.assertEqual(second['refreshEnd'],'next-notice')
+        self.assertNotIn('refresh',second)
+        self.assertEqual(last['refreshEnd'],'valid-refresh')
+        self.assertEqual(last['refresh']['rawLineSha256'],hashlib.sha256(raw.splitlines(keepends=True)[8]).hexdigest())
+        self.assertNotIn('private',json.dumps(view))
+
+    def test_config_drop_preserves_last_unclosed_interval_under_pressure(self):
+        from ai_log_reader import SampleConfigComparisons
+        notice=dict(kind='sample-queue-drop',dropped=3,t=500,reason='diagnostic-writer-backlog')
+        comp=SampleConfigComparisons()
+        for n in range(12):
+            comp.drop_notice(notice,2*n+1)
+            comp.observe(dict(t=n,busTick=n),'absent',2*n+2)
+        comp.end_member({},'input-capture.jsonl')
+        view=comp.view['afterDropV1']
+        self.assertEqual(view['notices'],12)
+        self.assertEqual(view['omittedExamples'],4)
+        self.assertEqual(view['windowStatesV1'],dict(samplesWithoutConfig=12))
+        self.assertEqual(view['withoutRefreshRows'],12)
+        self.assertEqual([e['notice']['line'] for e in view['examples']],[1,3,5,7,17,19,21,23])
+        self.assertEqual(view['examples'][-1]['refreshEnd'],'member-end')
+        self.assertTrue(all(e['refreshEnd']=='next-notice' for e in view['examples'][:-1]))
+
+    def test_config_ambiguous_endpoint_never_contributes_a_pair(self):
+        from ai_log_reader import SampleConfigComparisons,sample_config_state
+        from collections import Counter
+        cfg=dict(enabled=False,motionRuntimeEnabled=True,virtualTargetEnabled=True,targetGyroEnabled=False,
+                 motionActionEnabled=True,motionEnabled=True,virtualTargetPersona='private',motionMode='off',
+                 motionTrigger='lt',targetStick='right',gyroProvider='g',accelProvider='a')
+        for second in (cfg,dict(cfg,enabled=True)):
+            for bus in (2,3,True):
+                for duplicate in (cfg,dict(cfg,enabled=1)):
+                    comparison=SampleConfigComparisons()
+                    rows=[dict(t=1,busTick=1,testLaneConfig=cfg),dict(t=2,busTick=2,testLaneConfig=second),
+                          dict(t=2,busTick=bus,testLaneConfig=duplicate),dict(t=3,busTick=4,testLaneConfig=cfg),
+                          dict(t=4,busTick=5,testLaneConfig=dict(cfg,motionEnabled=False))]
+                    for i,row in enumerate(rows,1):
+                        comparison.observe(row,sample_config_state(Counter(),row,'matrixOnlyFull'),i)
+                    comparison.finish()
+                    view=comparison.view
+                    self.assertEqual((view['changedPairs'],view['unchangedPairs']),(1,0))
+                    self.assertEqual(view['changedFields'],{'motionEnabled':1})
+                    self.assertEqual(view['examples'][0]['before']['line'],4)
+
+    def test_config_comparison_breaks_at_unordered_bus_samples(self):
+        from ai_log_reader import SampleConfigComparisons,sample_config_state
+        from collections import Counter
+        cfg=dict(enabled=False,motionRuntimeEnabled=True,virtualTargetEnabled=True,targetGyroEnabled=False,
+                 motionActionEnabled=True,motionEnabled=True,virtualTargetPersona='fixture',motionMode='off',
+                 motionTrigger='lt',targetStick='right',gyroProvider='g',accelProvider='a')
+        for bus,reason in ((True,'invalidBusTick'),(None,'invalidBusTick'),(2**64,'invalidBusTick'),
+                           (7,'nonAdvancingBus'),(6,'nonAdvancingBus')):
+            comparison=SampleConfigComparisons()
+            rows=[dict(t=1,busTick=7,testLaneConfig=cfg),dict(t=2,busTick=bus),
+                  dict(t=3,busTick=12,testLaneConfig=dict(cfg,enabled=True)),
+                  dict(t=4,busTick=18,testLaneConfig=cfg)]
+            for i,row in enumerate(rows,1):
+                comparison.observe(row,sample_config_state(Counter(),row,'matrixOnlyFull'),i)
+            comparison.finish()
+            self.assertEqual(comparison.view['breaks'],{reason:1})
+            self.assertEqual(comparison.view['changedPairs'],1)
+            example,=comparison.view['examples']
+            self.assertEqual((example['before']['busTick'],example['after']['busTick']),(12,18))
+
+    def test_config_evidence_survives_rotation_without_backfill(self):
+        from ai_log_reader import sample_config_state
+        from collections import Counter
+        config=dict(enabled=False,motionRuntimeEnabled=True,virtualTargetEnabled=True,targetGyroEnabled=False,
+                    motionActionEnabled=True,motionEnabled=True,virtualTargetPersona='fixture',motionMode='off',
+                    motionTrigger='lt',targetStick='right',gyroProvider='g',accelProvider='a')
+        counts=Counter()
+        for value in (None,{},dict(config,enabled=1),dict(config,gyroProvider=False)):
+            self.assertEqual(sample_config_state(counts,dict(testLaneConfig=value),'selectorMatch'),'invalidConfig')
+        self.assertEqual(sample_config_state(counts,{},'matrixOnlyFull'),'absent')
+        self.assertEqual(sample_config_state(counts,dict(testLaneConfig=config),'matrixOnlyCompact'),'configOnly')
+        self.assertEqual(sample_config_state(counts,{},'matrixOnlyCompact'),'absent')
+        self.assertEqual(counts,dict(missingValidPrefix=5,invalidConfig=4,absent=2,configOnly=1))
+        self.assertNotIn('fixture',json.dumps(counts))
+
+    def test_matrix_evidence_does_not_require_or_invent_selector_history(self):
+        from ai_log_reader import sample_recipe_state
+        axis=dict(sourceSha256='',sourceScope='scope',validationScope='test',provider='winrt',legacyFieldOverride=False)
+        full=dict(gyro=dict(axis,id='g'),accel=dict(axis,id='a'),admissionIndependent=True)
+        compact=dict(full,accel=dict(id='a'),accelSharedRecipeSchema=1)
+        matrix=dict(resolved=False,providerBindingProven=False,recipeReceipt=compact)
+        selector=dict(resolved=False,providerBindingProven=False,effectiveRecipeReceipt=full)
+        def state(m=matrix,**extra):
+            return sample_recipe_state(dict(hcMatrixCandidate=m,**extra))
+        self.assertEqual(state(),'matrixOnlyCompact')
+        self.assertEqual(state(dict(matrix,recipeReceipt=full)),'matrixOnlyFull')
+        self.assertEqual(state(hcSelectorCandidate=selector),'selectorMatch')
+        self.assertEqual(state(hcSelectorCandidate=None),'invalidSelector')
+        self.assertEqual(state(hcSelectorCandidate=dict(selector,resolved=True)),'matrixMismatch')
+        changed=dict(full,gyro=dict(axis,id='g',provider='sensorapi'))
+        self.assertEqual(state(hcSelectorCandidate=dict(selector,effectiveRecipeReceipt=changed)),'recipeMismatch')
+        for bad in (None,dict(matrix,resolved=1),dict(matrix,providerBindingProven=True),
+                    dict(matrix,recipeReceipt=dict(compact,accelSharedRecipeSchema=True)),
+                    dict(matrix,recipeReceipt=dict(compact,accel=dict(axis,id='a')))):
+            self.assertEqual(state(bad),'invalidMatrix')
+
+    def test_sample_context_refresh_verified_per_member_without_backfill(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        from build_joint_log_handoff import capture_diagnostics
+        base=dict(kind='sample',writerPid=37,writerProcessCreation100ns=self.BIRTH,t=399,busTick=1)
+        config=dict(enabled=False,motionRuntimeEnabled=True,virtualTargetEnabled=True,targetGyroEnabled=False,
+                    motionActionEnabled=True,motionEnabled=True,virtualTargetPersona='private',motionMode='off',
+                    motionTrigger='lt',targetStick='right',gyroProvider='g',accelProvider='a')
+        axis=dict(sourceSha256='',sourceScope='scope',validationScope='test',provider='winrt',legacyFieldOverride=False)
+        recipe=dict(gyro=dict(axis,id='g'),accel=dict(axis,id='a'),admissionIndependent=True)
+        good=dict(base,deckContextRefreshV1=True,testLaneConfig=config,
+                  hcSelectorCandidate=dict(resolved=True,providerBindingProven=False,effectiveRecipeReceipt=recipe),
+                  hcMatrixCandidate=dict(resolved=True,providerBindingProven=False,recipeReceipt=recipe))
+        bad=dict(good,hcMatrixCandidate=dict(good['hcMatrixCandidate'],recipeReceipt=dict(recipe,admissionIndependent=1)))
+        from ai_log_reader import observe_sample_context
+        from collections import Counter
+        for reason in (False,None,1,[],{},'other'):
+            counts=Counter()
+            self.assertEqual(observe_sample_context(counts,dict(good,deckRefreshReasonV1=reason)),
+                             'invalidRefreshReason')
+            self.assertEqual(counts['invalidRefreshRows'],1)
+            self.assertNotIn('refreshRows',counts)
+        self.assertEqual(observe_sample_context(Counter(),dict(base,deckRefreshReasonV1='gap')),'invalidMarker')
+        for reason,key in [('cadence','refreshCadence'),('revision','refreshRevision'),
+                           ('gap','refreshGap'),('clock-regression','refreshClockRegression')]:
+            counts=Counter()
+            self.assertEqual(observe_sample_context(counts,dict(good,deckRefreshReasonV1=reason)),'refreshRows')
+            self.assertEqual(counts[key],1)
+            counts=Counter()
+            self.assertEqual(observe_sample_context(counts,dict(bad,deckRefreshReasonV1=reason)),'recipeMismatch')
+            self.assertNotIn(key,counts)
+        for change in (dict(resolved=False),dict(resolved=1),dict(providerBindingProven=0)):
+            altered=dict(good,hcMatrixCandidate=dict(good['hcMatrixCandidate'],**change))
+            self.assertEqual(observe_sample_context(Counter(),altered),'matrixMismatch')
+        for change in (dict(admissionIndependent=1),dict(gyro=dict(id='g')),
+                       dict(accel=dict(axis,id='a',provider=None)),dict(gyro=dict(axis,id='g',legacyFieldOverride=1))):
+            malformed=dict(recipe,**change)
+            altered=dict(good,hcMatrixCandidate=dict(good['hcMatrixCandidate'],recipeReceipt=malformed),
+                         hcSelectorCandidate=dict(good['hcSelectorCandidate'],effectiveRecipeReceipt=malformed))
+            self.assertEqual(observe_sample_context(Counter(),altered),'invalidSelector')
+        name='input-capture.jsonl'
+        with fixture_directory() as folder:
+            path=Path(folder)/'context.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                prior=[dict(good,writerPid=38,deckRefreshReasonV1='revision'),
+                       dict(good,t=401,deckRefreshReasonV1='gap'),dict(bad,deckRefreshReasonV1='revision'),
+                       dict(good,deckRefreshReasonV1='private'),dict(good,deckRefreshReasonV1='cadence'),
+                       dict(good,deckRefreshReasonV1='revision'),dict(good,deckRefreshReasonV1='gap'),
+                       dict(good,deckRefreshReasonV1='clock-regression'),dict(good,deckRefreshReasonV1='gap')]
+                raw='\r\n'.join(map(json.dumps,prior)).encode()
+                z.writestr(name+'.prev',raw)
+                z.writestr(name,'\r\n'.join(map(json.dumps,[base,dict(good,writerPid=38),dict(good,t=401),
+                    good,bad,dict(good,testLaneConfig=dict(config,enabled=0)),dict(good,deckContextRefreshV1=1)])))
+            ar=audit_zip(path,{'baseEvents':[]})
+            result=verify_neptune_streams(dict(archives=[ar],neptuneStreamReplayVersion=3),[path])
+            row=dict(laneAssessmentV1=dict(memberReads='reported-complete'))
+            capture_diagnostics(row,dict(inputIndex=0,archiveSha256=ar['zipSha256']),
+                dict(archiveIntegrity=dict(state='verified'),neptuneStreams=dict(result,replayVersion=3)))
+            context=row['neptuneMotionV1']['sampleContextV1']
+            self.assertNotIn('private',json.dumps(context))
+            self.assertEqual(context['members'][name+'.prev']['refreshRows'],5)
+            self.assertEqual(context['members'][name+'.prev']['refreshGap'],2)
+            self.assertEqual(context['members'][name+'.prev']['invalidRefreshReason'],1)
+            reasons=context['firstRefreshByReasonV1']
+            self.assertNotIn(name,reasons)
+            self.assertEqual({k:v['line'] for k,v in reasons[name+'.prev'].items()},
+                             {'cadence':5,'revision':6,'gap':7,'clock-regression':8})
+            for key,ref in reasons[name+'.prev'].items():
+                line=raw[ref['byteOffset']:ref['byteOffset']+ref['byteLength']]
+                self.assertEqual(hashlib.sha256(line).hexdigest(),ref['rawLineSha256'])
+                self.assertEqual(json.loads(line)['deckRefreshReasonV1'],key)
+            self.assertEqual(context['members'][name],dict(samples=5,refreshRows=1,invalidRefreshRows=3,
+                invalidConfig=1,invalidMarker=1,recipeMismatch=1,testLaneConfig=4,hcSelectorCandidate=4,
+                testLaneConfigMissingPrefix=1,hcSelectorCandidateMissingPrefix=1))
+            self.assertEqual(context['configRowsV1'][name],dict(absent=1,withSelectorMatch=2,
+                withoutSelectorMatch=1,invalidConfig=1,missingValidPrefix=1))
+            self.assertEqual(context['firstConfigByStateV1'][name]['invalidConfig']['line'],6)
+            self.assertEqual(context['firstConfigByStateV1'][name]['withSelectorMatch']['line'],4)
+            self.assertEqual(context['recipeRowsV1'][name],dict(matrixAbsent=1,selectorMatch=3,invalidMatrix=1))
+            self.assertEqual(context['firstRecipeByStateV1'][name]['invalidMatrix']['line'],5)
+            ref=context['firstRefreshByStateV1'][name]['refreshRows']
+            self.assertEqual(ref['line'],4)
+            self.assertEqual(ref['rawLineSha256'],hashlib.sha256((json.dumps(good)+'\r\n').encode()).hexdigest())
+
+    def test_legacy_neptune_clock_distinguishes_age_from_log_tick(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        from build_joint_log_handoff import capture_diagnostics
+        writer=dict(writerPid=37,writerProcessCreation100ns=self.BIRTH)
+        motion=dict(calibrationOwner='neptune-session',sampleObserved=True,physicalIdentity='neptune-hid',
+                    processed=True,orientationFinite=True,sourcePairProven=True,powerGeneration=1,
+                    rawGeneration=2,capturedAt=80,captureEpoch=4)
+        def sample(t):
+            return dict(writer,kind='sample',t=t,busTick=t,connected=True,inputSource='neptune-hid',
+                        controllerMotion=motion,buttons=0,lx=0,ly=0,rx=0,ry=0,lt=0,rt=0)
+        def cap(seq,age,t=130):
+            return dict(writer,kind='controller-family-imu',family='neptune-hid',
+                        powerGeneration=1,rawGeneration=2,capturedAt=80,t=t,sampleAgeMs=age,
+                        neptuneRevSeqV1=[4,seq],g=dict(x=1,y=2,z=3),dps=dict(x=seq,y=5,z=6))
+        with fixture_directory() as folder:
+            path=Path(folder)/'legacy-clock.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                z.writestr('input-capture.jsonl.prev','\n'.join(map(json.dumps,[sample(100),sample(101),sample(130)])))
+                z.writestr('input-capture.jsonl','\n'.join(map(json.dumps,[
+                    sample(100),cap(0,20),cap(0,20),cap(0,21),cap(1,21),cap(2,20,401),dict(cap(3,20),writerPid=38)])))
+            ar=audit_zip(path,{'baseEvents':[]})
+            result=verify_neptune_streams(dict(archives=[ar],neptuneStreamReplayVersion=3),[path])
+            row=dict(laneAssessmentV1=dict(memberReads='reported-complete'))
+            capture_diagnostics(row,dict(inputIndex=0,archiveSha256=ar['zipSha256'],neptuneMotionV1=dict(statusRows={})),
+                dict(archiveIntegrity=dict(state='verified'),neptuneStreams=dict(result,replayVersion=3)))
+            view=row['neptuneMotionV1']['legacyClockV1']
+            self.assertEqual(view['rows'],dict(oneOfSeveralAtClock=1,severalAtClock=1,noClockCandidate=1))
+            self.assertFalse(view['exactSequenceProven'])
+            self.assertNotIn('controllerSamplesV1',result)
+
+    def test_neptune_contradictory_flags_cannot_join_or_claim_unobserved(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        from steamdeck_field_fixture import read_input
+        writer=dict(writerPid=37,writerProcessCreation100ns=self.BIRTH)
+        m=dict(calibrationOwner='neptune-session',sampleObserved=True,physicalIdentity='neptune-hid',
+               processed=True,orientationFinite=True,sourcePairProven=True,powerGeneration=1,
+               rawGeneration=2,capturedAt=80,captureEpoch=4,seqV1=0)
+        variants=[dict(sampleObserved=False),dict(processed=False),dict(processed=0),
+                  dict(sampleObserved=False,processed=False,sourcePairProven=False)]
+        data=b''.join(json.dumps(dict(writer,kind='sample',t=100,busTick=i,connected=True,
+            inputSource='neptune-hid',buttons=0,lx=0,ly=0,rx=0,ry=0,lt=0,rt=0,
+            controllerMotion=dict(m,**patch))).encode()+b'\n' for i,patch in enumerate(variants))
+        with fixture_directory() as folder:
+            path=Path(folder)/'conflict.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                z.writestr('input-capture.jsonl',data)
+            sd={}
+            with zipfile.ZipFile(path) as z:
+                read_input(z,(37,self.BIRTH),400,backlog=sd)
+            ar=audit_zip(path,{'baseEvents':[]})
+            result=verify_neptune_streams(dict(archives=[ar],neptuneStreamReplayVersion=3),[path])
+            view=result['controllerSamplesV1'][ar['zipSha256']]
+            self.assertEqual(view['bySample'],{'conflictingFlags':3,'invalid':1})
+            self.assertEqual(sd['controllerMotionCandidates']['rowsByEvidence'],view['bySample'])
+            self.assertNotIn('reportedSequenceV1',sd['controllerMotionCandidates'])
+            ref=view['firstByOutcomeV1']['conflictingFlags']
+            self.assertNotIn('captureRowsV1',ref)
+            self.assertEqual(ref['rawLineSha256'],hashlib.sha256(data.splitlines(keepends=True)[0]).hexdigest())
+
+    def test_neptune_controller_samples_use_sequence_and_wait_for_rotations(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        from build_joint_log_handoff import capture_diagnostics
+        writer=dict(writerPid=37,writerProcessCreation100ns=self.BIRTH)
+        def sample(bus,seq,t=100):
+            m=dict(calibrationOwner='neptune-session',sampleObserved=True,physicalIdentity='neptune-hid',
+                   processed=True,orientationFinite=True,sourcePairProven=True,powerGeneration=1,
+                   rawGeneration=2,capturedAt=80,captureEpoch=4,seqV1=seq)
+            return dict(writer,kind='sample',t=t,busTick=bus,connected=True,inputSource='neptune-hid',
+                        controllerMotion=m,buttons=0,lx=0,ly=0,rx=0,ry=0,lt=0,rt=0)
+        def cap(seq,t=99,x=0):
+            return dict(writer,kind='controller-family-imu',family='neptune-hid',
+                        powerGeneration=1,rawGeneration=2,capturedAt=80,t=t,sampleAgeMs=10,
+                        neptuneRevSeqV1=[4,seq],g=dict(x=1,y=2,z=3),dps=dict(x=x,y=5,z=6))
+        legacy=sample(8,0)
+        del legacy['controllerMotion']['seqV1']
+        from verify_log_decision_summary import NeptuneMatchedCapture
+        for variants in ([legacy,sample(8,0)],[sample(8,0),legacy],
+                         [legacy,dict(legacy,buttons=1),sample(8,0),sample(8,0)]):
+            evidence=NeptuneMatchedCapture(400)
+            data=b'\r\n'.join(json.dumps(v).encode() for v in variants)
+            evidence.controller_rows('input-capture.jsonl',data,enumerate(variants,1),('37',self.BIRTH))
+            mixed=evidence.controller_result(False)
+            self.assertEqual(mixed['bySample'],{'conflictingSample':1})
+            self.assertEqual(mixed['duplicateRows'],0)
+            first=mixed['firstByOutcomeV1']['conflictingSample']
+            for ref,expected in [(first,sample(8,0)),(first['otherSampleV1'],legacy)]:
+                start=ref['byteOffset']
+                raw=data[start:start+ref['byteLength']]
+                self.assertEqual(json.loads(raw),expected)
+                self.assertEqual(hashlib.sha256(raw).hexdigest(),ref['rawLineSha256'])
+        with fixture_directory() as folder:
+            path=Path(folder)/'controller-sequence.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                z.writestr('input-capture.jsonl.prev','\r\n'.join(map(json.dumps,[
+                    sample(1,0),sample(2,1),sample(3,2),sample(4,False),sample(5,3),sample(6,4),
+                    sample(7,0),legacy,sample(9,2,401),dict(sample(10,0),writerPid=38)])))
+                z.writestr('input-capture.jsonl','\n'.join(map(json.dumps,[
+                    sample(1,0),sample(7,1),sample(8,0),cap(0),cap(1,101),cap(3),cap(3,x=2),
+                    cap(4,x=True),dict(cap(2),writerPid=38),dict(cap(0,115),sampleAgeMs=20),
+                    dict(cap(0,105),sampleAgeMs=20),dict(cap(1,401),sampleAgeMs=20)])))
+            ar=audit_zip(path,{'baseEvents':[]})
+            report=dict(archives=[ar],neptuneStreamReplayVersion=3)
+            result=verify_neptune_streams(report,[path])
+            self.assertEqual(result['state'],'verified')
+            view=result['controllerSamplesV1'][ar['zipSha256']]
+            self.assertEqual(view['physical'],dict(markedRows=11,afterExportStart=1))
+            read=view['readClockV1']
+            self.assertEqual(read['rows'],dict(sameReadLogLater=1,otherReadTickOnly=1))
+            self.assertEqual(read['firstByRelation']['sameReadLogLater']['imu']['captureLogTick'],105)
+            self.assertEqual(read['firstByRelation']['otherReadTickOnly']['imu']['captureLogTick'],101)
+            self.assertEqual(view['firstByOutcomeV1']['matchedWithAxes']['captureRowsV1'][0]['captureLogTick'],99)
+            self.assertEqual(view['duplicateRows'],1)
+            self.assertEqual(view['bySample'],dict(matchedWithAxes=1,axesOnlyLater=1,noRetainedKey=1,
+                invalidSequence=1,conflictingAxes=1,invalidAxes=1,conflictingSample=2))
+            refs=view['firstByOutcomeV1']
+            self.assertEqual(refs['noRetainedKey']['sequenceContext'],'otherOnly')
+            self.assertNotIn('captureRowsV1',refs['noRetainedKey'])
+            self.assertEqual(len(refs['conflictingAxes']['captureRowsV1']),2)
+            conflict=refs['conflictingSample']
+            pair=[conflict,conflict['otherSampleV1']]
+            self.assertEqual({r['member'] for r in pair},{'input-capture.jsonl','input-capture.jsonl.prev'})
+            self.assertEqual({r['sampleTick'] for r in pair},{100})
+            self.assertEqual({r['busTick'] for r in pair},{7})
+            self.assertNotIn('captureRowsV1',conflict)
+            with zipfile.ZipFile(path) as z:
+                self.assertEqual({json.loads(z.read(r['member'])[r['byteOffset']:r['byteOffset']+r['byteLength']])
+                                  ['controllerMotion']['seqV1'] for r in pair},{0,1})
+                for ref in [*refs.values(),pair[1]]:
+                    for location in [ref,*ref.get('captureRowsV1',[])]:
+                        raw=z.read(location['member']).splitlines(keepends=True)[location['line']-1]
+                        self.assertEqual(hashlib.sha256(raw).hexdigest(),location['rawLineSha256'])
+            row=dict(laneAssessmentV1=dict(memberReads='reported-complete'))
+            capture_diagnostics(row,dict(inputIndex=0,archiveSha256=ar['zipSha256']),
+                dict(archiveIntegrity=dict(state='verified'),neptuneStreams=dict(result,replayVersion=3)))
+            self.assertEqual(row['neptuneMotionV1']['controllerSamplesV1'],view)
+            report['neptuneStreamReplayVersion']=2
+            self.assertNotIn('controllerSamplesV1',verify_neptune_streams(report,[path]))
+
+    def test_neptune_frame_capture_join_without_status_and_with_conflict(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        from build_joint_log_handoff import capture_diagnostics
+        def cap(seq,t=100,x=0.0):
+            return dict(kind='controller-family-imu',family='neptune-hid',writerPid=37,
+                        writerProcessCreation100ns=self.BIRTH,powerGeneration=1,rawGeneration=2,
+                        capturedAt=80,t=t,sampleAgeMs=10,neptuneRevSeqV1=[4,seq],
+                        dps=dict(x=x,y=2,z=3),g=dict(x=4,y=5,z=6))
+        def frame(seq,tick=110,**extra):
+            source=dict(powerGeneration=1,topologyGeneration=3,readAttemptSequence=1,
+                        live=True,inputSource='neptune-hid',snapshotKnown=True,readContextStable=True,
+                        admittedMask=0,neptuneReadV1=[2,80,4,seq])
+            return dict(self.row(),event='input-host-frame-evidence',pid=37,source=source,
+                        hostActive=True,powerGeneration=1,observedTick=tick,formatVersion=2,diagnosticOnly=True,
+                        diagnosticRecoveryReoffer=False,snapshotReason='periodic',frameScopeSchema=1,**extra)
+        with fixture_directory() as folder:
+            for with_status in (False,True):
+                path=Path(folder)/f'frame-motion-{with_status}.zip'
+                missing=cap(3)
+                del missing['dps'],missing['g']
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                    z.writestr('virtual-gamepad-frames.log.1','\n'.join(map(json.dumps,[
+                        frame(0),frame(1),frame(2),frame(3),frame(4),frame(5),frame(6),frame(True),
+                        frame(0,401),frame(0,writerPid=38)])))
+                    z.writestr('native-detail.log',json.dumps(frame(0)))
+                    alternate=frame(0)
+                    alternate['source']['readAttemptSequence']=2
+                    z.writestr('virtual-gamepad.log.previous',json.dumps(alternate))
+                    z.writestr('input-capture.jsonl','\n'.join(map(json.dumps,[
+                        dict(cap(0),neptuneCopiesV1=12),cap(1,120),cap(2,401),missing,
+                        cap(4,x=True),cap(5),dict(cap(6),writerPid=38)])))
+                    z.writestr('input-capture.jsonl.prev','{}\r\n\r\n'+'\r\n'.join(map(json.dumps,[
+                        cap(0,410,-0.0),cap(0,95),cap(5,400,-0.0)])))
+                    if with_status:
+                        receipt=dict(sequence=9,revision=4,powerGeneration=1,rawGeneration=2,
+                                     capturedTickMs=80,ageMs=30,frameReadV1=dict(attempt=1,topology=3))
+                        z.writestr(self.SAMPLE,'\n'.join(json.dumps(self.row(sourceFamily='neptune-hid',
+                            neptuneSampleCurrent=True,sampleTickMs=110,neptuneReceiptV1=dict(receipt,
+                            frameReadV1=dict(attempt=i,topology=3)))) for i in (1,2)))
+                ar=audit_zip(path,{'baseEvents':[]})
+                report=dict(archives=[ar],neptuneStreamReplayVersion=3)
+                v=verify_neptune_streams(report,[path])
+                sha=ar['zipSha256']
+                self.assertEqual(v['state'],'verified')
+                view=v['frameMotionSourceV1'][sha]
+                self.assertEqual(view['byLane']['eventFileFrame'],dict(matchedWithAxes=1))
+                refs=view['firstByOutcomeV1']['dedicatedFrame']
+                self.assertEqual(set(refs),set(view['byLane']['dedicatedFrame']))
+                with zipfile.ZipFile(path) as z:
+                    for ref in refs.values():
+                        data=z.read(ref['member'])
+                        raw=data[ref['byteOffset']:ref['byteOffset']+ref['byteLength']]
+                        self.assertEqual(raw,data.splitlines(keepends=True)[ref['line']-1])
+                        self.assertEqual(ref['rawLineSha256'],hashlib.sha256(raw).hexdigest())
+                        for capture in ref.get('captureRowsV1',[]):
+                            member=z.read(capture['member'])
+                            part=member[capture['byteOffset']:capture['byteOffset']+capture['byteLength']]
+                            self.assertEqual(part,member.splitlines(keepends=True)[capture['line']-1])
+                            self.assertEqual(hashlib.sha256(part).hexdigest(),capture['rawLineSha256'])
+                            self.assertEqual(json.loads(part)['neptuneRevSeqV1'],
+                                             json.loads(raw)['source']['neptuneReadV1'][2:])
+                self.assertEqual({k:[c['captureLogTick'] for c in v['captureRowsV1']]
+                                  for k,v in refs.items() if 'captureRowsV1' in v},
+                                 dict(matchedWithAxes=[95],axesOnlyLater=[120],conflictingAxes=[100,400]))
+                self.assertEqual(refs['matchedWithAxes']['captureRowsV1'][0]['line'],4)
+                self.assertEqual(view['sequenceContextV1']['byLane'],dict(
+                    eventFileFrame=dict(exactAndOther=1),dedicatedFrame=dict(exactAndOther=5,otherOnly=2)))
+                self.assertEqual(view['byLane']['dedicatedFrame'],dict(matchedWithAxes=1,
+                    axesOnlyLater=1,captureOnlyAfterStart=1,missingAxes=1,invalidAxes=1,
+                    conflictingAxes=1,noRetainedKey=1,invalid=1,afterExportStart=1))
+                if with_status:
+                    self.assertEqual(v['statusMatchTimingV1'][sha]['frameReadCoverageV1']['statusRows'],
+                                     {'before':{'multipleFrames':1,'sourceKeyConflict':1}})
+                    examples=v['statusMatchTimingV1'][sha]['frameReadCoverageV1']['examplesByPeriodV1']['before']
+                    self.assertEqual(examples['sourceKeyConflict']['statuses'][0]['line'],2)
+                    self.assertEqual(len(examples['sourceKeyConflict']['frames']),1)
+                    self.assertEqual(len(examples['multipleFrames']['frames']),2)
+                else:
+                    self.assertNotIn('statusMatchTimingV1',v)
+                row=dict(laneAssessmentV1=dict(memberReads='reported-complete'))
+                capture_diagnostics(row,dict(inputIndex=0,archiveSha256=sha,neptuneMotionV1=dict(statusRows={})),
+                    dict(archiveIntegrity=dict(state='verified'),neptuneStreams=dict(v,replayVersion=3)))
+                self.assertEqual(row['neptuneMotionV1']['frameMotionSourceV1'],view)
+                ar['commonEvidence']['neptuneReportLinksV1']['matchedKeys']=999
+                self.assertNotIn('frameMotionSourceV1',verify_neptune_streams(report,[path]))
+
+    def test_neptune_frame_read_coverage_all_selected_statuses(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        def status(attempt,tick=390):
+            receipt=dict(sequence=1,revision=4,powerGeneration=1,rawGeneration=2,capturedTickMs=80,
+                         ageMs=tick-80,frameReadV1=dict(attempt=attempt,topology=3))
+            return self.row(sourceFamily='neptune-hid',neptuneSampleCurrent=True,
+                            sampleTickMs=tick,neptuneReceiptV1=receipt)
+        def frame(attempt,tick=399,**patch):
+            source=dict(powerGeneration=1,topologyGeneration=3,readAttemptSequence=attempt,
+                        live=True,inputSource='neptune-hid',snapshotKnown=True,readContextStable=True)
+            return dict(self.row(),event='input-host-frame-evidence',pid=37,source=source,
+                        hostActive=True,powerGeneration=1,observedTick=tick,formatVersion=2,diagnosticOnly=True,
+                        diagnosticRecoveryReoffer=False,snapshotReason='periodic',frameScopeSchema=1,**patch)
+        with fixture_directory() as folder:
+            path=Path(folder)/'frame-read.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                z.writestr('virtual-gamepad-frames.log.1','\n'.join(map(json.dumps,[
+                    frame(1),frame(2),frame(3,389),frame(4,401),frame(5,writerPid=38)])))
+                z.writestr(self.SAMPLE,'\n'.join(map(json.dumps,[
+                    *[status(i) for i in range(1,10)],status(9),status(True),status(10,401)])))
+                z.writestr('virtual-gamepad.log','\n'.join(map(json.dumps,[
+                    frame(2),frame(6,success=False),frame(7,400),frame(8.0),frame(9)])))
+            ar=audit_zip(path,{'baseEvents':[]})
+            result=verify_neptune_streams(dict(archives=[ar],neptuneStreamReplayVersion=3),[path])
+            self.assertEqual(result['state'],'verified')
+            view=result['statusMatchTimingV1'][ar['zipSha256']]['frameReadCoverageV1']
+            self.assertEqual(view['state'],'counted')
+            self.assertEqual(view['statusRows'],dict(before=dict(dedicatedFrame=1,eventFileFrame=1,
+                multipleFrames=1,noObservedFrame=4,explicitFailure=1,repeatedStatusRead=2,invalid=1),
+                after=dict(reportedAfterStart=1)))
+            examples=view['examplesByPeriodV1']
+            self.assertEqual(set(examples),{'before'})
+            expected={'dedicatedFrame':(1,1),'eventFileFrame':(7,1),'multipleFrames':(2,2),
+                      'explicitFailure':(6,1),'repeatedStatusRead':(9,0),'noObservedFrame':(3,0)}
+            self.assertEqual(set(examples['before']),set(expected))
+            with zipfile.ZipFile(path) as z:
+                def read(ref):
+                    data=z.read(ref['member'])
+                    raw=data[ref['byteOffset']:ref['byteOffset']+ref['byteLength']]
+                    self.assertEqual(raw,data.splitlines(keepends=True)[ref['line']-1])
+                    self.assertEqual(ref['rawLineSha256'],hashlib.sha256(raw).hexdigest())
+                    return json.loads(raw)
+                for outcome,(attempt,n) in expected.items():
+                    ex=examples['before'][outcome]
+                    self.assertEqual(len(ex['frames']),n)
+                    self.assertEqual([r['line'] for r in ex['statuses']],[9,10] if attempt==9 else [attempt])
+                    for r in ex['statuses']:
+                        self.assertEqual(read(r)['neptuneReceiptV1']['frameReadV1']['attempt'],attempt)
+                    for r in ex['frames']:
+                        self.assertEqual(read(r)['source']['readAttemptSequence'],attempt)
+                self.assertEqual({r['member'] for r in examples['before']['multipleFrames']['frames']},
+                                 {'virtual-gamepad.log','virtual-gamepad-frames.log.1'})
+
+            from build_joint_log_handoff import capture_diagnostics
+            handoff=dict(laneAssessmentV1=dict(memberReads='reported-complete'))
+            capture_diagnostics(handoff,dict(inputIndex=0,archiveSha256=ar['zipSha256'],
+                neptuneMotionV1=dict(reports=dict(matchedKeys=0))),dict(archiveIntegrity=dict(state='verified'),
+                neptuneStreams=dict(result,replayVersion=3)))
+            self.assertEqual(handoff['neptuneMotionV1']['reports']['statusMatchTimingV1']['frameReadCoverageV1'],view)
+            self.assertEqual(view['singleFrameImuKeysV1'],{'before':{'unreported':3}})
+            keyed=Path(folder)/'frame-read-keyed.zip'
+            with zipfile.ZipFile(keyed,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                frames=[]
+                for i,marker in enumerate(([2,80,4,1],[2,80,4,2],[2,80,4,True],None,[2,400,4,1]),1):
+                    item=frame(i)
+                    item['source'].update(admittedMask=0,neptuneReadV1=marker)
+                    frames.append(item)
+                z.writestr(self.SAMPLE,'\n'.join(json.dumps(status(i)) for i in range(1,6)))
+                z.writestr('virtual-gamepad-frames.log','\n'.join(map(json.dumps,frames)))
+            ar=audit_zip(keyed,{'baseEvents':[]})
+            result=verify_neptune_streams(dict(archives=[ar],neptuneStreamReplayVersion=3),[keyed])
+            view=result['statusMatchTimingV1'][ar['zipSha256']]['frameReadCoverageV1']
+            self.assertEqual(view['statusRows'],{'before':dict(dedicatedFrame=1,sourceKeyConflict=1,invalidSourceKey=3)})
+            self.assertEqual(view['singleFrameImuKeysV1'],{'before':dict(same=1,different=1,invalid=3)})
+            for outcome,line in [('dedicatedFrame',1),('sourceKeyConflict',2),('invalidSourceKey',3)]:
+                ex=view['examplesByPeriodV1']['before'][outcome]
+                self.assertEqual((ex['statuses'][0]['line'],ex['frames'][0]['line']),(line,line))
+            mixed=Path(folder)/'frame-read-mixed.zip'
+            with zipfile.ZipFile(mixed,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                z.writestr(self.SAMPLE,'\n'.join(json.dumps(status(i)) for i in range(1,5)))
+                z.writestr('virtual-gamepad.log','\n'.join(json.dumps(frame(i)) for i in (1,2,3)))
+                bad=[frame(1,success=False),frame(2,success=False,writerPid=38),
+                     frame(3,401,success=False),frame(4,success=False)]
+                z.writestr('virtual-gamepad-frames.log.1','\r\n'.join(map(json.dumps,bad)))
+            ar=audit_zip(mixed,{'baseEvents':[]})
+            result=verify_neptune_streams(dict(archives=[ar],neptuneStreamReplayVersion=3),[mixed])
+            view=result['statusMatchTimingV1'][ar['zipSha256']]['frameReadCoverageV1']
+            self.assertEqual(view['state'],'partial')
+            self.assertEqual(view['statusRows'],{'before':dict(misplacedFrame=2,eventFileFrame=2)})
+            self.assertEqual(view['singleFrameImuKeysV1'],{'before':{'unreported':2}})
+            self.assertEqual(view['readClockV1']['byLane'],{'eventFileFrame':{'unreported':3}})
+            refs=view['examplesByPeriodV1']['before']['misplacedFrame']['frames']
+            self.assertEqual([(r['member'],r['line']) for r in refs],
+                             [('virtual-gamepad-frames.log.1',1),('virtual-gamepad.log',1)])
+            timed=Path(folder)/'frame-read-clock.zip'
+            with zipfile.ZipFile(timed,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                frames=[]
+                for i,(marker,fields) in enumerate([
+                        (1,{}),(None,dict(readCompletedTick=390)),(1,dict(readCompletedTick=390)),
+                        (None,dict(readCompletedTick=389)),(None,dict(readCompletedTick=400)),
+                        (1,dict(readCompletionAgeMs=True)),(1,dict(readCompletionAgeMs=8)),
+                        (None,{}),(1,dict(readStartedTick=False)),
+                        (None,dict(readCompletedTick=391,readCompletionAgeMs=8)),
+                        (1,dict(readStartedTick=391,readCompletionAgeMs=8))],1):
+                    item=frame(i)
+                    if marker is not None:
+                        item['frameCopiesV1']=marker
+                    item['source'].update(readStartedTick=390,readCompletionAgeMs=9)
+                    item['source'].update(fields)
+                    frames.append(item)
+                z.writestr(self.SAMPLE,'\n'.join(json.dumps(status(i)) for i in range(1,12)))
+                z.writestr('virtual-gamepad-frames.log','\r\n'.join(map(json.dumps,frames+[frame(12),frame(13,401)])))
+            ar=audit_zip(timed,{'baseEvents':[]})
+            result=verify_neptune_streams(dict(archives=[ar],neptuneStreamReplayVersion=3),[timed])
+            view=result['statusMatchTimingV1'][ar['zipSha256']]['frameReadCoverageV1']
+            self.assertEqual(view['statusRows'],{'before':dict(dedicatedFrame=2,invalidReadClock=7,completedAfterStatus=2)})
+            witness=view['examplesByPeriodV1']['before']['completedAfterStatus']
+            self.assertEqual((witness['statuses'][0]['line'],witness['frames'][0]['line']),(10,10))
+            clock=view['readClockV1']
+            self.assertEqual(clock['byLane']['dedicatedFrame'],dict(restored=2,inline=2,invalidCopies=2,
+                outOfOrder=2,ageMismatch=2,invalidTicks=1,unreported=1))
+            self.assertEqual(clock['firstByState']['dedicatedFrame']['ageMismatch']['line'],6)
+            rotated=Path(folder)/'frame-read-rotated.zip'
+            with zipfile.ZipFile(rotated,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                z.writestr(self.SAMPLE+'.1',json.dumps(status(1))+'\r\n')
+                z.writestr(self.SAMPLE,'\n'.join(map(json.dumps,[status(1,400),status(1,400),status(1,401)])))
+                z.writestr('virtual-gamepad.log',json.dumps(frame(1,400)))
+            ar=audit_zip(rotated,{'baseEvents':[]})
+            result=verify_neptune_streams(dict(archives=[ar],neptuneStreamReplayVersion=3),[rotated])
+            view=result['statusMatchTimingV1'][ar['zipSha256']]['frameReadCoverageV1']
+            self.assertEqual(view['statusRows'],dict(before=dict(repeatedStatusRead=1),
+                atStart=dict(repeatedStatusRead=2),after=dict(reportedAfterStart=1)))
+            for period,tick in [('before',390),('atStart',400)]:
+                ex=view['examplesByPeriodV1'][period]['repeatedStatusRead']
+                self.assertEqual(ex['frames'],[])
+                self.assertEqual(len(ex['statuses']),2)
+                self.assertEqual(ex['statuses'][0]['sampleTickMs'],tick)
+                self.assertEqual(len({(s['member'],s['line']) for s in ex['statuses']}),2)
+
+    def test_neptune_not_ready_input_comparison_agrees_across_readers(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        from steamdeck_field_fixture import read_input
+        from route_log_field_returns import intake_receipt
+        name='input-capture.jsonl'
+        def status(values):
+            receipt=dict(sequence=1,revision=4,powerGeneration=1,rawGeneration=2,capturedTickMs=80,
+                         ageMs=310,notReadyAxesV1=values)
+            return self.row(sourceFamily='neptune-hid',neptuneSampleCurrent=True,neptuneSelectionV1='current',
+                            sampleTickMs=390,neptuneReceiptV1=receipt,processorReady=False,
+                            motionEnabled=True,hostAlive=False,neptunePairGateV1='no-processor-result')
+        def imu(x,t=389):
+            return dict(kind='controller-family-imu',family='neptune-hid',writerPid=37,
+                        writerProcessCreation100ns=self.BIRTH,powerGeneration=1,rawGeneration=2,
+                        capturedAt=80,t=t,sampleAgeMs=10,neptuneRevSeqV1=[4,1],
+                        dps=dict(x=x,y=0,z=0),g=dict(x=0,y=0,z=1))
+        def lines(rows):
+            return b''.join(json.dumps(r).encode()+b'\r\n' for r in rows)
+        statuses=[status([-0.0,0,0,0,0,1]),status([0.0,0,0,0,0,1]),status(['private']*6)]
+        with fixture_directory() as folder:
+            for tag,data,expected in [('ok',lines([imu(-0.0)]),'same'),
+                    ('conflict',lines([imu(-0.0),imu(0.0)]),'not-compared'),
+                    ('late',lines([imu(-0.0,401)]),'not-compared'),
+                    ('tail',lines([imu(-0.0)]).rstrip(),'not-compared')]:
+                path=Path(folder)/(tag+'.zip')
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                    z.writestr('log-export-availability.json',json.dumps(dict(
+                        exportOperation=json.loads(self.manifest().split('exportOperation=')[1]))))
+                    z.writestr(self.SAMPLE,lines(statuses))
+                    z.writestr(name,data)
+                sd={}
+                with zipfile.ZipFile(path) as z:
+                    read_input(z,(37,self.BIRTH),400,backlog=sd)
+                ar=audit_zip(path,{'baseEvents':[]})
+                result=verify_neptune_streams(dict(archives=[ar],neptuneStreamReplayVersion=3),[path])
+                from build_joint_log_handoff import capture_diagnostics
+                handoff=dict(laneAssessmentV1=dict(memberReads='reported-complete'))
+                capture_diagnostics(handoff,dict(inputIndex=0,archiveSha256=ar['zipSha256'],
+                    neptuneMotionV1=dict(reports={})),dict(archiveIntegrity=dict(state='verified'),
+                    neptuneStreams=dict(result,replayVersion=3)))
+                view=handoff['neptuneMotionV1']['reports']['statusMatchTimingV1']['processorReadinessV1']
+                self.assertEqual(view,result['statusMatchTimingV1'][ar['zipSha256']]['processorReadinessV1'])
+                quick=intake_receipt(path,neptune_status=True,capture_volume=True)
+                first=quick['neptuneStatusIntakeV1']['members'][self.SAMPLE]['exportWriterGroups'][0]['processorInputV1']
+                joined=sd['neptuneReceiptJoin']['processorInputsV1']
+                examples=view['notReadyExamples']['before']
+                self.assertEqual(examples[0]['processorInputV1'],first)
+                self.assertEqual(joined['examples'][0]['processorInputV1'],first)
+                self.assertEqual(first['captureComparison'],expected)
+                if tag=='tail':
+                    self.assertEqual(examples[0]['captureState'],'partial')
+                    self.assertNotIn('capture',examples[0])
+                    self.assertNotIn('captureTickMinusStatusMs',examples[0])
+                for i,item in enumerate(examples):
+                    self.assertEqual(joined['examples'][i]['processorInputV1'],item['processorInputV1'])
+                    self.assertEqual(joined['examples'][i]['status']['rawLineSha256'],item['status']['rawLineSha256'])
+                self.assertEqual(examples[1]['processorInputV1']['captureComparison'],
+                                 'different' if expected=='same' else 'not-compared')
+                self.assertEqual(examples[2]['processorInputV1']['state'],'invalid')
+                self.assertNotIn('private',json.dumps([view,joined]))
+
+    def test_neptune_not_ready_late_difference_survives_example_limit(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        from steamdeck_field_fixture import read_input
+        name='input-capture.jsonl'
+        def line(tick,x):
+            receipt=dict(sequence=1,revision=4,powerGeneration=1,rawGeneration=2,capturedTickMs=80,
+                         ageMs=tick-80,notReadyAxesV1=[x,0,0,0,0,1])
+            return json.dumps(self.row(sourceFamily='neptune-hid',neptuneSampleCurrent=True,
+                neptuneSelectionV1='current',sampleTickMs=tick,neptuneReceiptV1=receipt,
+                processorReady=False)).encode()+b'\n'
+        imu=dict(kind='controller-family-imu',family='neptune-hid',writerPid=37,
+                 writerProcessCreation100ns=self.BIRTH,powerGeneration=1,rawGeneration=2,
+                 capturedAt=80,t=389,sampleAgeMs=10,neptuneRevSeqV1=[4,1],
+                 dps=dict(x=0,y=0,z=0),g=dict(x=0,y=0,z=1))
+        raw=json.dumps(imu).encode()+b'\n'
+        statuses=line(390,0)*4+line(395,-0.0)*2+line(400,True)+line(401,0)
+        from verify_log_decision_summary import NeptuneMatchedCapture
+        limited=NeptuneMatchedCapture(400)
+        limited.input_limit=1
+        for i,record in enumerate(statuses.splitlines(True),1):
+            limited.observe((37,self.BIRTH,1,2,80,4,1),False,json.loads(record),
+                            location=(self.SAMPLE,i,0,record))
+        self.assertEqual(limited.readiness_window()['processorInputsV1'],
+                         dict(state='index-limit',rows=7,variantLimit=1))
+        self.assertFalse(limited.input_variants)
+        with fixture_directory() as folder:
+            for i,entries in enumerate(([(name,raw),(self.SAMPLE,statuses)],[(self.SAMPLE,statuses),(name,raw)])):
+                path=Path(folder)/f'late-difference-{i}.zip'
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                    for n,data in entries:z.writestr(n,data)
+                sd={}
+                with zipfile.ZipFile(path) as z:
+                    read_input(z,(37,self.BIRTH),400,backlog=sd)
+                ar=audit_zip(path,{'baseEvents':[]})
+                result=verify_neptune_streams(dict(archives=[ar],neptuneStreamReplayVersion=3),[path])
+                view=result['statusMatchTimingV1'][ar['zipSha256']]['processorReadinessV1']
+                self.assertEqual(len(view['notReadyExamples']['before']),4)
+                for report in (view['processorInputsV1'],sd['neptuneReceiptJoin']['processorInputsV1']):
+                    self.assertEqual(report['comparisons'],{'same':4,'different':2,'not-compared':1})
+                    first=report['firstDifferenceV1']
+                    self.assertEqual(first['status']['line'],5)
+                    self.assertEqual(first['status']['rawLineSha256'],hashlib.sha256(line(395,-0.0)).hexdigest())
+                    self.assertEqual(first['capture']['rawLineSha256'],hashlib.sha256(raw).hexdigest())
+                    self.assertNotIn('notReadyAxesV1',json.dumps(report))
+
+    def test_neptune_not_ready_partial_rotation_must_not_certify_axes(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        from route_log_field_returns import intake_receipt
+        name='input-capture.jsonl'
+        receipt=dict(sequence=1,revision=4,powerGeneration=1,rawGeneration=2,capturedTickMs=80,
+                     ageMs=310,notReadyAxesV1=[0,0,0,0,0,1])
+        status=self.row(sourceFamily='neptune-hid',neptuneSampleCurrent=True,neptuneSelectionV1='current',
+            sampleTickMs=390,neptuneReceiptV1=receipt,processorReady=False)
+        imu=dict(kind='controller-family-imu',family='neptune-hid',writerPid=37,writerProcessCreation100ns=self.BIRTH,
+                 powerGeneration=1,rawGeneration=2,capturedAt=80,t=389,sampleAgeMs=10,neptuneRevSeqV1=[4,1],
+                 dps=dict(x=0,y=0,z=0),g=dict(x=0,y=0,z=1))
+        with fixture_directory() as folder:
+            for tag,rotation,data in [('case',name.upper()+'.PREV',b'{}\n'),
+                                      ('truncated',name+'.prev',b'{'),('non-object',name+'.prev',b'[]\n')]:
+                path=Path(folder)/(tag+'.zip')
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                    z.writestr('log-export-availability.json',json.dumps(dict(
+                        exportOperation=json.loads(self.manifest().split('exportOperation=')[1]))))
+                    z.writestr(self.SAMPLE,json.dumps(status)+'\n')
+                    z.writestr(name,json.dumps(imu)+'\n')
+                    z.writestr(rotation,data)
+                ar=audit_zip(path,{'baseEvents':[]})
+                result=verify_neptune_streams(dict(archives=[ar],neptuneStreamReplayVersion=3),[path])
+                view=result['statusMatchTimingV1'][ar['zipSha256']]['processorReadinessV1']
+                example=view['notReadyExamples']['before'][0]
+                self.assertEqual(example['captureState'],'partial',tag)
+                self.assertNotIn('sequenceContext',example)
+                for section in ('statusMatchTimingV1','matchedCaptureEvidenceV1'):
+                    self.assertEqual(result[section][ar['zipSha256']]['captureCoverageV1'],'partial')
+                self.assertNotIn('capture',example)
+                quick=intake_receipt(path,neptune_status=True,capture_volume=True)
+                group=quick['neptuneStatusIntakeV1']['members'][self.SAMPLE]['exportWriterGroups'][0]
+                self.assertEqual(group['processorInputV1'],example['processorInputV1'])
+                self.assertEqual(example['processorInputV1']['captureComparison'],'not-compared')
+
+    def test_neptune_not_ready_uses_exact_occurrence_and_all_rotations(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        def status(seq,tick,ready=False):
+            receipt=dict(sequence=seq,revision=4,powerGeneration=1,rawGeneration=2,capturedTickMs=80,ageMs=tick-80)
+            return self.row(sourceFamily='neptune-hid',neptuneSampleCurrent=True,neptuneSelectionV1='current',
+                            sampleTickMs=tick,neptuneReceiptV1=receipt,processorReady=ready,
+                            motionEnabled=True,hostAlive=False,neptunePairGateV1='no-processor-result')
+        def capture(seq,tick,x=0):
+            return dict(kind='controller-family-imu',family='neptune-hid',writerPid=37,
+                        writerProcessCreation100ns=self.BIRTH,powerGeneration=1,rawGeneration=2,
+                        capturedAt=80,t=tick,sampleAgeMs=10,neptuneRevSeqV1=[4,seq],
+                        dps=dict(x=x,y=0,z=0),g=dict(x=0,y=0,z=1))
+        def lines(rows):
+            return b''.join(json.dumps(r).encode()+b'\r\n' for r in rows)
+        with fixture_directory() as folder:
+            path=Path(folder)/'readiness.zip'
+            events=[status(1,390,True),status(1,399),status(2,399),status(3,399),status(4,399),
+                    status(5,399),status(1,400,0),status(1,401)]
+            events[0].update(neptunePairGateV1='admitted',neptuneProcessorPathV1='reused')
+            events[0].update(motionTriggerGateV1='action-disabled',motionTriggered=False)
+            events[1].update(motionTriggerGateV1='steam-controlled',motionTriggered=False)
+            events[1]['neptuneProcessorPathV1']='replay-expired'
+            events[2]['neptuneProcessorPathV1']='processed'
+            events[3]['neptuneProcessorPathV1']=['private']
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                z.writestr(self.SAMPLE,lines(events))
+                z.writestr('input-capture.jsonl',lines([capture(1,400),capture(2,399),capture(3,405)]))
+                z.writestr('input-capture.jsonl.prev',lines([capture(1,398),capture(2,398,1),dict(capture(4,398),writerPid=38)]))
+            ar=audit_zip(path,{'baseEvents':[]})
+            result=verify_neptune_streams(dict(archives=[ar],neptuneStreamReplayVersion=3),[path])
+            view=result['statusMatchTimingV1'][ar['zipSha256']]['processorReadinessV1']
+            self.assertEqual(view['byPeriod'],{'before':{'ready':1,'notReady':5},'atStart':{'unknown':1},'after':{'notReady':1}})
+            a,b,c,d=view['notReadyExamples']['before']
+            self.assertEqual(view['processorPathsV1']['before'],
+                {'reused':1,'replay-expired':1,'conflict':1,'invalid':1,'unreported':2})
+            self.assertEqual(a['processorPath'],'replay-expired')
+            self.assertEqual(a['triggerGate'],'steam-controlled')
+            self.assertIs(a['motionTriggered'],False)
+            self.assertNotIn('triggerGate',b)
+            self.assertNotIn('private',json.dumps(view))
+            self.assertEqual([v['captureState'] for v in (a,b,c,d)],
+                ['consistent-axes','conflicting-axes','only-after-start','no-retained-key'])
+            self.assertEqual(a['status']['rawLineSha256'],hashlib.sha256(lines(events[1:2])).hexdigest())
+            self.assertEqual((a['capture']['member'],a['captureTickMinusStatusMs']),('input-capture.jsonl.prev',-1))
+            self.assertEqual((a['hostAlive'],a['pairGate'],d['sequenceContext']),(False,'no-processor-result','otherOnly'))
+            self.assertNotIn('capture',b)
+            self.assertEqual(view['notReadyExamples']['after'][0]['captureState'],'after-start-not-compared')
+
+    def test_neptune_match_window_counts_status_rows_not_distinct_keys(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        from build_joint_log_handoff import capture_diagnostics
+        with fixture_directory() as folder:
+            path = Path(folder)/'match-window.zip'
+            def status(seq,tick):
+                receipt=dict(sequence=seq,revision=4,powerGeneration=1,rawGeneration=2,capturedTickMs=80,ageMs=tick-80)
+                return self.row(sourceFamily='neptune-hid',neptuneSampleCurrent=True,
+                                sampleTickMs=tick,neptuneReceiptV1=receipt)
+            def capture(seq,tick):
+                return dict(kind='controller-family-imu',family='neptune-hid',writerPid=37,
+                            writerProcessCreation100ns=self.BIRTH,powerGeneration=1,rawGeneration=2,
+                            capturedAt=80,t=tick,sampleAgeMs=10,neptuneRevSeqV1=[4,seq])
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                z.writestr(self.SAMPLE,'\n'.join(map(json.dumps,[
+                    status(1,399),status(1,399),status(2,399),status(3,400),status(1,401),status(2,402)])))
+                z.writestr('input-capture.jsonl','\n'.join(map(json.dumps,[
+                    capture(1,410),capture(2,405),dict(capture(3,390),writerPid=38)])))
+                z.writestr('input-capture.jsonl.prev',json.dumps(capture(1,400)))
+            ar=audit_zip(path,{'baseEvents':[]})
+            report=dict(archives=[ar],neptuneStreamReplayVersion=3)
+            result=verify_neptune_streams(report,[path])
+            sha=ar['zipSha256']
+            periods=result['statusMatchTimingV1'][sha]['statusRows']
+            crossing=result['crossingKeysV1'][sha]
+            self.assertEqual((crossing['rows'],crossing['keys'],crossing['onlyAfterStartKeys']),(2,2,1))
+            ref=crossing['first']
+            self.assertEqual((ref['capturedAt'],ref['captureLogTick']),(80,410))
+            with zipfile.ZipFile(path) as z:
+                raw=z.read(ref['member'])[ref['byteOffset']:ref['byteOffset']+ref['byteLength']]
+                self.assertEqual(hashlib.sha256(raw).hexdigest(),ref['rawLineSha256'])
+            self.assertEqual(result['statusMatchTimingV1'][sha]['sequenceContextV1']['rows'],
+                             dict(exactOnly=2,otherOnly=2))
+            self.assertEqual(periods,dict(before=dict(throughStart=2,onlyAfterStart=1),
+                atStart=dict(noRetainedKey=1),after=dict(throughStart=1,onlyAfterStart=1)))
+            row=dict(laneAssessmentV1=dict(memberReads='reported-complete'))
+            capture_diagnostics(row,dict(inputIndex=0,archiveSha256=sha,neptuneMotionV1=dict(
+                reports=dict(matchedKeys=2))),dict(archiveIntegrity=dict(state='verified'),
+                neptuneStreams=dict(result,replayVersion=3)))
+            self.assertEqual(row['neptuneMotionV1']['reports']['statusMatchTimingV1']['statusRows'],periods)
+            self.assertEqual(row['neptuneMotionV1']['crossingKeysV1'],crossing)
+            ar['commonEvidence']['neptuneReportLinksV1']['matchedKeys']=9
+            self.assertNotIn('statusMatchTimingV1',verify_neptune_streams(report,[path]))
+
+    def test_neptune_replay_key_timing_and_axis_conflicts_are_independent(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        from build_joint_log_handoff import capture_diagnostics
+        with fixture_directory() as folder:
+            path = Path(folder)/'axes.zip'
+            def status(seq):
+                receipt = dict(sequence=seq,revision=4,powerGeneration=1,rawGeneration=2,capturedTickMs=80,ageMs=20)
+                return self.row(sourceFamily='neptune-hid',neptuneSampleCurrent=True,
+                                sampleTickMs=100,neptuneReceiptV1=receipt)
+            def cap(seq,t=100,x=0.0):
+                return dict(kind='controller-family-imu',family='neptune-hid',writerPid=37,
+                            writerProcessCreation100ns=self.BIRTH,powerGeneration=1,rawGeneration=2,
+                            capturedAt=80,t=t,sampleAgeMs=10,neptuneRevSeqV1=[4,seq],
+                            dps=dict(x=x,y=2,z=3),g=dict(x=4,y=5,z=6))
+            absent = cap(4)
+            del absent['dps'],absent['g']
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                z.writestr(self.SAMPLE,'\n'.join(json.dumps(status(i)) for i in (0,0,1,2,3,4,5)))
+                z.writestr('input-capture.jsonl','\n'.join(map(json.dumps,[
+                    cap(0),cap(1,101),cap(2),cap(3,100,True),absent,dict(cap(0,98),writerPid=38)])))
+                z.writestr('input-capture.jsonl.prev','\n'.join(map(json.dumps,[cap(0,99),cap(2,101,-0.0)])))
+            ar = audit_zip(path,{'baseEvents':[]})
+            report = dict(archives=[ar],neptuneStreamReplayVersion=3)
+            view = verify_neptune_streams(report,[path])
+            self.assertEqual(view['state'],'verified')
+            sha = ar['zipSha256']
+            match = view['matchedCaptureEvidenceV1'][sha]
+            self.assertEqual(match['matchedKeys'],5)
+            self.assertEqual(match['firstCaptureVsFirstStatus'],dict(before=1,sameTick=3,after=1))
+            self.assertEqual(match['captureAxes'],dict(consistent=2,conflicting=1,missing=1,invalid=1))
+            paired=view['statusMatchTimingV1'][sha]['axisWitnessesV1']['examples']
+            self.assertEqual({k:[v['captureLogTick'] for v in pair['captureRowsV1']] for k,pair in paired.items()},
+                             dict(before=[99],after=[101],conflictingAxes=[100,101]))
+            self.assertEqual(paired['before']['status']['line'],1)
+            with zipfile.ZipFile(path) as z:
+                for pair in paired.values():
+                    self.assertEqual(pair['status']['sampleTickMs'],100)
+                    for ref in [pair['status'],*pair['captureRowsV1']]:
+                        data=z.read(ref['member'])
+                        raw=data[ref['byteOffset']:ref['byteOffset']+ref['byteLength']]
+                        self.assertEqual(raw,data.splitlines(keepends=True)[ref['line']-1])
+                        self.assertEqual(ref['rawLineSha256'],hashlib.sha256(raw).hexdigest())
+            row = dict(laneAssessmentV1=dict(memberReads='reported-complete'))
+            capture_diagnostics(row,dict(inputIndex=0,archiveSha256=sha,neptuneMotionV1=dict(
+                reports=dict(matchedKeys=5))),dict(archiveIntegrity=dict(state='verified'),
+                neptuneStreams=dict(view,replayVersion=3)))
+            self.assertEqual(row['neptuneMotionV1']['reports']['matchedCaptureEvidenceV1'],match)
+            ar['commonEvidence']['neptuneReportLinksV1']['matchedKeys']=6
+            self.assertNotIn('matchedCaptureEvidenceV1',verify_neptune_streams(report,[path]))
+
+    def test_neptune_root_names_cannot_borrow_virtual_container_identity(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        from ai_log_reader import NEPTUNE_CAPTURE_FILES
+        capture=dict(kind='controller-family-imu',family='neptune-hid',writerPid=37,
+            writerProcessCreation100ns=self.BIRTH,powerGeneration=1,rawGeneration=2,
+            capturedAt=80,t=100,sampleAgeMs=19,neptuneRevSeqV1=[4,0])
+        receipt=dict(sequence=0,revision=4,powerGeneration=1,rawGeneration=2,capturedTickMs=80,ageMs=20)
+        status=self.row(sourceFamily='neptune-hid',neptuneSampleCurrent=True,sampleTickMs=100,neptuneReceiptV1=receipt)
+        with fixture_directory() as folder:
+            for i,name in enumerate((*NEPTUNE_CAPTURE_FILES,'old!input-capture.jsonl','input-capture.jsonl.2',
+                                     'input-capture.jsonl.pending','nested/input-capture.jsonl')):
+                path=Path(folder)/f'carrier-{i}.zip'
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                    z.writestr(name,json.dumps(capture))
+                    z.writestr(self.SAMPLE,json.dumps(status))
+                    z.writestr('old!'+self.SAMPLE,json.dumps(status))
+                ar=audit_zip(path,{'baseEvents':[]})
+                v=verify_neptune_streams(dict(archives=[ar],neptuneStreamReplayVersion=3),[path])
+                self.assertEqual(v['state'],'verified',name)
+                window=v['statusMatchTimingV1'][ar['zipSha256']]['statusRows']
+                self.assertEqual(window,{'before':{'throughStart' if i<4 else 'noRetainedKey':1}},name)
+
     def test_neptune_identity_link_requires_exact_writer_clock_context_and_report(self):
         capture = dict(kind='controller-family-imu', family='neptune-hid', writerPid=37,
                        writerProcessCreation100ns=self.BIRTH, powerGeneration=1, rawGeneration=2,
@@ -4952,6 +7649,228 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
         self.assertEqual(group['matchedKeys'],1)
         self.assertEqual(group['captureQueueNoticesV1']['members'],
                          {detail:dict(validRows=1,invalidRows=1,reportedEvictions=3)})
+
+    def test_neptune_unqualified_clock_identity_and_receipt_never_prove_processing(self):
+        from ai_log_reader import neptune_pair_gate, neptune_processor_path
+        receipt=dict(sequence=1,revision=2,powerGeneration=3,rawGeneration=4,capturedTickMs=398,ageMs=1)
+        base=dict(event='gyro-status-second',writerPid=37,writerProcessCreation100ns=self.BIRTH,
+                  writerEnvelopeSchema=1,sourceFamily='neptune-hid',neptuneSampleCurrent=True,
+                  neptuneSelectionV1='current',sampleTickMs=399,processorReady=True,
+                  neptuneReceiptV1=receipt,neptunePairGateV1='admitted',neptuneProcessorPathV1='processed')
+        self.assertEqual(neptune_pair_gate(base),'admitted')
+        self.assertEqual(neptune_processor_path(base),'processed')
+        for patch in (dict(writerPid=True),dict(writerProcessCreation100ns=None),
+                      dict(writerEnvelopeSchema=True),dict(sampleTickMs=True),
+                      dict(neptuneReceiptV1={}),dict(neptuneReceiptV1=dict(receipt,ageMs=2)),
+                      dict(neptuneReceiptV1=dict(receipt,sequence=True)),
+                      dict(neptuneReceiptV1=dict(receipt,revision=0)),
+                      dict(neptuneReceiptV1=dict(receipt,capturedTickMs=400,ageMs=None)),
+                      dict(sequenceScopeV1='windows-counters-only')):
+            row=dict(base,**patch)
+            self.assertEqual(neptune_pair_gate(row),'unqualified',patch)
+            self.assertEqual(neptune_processor_path(row),'unqualified',patch)
+        missing=dict(base,neptuneSampleCurrent=False,neptuneSelectionV1='motion-unobserved',
+                     neptunePairGateV1='no-snapshot',neptuneProcessorPathV1='no-snapshot',
+                     neptuneReceiptV1=None,processorReady=False)
+        self.assertEqual(neptune_pair_gate(missing),'no-snapshot')
+        self.assertEqual(neptune_pair_gate(dict(missing,sampleTickMs=None)),'unqualified')
+        self.assertEqual(neptune_processor_path(dict(missing,neptuneReceiptV1=receipt)),'unqualified')
+
+    def test_neptune_bad_clock_is_not_a_selected_result_in_retained_or_joint_views(self):
+        from measure_log_zip_delta import measure_snapshot
+        from verify_log_decision_summary import verify_neptune_streams
+        from steamdeck_field_fixture import neptune_receipt_join, NeptuneImuFootprint
+        base=self.row(sourceFamily='neptune-hid',neptuneSampleCurrent=True,neptuneSelectionV1='current',
+                      sampleTickMs=399,motionEnabled=True,hostAlive=True,processorReady=True,
+                      neptunePairGateV1='admitted',neptuneProcessorPathV1='processed')
+        late=dict(base,neptuneReceiptV1=dict(sequence=0,revision=1,powerGeneration=3,rawGeneration=4,
+                                             capturedTickMs=400,ageMs=None))
+        missing=dict(base,neptuneSampleCurrent=False,neptuneSelectionV1='motion-unobserved',
+                     neptunePairGateV1='no-snapshot',neptuneProcessorPathV1='no-snapshot',
+                     neptuneReceiptV1=None,processorReady=False,sampleTickMs=True)
+        with fixture_directory() as folder:
+            path=Path(folder)/'bad-clock.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                z.writestr(self.SAMPLE,b''.join(json.dumps(r).encode()+b'\n' for r in (late,missing)))
+            with zipfile.ZipFile(path) as z:
+                sd=neptune_receipt_join(z,(37,self.BIRTH),400,NeptuneImuFootprint())
+                self.assertEqual(sd['invalidRows'],2)
+                self.assertNotIn('neptuneProcessorPathV1',sd)
+            view=measure_snapshot(path,[self.SAMPLE])['members'][0]['gyroFrequencyV1']['neptuneStatusV1']
+            for g in view['groups']:
+                self.assertEqual(g['pairGates'],{'unqualified':1})
+                self.assertEqual(g['processorPaths'],{'unqualified':1})
+            ar=audit_zip(path,{'baseEvents':[]})
+            result=verify_neptune_streams(dict(archives=[ar],neptuneStreamReplayVersion=3),[path])
+            sha=ar['zipSha256']
+            self.assertEqual(result['neptunePairGateBySelectionV1'][sha]['unknown']['enabled-host-alive']
+                             ['motion-unobserved'],{'unqualified':1})
+            self.assertNotIn('statusMatchTimingV1',result)
+
+    def test_neptune_pair_gate_handoff_separates_selection_processing_and_delivery(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        from build_joint_log_handoff import capture_diagnostics
+        from steamdeck_field_fixture import neptune_receipt_join, NeptuneImuFootprint
+        base=self.row(sourceFamily='neptune-hid',neptuneSampleCurrent=True,neptuneSelectionV1='current',
+                      sampleTickMs=399,motionEnabled=True,hostAlive=True,processorReady=True,
+                      neptuneReceiptV1=dict(sequence=1,revision=2,powerGeneration=3,rawGeneration=4,
+                                            capturedTickMs=398,ageMs=1))
+        rows=[base]+[dict(base,neptunePairGateV1=value) for value in
+                     ('admitted','not-admitted','nonfinite-output','no-snapshot',['private'])]
+        rows.extend([dict(base,processorReady=False,neptunePairGateV1='no-processor-result'),
+                     dict(base,processorReady=False,neptunePairGateV1='no-snapshot',neptuneSampleCurrent=False,
+                          neptuneSelectionV1='motion-unobserved',neptuneReceiptV1=None),
+                     dict(base,writerPid=38,neptunePairGateV1='admitted'),
+                     dict(base,sampleTickMs=401,neptuneReceiptV1=dict(base['neptuneReceiptV1'],ageMs=3),
+                          neptunePairGateV1='admitted')])
+        with fixture_directory() as folder:
+            path=Path(folder)/'pair-gates.zip'
+            rows[1].update(motionTriggerGateV1='steam-controlled',motionTriggered=False)
+            rows[2].update(motionTriggerGateV1='action-disabled',motionTriggered=True)
+            rows[3].update(motionTriggerGateV1=['private'])
+            rows[6].update(motionTriggerGateV1='inverse',mode='on',motionTriggered=True,
+                           triggerResolved=True,triggerPressed=False)
+            rows[7].update(motionTriggerGateV1='unresolved',motionTriggered=False,triggerResolved=False)
+            rows[8].update(motionTriggerGateV1='action-disabled',motionTriggered=False)
+            rows[9].update(motionTriggerGateV1='action-disabled',motionTriggered=False)
+            rows[1]['gyroHostBindingV1']='handle-and-run'
+            rows[2]['gyroHostBindingV1']='no-handle'
+            rows[3]['gyroHostBindingV1']=['private']
+            rows[1]['neptuneProcessorPathV1']='processed'
+            rows[6]['neptuneProcessorPathV1']='session-reset'
+            rows[7]['neptuneProcessorPathV1']='no-snapshot'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                z.writestr(self.SAMPLE,b''.join(json.dumps(r).encode()+b'\n' for r in rows))
+            with zipfile.ZipFile(path) as z:
+                joined=neptune_receipt_join(z,(37,self.BIRTH),400,NeptuneImuFootprint())
+                sd=joined['neptunePairGateV1']
+                triggers=joined['motionTriggerGateV1']
+                self.assertEqual({k:v['rows'] for k,v in triggers.items()},
+                    {'unreported':3,'steam-controlled':1,'conflict':1,'invalid':1,'inverse':1,'unresolved':1})
+                self.assertEqual(triggers['inverse']['first']['line'],7)
+                self.assertEqual(triggers['inverse']['first']['rawLineSha256'],
+                                 hashlib.sha256(json.dumps(rows[6]).encode()+b'\n').hexdigest())
+                self.assertEqual(joined['gyroHostBindingV1']['conflict']['first']['line'],3)
+                self.assertEqual(joined['gyroHostBindingV1']['handle-and-run']['rows'],1)
+                paths=joined['neptuneProcessorPathV1']
+                self.assertEqual(paths['processed']['first']['line'],2)
+                self.assertEqual(paths['session-reset']['first']['line'],7)
+                self.assertEqual(paths['no-snapshot']['first']['line'],8)
+                from ai_log_reader import neptune_processor_path
+                self.assertEqual(neptune_processor_path(dict(rows[6],neptuneProcessorPathV1='no-revision')),'conflict')
+            ar=audit_zip(path,{'baseEvents':[]})
+            result=verify_neptune_streams(dict(archives=[ar],neptuneStreamReplayVersion=3),[path])
+            row=dict(laneAssessmentV1=dict(memberReads='reported-complete'))
+            capture_diagnostics(row,dict(inputIndex=0,archiveSha256=ar['zipSha256'],neptuneMotionV1=dict(statusRows={})),
+                dict(archiveIntegrity=dict(state='verified'),neptuneStreams=dict(result,replayVersion=3)))
+            branches=row['neptuneMotionV1']['motionTriggerGateBySelectionV1']
+            self.assertEqual(branches['before']['enabled-host-alive']['current'],
+                {'unreported':3,'steam-controlled':1,'invalid':1,'conflict':1,'inverse':1})
+            self.assertEqual(branches['before']['enabled-host-alive']['motion-unobserved'],{'unresolved':1})
+            self.assertEqual(branches['after']['enabled-host-alive']['current'],{'action-disabled':1})
+            self.assertNotIn('private',json.dumps(branches))
+            bindings=row['neptuneMotionV1']['gyroHostBindingBySelectionV1']
+            self.assertEqual(bindings['before']['enabled-host-alive']['current'],
+                {'unreported':4,'handle-and-run':1,'invalid':1,'conflict':1})
+            self.assertNotIn('private',json.dumps(bindings))
+            absent,=row['neptuneMotionV1']['neptuneNoSnapshotV1']['groups']
+            self.assertEqual((absent['period'],absent['condition'],absent['selection'],absent['rows']),
+                             ('before','enabled-host-alive','motion-unobserved',1))
+            self.assertEqual(absent['processorPaths'],{'no-snapshot':1})
+            self.assertEqual(absent['first'],dict(sd['no-snapshot']['first'],pairGate='no-snapshot',
+                                                 processorPath='no-snapshot',lfTerminated=True,sampleTickMs=399))
+            view=row['neptuneMotionV1']['neptunePairGateBySelectionV1']
+            expected={k:1 for k in ('unreported','admitted','not-admitted','nonfinite-output','conflict',
+                                      'invalid','no-processor-result')}
+            self.assertEqual(view['before']['enabled-host-alive']['current'],expected)
+            self.assertEqual(view['after']['enabled-host-alive']['current'],{'admitted':1})
+            self.assertEqual({k:g['rows'] for k,g in sd.items()},dict(expected,**{'no-snapshot':1}))
+            self.assertEqual(sd['admitted']['first']['line'],2)
+            self.assertNotIn('private',json.dumps(view))
+
+    def test_neptune_plan_handoff_binds_period_condition_and_selection(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        from build_joint_log_handoff import capture_diagnostics
+        with fixture_directory() as folder:
+            path=Path(folder)/'plans.zip'
+            base=self.row(sourceFamily='neptune-hid',neptuneSampleCurrent=False,
+                          neptuneSelectionV1='motion-unobserved',sampleTickMs=399,motionEnabled=True,hostAlive=True)
+            new=dict(base,outputNeutralPlanV1='deck-ui')
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                z.writestr(self.SAMPLE,'\n'.join(map(json.dumps,[base,new,dict(new,writerPid=38),
+                    dict(new,neptuneSelectionV1='current'),dict(new,outputNeutralPlanV1=['private']),
+                    dict(new,sampleTickMs=400,hostAlive=False,outputNeutralPlanV1='cleanup')])))
+                z.writestr(self.SAMPLE+'.1',json.dumps(dict(new,sampleTickMs=401,outputNeutralPlanV1='none')))
+                z.writestr('nested/'+self.SAMPLE,json.dumps(new))
+            ar=audit_zip(path,{'baseEvents':[]})
+            report=dict(archives=[ar],neptuneStreamReplayVersion=3)
+            result=verify_neptune_streams(report,[path])
+            sha=ar['zipSha256']
+            self.assertEqual(result['state'],'verified')
+            plans=result['neutralPlanBySelectionV1'][sha]
+            self.assertEqual(plans['before']['enabled-host-alive']['motion-unobserved'],
+                             {'unreported':1,'deck-ui':1,'unsupported':1})
+            self.assertEqual(plans['atStart']['enabled-host-inactive']['motion-unobserved'],{'cleanup':1})
+            self.assertEqual(plans['after']['enabled-host-alive']['motion-unobserved'],{'none':1})
+            row=dict(laneAssessmentV1=dict(memberReads='reported-complete'))
+            capture_diagnostics(row,dict(inputIndex=0,archiveSha256=sha,neptuneMotionV1=dict(statusRows={})),
+                dict(archiveIntegrity=dict(state='verified'),neptuneStreams=dict(result,replayVersion=3)))
+            self.assertEqual(row['neptuneMotionV1']['neutralPlanBySelectionV1'],plans)
+            missing={g['period']:g for g in row['neptuneMotionV1']['neptuneNoSnapshotV1']['groups']}
+            self.assertEqual(missing['before']['processorPaths'],{'unreported':3})
+            self.assertEqual(missing['before']['first']['line'],1)
+            self.assertEqual(missing['before']['first']['rawLineSha256'],hashlib.sha256(json.dumps(base).encode()+b'\n').hexdigest())
+            self.assertFalse(missing['atStart']['first']['lfTerminated'])
+            self.assertEqual(missing['after']['first']['member'],self.SAMPLE+'.1')
+            self.assertNotIn('private',json.dumps(row))
+            report['neptuneStreamReplayVersion']=2
+            self.assertNotIn('neutralPlanBySelectionV1',verify_neptune_streams(report,[path]))
+
+    def test_neptune_selection_reasons_bound_to_same_status_flags(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        from build_joint_log_handoff import capture_diagnostics
+        with fixture_directory() as folder:
+            path = Path(folder)/'conditions.zip'
+            base = self.row(sourceFamily='neptune-hid',neptuneSampleCurrent=False,
+                            motionEnabled=True,hostAlive=True)
+            active = dict(base,neptuneSelectionV1='context-unstable')
+            inactive = dict(base,motionEnabled=False,hostAlive=False,neptuneSelectionV1='motion-unobserved')
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                z.writestr(self.SAMPLE,'\n'.join(map(json.dumps,[dict(active,sampleTickMs=399),dict(inactive,sampleTickMs=400),
+                    dict(inactive,writerPid=38),dict(active,hostAlive=1),
+                    dict(active,neptuneSelectionV1='current'),dict(active,sequenceScopeV1='bad')])))
+                z.writestr(self.SAMPLE+'.prev','\n'.join(map(json.dumps,[dict(active,sampleTickMs=401),base])))
+                z.writestr('nested/'+self.SAMPLE,json.dumps(active))
+            ar = audit_zip(path,{'baseEvents':[]})
+            report = dict(archives=[ar],neptuneStreamReplayVersion=3)
+            view = verify_neptune_streams(report,[path])
+            self.assertEqual(view['state'],'verified')
+            sha = ar['zipSha256']
+            expected = {'enabled-host-alive':{'context-unstable':2,'unreported':1},
+                        'disabled-host-inactive':{'motion-unobserved':1},'unknown':{'context-unstable':1}}
+            self.assertEqual(view['selectionByConditionV1'][sha],expected)
+            periods = {'before':{'enabled-host-alive':{'context-unstable':1}},
+                       'atStart':{'disabled-host-inactive':{'motion-unobserved':1}},
+                       'after':{'enabled-host-alive':{'context-unstable':1}},
+                       'unknown':{'enabled-host-alive':{'unreported':1},'unknown':{'context-unstable':1}}}
+            self.assertEqual(view['selectionTimingV1'][sha],periods)
+            row = dict(laneAssessmentV1=dict(memberReads='reported-complete'))
+            capture_diagnostics(row,dict(inputIndex=0,archiveSha256=sha,neptuneMotionV1=dict(statusRows={})),
+                dict(archiveIntegrity=dict(state='verified'),neptuneStreams=dict(view,replayVersion=3)))
+            self.assertEqual(row['neptuneMotionV1']['selectionByConditionV1'],expected)
+            self.assertEqual(row['neptuneMotionV1']['selectionTimingV1'],periods)
+            report['neptuneStreamReplayVersion']=2
+            legacy=verify_neptune_streams(report,[path])
+            self.assertNotIn('selectionByConditionV1',legacy)
+            self.assertNotIn('selectionTimingV1',legacy)
+            report['neptuneStreamReplayVersion']=3
+            member=next(m for m in ar['files'] if m['file']==self.SAMPLE)
+            member['gyroNeptuneEvidenceV1']['byWriter']['export-writer']['selectionByConditionV1']={}
+            self.assertNotIn('selectionByConditionV1',verify_neptune_streams(report,[path]))
 
     def test_neptune_conflicting_selection_cannot_join_retained_report(self):
         capture = dict(kind='controller-family-imu',family='neptune-hid',writerPid=37,
@@ -5034,6 +7953,171 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
                 self.assertEqual(damaged['commonEvidence']['neptuneMotionSnapshotV1'],{'state':'read-failed'})
                 self.assertIsNone(neptune_decision_summary(damaged))
 
+    def test_lossless_trace_correlation_excludes_conflicts_and_other_births(self):
+        from verify_log_decision_summary import _lossless_action_replay
+        op = json.loads(self.manifest().split('exportOperation=')[1])
+        def row(i,stage,origin=100):
+            item = dict(diagnosticSchema=2,processPid=37,writerProcessCreation100ns=self.BIRTH,
+                        actionTraceV1=[origin,i],event='lossless-action-start')
+            if stage=='timeout':
+                item.update(ok=False,event='lossless-action-timeout',requestedOnV1=True)
+            elif stage!='start':
+                item.update(ok=False,completed=False,stage=stage,event='lossless-action-finished',requestedOnV1=True)
+            return item
+        older = [row(1,'start'),row(1,'timeout'),row(2,'start'),row(2,'start'),row(3,'start'),
+                 row(4,'start'),row(4,'timeout'),row(5,'start'),row(6,'start')]
+        active = [row(1,'late'),row(2,'failed'),row(3,'failed',200),dict(row(4,'late'),requestedOnV1=False),
+                  row(5,'failed'),dict(row(5,'failed'),writerProcessCreation100ns='123'),
+                  row(6,'timeout'),row(6,'failed'),row(True,'failed'),row(0,'failed')]
+        with fixture_directory() as folder:
+            with zipfile.ZipFile(Path(folder)/'traces.zip','x') as z:
+                z.writestr('decky-sidebar.log','\n'.join(map(json.dumps,active)))
+                z.writestr('decky-sidebar.log.1','\n'.join(map(json.dumps,older)))
+                view = _lossless_action_replay(z,op)['traceGroupsV1']
+            self.assertEqual(view['invalidRows'],2)
+            self.assertEqual(view['byPattern'],{'start-timeout-late':1,'ambiguous':3,'start-failed':1,
+                                               'start-only':1,'missing-start':1})
+            self.assertNotIn('100',json.dumps(view['byPattern']))
+
+    def test_lossless_failure_replay_keeps_writer_and_legacy_separate(self):
+        from log_lane_audit import audit_input_counts,lane_audit_decision_summary
+        from verify_log_decision_summary import verify_audited_zip_inputs
+        from build_joint_log_handoff import build_handoff
+        base = dict(event='lossless-action-finished',processPid=37,writerProcessCreation100ns=self.BIRTH,
+                    diagnosticSchema=2,ok=False,completed=False,stage='failed',elapsedMs=12)
+        known = dict(base,actionPhaseV1='owner',requestedOnV1=False,rawError='private')
+        timeout = dict(known,event='lossless-action-timeout')
+        del timeout['stage'],timeout['completed']
+        rows = [base,known,dict(known,processPid=38,writerPid=37),dict(known,writerProcessCreation100ns='123'),
+                dict(known,actionPhaseV1='private'),dict(known,requestedOnV1=1),
+                dict(known,ok=True,completed=True,stage='settled'),timeout,dict(known,stage='late')]
+        with fixture_directory() as folder:
+            path = Path(folder)/'lossless.zip'
+            mode=dict(event='steam-mode-read',diagnosticSchema=2,processPid=37,writerPid=38,pid=38,
+                      writerProcessCreation100ns=self.BIRTH,modeReadPath='live-path',elapsedMs=0)
+            mode.update(reason='live-busy',modeReadBusyKind='native-transport-lock',modeTransportWaitResult='busy',
+                        modeTransportWaitMs=750,modeTransportHolderAtBusy='sleep',modeTransportObservedHeldMs=1422,
+                        modeTransportSleepInspectExtraSlices=2,modeTransportSleepOperationAtBusy='sleep.inspect')
+            live=json.dumps(mode).encode()+b'\r\n'
+            unrelated=json.dumps(dict(mode,processPid=38,pid=37,modeReadPath='private')).encode()+b'\n'
+            stop=dict(event='bootstrap-watch',diagnosticSchema=2,scope='loader-stop',processPid=37,
+                      writerProcessCreation100ns=self.BIRTH,pid=38,loaderBirth100ns='777',rawError='private')
+            started=json.dumps(dict(stop,bootstrapStage='loader-stop-started')).encode()+b'\r\n'
+            finished=json.dumps(dict(stop,bootstrapStage='loader-stop-finished',loaderStopWait=0,
+                loaderStopExitKnown=False,loaderStopRootExited=True,loaderStopExitQueryErrorV1=5)).encode()+b'\n'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                z.writestr('decky-sidebar.log',live+b'\n'.join(json.dumps(r).encode() for r in rows))
+                z.writestr('decky-sidebar.log.1',json.dumps(dict(known,requestedOnV1=True)))
+                z.writestr('decky-sidebar.log.prev',b'bad\n[]\n'+unrelated+live[:-2])
+                z.writestr('decky-sidebar.log.previous',live)
+                z.writestr('DECKY-SIDEBAR.LOG.PREVIOUS',live)
+                z.writestr('nested/decky-sidebar.log',json.dumps(known))
+                z.writestr('decky-loader-lifecycle.log.1',started)
+                z.writestr('decky-loader-lifecycle.log',finished)
+            ar = audit_zip(path,{'baseEvents':[]})
+            inputs = verify_audited_zip_inputs(dict(archives=[ar]),[path])
+            summary = lane_audit_decision_summary([ar],audit_input_counts([ar]))
+            raw = json.dumps(dict(laneAuditDecisionSummary=summary)).encode()
+            def project(integrity='verified'):
+                verifier = dict(state='verified',auditedZipInputs=inputs,reportLaneCounts=dict(state='verified'),
+                    archiveIntegrity=dict(state=integrity),
+                    laneInputBindingV1=dict(summary=dict(byteLength=len(raw),sha256=hashlib.sha256(raw).hexdigest())),
+                    keyFeedbackLaneInputAlignmentV1=dict(state='comparison-inputs-not-verified'),
+                    keyFeedbackComparisonVerification=dict(state='comparison-content-mismatch'))
+                return build_handoff(raw,json.dumps(verifier).encode())['lane']['inputs'][0]
+            view = project()['losslessActionV1']
+            self.assertNotIn('private',json.dumps(view))
+            active = view['members']['decky-sidebar.log']
+            self.assertEqual(active['byStage'],dict(failed=4,late=1,timeout=1))
+            self.assertEqual(active['phaseState'],dict(reported=3,unreported=1,invalid=2))
+            self.assertEqual(active['byPhaseAndDirection'],{'owner':{'off':3}})
+            self.assertEqual(view['members']['decky-sidebar.log.1']['byPhaseAndDirection'],{'owner':{'on':1}})
+            self.assertNotIn('losslessActionV1',project('incomplete-or-mismatch'))
+            self.assertNotIn('deckyModeReadVolumeV1',project('incomplete-or-mismatch'))
+            self.assertNotIn('deckyLoaderV1',project('incomplete-or-mismatch'))
+            loader=project()['deckyLoaderV1']
+            self.assertNotIn('private',json.dumps(loader))
+            pair,=loader['stopIdentities']
+            self.assertEqual((pair['reportedWriter'],pair['coverage']),('export-writer','both-retained'))
+            self.assertEqual(pair['firstFinish']['loaderStopExitQueryErrorV1'],5)
+            self.assertEqual(pair['firstStart']['rawLineSha256'],hashlib.sha256(started).hexdigest())
+            entry=inputs['deckyLoaderReplayV1']['byArchiveSha256'][ar['zipSha256']]
+            entry['archiveSha256']='f'*64
+            self.assertNotIn('deckyLoaderV1',project())
+            entry['archiveSha256']=ar['zipSha256']
+            modes=project()['deckyModeReadVolumeV1']['members']
+            self.assertNotIn('private',json.dumps(modes))
+            self.assertNotIn('nested/decky-sidebar.log',modes)
+            self.assertEqual(modes['decky-sidebar.log.previous'],dict(state='ambiguous-or-noncanonical'))
+            first,=modes['decky-sidebar.log']['groups']
+            self.assertEqual((first['reportedWriter'],first['modeReadPath'],first['zeroElapsedRows']),
+                             ('export-writer','live-path',1))
+            self.assertEqual(first['example']['rawLineSha256'],hashlib.sha256(live).hexdigest())
+            wait=first['transportWaitV1']['byResult']['busy']
+            self.assertEqual(wait['byExtraSlices']['two']['rows'],1)
+            self.assertEqual(wait['maxObserved']['sleepOperation'],'sleep.inspect')
+            busy=first['outcomesV1']['busy-native-transport-lock']['first']
+            self.assertEqual((busy['observedHolder'],busy['waitMs'],busy['observedHeldMs']),('sleep',750,1422))
+            prev=modes['decky-sidebar.log.prev']
+            self.assertEqual((prev['state'],prev['invalidOrNonObjectLines'],prev['unterminatedTailBytes']),
+                             ('partial',2,len(live)-2))
+            other,=prev['groups']
+            self.assertEqual((other['reportedWriter'],other['modeReadPath'],other['example']['byteOffset']),
+                             ('other-writer','unrecognized',7))
+            from measure_log_zip_delta import measure_snapshot
+            for member in measure_snapshot(path,['decky-sidebar.log','decky-sidebar.log.prev'])['members']:
+                self.assertEqual(member['deckyModeReadVolumeV1']['groups'],modes[member['member']]['groups'])
+            ar['commonEvidence']['runningNativeBuildV1']={'state':'tampered'}
+            refused=verify_audited_zip_inputs(dict(archives=[ar]),[path])
+            self.assertNotIn('deckyModeReadReplayV1',refused)
+            self.assertNotIn('deckyLoaderReplayV1',refused)
+
+    def test_build_marker_replay_rejects_coordinated_report_summary_edits(self):
+        from log_lane_audit import RUNNING_NATIVE_SCOPE, NATIVE_BUILD_MARKER, lane_audit_decision_summary, audit_input_counts
+        from verify_log_decision_summary import verify_report_lane_counts, verify_audited_zip_inputs
+        from build_joint_log_handoff import build_handoff
+        op = json.loads(self.manifest().split('exportOperation=')[1])
+        marker = NATIVE_BUILD_MARKER+'a'*64
+        build = dict(schemaVersion=1,evidenceScope=RUNNING_NATIVE_SCOPE,markerKnown=True,compiledMarker=marker,
+                     writerPid=37,writerProcessCreation100ns=self.BIRTH)
+        with fixture_directory() as folder:
+            path = Path(folder)/'build-binding.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',self.manifest()+'nativeSha256='+'b'*64+'\n')
+                z.writestr('log-export-availability.json',json.dumps(dict(exportOperation=op,runningNativeBuild=build)))
+            ar = audit_zip(path,{'baseEvents':[]})
+            counts = audit_input_counts([ar])
+            summary = lane_audit_decision_summary([ar],counts)
+            report = dict(archives=[ar],auditInputCounts=counts,laneAuditDecisionSummary=summary,
+                          runningNativeBuildProjectionVersion=1)
+            def replay():
+                return verify_audited_zip_inputs(report,[path])['nativeBuildReplayV1']
+            result = replay()
+            self.assertEqual(result['state'],'verified')
+            observed = result['byArchiveSha256'][ar['zipSha256']]
+            self.assertEqual(observed['running']['reportedCompiledMarker'],marker)
+            self.assertEqual(observed['disk']['nativeSha256'],'b'*64)
+            self.assertEqual(observed['disk']['scopeState'],'unreported')
+            raw = json.dumps(dict(laneAuditDecisionSummary=summary)).encode()
+            def project(check):
+                verifier = dict(state='verified',auditedZipInputs=dict(state='verified',nativeBuildReplayV1=check),
+                    reportLaneCounts=dict(state='verified'),archiveIntegrity=dict(state='verified'),
+                    laneInputBindingV1=dict(summary=dict(byteLength=len(raw),sha256=hashlib.sha256(raw).hexdigest())),
+                    keyFeedbackLaneInputAlignmentV1=dict(state='comparison-inputs-not-verified'),
+                    keyFeedbackComparisonVerification=dict(state='comparison-content-mismatch'))
+                return build_handoff(raw,json.dumps(verifier).encode())['lane']['inputs'][0]
+            self.assertEqual(project(result)['nativeBuildV1'],observed)
+            self.assertNotIn('nativeBuildV1',project(dict(result,state='incomplete-or-mismatch')))
+            ar['manifest']['nativeSha256']='d'*64
+            self.assertEqual(replay()['state'],'incomplete-or-mismatch')
+            ar['manifest']['nativeSha256']='b'*64
+            for x in (ar['commonEvidence'],summary['inputs'][0]):
+                x['runningNativeBuildV1']['reportedCompiledMarker']=NATIVE_BUILD_MARKER+'c'*64
+            self.assertEqual(verify_report_lane_counts(report)['state'],'verified')
+            self.assertEqual(replay()['state'],'incomplete-or-mismatch')
+            self.assertNotIn('byArchiveSha256',replay())
+
     def test_build_marker_needs_export_operation_and_writer(self):
         from log_lane_audit import RUNNING_NATIVE_SCOPE, NATIVE_BUILD_MARKER, lane_audit_decision_summary, audit_input_counts
         from verify_log_decision_summary import verify_report_lane_counts
@@ -5062,6 +8146,9 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
                 view = summary['inputs'][0]['runningNativeBuildV1']
                 self.assertEqual(view['state'],state)
                 self.assertEqual(view.get('reportedCompiledMarker'),marker if state.startswith('same-') else None)
+                from verify_log_decision_summary import verify_audited_zip_inputs
+                original = verify_audited_zip_inputs(dict(archives=[archive]),[path])['nativeBuildReplayV1']
+                self.assertEqual(original['byArchiveSha256'][archive['zipSha256']]['running'],view)
                 report = dict(archives=[archive],auditInputCounts=counts,laneAuditDecisionSummary=summary,
                               runningNativeBuildProjectionVersion=1)
                 self.assertEqual(verify_report_lane_counts(report)['state'],'verified')
@@ -5141,6 +8228,612 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
         counts = common['inputCaptureQueueNoticesV1']['members'][detail]
         self.assertEqual(counts,dict(validRows=8,invalidRows=0,reportedEvictions=16,
                                      extraCopyRows=3,extraCopiesDropped=47,invalidExtraCopyRows=4))
+
+    def test_capture_volume_counts_physical_bytes_and_separates_writer_clocks(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        from build_joint_log_handoff import capture_diagnostics
+        name='input-capture.jsonl'
+        base=dict(kind='sample',writerPid=37,writerProcessCreation100ns=self.BIRTH,t=400)
+        def line(**kw):
+            return json.dumps(dict(base,**kw)).encode()+b'\r\n'
+        first=b'\xef\xbb\xbf'+line(t=399)
+        raw=(first+line()+line(t=401)+line(t=True)+line(writerProcessCreation100ns='123')+
+             line(writerPid=38)+line(kind='controller-family-imu',family='neptune-hid',neptuneCopiesV1=16)+
+             line(kind=['private'])+b'\n[]\n{')
+        with fixture_directory() as folder:
+            path=Path(folder)/'capture-volume.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                z.writestr(name,raw)
+                z.writestr(name+'.prev',line())
+                z.writestr(name.upper()+'.PREV',line())
+            ar=audit_zip(path,{'baseEvents':[]})
+            result=verify_neptune_streams(dict(archives=[ar],neptuneStreamReplayVersion=3),[path])
+            self.assertEqual(result['state'],'verified',result)
+            row=dict(laneAssessmentV1=dict(memberReads='reported-complete'))
+            capture_diagnostics(row,dict(inputIndex=0,archiveSha256=ar['zipSha256']),
+                dict(archiveIntegrity=dict(state='verified'),neptuneStreams=dict(result,replayVersion=3)))
+            members=row['inputCaptureVolumeV1']['members']
+            self.assertEqual(list(members),[name])
+            view=members[name]
+            self.assertEqual(view['memberBytes'],len(raw))
+            self.assertEqual(view['nonObjectOrBlankBytes'],5)
+            physical=view['physicalVolumeV1']
+            self.assertEqual((physical['unclassifiedCompleteBytes'],physical['unterminatedTailBytes']),(4,1))
+            by={(g['kind'],g['reportedWriter'],g['tickVsExportStart']):g for g in physical['groups']}
+            self.assertEqual(sum(g['bytes'] for g in by.values()),len(raw)-5)
+            self.assertEqual(by['sample','export-writer','before']['first']['rawLineSha256'],
+                             hashlib.sha256(first).hexdigest())
+            self.assertEqual(by['sample','export-writer','after']['first']['line'],3)
+            self.assertEqual(by['sample','same-pid-other-birth','unbound']['rows'],1)
+            self.assertEqual(by['controller-family-imu','export-writer','tied']['rows'],1)
+            groups=view['byWriter']
+            self.assertEqual(groups['export-writer']['sample']['bytesByRowTick'],dict(
+                beforeStart=len(first),atStart=len(line()),afterStart=len(line(t=401)),unknown=len(line(t=True))))
+            self.assertEqual(groups['export-writer']['neptune-imu']['rows'],1)
+            self.assertEqual(groups['same-pid-other-birth']['sample']['rows'],1)
+            self.assertNotIn('bytesByRowTick',groups['other-writer']['sample'])
+            self.assertNotIn('private',json.dumps(view))
+            self.assertEqual(sum(c['physicalLineBytes'] for g in groups.values() for c in g.values()),len(raw)-5)
+
+    def test_capture_volume_neptune_flags_partition_only_marked_samples_and_suffix(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        from ai_log_reader import _neptune_sample_flags
+        name='input-capture.jsonl'
+        def line(bus,**changes):
+            motion=dict(calibrationOwner='neptune-session',sampleObserved=True,processed=True,
+                        sourcePairProven=True,orientationFinite=True)
+            motion.update(changes)
+            row=dict(kind='sample',t=399,writerPid=37,writerProcessCreation100ns=self.BIRTH,
+                     busTick=bus,controllerMotion=motion)
+            return json.dumps(row).encode()+b'\r\n'
+        rows=[line(1),line(2,sampleObserved=False,processed=False,sourcePairProven=False),
+              line(3,processed=False,sourcePairProven=False),line(4,sourcePairProven=False),
+              line(5,orientationFinite=False),line(6,processed=False),line(7,processed=1),
+              line(8,calibrationOwner='other'),line(9)]
+        self.assertEqual(_neptune_sample_flags({'sampleObserved':True}),'incomplete')
+        with fixture_directory() as folder:
+            paths=[];archives=[]
+            for i,batch in enumerate((rows[:1],rows)):
+                path=Path(folder)/f'flags-{i}.zip'
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                    z.writestr(name,b''.join(batch))
+                paths.append(path)
+                archives.append(audit_zip(path,{'baseEvents':[]}))
+            result=verify_neptune_streams(dict(archives=archives,neptuneStreamReplayVersion=3),paths[::-1])
+            view=result['captureVolumeByArchiveV1'][archives[-1]['zipSha256']]
+            hit,=view['sharedSamplePrefixesV1']
+            for i,v in enumerate((view['members'][name],hit['remainingVolumeV1'])):
+                sample,=v['physicalVolumeV1']['groups']
+                self.assertEqual((sample['rows'],sample['bytes'],sample['first']['line']),
+                                 (9-i,len(b''.join(rows[i:])),1+i))
+                flags=sample['neptuneFlagsV1']
+                self.assertEqual(sum(g['bytes'] for g in flags.values()),sample['bytes']-len(rows[7]))
+                self.assertEqual({k:g['rows'] for k,g in flags.items()},
+                    {'pair-finite-orientation':2-i,'no-snapshot':1,'no-processor-result':1,
+                     'processed-pair-unproven':1,'pair-nonfinite-orientation':1,'conflict':1,'invalid-flags':1})
+                self.assertEqual(flags['pair-finite-orientation']['first']['line'],9 if i else 1)
+                self.assertEqual(flags['no-snapshot']['first']['rawLineSha256'],hashlib.sha256(rows[1]).hexdigest())
+
+    def test_capture_volume_imu_identity_and_packing_are_not_extra_rows(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        from steamdeck_field_fixture import read_input
+        from route_log_field_returns import intake_receipt
+        name='input-capture.jsonl'
+        base=dict(kind='controller-family-imu',family='neptune-hid',writerPid=37,
+                  writerProcessCreation100ns=self.BIRTH,powerGeneration=1,rawGeneration=2,
+                  capturedAt=390,t=399,sampleAgeMs=8)
+        keyed=dict(base,neptuneRevSeqV1=[7,0])
+        packed=dict(keyed,neptuneCopiesV1=16)
+        rows=[base,keyed,packed,packed,dict(keyed,neptuneCopiesV1=2),
+              dict(base,neptuneCopiesV1=2),dict(keyed,neptuneCopiesV1=True),
+              dict(keyed,neptuneRevSeqV1=[0,1]),dict(keyed,neptuneRevSeqV1=[1,True]),
+              dict(keyed,capturedAt=400),dict(keyed,family='private-family')]
+        raw=[json.dumps(r).encode()+b'\r\n' for r in rows]
+        with fixture_directory() as folder:
+            paths=[];archives=[]
+            for i,records in enumerate((raw[:3],raw)):
+                path=Path(folder)/f'imu-volume-{i}.zip'
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                    z.writestr('log-export-availability.json',json.dumps(dict(
+                        exportOperation=json.loads(self.manifest().split('exportOperation=')[1]))))
+                    z.writestr(name,b''.join(records))
+                paths.append(path)
+                archives.append(audit_zip(path,{'baseEvents':[]}))
+            sd={}
+            with zipfile.ZipFile(paths[-1]) as z:
+                read_input(z,(37,self.BIRTH),400,backlog=sd)
+            result=verify_neptune_streams(dict(archives=archives,neptuneStreamReplayVersion=3),paths)
+            view=result['captureVolumeByArchiveV1'][archives[-1]['zipSha256']]
+            physical=view['members'][name]['physicalVolumeV1']
+            self.assertEqual(physical,sd['memberFootprints'][name]['physicalVolumeV1'])
+            group,=physical['groups']
+            self.assertEqual(group['rows'],11)
+            states=group['imuIdentityV1']
+            self.assertEqual({k:v['rows'] for k,v in states.items()},
+                {'legacy-no-key':1,'keyed':1,'keyed-packed':3,'invalid-copies':2,
+                 'invalid-report-key':2,'invalid-clock-or-generation':1,'other-or-unknown-family':1})
+            self.assertEqual(sum(v['bytes'] for v in states.values()),sum(map(len,raw)))
+            self.assertEqual(states['keyed-packed']['first']['line'],3)
+            self.assertNotIn('private',json.dumps(physical))
+            hit,=view['sharedSamplePrefixesV1']
+            suffix,=hit['remainingVolumeV1']['physicalVolumeV1']['groups']
+            quick=intake_receipt(paths[-1],previous=paths[0],capture_volume=True)
+            self.assertEqual(quick['captureVolumeIntakeV1']['members'][name]['groups'],[suffix])
+            self.assertEqual(suffix['imuIdentityV1']['keyed-packed']['first']['line'],4)
+            self.assertEqual(suffix['imuIdentityV1']['keyed-packed']['rows'],2)
+
+    def test_capture_volume_admission_owner_is_not_inferred_from_switches(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        from steamdeck_field_fixture import read_input
+        name='input-capture.jsonl'
+        base=dict(kind='hc-motion-runtime-admission',writerPid=37,writerProcessCreation100ns=self.BIRTH,
+                  t=399,motionAdmissionRouteV1='neptune-snapshot',pairProven=False,
+                  motionActionEnabled=True,targetGyroEnabled=True,motionEnabled=True)
+        rows=[base]+[dict(base,triggerOwner=v) for v in ('ymcc','steam','steam',None,['private'])]
+        raw=[json.dumps(r).encode()+b'\n' for r in rows]
+        with fixture_directory() as folder:
+            path=Path(folder)/'trigger-owner.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                z.writestr(name,b''.join(raw))
+            sd={}
+            with zipfile.ZipFile(path) as z:
+                read_input(z,(37,self.BIRTH),400,backlog=sd)
+            ar=audit_zip(path,{'baseEvents':[]})
+            result=verify_neptune_streams(dict(archives=[ar],neptuneStreamReplayVersion=3),[path])
+            physical=result['captureVolumeByArchiveV1'][ar['zipSha256']]['members'][name]['physicalVolumeV1']
+            self.assertEqual(physical,sd['memberFootprints'][name]['physicalVolumeV1'])
+            groups={g['triggerOwner']:g for g in physical['groups']}
+            self.assertEqual({k:g['rows'] for k,g in groups.items()},
+                             {'unreported':1,'ymcc':1,'steam':2,'invalid':2})
+            self.assertEqual(groups['steam']['first']['line'],3)
+            self.assertEqual(groups['ymcc']['first']['rawLineSha256'],hashlib.sha256(raw[1]).hexdigest())
+            self.assertNotIn('private',json.dumps(physical))
+
+    def test_capture_volume_admission_switches_preserve_same_route_changes(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        from steamdeck_field_fixture import read_input
+        name='input-capture.jsonl'
+        base=dict(kind='hc-motion-runtime-admission',writerPid=37,writerProcessCreation100ns=self.BIRTH,
+                  t=399,motionAdmissionRouteV1='neptune-snapshot',pairProven=False)
+        flags=[(True,True,True),(True,True,True),(False,False,False),(True,False,False),
+               (False,True,False),(True,True,False),(True,False,True),(1,True,True)]
+        rows=[dict(base,motionActionEnabled=a,targetGyroEnabled=t,motionEnabled=m) for a,t,m in flags]
+        rows.extend([base,dict(base,motionEnabled=False),dict(base,motionActionEnabled='private')])
+        raw=[json.dumps(r).encode()+b'\n' for r in rows]
+        with fixture_directory() as folder:
+            path=Path(folder)/'switches.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                z.writestr(name,b''.join(raw))
+            sd={}
+            with zipfile.ZipFile(path) as z:
+                read_input(z,(37,self.BIRTH),400,backlog=sd)
+            ar=audit_zip(path,{'baseEvents':[]})
+            result=verify_neptune_streams(dict(archives=[ar],neptuneStreamReplayVersion=3),[path])
+            physical=result['captureVolumeByArchiveV1'][ar['zipSha256']]['members'][name]['physicalVolumeV1']
+            self.assertEqual(physical,sd['memberFootprints'][name]['physicalVolumeV1'])
+            groups={g['motionSwitchesV1']:g for g in physical['groups']}
+            self.assertEqual({k:g['rows'] for k,g in groups.items()},
+                {'on/on/on':2,'off/off/off':1,'on/off/off':1,'off/on/off':1,'on/on/off':1,
+                 'on/off/on':1,'invalid':2,'unreported':1,'incomplete':1})
+            self.assertEqual(groups['off/off/off']['first']['line'],3)
+            self.assertEqual(groups['on/off/off']['first']['rawLineSha256'],hashlib.sha256(raw[3]).hexdigest())
+            self.assertEqual(sum(g['bytes'] for g in groups.values()),sum(map(len,raw)))
+            self.assertNotIn('private',json.dumps(physical))
+
+    def test_capture_volume_admission_route_is_not_controller_processing(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        from steamdeck_field_fixture import read_input
+        name='input-capture.jsonl'
+        base=dict(kind='hc-motion-runtime-admission',writerPid=37,writerProcessCreation100ns=self.BIRTH,t=399)
+        rows=[dict(base,pairProven=False)]
+        for route,pair in [('windows',False),('windows',True),('windows',1),('neptune-snapshot',False),
+                           ('neptune-no-snapshot',False),('legion-snapshot',True),(['private'],False)]:
+            rows.append(dict(base,motionAdmissionRouteV1=route,pairProven=pair))
+        with fixture_directory() as folder:
+            paths=[];archives=[]
+            for i,batch in enumerate((rows[:1],rows)):
+                path=Path(folder)/f'admission-{i}.zip'
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                    z.writestr(name,b''.join(json.dumps(r).encode()+b'\n' for r in batch))
+                paths.append(path)
+                archives.append(audit_zip(path,{'baseEvents':[]}))
+            sd={}
+            with zipfile.ZipFile(paths[-1]) as z:
+                read_input(z,(37,self.BIRTH),400,backlog=sd)
+            result=verify_neptune_streams(dict(archives=archives,neptuneStreamReplayVersion=3),paths)
+            view=result['captureVolumeByArchiveV1'][archives[-1]['zipSha256']]
+            physical=view['members'][name]['physicalVolumeV1']
+            self.assertEqual(physical,sd['memberFootprints'][name]['physicalVolumeV1'])
+            self.assertNotIn('private',json.dumps(physical))
+            def keys(v):
+                return {(g['motionAdmissionRouteV1'],g['windowsPairState']) for g in v['groups']}
+            expected={('windows','unproven'),('windows','proven'),('windows','unknown'),
+                      ('neptune-snapshot','not-applicable'),('neptune-no-snapshot','not-applicable'),
+                      ('legion-snapshot','conflict'),('unrecognized','unknown')}
+            self.assertEqual(keys(physical),expected|{('unreported','unknown')})
+            hit,=view['sharedSamplePrefixesV1']
+            self.assertEqual(keys(hit['remainingVolumeV1']['physicalVolumeV1']),expected)
+
+    def test_capture_volume_lf_complete_matches_sd_without_promoting_valid_tail(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        from steamdeck_field_fixture import read_input
+        name='input-capture.jsonl'
+        def record(kind,tick):
+            return json.dumps(dict(kind=kind,t=tick,writerPid=37,writerProcessCreation100ns=self.BIRTH)).encode()
+        raw=record('device-sleep',399)+b'\n'+record('device-wake',401)+b'\r\n'+record('stop',402)
+        with fixture_directory() as folder:
+            path=Path(folder)/'capture-tail.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                z.writestr(name,raw)
+            sd={}
+            with zipfile.ZipFile(path) as z:
+                read_input(z,(37,self.BIRTH),400,backlog=sd)
+            ar=audit_zip(path,{'baseEvents':[]})
+            result=verify_neptune_streams(dict(archives=[ar],neptuneStreamReplayVersion=3),[path])
+            view=result['captureVolumeByArchiveV1'][ar['zipSha256']]['members'][name]
+            self.assertEqual(view['byWriter']['export-writer']['otherObject']['rows'],3)
+            physical=view['physicalVolumeV1']
+            self.assertEqual(physical,sd['memberFootprints'][name]['physicalVolumeV1'])
+            self.assertEqual(physical['unterminatedTailBytes'],len(record('stop',402)))
+            self.assertEqual([(g['kind'],g['tickVsExportStart']) for g in physical['groups']],
+                             [('device-sleep','before'),('device-wake','after')])
+
+    def test_capture_io_progress_by_input_keeps_rejections_out_of_baseline(self):
+        from ai_log_reader import capture_io_progress
+        from steamdeck_field_fixture import capture_io_evidence
+        from verify_log_decision_summary import verify_neptune_streams
+        from build_joint_log_handoff import capture_diagnostics
+        with fixture_directory() as folder:
+            paths=[];archives=[];seen={};sd=[]
+            def add(n,tick,count,last,birth=self.BIRTH,stage='stream-write',legacy=False):
+                manifest=self.manifest(ordinal=str(n),id=f'37-400-{n}',writerProcessCreation100ns=birth)
+                op=json.loads(manifest.split('exportOperation=')[1])
+                doc=AuditTests.capture_failure_receipt()
+                doc['exportOperation']=op
+                io=doc['inputCaptureLogFailureEvidence']
+                counts=dict.fromkeys(io['countsByStage'],0)
+                counts['stream-write']=count
+                io.update(countsByStage=counts,failureObservations=count,counterSaturated=count==2**53-1,
+                    first=dict(stage='stream-write',tickMs=410) if count else None,
+                    last=dict(stage=stage,tickMs=last) if count else None)
+                if not legacy:
+                    io.update(schema='ymcc.input-capture-log-failures/2',writerLifetimeKnown=True,
+                              writerProcessCreation100ns=birth,snapshotTickMs=tick)
+                path=Path(folder)/f'io-{len(paths)}.zip'
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',manifest)
+                    z.writestr('log-export-availability.json',json.dumps(doc))
+                paths.append(path)
+                archives.append(audit_zip(path,{'baseEvents':[]}))
+                writer=(37,birth)
+                snap=capture_io_evidence(doc,writer,op)
+                progress,update=capture_io_progress(snap,n,writer,seen)
+                sd.append(progress)
+                seen.update(update)
+            add(1,420,1,410)
+            add(2,430,1,410)
+            add(3,440,2,412)
+            add(4,450,0,0)
+            add(5,430,1,410)
+            add(6,460,3,445)
+            add(7,470,3,446)
+            add(8,480,4,460)
+            add(9,490,4,460,legacy=True)
+            add(10,500,0,0,birth='123')
+            add(11,510,2**53-1,501)
+            add(12,520,2**53-1,519)
+            report=dict(archives=archives+[archives[0]],neptuneStreamReplayVersion=3)
+            replay=verify_neptune_streams(report,paths[::-1])
+            self.assertEqual(replay['state'],'verified',replay)
+            outcomes=[]
+            for i,ar in enumerate(report['archives']):
+                row=dict(laneAssessmentV1=dict(memberReads='reported-complete'))
+                capture_diagnostics(row,dict(inputIndex=i,archiveSha256=ar['zipSha256']),
+                    dict(archiveIntegrity=dict(state='verified'),neptuneStreams=dict(replay,replayVersion=3)))
+                view=row.get('inputCaptureIoProgressV1')
+                if i<len(sd):
+                    self.assertEqual(view,sd[i])
+                outcomes.append(view and view['comparison'])
+            self.assertEqual(outcomes,['initial','later','witness-conflict','counter-regression',
+                'clock-not-advancing','later','witness-conflict','later',None,'initial','saturated',
+                'saturated','repeat-or-older'])
+            self.assertEqual(sd[1]['additionalObservations'],0)
+            self.assertEqual((sd[5]['previousOrdinal'],sd[5]['delta']['stream-write']),(2,2))
+            self.assertEqual((sd[7]['previousOrdinal'],sd[7]['additionalObservations']),(6,1))
+
+    def test_capture_io_handoff_replays_receipt_without_queue_or_birth_backfill(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        from build_joint_log_handoff import capture_diagnostics
+        manifest=self.manifest()
+        op=json.loads(manifest.split('exportOperation=')[1])
+        with fixture_directory() as folder:
+            def read(case,version=3):
+                receipt=AuditTests.capture_failure_receipt()
+                fault=receipt['inputCaptureLogFailureEvidence']
+                fault['first']['private']='private'
+                fault['rotationV1']=dict(replaced=1,closeFailures=0,replaceFailures=8,lastAttemptFailed=False,
+                                         lastFailure=dict(stage='replace',tickMs=100,win32Error=32))
+                fault['rotationRetryV1']=dict(firstFailureTickMs=100,failedAttempts=1,sharingFailures=1,
+                                               successStartTickMs=1101)
+                if case=='invalid-rotation':
+                    fault['rotationV1']['lastFailure']['unexpected']='private'
+                if case.startswith('v2'):
+                    fault.update(schema='ymcc.input-capture-log-failures/2',writerLifetimeKnown=True,
+                        writerProcessCreation100ns=op['writerProcessCreation100ns'],snapshotTickMs=1200)
+                    if case=='v2-old':
+                        fault['writerProcessCreation100ns']='123'
+                    if case=='v2-clock':
+                        fault['snapshotTickMs']=399
+                    if case=='v2-unknown':
+                        fault.update(writerLifetimeKnown=False,writerProcessCreation100ns=None)
+                receipt['exportOperation']=op
+                if case=='foreign':
+                    fault['writerPid']=38
+                if case=='invalid':
+                    fault['last']['tickMs']=True
+                if case=='other-operation':
+                    receipt['exportOperation']=dict(op,writerProcessCreation100ns='123')
+                path=Path(folder)/(case+'.zip')
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',manifest)
+                    z.writestr('log-export-availability.json',json.dumps(receipt))
+                    if case.startswith('edge'):
+                        row=dict(writerPid=37,writerProcessCreation100ns=self.BIRTH,t=1100)
+                        tail=json.dumps(row).encode()
+                        head=json.dumps(dict(row,t=1101)).encode()
+                        if case=='edge-birth':
+                            tail=json.dumps(dict(row,writerProcessCreation100ns='123')).encode()
+                        if case=='edge-blank':
+                            tail+=b'\n\n'
+                        if case=='edge-invalid':
+                            head=b'broken\n'+head
+                        if case=='edge-extra':
+                            z.writestr('input-capture.jsonl.1',tail)
+                        z.writestr('input-capture.jsonl',head+b'\r\n{}')
+                        z.writestr('input-capture.jsonl.prev',b'{}\n'+tail)
+                    if case=='alias':
+                        z.writestr('LOG-EXPORT-AVAILABILITY.JSON',json.dumps(receipt))
+                ar=audit_zip(path,{'baseEvents':[]})
+                ar['commonEvidence']['inputCaptureLogFailureEvidence']={'private':'private'}
+                report=dict(archives=[ar],neptuneStreamReplayVersion=version)
+                result=verify_neptune_streams(report,[path])
+                self.assertEqual(result['state'],'verified',result)
+                row=dict(laneAssessmentV1=dict(memberReads='reported-complete'))
+                capture_diagnostics(row,dict(inputIndex=0,archiveSha256=ar['zipSha256']),
+                    dict(archiveIntegrity=dict(state='verified'),neptuneStreams=dict(result,replayVersion=version)))
+                return row.get('inputCaptureIoV1')
+            io=read('ok')
+            self.assertEqual(io['failureObservations'],3)
+            self.assertEqual(io['rotation']['state'],'replacement-after-failure')
+            self.assertTrue(io['rotation']['lastFailure']['sharingViolation'])
+            self.assertFalse(io['rotation']['lastFailure']['handleOwnerProven'])
+            self.assertEqual(io['rotationRetryV1']['lastFailureToSuccessStartMs'],1001)
+            bound=read('v2')
+            self.assertEqual(bound['binding'],'writer-bound')
+            self.assertEqual(bound['writerProcessCreation100ns'],op['writerProcessCreation100ns'])
+            self.assertEqual(bound['snapshotTickMs'],1200)
+            self.assertEqual(read('v2-unknown')['binding'],'export-operation-only')
+            self.assertIsNone(read('v2-old'))
+            self.assertIsNone(read('v2-clock'))
+            edge=read('edge')['rotationBoundary']
+            self.assertTrue(edge['spansSuccessStart'])
+            self.assertFalse(edge['sameRotationProven'] or edge['spansRetryThreshold'])
+            self.assertEqual(edge['previousLastRef']['byteOffset'],3)
+            self.assertFalse(edge['previousLastRef']['lfTerminated'])
+            head=json.dumps(dict(writerPid=37,writerProcessCreation100ns=self.BIRTH,t=1101)).encode()+b'\r\n'
+            self.assertEqual(edge['activeFirstRef']['rawLineSha256'],hashlib.sha256(head).hexdigest())
+            for case in ('edge-extra','edge-blank','edge-invalid','edge-birth'):
+                self.assertNotIn('rotationBoundary',read(case),case)
+            invalid=read('invalid-rotation')
+            self.assertEqual(invalid['rotation'],dict(state='unqualified'))
+            self.assertEqual(invalid['rotationRetryV1'],dict(state='unqualified'))
+            self.assertFalse(io['writerLifetimeKnown'] or io['durableDeliveryProven'] or io['exportFlushOk'])
+            self.assertTrue(io['streamGoodAtSnapshot'])
+            self.assertEqual(io['failureWitnessesV1']['first'],dict(stage='stream-flush',tickMs=0))
+            self.assertNotIn('private',json.dumps(io))
+            for case in ('foreign','invalid','other-operation','alias'):
+                self.assertIsNone(read(case),case)
+            self.assertIsNone(read('legacy',2))
+
+    def test_eviction_batch_ordinal_reaches_verified_handoff(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        from build_joint_log_handoff import capture_diagnostics
+        manifest=self.manifest(id='37-400-1',startedTickMs='400',ordinal='1')
+        q=AuditTests.capture_queue_receipt(0)['inputCaptureQueueEvidence']
+        q.update(schema='ymcc.input-capture-queue-export/2',writerLifetimeKnown=True,
+                 writerProcessCreation100ns=self.BIRTH,snapshotTickKnown=True,snapshotTickMs=410,
+                 activeDrainBatches=1,drainBatchesStarted=4,rowsTakenByDrains=6,
+                 evictionsTakenByDrains=5,evictionsSinceLastDrainOrReset=0,
+                 evictionBatchesV1=dict(affected=2,peakSlots=3),
+                 drainCounterLimit=(1<<53)-1,drainCounterSaturated=False,
+                 scope='current-Native-queue-and-drain-batches;not-row-completion-or-file-delivery')
+        first=dict(kind='sample-queue-drop',writerPid=37,writerProcessCreation100ns=self.BIRTH,
+                   reason='diagnostic-writer-backlog',dropped=2,t=399,evictionBatchV1=1)
+        first.update(neptuneSlotsDroppedV1=1,neptuneExtraCopiesDroppedV1=7)
+        later=dict(first,dropped=3,t=411,evictionBatchV1=2,neptuneSlotsDroppedV1=2)
+        raw=json.dumps(later).encode()+b'\r\n'
+        with fixture_directory() as folder:
+            path=Path(folder)/'ordinals.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',manifest)
+                z.writestr('log-export-availability.json',json.dumps(dict(
+                    exportOperation=json.loads(manifest.split('exportOperation=')[1]),inputCaptureQueueEvidence=q)))
+                z.writestr('input-capture.jsonl.prev',json.dumps(first))
+                z.writestr('input-capture.jsonl',raw+json.dumps(first).encode()+b'\n'+
+                           json.dumps(dict(first,writerPid=38)).encode())
+            ar=audit_zip(path,{'baseEvents':[]})
+            report=dict(archives=[ar],neptuneStreamReplayVersion=3)
+            result=verify_neptune_streams(report,[path])
+            self.assertEqual(result['state'],'verified',result)
+            row=dict(laneAssessmentV1=dict(memberReads='reported-complete'))
+            capture_diagnostics(row,dict(inputIndex=0,archiveSha256=ar['zipSha256']),
+                dict(archiveIntegrity=dict(state='verified'),neptuneStreams=dict(result,replayVersion=3)))
+            win=row['captureQueueNoticesV1']['noticeWindowV1']
+            self.assertEqual(win['throughSnapshotSlots'],4)
+            batch=win['evictionBatchV1']
+            self.assertEqual(batch['rows'],dict(throughSnapshot=1,repeated=1,noticeLater=1))
+            self.assertEqual(batch['slotsThroughSnapshot'],5)
+            self.assertEqual(batch['neptuneSlotNoticesV1'],dict(state='covered',reportedBatches=2,
+                neptuneSlots=3,otherSlots=2,foldConflicts=0))
+            self.assertEqual(batch['firstByState']['noticeLater']['rawLineSha256'],hashlib.sha256(raw).hexdigest())
+            self.assertEqual(batch['ordinalGapsV1']['unobservedOrdinals'],0)
+            empty=Path(folder)/'no-retained-notices.zip'
+            with zipfile.ZipFile(path) as source, zipfile.ZipFile(empty,'x') as dest:
+                for name in ('YeManCC-export-manifest.txt','log-export-availability.json'):
+                    dest.writestr(name,source.read(name))
+            missing=audit_zip(empty,{'baseEvents':[]})
+            verified=verify_neptune_streams(dict(archives=[missing],neptuneStreamReplayVersion=3),[empty])
+            empty_view=verified['captureQueueNoticesV1'][missing['zipSha256']]
+            self.assertEqual(empty_view['members'],{})
+            gap=empty_view['noticeWindowV1']['evictionBatchV1']
+            self.assertEqual(gap['state'],'partial')
+            self.assertEqual(gap['ordinalGapsV1']['byPosition'],dict(noneObserved=2))
+            ar['commonEvidence']['inputCaptureQueueEvidence']['reported']['evictionBatchesV1']['peakSlots']=4
+            self.assertNotIn('captureQueueNoticesV1',verify_neptune_streams(report,[path]))
+
+    def test_context_slots_do_not_inflate_physical_evictions(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        from build_joint_log_handoff import capture_diagnostics
+        notice=dict(kind='sample-queue-drop',writerPid=37,writerProcessCreation100ns=self.BIRTH,
+                    reason='diagnostic-writer-backlog',dropped=2,t=120)
+        rows=[notice]+[dict(notice,contextSlotsDroppedV1=n) for n in (0,2,3,False,None,-1)]
+        with fixture_directory() as folder:
+            path=Path(folder)/'evicted.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                z.writestr('input-capture.jsonl','\n'.join(map(json.dumps,rows)))
+            ar=audit_zip(path,{'baseEvents':[]})
+            report=dict(archives=[ar],neptuneStreamReplayVersion=3)
+            result=verify_neptune_streams(report,[path])
+            row=dict(laneAssessmentV1=dict(memberReads='reported-complete'))
+            capture_diagnostics(row,dict(inputIndex=0,archiveSha256=ar['zipSha256']),
+                dict(archiveIntegrity=dict(state='verified'),neptuneStreams=dict(result,replayVersion=3)))
+            self.assertNotIn('neptuneMotionV1',row)
+            gaps=row['captureQueueNoticesV1']['afterDropByMemberV1']['input-capture.jsonl']
+            self.assertEqual(gaps['windowStatesV1'],dict(noEligibleSample=6))
+            self.assertEqual(gaps['notices'],6)
+            self.assertEqual(gaps['examples'][1]['notice']['line'],3)
+            counts=row['captureQueueNoticesV1']['members']['input-capture.jsonl']
+            self.assertEqual(counts,dict(validRows=7,invalidRows=0,reportedEvictions=14,
+                                        contextRows=2,contextSlotsDropped=2,invalidContextRows=4))
+            ar['commonEvidence']['inputCaptureQueueNoticesV1']['members']['input-capture.jsonl']['contextSlotsDropped']=7
+            self.assertNotIn('captureQueueNoticesV1',verify_neptune_streams(report,[path]))
+
+    def test_queue_notice_conflict_distinct_variants_and_stable_pair(self):
+        from ai_log_reader import CaptureNoticeWindow
+        from itertools import permutations
+        def entry(name,n,dropped,end=b'\n'):
+            row=dict(kind='sample-queue-drop',reason='diagnostic-writer-backlog',t=1,
+                     evictionBatchV1=n,dropped=dropped)
+            return row,name,1,0,json.dumps(row).encode()+end
+        a=entry('input-capture.jsonl',2,10)
+        b=entry('input-capture.jsonl.prev',2,11)
+        copy=entry('input-capture.jsonl.1',2,10,b'\r\n')
+        c=entry('input-capture.jsonl.previous',2,12)
+        expected=None
+        for order in permutations((a,b,copy,c)):
+            window=CaptureNoticeWindow({},10)
+            for args in order:
+                window.add(*args)
+            batch=window.summary()['evictionBatchV1']
+            self.assertEqual(batch['state'],'inconsistent')
+            self.assertEqual(batch['rows']['conflict'],2)
+            self.assertEqual(batch['rows']['repeated'],1)
+            pair=batch['conflictEvidenceV1']
+            self.assertEqual(pair['ordinal'],2)
+            self.assertEqual(len(pair['rows']),2)
+            if expected is None:
+                expected=pair
+            self.assertEqual(pair,expected)
+            for ref in pair['rows']:
+                raw=next(x[-1] for x in (a,b,c) if x[1]==ref['member'])
+                self.assertEqual(ref['rawLineSha256'],hashlib.sha256(raw).hexdigest())
+                self.assertEqual(ref['dropped'],json.loads(raw)['dropped'])
+            window.add(*entry('earlier',1,5))
+            window.add(*entry('later',1,7))
+            self.assertEqual(window.summary()['evictionBatchV1']['conflictEvidenceV1']['ordinal'],1)
+        window=CaptureNoticeWindow({},10)
+        for i in range(1025):
+            window.add(*entry('many',1,i+1))
+        batch=window.summary()['evictionBatchV1']
+        self.assertEqual(batch['state'],'indexLimit')
+        self.assertNotIn('conflictEvidenceV1',batch)
+
+    def test_queue_notice_index_overflow_never_reports_order_dependent_counts(self):
+        from ai_log_reader import CaptureNoticeWindow
+        def observe(entries):
+            window=CaptureNoticeWindow({},50)
+            for n,dropped in entries:
+                row=dict(t=20,dropped=dropped,reason='diagnostic-writer-backlog')
+                if n is not None:
+                    row['evictionBatchV1']=n
+                window.add(row,'input-capture.jsonl',1,0,json.dumps(row).encode()+b'\n')
+            return window.summary()
+        full=[(i,1) for i in range(1,1025)]
+        repeats=[(1,1)]*25
+        exact=observe(full+repeats)['evictionBatchV1']
+        self.assertEqual(exact['state'],'unverifiedSnapshot')
+        self.assertEqual(exact['rows'],{'noSnapshotOrdinal':1024,'repeated':25})
+        other=[(None,1),(True,1),(2**53-1,1)]
+        for extra in ((1025,1),(1,2)):
+            rows=repeats+full+[extra]+other
+            for order in (rows,rows[::-1]):
+                summary=observe(order)
+                batch=summary['evictionBatchV1']
+                self.assertEqual(batch['state'],'indexLimit')
+                self.assertEqual(batch['rows'],dict(indexLimit=1050,unreported=1,invalid=1,saturated=1))
+                self.assertEqual(sum(batch['rows'].values()),sum(summary['rows'].values()))
+                self.assertEqual(set(batch['firstByState']),{'unreported','invalid','saturated'})
+                self.assertNotIn('conflictEvidenceV1',batch)
+                self.assertNotIn('distinctThroughSnapshot',batch)
+                self.assertNotIn('ordinalGapsV1',batch)
+
+    def test_queue_notice_conflict_handoff_matches_sd_and_intake(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        from build_joint_log_handoff import capture_diagnostics
+        from steamdeck_field_fixture import read_input
+        from route_log_field_returns import intake_receipt
+        base=dict(kind='sample-queue-drop',writerPid=37,writerProcessCreation100ns=self.BIRTH,
+                  reason='diagnostic-writer-backlog',evictionBatchV1=1,dropped=5,t=120)
+        a=json.dumps(base).encode()+b'\n'
+        b=json.dumps(dict(base,dropped=7)).encode()+b'\r\n'
+        rotations=[('input-capture.jsonl',a+a),('input-capture.jsonl.prev',b)]
+        expected=None
+        with fixture_directory() as folder:
+            for i,order in enumerate((rotations,rotations[::-1])):
+                path=Path(folder)/f'notice-conflict-{i}.zip'
+                op=json.loads(self.manifest().split('exportOperation=')[1])
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                    z.writestr('log-export-availability.json',json.dumps(dict(exportOperation=op)))
+                    for name,data in order:
+                        z.writestr(name,data)
+                sd={}
+                with zipfile.ZipFile(path) as z:
+                    read_input(z,(37,self.BIRTH),400,backlog=sd)
+                ar=audit_zip(path,{'baseEvents':[]})
+                result=verify_neptune_streams(dict(archives=[ar],neptuneStreamReplayVersion=3),[path])
+                row=dict(laneAssessmentV1=dict(memberReads='reported-complete'))
+                capture_diagnostics(row,dict(inputIndex=0,archiveSha256=ar['zipSha256']),
+                    dict(archiveIntegrity=dict(state='verified'),neptuneStreams=dict(result,replayVersion=3)))
+                quick=intake_receipt(path,capture_volume=True)['captureVolumeIntakeV1']['noticeBatchesV1']
+                for v in (sd['noticeWindowV1']['evictionBatchV1'],quick,
+                          row['captureQueueNoticesV1']['noticeWindowV1']['evictionBatchV1']):
+                    self.assertEqual(v['rows'],dict(disputed=1,conflict=1,repeated=1))
+                    self.assertNotIn('slotsThroughSnapshot',v)
+                    pair=v['conflictEvidenceV1']
+                    if expected is None:
+                        expected=pair
+                    self.assertEqual(pair,expected)
+                    self.assertEqual({ref['rawLineSha256'] for ref in pair['rows']},
+                                     {hashlib.sha256(raw).hexdigest() for raw in (a,b)})
 
     def test_shared_queue_notice_survives_without_motion_rows(self):
         notice = dict(kind='sample-queue-drop',writerPid=37,writerProcessCreation100ns=self.BIRTH,
@@ -5301,6 +8994,222 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
                 self.assertNotIn('exportOperation',view)
                 self.assertFalse(view.get('writerIdentityVerified'))
 
+    def test_neptune_packing_without_retained_streams(self):
+        from log_lane_audit import lane_audit_decision_summary, audit_input_counts
+        from verify_log_decision_summary import verify_neptune_streams, verify_report_lane_counts
+        op = json.loads(self.manifest().split('exportOperation=')[1])
+        queue = AuditTests.capture_queue_receipt(0)['inputCaptureQueueEvidence']
+        queue.update(schema='ymcc.input-capture-queue-export/2',writerLifetimeKnown=True,
+                     writerProcessCreation100ns=self.BIRTH,snapshotTickKnown=True,snapshotTickMs=401,
+                     activeDrainBatches=0,drainBatchesStarted=1,rowsTakenByDrains=1,
+                     evictionsTakenByDrains=0,evictionsSinceLastDrainOrReset=2,
+                     drainCounterLimit=(1<<53)-1,drainCounterSaturated=False,
+                     neptunePackingV1=dict(queuedSlots=2,foldedOffers=17),neptuneExtraCopiesDroppedV1=17,
+                     scope='current-Native-queue-and-drain-batches;not-row-completion-or-file-delivery')
+        for changes in ({},dict(writerProcessCreation100ns='1234'),dict(snapshotTickMs=399),
+                        dict(neptuneExtraCopiesDroppedV1=18)):
+            with self.subTest(changes=changes), fixture_directory() as folder:
+                path = Path(folder)/'packing-only.zip'
+                doc = dict(exportOperation=op,inputCaptureQueueEvidence=dict(queue,**changes))
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                    z.writestr('log-export-availability.json',json.dumps(doc))
+                ar = audit_zip(path,{'baseEvents':[]})
+                counts = audit_input_counts([ar])
+                summary = lane_audit_decision_summary([ar],counts)
+                report = dict(archives=[ar],auditInputCounts=counts,laneAuditDecisionSummary=summary,
+                              neptuneMotionProjectionVersion=3,neptuneStreamReplayVersion=3)
+                self.assertEqual(verify_report_lane_counts(report)['state'],'verified')
+                self.assertEqual(verify_neptune_streams(report,[path])['state'],'verified')
+                entry = summary['inputs'][0]
+                if changes:
+                    self.assertNotIn('neptuneProcessPackingV1',ar['commonEvidence'])
+                    self.assertNotIn('neptuneMotionV1',entry)
+                    continue
+                view = entry['neptuneMotionV1']
+                self.assertNotIn('reports',view)
+                self.assertEqual(view['processPackingV1'],dict(queuedSlots=2,foldedOffers=17,limitReached=False))
+                view['processPackingV1']['foldedOffers'] = 18
+                self.assertNotEqual(verify_report_lane_counts(report)['state'],'verified')
+                ar['commonEvidence']['neptuneProcessPackingV1']['foldedOffers'] = 18
+                for version in (3,2,1):
+                    report['neptuneStreamReplayVersion'] = version
+                    self.assertEqual(verify_neptune_streams(report,[path])['state'],'incomplete-or-mismatch')
+                del report['neptuneStreamReplayVersion']
+                self.assertEqual(verify_neptune_streams(report,[path])['state'],'incomplete-or-mismatch')
+
+    def test_neptune_verified_queue_windows_without_retained_rows(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        from build_joint_log_handoff import capture_diagnostics
+        with fixture_directory() as folder:
+            paths, archives = [], []
+            def add(n,rows,slots,folds,birth=self.BIRTH,queued=0):
+                path = Path(folder)/f'queue-{len(paths)}.zip'
+                manifest = self.manifest(id=f'37-{400+n}-{n}',startedTickMs=str(400+n),ordinal=str(n),
+                                         writerProcessCreation100ns=birth)
+                q = AuditTests.capture_queue_receipt(queued)['inputCaptureQueueEvidence']
+                q.update(schema='ymcc.input-capture-queue-export/2',writerLifetimeKnown=True,
+                         writerProcessCreation100ns=birth,snapshotTickKnown=True,snapshotTickMs=410+n,
+                         activeDrainBatches=0,drainBatchesStarted=1,rowsTakenByDrains=rows,
+                         evictionsTakenByDrains=0,evictionsSinceLastDrainOrReset=0,
+                         drainCounterLimit=(1<<53)-1,drainCounterSaturated=False,
+                         scope='current-Native-queue-and-drain-batches;not-row-completion-or-file-delivery')
+                if slots is not None:
+                    q['neptunePackingV1'] = dict(queuedSlots=slots,foldedOffers=folds)
+                    q['contextEvictionsV1']=dict(pendingSlots=int(n==1),drainedSlots=0)
+                    q['evictionsSinceLastDrainOrReset']=int(n==1)
+                    q['queueClearV1']=dict(clears=int(n>=5),queuedEvictionsRemoved=2*int(n>=5),
+                                           queuedRowsRemoved=0,takenRowsSkipped=0,takenDropNoticesSkipped=0)
+                    q['contextEvictionsClearedV1']=int(n>=5)
+                    q['gyroStatusDueV1']=int(n>=5)
+                    from log_lane_audit import CAPTURE_DRAIN_FAILURE_KEYS
+                    q['drainFailuresV1']=dict.fromkeys(CAPTURE_DRAIN_FAILURE_KEYS,0)
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',manifest)
+                    z.writestr('log-export-availability.json',json.dumps(dict(
+                        exportOperation=json.loads(manifest.split('exportOperation=')[1]),inputCaptureQueueEvidence=q)))
+                paths.append(path)
+                archives.append(audit_zip(path,{'baseEvents':[]}))
+            add(1,5,2,1,queued=1)
+            archives.append(archives[0])
+            add(2,6,2,4)
+            add(3,8,2,5)
+            add(4,10,None,None)
+            add(5,12,3,6)
+            add(6,15,3,6,birth='1234')
+            report = dict(archives=archives,neptuneStreamReplayVersion=3)
+            def replay():
+                return verify_neptune_streams(report,paths[::-1])
+            result = replay()
+            self.assertEqual(result['state'],'verified')
+            windows = result['queueWindowsV1']
+            progress = [r['progress'] for r in windows]
+            self.assertEqual(progress[1]['comparison'],'repeat-or-older')
+            self.assertNotIn('contextEvictionsV1',progress[1])
+            self.assertEqual(progress[2]['contextEvictionsV1']['delta'],dict(drainedSlots=0,evictionsTakenByDrains=0))
+            self.assertNotIn('contextEvictionsV1',progress[4])
+            self.assertEqual(progress[5]['contextEvictionsV1']['previousOrdinal'],3)
+            self.assertEqual(progress[6]['contextEvictionsV1']['comparison'],'initial')
+            self.assertNotIn('gyroStatusDueV1',progress[1])
+            self.assertNotIn('gyroStatusDueV1',progress[4])
+            self.assertEqual(windows[5]['snapshot']['gyroStatusDueV1'],1)
+            self.assertEqual(progress[5]['gyroStatusDueV1']['previousOrdinal'],3)
+            self.assertEqual(progress[5]['gyroStatusDueV1']['delta'],dict(admissions=1))
+            self.assertEqual(progress[6]['gyroStatusDueV1']['comparison'],'initial')
+            clear_key='contextEvictionsClearedV1'
+            self.assertNotIn(clear_key,progress[1])
+            self.assertNotIn(clear_key,progress[4])
+            self.assertEqual(windows[5]['snapshot'][clear_key],1)
+            self.assertEqual(progress[5][clear_key]['previousOrdinal'],3)
+            self.assertEqual(progress[5][clear_key]['delta'],dict(clearedSlots=1,queuedEvictionsRemoved=2))
+            self.assertEqual(progress[6][clear_key]['comparison'],'initial')
+            self.assertEqual(progress[2]['neptunePackingV1']['delta'],dict(queuedSlots=0,foldedOffers=3))
+            self.assertEqual(progress[3]['neptunePackingV1']['comparison'],'inconsistent-tail-bound')
+            self.assertNotIn('neptunePackingV1',progress[4])
+            self.assertEqual(progress[5]['delta']['rowsTakenByDrains'],2)
+            self.assertEqual(progress[5]['neptunePackingV1']['previousOrdinal'],2)
+            self.assertEqual(progress[2]['neptunePackingV1']['foldOriginsV1'],
+                             dict(priorTailMin=3,priorTailMax=3,newSlotsMin=0,newSlotsMax=0))
+            self.assertNotIn('foldOriginsV1',progress[3]['neptunePackingV1'])
+            self.assertEqual(progress[5]['neptunePackingV1']['foldOriginsV1'],
+                             dict(priorTailMin=0,priorTailMax=0,newSlotsMin=2,newSlotsMax=2))
+            self.assertEqual(progress[6]['comparison'],'initial')
+            def project(sha):
+                row = dict(laneAssessmentV1=dict(memberReads='reported-complete'))
+                capture_diagnostics(row,dict(inputIndex=5,archiveSha256=sha),dict(archiveIntegrity=dict(state='verified'),
+                                    neptuneStreams=dict(result,replayVersion=3)))
+                return row
+            row = project(archives[5]['zipSha256'])
+            self.assertEqual(row['inputCaptureQueueV1']['progress'],progress[5])
+            self.assertNotIn('neptuneMotionV1',row)
+            self.assertNotIn('inputCaptureQueueV1',project('0'*64))
+            archives[5]['commonEvidence']['inputCaptureQueueEvidence']['reported']['rowsTakenByDrains'] = 13
+            self.assertEqual(replay()['state'],'incomplete-or-mismatch')
+            self.assertNotIn('queueWindowsV1',replay())
+
+    def test_monitor_replay_orders_windows_by_bound_report_not_cli_path(self):
+        from verify_log_decision_summary import verify_monitor_writer
+        from build_joint_log_handoff import capture_diagnostics
+        with fixture_directory() as folder:
+            paths, archives = [], []
+            def add(n,t,written,birth=self.BIRTH):
+                path = Path(folder)/f'monitor-{len(paths)}.zip'
+                manifest = self.manifest(id=f'37-{t}-{n}',startedTickMs=str(t),ordinal=str(n),
+                                         writerProcessCreation100ns=birth)
+                op = json.loads(manifest.split('exportOperation=')[1])
+                event = dict(stage='active-rename',errorCode=32,errorCodeObserved=True,tick=20,tickKnown=True)
+                witness = dict(schemaVersion=1,clock='native-monotonic-ms',sourcePathsIncluded=False,
+                               observed=True,first=event,last=event)
+                detail = dict(fileFailures=4,droppedIo=4,written=written,fileFailureEvidence=witness)
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',manifest)
+                    z.writestr('log-export-availability.json',json.dumps(dict(exportOperation=op,monitorDetail=detail)))
+                paths.append(path)
+                archives.append(audit_zip(path,{'baseEvents':[]}))
+            add(2,400,220)
+            archives.append(archives[0])
+            add(3,401,10)
+            add(4,402,665,'1234')
+            add(5,399,666)
+            add(6,405,668)
+            report = dict(archives=archives,monitorWriterReplayVersion=3)
+            def replay():
+                return verify_monitor_writer(report,paths[::-1])
+            result = replay()
+            self.assertEqual(result['state'],'verified')
+            windows = result['fileWindowsV1']
+            self.assertEqual([r['comparison'] for r in windows],['initial','repeat-or-older',
+                'clock-or-counter-regression','initial','clock-or-counter-regression','later'])
+            self.assertEqual(windows[-1]['previousInputIndex'],0)
+            self.assertEqual(windows[-1]['delta'],dict(fileFailures=0,droppedIo=0,written=448))
+            self.assertTrue(all(w['delta'] is None for w in windows[:-1]))
+            item = dict(inputIndex=5,archiveSha256=archives[-1]['zipSha256'],
+                        monitorWriterV1=dict(fileOperations=archives[-1]['commonEvidence']['monitorFileOperationsV1']))
+            def handoff(item):
+                row = dict(laneAssessmentV1=dict(memberReads='reported-complete'))
+                capture_diagnostics(row,item,dict(archiveIntegrity=dict(state='verified'),
+                                                 monitorWriterWitnesses=dict(result,replayVersion=3)))
+                return row['monitorFileOperationsV1']
+            self.assertEqual(handoff(item)['windowV1']['delta']['written'],448)
+            self.assertNotIn('windowV1',handoff(dict(item,archiveSha256='0'*64)))
+            archives[-1]['commonEvidence']['monitorFileOperationsV1']['written'] += 1
+            self.assertNotIn('fileWindowsV1',replay())
+
+    def test_monitor_file_failures_replay_without_buffer(self):
+        from log_lane_audit import lane_audit_decision_summary, audit_input_counts
+        from verify_log_decision_summary import verify_monitor_writer, verify_report_lane_counts
+        op = json.loads(self.manifest().split('exportOperation=')[1])
+        event = dict(stage='active-rename',errorCode=32,errorCodeObserved=True,tick=20,tickKnown=True)
+        witness = dict(schemaVersion=1,clock='native-monotonic-ms',sourcePathsIncluded=False,
+                       observed=True,first=event,last=event)
+        detail = dict(fileFailures=4,droppedIo=4,fileFailureEvidence=witness)
+        for state,operation,total in [('reported',op,4),('invalid-fields',op,True),
+                                      ('unbound',dict(op,writerProcessCreation100ns='999999'),4)]:
+            with self.subTest(state=state), fixture_directory() as folder:
+                path = Path(folder)/'monitor.zip'
+                doc = dict(exportOperation=operation,monitorDetail=dict(detail,fileFailures=total))
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                    z.writestr('log-export-availability.json',json.dumps(doc))
+                ar = audit_zip(path,{'baseEvents':[]})
+                counts = audit_input_counts([ar])
+                summary = lane_audit_decision_summary([ar],counts)
+                report = dict(archives=[ar],auditInputCounts=counts,laneAuditDecisionSummary=summary,
+                              monitorWriterProjectionVersion=1,monitorWriterReplayVersion=3)
+                view = summary['inputs'][0]['monitorWriterV1']['fileOperations']
+                self.assertEqual(view['status'],state)
+                self.assertEqual(verify_report_lane_counts(report)['state'],'verified')
+                self.assertEqual(verify_monitor_writer(report,[path])['state'],'verified')
+                if state == 'reported':
+                    self.assertEqual((view['fileFailures'],view['droppedIo']),(4,4))
+                    self.assertTrue(view['last']['renameSharingViolation'])
+                    view['last']['errorCode'] = 5
+                    self.assertNotEqual(verify_report_lane_counts(report)['state'],'verified')
+                    ar['commonEvidence']['monitorFileOperationsV1']['last']['errorCode'] = 5
+                    self.assertNotEqual(verify_monitor_writer(report,[path])['state'],'verified')
+                else:
+                    self.assertNotIn('fileFailures',view)
+
     def test_monitor_writer_summary_preserves_receipt_scope_and_rejects_edits(self):
         from log_lane_audit import lane_audit_decision_summary, audit_input_counts
         from verify_log_decision_summary import verify_report_lane_counts
@@ -5415,6 +9324,52 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
         self.assertEqual(read(dict(fields,hintAccepted=0,hintDeclined=1,boundaryFlushOk=0))['state'],'reported')
         for invalid in (True,None,-1,1.0,1<<53):
             self.assertEqual(read(dict(fields,hintDeclined=invalid))['state'],'invalid-fields')
+
+    def test_capture_identity_alias_retains_bytes_without_writer_binding(self):
+        from verify_log_decision_summary import verify_neptune_streams, _read_mouse_manifest_context
+        from ai_log_reader import _reader_manifest_export_operation
+        from steamdeck_field_fixture import checked_member
+        from route_log_field_returns import classify_manifest
+        manifest=self.manifest()
+        receipt=AuditTests.capture_failure_receipt()
+        receipt['exportOperation']=json.loads(manifest.split('exportOperation=')[1])
+        docs={'YeManCC-export-manifest.txt':manifest,'log-export-availability.json':json.dumps(receipt)}
+        with fixture_directory() as folder:
+            for key in docs:
+                for mode in ('case','truncated'):
+                    path=Path(folder)/(key+'-'+mode+'.zip')
+                    with zipfile.ZipFile(path,'x') as z:
+                        for name,data in docs.items():
+                            z.writestr(name+'!' if name==key and mode=='truncated' else name,data)
+                        if mode=='case':
+                            z.writestr(key.upper(),docs[key])
+                    if mode=='truncated':
+                        path.write_bytes(path.read_bytes().replace(key.encode()+b'!',key.encode()+b'\x00'))
+                    with zipfile.ZipFile(path) as z:
+                        with self.assertRaises(ValueError):
+                            checked_member(z,key)
+                        if key.endswith('.txt'):
+                            self.assertIsNone(_read_mouse_manifest_context(z)[0])
+                            self.assertIsNone(_reader_manifest_export_operation(z,None,require_index_entry=False)[1])
+                    quick=classify_manifest(path,marker_targets={})
+                    self.assertNotIn('inputCaptureIoV1',quick.get('motionIntakeV1',{}))
+                    ar=audit_zip(path,{'baseEvents':[]})
+                    selected=next(d for d in ar['metadataSelectionEvidence']['documents'] if d['file']==key)
+                    self.assertEqual(selected['status'],'ambiguous-member-name')
+                    self.assertIsNone(selected['selectedOccurrence'])
+                    self.assertEqual(selected['referenceCount'],1)
+                    self.assertEqual(selected['references'][0]['sha256'],hashlib.sha256(docs[key].encode()).hexdigest())
+                    if key.endswith('.txt'):
+                        self.assertIsNone(ar['manifestExportOperation'])
+                    result=verify_neptune_streams(dict(archives=[ar],neptuneStreamReplayVersion=3),[path])
+                    self.assertEqual(result['state'],'verified',result)
+                    self.assertNotIn('captureIoByArchiveV1',result)
+                    from verify_log_decision_summary import verify_monitor_writer
+                    monitor=verify_monitor_writer(dict(archives=[ar],monitorWriterReplayVersion=3),[path])
+                    self.assertEqual(monitor['state'],'verified',monitor)
+                    if key.endswith('.json'):
+                        self.assertEqual(ar['commonEvidence']['monitorBufferEvidenceV1'],dict(
+                            state='export-operation-unverified',durableDeliveryProven=False,receiptPresence='unknown'))
 
     def test_neptune_queue_cannot_bind_to_case_colliding_availability(self):
         from verify_log_decision_summary import verify_neptune_streams
@@ -7370,6 +11325,160 @@ class HidHideWriterObservationTests(unittest.TestCase):
         from log_lane_audit import hidhide_writer_observation_record
         return hidhide_writer_observation_record(row)
 
+    def test_read_mirrors_require_unique_attempt_writer_child_and_query(self):
+        from verify_log_line_locator import verify_line
+        from log_lane_audit import HidHideReadMirrorAudit
+        from unittest.mock import patch
+        a = self.row(writerReadSettlementV1='dev-list')
+        v = dict(a,writerEnvelopeSchema=1,writerPid=37)
+        wire = lambda rows: b''.join(json.dumps(r).encode()+b'\r\n' for r in rows)
+        with fixture_directory() as folder:
+            p = Path(folder)/'copies.zip'
+            def read(native, virtual, extra=()):
+                with zipfile.ZipFile(p,'w') as z:
+                    z.writestr('native-detail.log.1',wire(native))
+                    z.writestr('virtual-gamepad.log',wire(virtual))
+                    for name,payload in extra:
+                        z.writestr(name,payload)
+                return audit_zip(p,{'baseEvents':[]})['commonEvidence']['hidHideReadMirrorsV1']
+            result = read([a],[v],[('nested/virtual-gamepad.log',wire([v]))])
+            self.assertEqual(list(result['groups']),['one-each'])
+            for e in result['groups']['one-each']['examples'][0].values():
+                self.assertEqual(verify_line(p,e['archiveSha256'],e['member'],0,e['line'],e['byteOffset'],
+                    e['byteLength'],e['rawLineSha256'])['state'],'verified-line-bytes')
+            self.assertNotIn(a['attemptId'],json.dumps(result))
+            for other in (dict(v,childPid=52),dict(v,childBirth='94'),dict(v,writerReadSettlementV1='inv-state')):
+                self.assertEqual(list(read([a],[other])['groups']),['conflicting-receipts'])
+            self.assertEqual(read([a],[v,v])['groups']['multiple-copies']['virtualRows'],2)
+            self.assertEqual(read([a],[dict(v,writerPid=38)])['coverage']['writerUnqualified'],1)
+            self.assertEqual(read([a],[dict(v,writerEnvelopeSchema=True)])['coverage']['writerUnqualified'],1)
+            self.assertEqual(read([a],[dict(v,success=False)])['coverage']['invalidOrIncomplete'],1)
+            self.assertEqual(set(read([a],[dict(v,parentBirth='99',writerProcessCreation100ns='99')])['groups']),
+                             {'native-only','virtual-only'})
+            tail = read([a],[],[('virtual-gamepad.log.1',wire([v]).rstrip())])
+            self.assertEqual(list(tail['groups']),['native-only'])
+            self.assertEqual(tail['coverage']['invalidOrIncomplete'],1)
+            self.assertEqual(read([a],[v],[('Virtual-Gamepad.log',wire([v]))])['state'],'ambiguous-members')
+            with patch.object(HidHideReadMirrorAudit,'limit',0):
+                limited = read([a],[v])
+                self.assertEqual(limited['state'],'over-budget')
+                self.assertNotIn('groups',limited)
+
+    def test_read_settlement_result_conflict_cannot_select_detail(self):
+        from log_lane_audit import hidhide_writer_lane_state
+        for key in ('ok','success'):
+            row = self.row(writerReadSettlementV1='dev-list')
+            self.assertEqual(hidhide_writer_lane_state(dict(row,**{key:True})),'reported-read-settlement')
+            for invalid in (False, 1, 0, 'true', None):
+                self.assertEqual(hidhide_writer_lane_state(dict(row,**{key:invalid})),
+                                 'invalid-read-settlement-marker')
+
+    def test_read_mirror_child_birth_against_size_clocks_is_not_delivery_time(self):
+        operation = dict(schema=1,id='37-1-1',writerPid=37,writerProcessCreation100ns='90',
+                         startedTickMs='1',ordinal='1',scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        files = {'native-detail.log':b'{}\n','virtual-gamepad.log':b'','virtual-gamepad.log.1':b''}
+        for index,stamp in enumerate((100,110,120,130,140,150,160)):
+            parent = '91' if index==5 else '90'
+            name = 'virtual-gamepad.log.1' if index==6 else 'virtual-gamepad.log'
+            row = dict(self.row(writerReadSettlementV1='dev-list'),writerPid=37,writerEnvelopeSchema=1,
+                       parentBirth=parent,writerProcessCreation100ns=parent,childBirth=str(stamp),
+                       attemptId=str(index),jobName='Local\\YMCC.HidHide.Cli.'+str(index))
+            files[name] += json.dumps(row).encode()+b'\n'
+        def read(tick):
+            staged=[]
+            for name,field,ms,utc in [('native-detail.log','nativeDetailWriterBoundary',4,110),
+                                      ('virtual-gamepad.log','virtualGamepadWriterBoundary',tick,130)]:
+                size=len(files[name])
+                observation=dict(schema=1,scope='original-shared-copy-calls-only',stage='copied',
+                    sourceSizeKnown=True,sourceBytesAtOpen=size,successfulReadBytes=size,successfulWriteBytes=size,
+                    readCalls=1,writeCalls=1,destinationCreated=True,copyComplete=True,sourceStabilityProven=False,
+                    durableWriteProven=False,resourceReturnProven=False,
+                    writerSizeClockV1=dict(tickMs=str(ms),utc100ns=str(utc)))
+                observation[field]='captured-under-writer-lock'
+                staged.append(dict(entry=name,bytes=size,copyObservation=observation))
+            doc=dict(schemaVersion=1,evidenceScope='actual-staged-files',files=staged,
+                     archiveAttemptContext=dict(schema=1,attempt=1,maxAttempts=2,exportOperation=operation,
+                        scope='ordinary-export-staging-attempt;diagnostic-only'))
+            with fixture_directory() as folder:
+                path=Path(folder)/'clocks.zip'
+                with zipfile.ZipFile(path,'w') as z:
+                    z.writestr('YeManCC-export-manifest.txt','processId=37\nexportOperation='+json.dumps(operation)+'\n')
+                    z.writestr('log-export-snapshot.json',json.dumps(doc))
+                    for name,payload in files.items():
+                        z.writestr(name,payload)
+                return audit_zip(path,{'baseEvents':[]})['commonEvidence']['hidHideReadMirrorsV1']
+        self.assertEqual(read(6)['activeSizeWindowV1']['bySide']['virtual-only'],{
+            'before-both-size-clocks':1,'tied-to-size-clock':2,'between-size-clocks':1,
+            'later-than-own-size-clock':1,'other-writer':1,'not-active-file':1})
+        for tick in (4,3):
+            self.assertNotIn('activeSizeWindowV1',read(tick))
+
+    def test_read_mirror_positions_are_per_parent_and_only_unique_pairs_anchor(self):
+        from verify_log_line_locator import verify_line
+        def row(attempt, tick, parent='90', child=51):
+            return dict(self.row(writerReadSettlementV1='dev-list'),attemptId=attempt,
+                        jobName='Local\\YMCC.HidHide.Cli.'+attempt,childBirth=str(tick),childPid=child,
+                        parentBirth=parent,writerProcessCreation100ns=parent)
+        first,last=row('start',100),row('end',1000)
+        dup=row('dup',1200)
+        other=row('conflict',91)
+        native=[last,dup,first,other,row('native',999)]
+        virtual=[dup,dup,dict(other,childPid=52),row('before',99),row('after',1001),
+                 row('tie',100),row('tie2',1000),row('between',101),row('older',89),
+                 row('foreign',95,'94'),row('self',1002,child=37),first,last]
+        with fixture_directory() as folder:
+            p=Path(folder)/'positions.zip'
+            with zipfile.ZipFile(p,'w') as z:
+                z.writestr('native-detail.log',b''.join(json.dumps(r).encode()+b'\n' for r in native))
+                z.writestr('virtual-gamepad.log.1',b''.join(json.dumps(dict(r,writerEnvelopeSchema=1,
+                           writerPid=37)).encode()+b'\n' for r in virtual))
+            v=audit_zip(p,{'baseEvents':[]})['commonEvidence']['hidHideReadMirrorsV1']
+            positions=v['childBirthPositionV1']
+            self.assertEqual(positions['writersWithAnchors'],1)
+            by_side=positions['bySide']
+            self.assertEqual({k:g['rows'] for k,g in by_side['virtual-only'].items()},
+                {'before-first':1,'after-last':1,'tied-boundary':2,'inside-span':1,
+                 'invalid-parent-child-order':2,'no-matched-anchor':1})
+            self.assertEqual(by_side['native-only']['inside-span']['rows'],1)
+            self.assertNotIn('first',by_side['virtual-only']['no-matched-anchor']['example'])
+            example=by_side['virtual-only']['before-first']['example']
+            self.assertEqual((example['first']['childBirth'],example['last']['childBirth']),('100','1000'))
+            for e in [example['row']]+[example[k][s] for k in ('first','last') for s in ('native','virtual')]:
+                self.assertEqual(verify_line(p,e['archiveSha256'],e['member'],0,e['line'],e['byteOffset'],
+                    e['byteLength'],e['rawLineSha256'])['state'],'verified-line-bytes')
+
+    def test_virtual_cli_writer_separates_valid_reads_and_nonzero_exit(self):
+        from measure_log_zip_delta import measure_snapshot, measure
+        from verify_log_line_locator import verify_line
+        base = self.row(writerEnvelopeSchema=1,writerPid=37)
+        query = dict(base,writerReadSettlementV1='dev-list')
+        rows = [dict(query,writerReadSettlementV1=k) for k in ('dev-list','app-list','cloak-state','inv-state')]
+        rows += [dict(query,writerResidentSettlementV1='cleanup'),dict(query,childPid=0),
+                 dict(query,writerReadSettlementV1='private-unknown'),dict(query,ok=0),base,
+                 dict(base,writerResidentSettlementV1='normal-nonzero-exit',writerNormalCommandV1='dev-list'),
+                 dict(base,writerResidentSettlementV1='normal-other-command',writerNormalCommandV1='visibility-snapshot-batch'),
+                 dict(query,success=False)]
+        name = 'virtual-gamepad.log'
+        with fixture_directory() as folder:
+            a,b = (Path(folder)/n for n in ('first.zip','second.zip'))
+            for index,path in enumerate((a,b),1):
+                op = dict(schema=1,writerPid=37,writerProcessCreation100ns=base['parentBirth'],
+                          id=f'37-{index}-{index}',startedTickMs=str(index),ordinal=str(index),
+                          scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt','processId=37\nexportOperation='+json.dumps(op)+'\n')
+                    z.writestr(name,b'{}\n'+(b''.join(json.dumps(r).encode()+b'\n' for r in rows) if index==2 else b''))
+            later, = measure_snapshot(b,[name])['members']
+            delta, = measure(a,b,[name])['members']
+            self.assertEqual(later['virtualCliWriterV1'], delta['virtualCliWriterV1'])
+            self.assertEqual({g['kind']:g['rows'] for g in delta['virtualGamepadFrequencyV1']},
+                {'read-settlement':4,'explicit-failure':2,'event-or-transition-evidence':1,'unclassified':5})
+            self.assertNotIn('private-unknown',json.dumps(delta['virtualCliWriterV1']))
+            for group in delta['virtualCliWriterV1']['groups']:
+                e=group['example']
+                self.assertEqual(verify_line(b,e['archiveSha256'],name,0,e['line'],e['byteOffset'],
+                    e['byteLength'],e['rawLineSha256'])['state'],'verified-line-bytes')
+
     def test_read_settlement_lane_requires_valid_same_row_marker_and_owned_receipt(self):
         marked = self.row(writerReadSettlementV1='dev-list')
         packed = {k: v for k, v in marked.items() if k not in ('scope', 'jobName', 'parentPid', 'parentBirth')}
@@ -7831,6 +11940,33 @@ class QuarantineObservationTests(unittest.TestCase):
             with self.subTest(boundary=boundary):
                 self.assertEqual(self.repeats([base, boundary, base]), {})
         self.assertEqual(self.repeats([self.row(owner='future'), self.row(owner='future')]), {})
+
+    def test_quarantine_virtual_repeat_separation(self):
+        from ai_log_reader import _cadence_row_class
+        from measure_log_zip_delta import measure_snapshot
+        for event in ('input-host-quarantine-endpoint-probe','input-host-quarantine-restore-held'):
+            base = dict(event=event, quarantineRepeatSample=True, writerEnvelopeSchema=1,
+                        writerPid=37, writerProcessCreation100ns='92')
+            rows = [base, dict(base,ok=True), dict(base,quarantineRepeatSample=False),
+                    dict(base,quarantineRepeatSample=1),dict(event=event),dict(base,ok=False),
+                    dict(base,success=1),dict(base,event='input-host-quarantine-cleared')]
+            self.assertEqual([_cadence_row_class('virtual-performance-samples', r) for r in rows],
+                             ['quarantine-repeat']*2+['other']*6)
+            name = 'virtual-gamepad-samples.log'
+            with fixture_directory() as folder:
+                path = Path(folder)/'repeat.zip'
+                with zipfile.ZipFile(path,'x') as z:
+                    payload = b''.join(json.dumps(r).encode()+b'\n' for r in rows)
+                    z.writestr(name,payload)
+                    z.writestr('virtual-gamepad.log.1',payload)
+                report = audit_zip(path,{'baseEvents':[]})
+                hits = [v for v in report['violations'] if v['kind']=='virtual-event-in-periodic-samples']
+                self.assertEqual(sorted(i for v in hits for i in v['exampleLines']),[3,4,5,6,7,8])
+                for m in measure_snapshot(path,[name,'virtual-gamepad.log.1'])['members']:
+                    groups = m['virtualGamepadFrequencyV1']
+                    self.assertEqual(sorted(g['rows'] for g in groups if g['kind']=='unclassified'),[1,3])
+                    self.assertEqual({g['kind']:g['rows'] for g in groups if g['kind']!='unclassified'},
+                        {'quarantine-repeat':2,'event-or-transition-evidence':1,'explicit-failure':1})
 
     def test_quarantine_explicit_lane_markers(self):
         birth = '134401550065218552'
@@ -14907,6 +19043,37 @@ class AuditTests(unittest.TestCase):
         self.assertEqual([(v['kind'], v['file'], v['exampleLines']) for v in report['violations']],
                          [('known-detail-in-native-low', 'native-lifecycle.log.1', [8])])
 
+    def test_virtual_switch_wait_split_requires_typed_repeat_without_results(self):
+        from ai_log_reader import _cadence_row_class
+        from measure_log_zip_delta import measure_snapshot
+        base=dict(event='input-host-switch-audit',switchWaitSample=True,beat='enqueue')
+        dequeue=dict(base,beat='dequeue',waitedMs=21,deferCount=7)
+        settle=dict(event='input-host-switch-settle',switchWaitSample=True,deferMs=0,settleMs=50)
+        player=dict(event='input-host-player-start-work',switchWaitSample=True,action='consuming')
+        good=[base,dict(base,beat='throttled'),dequeue,settle,player]
+        bad=[dict(base,beat='reject'),dict(base,switchWaitSample=1),dict(base,ok=False),
+             dict(base,terminal=True),dict(base,success=True),dict(dequeue,waitedMs=-1),
+             dict(dequeue,deferCount=True),dict(settle,deferMs=2**64),dict(player,action='failed'),
+             dict(player,result='failed'),dict(base,beat='dequeue'),dict(base,switchWaitSample=False)]
+        name='virtual-gamepad-samples.log'
+        for r in good+bad:
+            self.assertEqual(_cadence_row_class('virtual-performance-samples',r),
+                             'switch-wait-repeat' if any(r is g for g in good) else 'other')
+        with fixture_directory() as folder:
+            p=Path(folder)/'switch.zip'
+            data=b''.join(json.dumps(r).encode()+b'\n' for r in good+bad)
+            with zipfile.ZipFile(p,'w') as z:
+                z.writestr(name,data)
+                z.writestr('virtual-gamepad.log.1',data)
+            report=audit_zip(p,{'baseEvents':[]})
+            wrong=[v for v in report['violations'] if v['kind']=='virtual-event-in-periodic-samples']
+            self.assertEqual(sum(v['count'] for v in wrong),len(bad))
+            self.assertTrue(all(i>len(good) for v in wrong for i in v['exampleLines']))
+            for m in measure_snapshot(p,[name,'virtual-gamepad.log.1'])['members']:
+                groups=m['virtualGamepadFrequencyV1']
+                self.assertEqual(sum(g['rows'] for g in groups if g['kind']=='switch-wait-repeat'),5)
+                self.assertFalse(any(g['kind']=='periodic-sample' for g in groups))
+
     def test_switch_wait_samples_use_the_explicit_marker_and_exact_beat(self):
         rows = [{'event': 'input-host-switch-settle', 'switchWaitSample': True}]
         rows += [{'event': 'input-host-switch-audit', 'beat': beat, 'switchWaitSample': True}
@@ -18311,7 +22478,37 @@ class AuditTests(unittest.TestCase):
             return input_capture_queue_evidence(dict(inputCaptureQueueEvidence=dict(fields,**changes)),
                 dict(status='selected',selectedOccurrence=0),'37',('37','1234'))
         active = view()
+        self.assertNotIn('gyroStatusDueV1',active['reported'])
+        for due in (0,2,2**53-1):
+            self.assertEqual(view(gyroStatusDueV1=due)['reported']['gyroStatusDueV1'],due)
+        for due in (True,-1,1.0,2**53,None):
+            self.assertEqual(view(gyroStatusDueV1=due)['wrapperState'],'invalid-fields')
+        self.assertNotIn('contextEvictionsV1',active['reported'])
+        subset=dict(pendingSlots=0,drainedSlots=1)
+        self.assertEqual(view(contextEvictionsV1=subset)['reported']['contextEvictionsV1'],subset)
+        for bad in (dict(subset,pendingSlots=1),dict(subset,drainedSlots=2)):
+            self.assertIn('context-evictions-exceed-slot-count',view(contextEvictionsV1=bad)['consistencyProblems'])
+        for bad in (None,{},dict(subset,drainedSlots=True),dict(subset,pendingSlots=1.0),dict(subset,drainedSlots=2**53)):
+            self.assertEqual(view(contextEvictionsV1=bad)['wrapperState'],'invalid-fields')
         self.assertNotIn('neptuneExtraCopiesDroppedV1',active['reported'])
+        self.assertNotIn('neptunePackingV1',active['reported'])
+        for value in (0,1,None,'on'):
+            self.assertEqual(view(sensorDetailEnabledV1=value)['wrapperState'],'invalid-fields')
+        for enabled in (False,True):
+            self.assertIs(view(sensorDetailEnabledV1=enabled)['reported']['sensorDetailEnabledV1'],enabled)
+        for tail in (True,-1,17,1):
+            result = view(neptuneTailCopiesV1=tail,queuedRows=1,pendingSignal=True,
+                          neptunePackingV1=dict(queuedSlots=2,foldedOffers=17))
+            self.assertTrue(result['consistencyProblems'] or result['fieldIssues'])
+        self.assertFalse(view(neptuneTailCopiesV1=3,queuedRows=1,pendingSignal=True,
+                              neptunePackingV1=dict(queuedSlots=2,foldedOffers=17))['consistencyProblems'])
+        self.assertTrue(view(neptuneTailCopiesV1=3,neptunePackingV1=dict(queuedSlots=2,foldedOffers=17))['consistencyProblems'])
+        for packing in (None,{},dict(queuedSlots=True,foldedOffers=0),dict(queuedSlots=1,foldedOffers=16),
+                        dict(queuedSlots=0,foldedOffers=1),dict(queuedSlots=2,foldedOffers=-1)):
+            self.assertEqual(view(neptunePackingV1=packing)['wrapperState'],'invalid-fields')
+        for slots,folds in ((0,0),(1,15),(2,17)):
+            packing=dict(queuedSlots=slots,foldedOffers=folds)
+            self.assertEqual(view(neptunePackingV1=packing)['reported']['neptunePackingV1'],packing)
         self.assertEqual(view(neptuneExtraCopiesDroppedV1=True)['wrapperState'],'invalid-fields')
         self.assertIn('packed-copies-exceed-evicted-slot-bound',
                       view(neptuneExtraCopiesDroppedV1=1)['consistencyProblems'])
@@ -18359,6 +22556,15 @@ class AuditTests(unittest.TestCase):
         clear=dict(clears=1,queuedRowsRemoved=256,queuedEvictionsRemoved=1,takenRowsSkipped=2,takenDropNoticesSkipped=1)
         skipped=view(queueClearV1=clear)
         self.assertEqual(skipped['queueClearState'],'clear-observed')
+        self.assertNotIn('contextEvictionsClearedV1',skipped['reported'])
+        context=dict(contextEvictionsV1=dict(pendingSlots=0,drainedSlots=0),contextEvictionsClearedV1=1)
+        self.assertEqual(view(queueClearV1=clear,**context)['reported']['contextEvictionsClearedV1'],1)
+        for bad in (context,dict(context,queueClearV1=dict(clear,queuedEvictionsRemoved=0)),
+                    dict(queueClearV1=clear,contextEvictionsClearedV1=0)):
+            self.assertIn('invalid-cleared-context-evictions',view(**bad)['consistencyProblems'])
+        for n in (True,-1,2**53,None):
+            self.assertEqual(view(queueClearV1=clear,**dict(context,contextEvictionsClearedV1=n))['wrapperState'],
+                             'invalid-fields')
         self.assertEqual(skipped['appendReturnedWithoutErrorRows'],258)
         self.assertEqual(view(queueClearV1=dict(clear,takenRowsSkipped=3),activeDrainBatches=1)['queueClearState'],
                          'active-batches-unsettled')
@@ -18554,6 +22760,15 @@ class AuditTests(unittest.TestCase):
         receipt = self.capture_failure_receipt();receipt['inputCaptureLogFailureEvidence']['streamOpen'] = False
         self.assertEqual(self.capture_failure_view(receipt)['failureObservationStatus'], 'failures-recorded')
 
+    def test_capture_failure_witnesses_can_share_tick_but_not_one_counter(self):
+        receipt=self.capture_failure_receipt()
+        io=receipt['inputCaptureLogFailureEvidence']
+        io['first']=dict(io['last'])
+        self.assertIn('distinct-witnesses-require-two-stage-observations',
+                      self.capture_failure_view(receipt)['consistencyProblems'])
+        io['countsByStage'].update({'stream-flush':1,'export-flush':2})
+        self.assertEqual(self.capture_failure_view(receipt)['consistencyStatus'],'consistent')
+
     def test_capture_failure_reader_zero_is_no_observation_not_complete_capture(self):
         receipt = self.capture_failure_receipt();value = receipt['inputCaptureLogFailureEvidence']
         value.update(failureObservations=0, countsByStage=dict.fromkeys(INPUT_CAPTURE_FAILURE_STAGES, 0), first=None, last=None)
@@ -18639,7 +22854,7 @@ class AuditTests(unittest.TestCase):
         self.assertIn('single-observation-witnesses-disagree', self.capture_failure_view(receipt)['consistencyProblems'])
 
     def test_capture_failure_reader_unknown_schema_and_unsupported_claims(self):
-        receipt = self.capture_failure_receipt();receipt['inputCaptureLogFailureEvidence']['schema'] = 'ymcc.input-capture-log-failures/2'
+        receipt = self.capture_failure_receipt();receipt['inputCaptureLogFailureEvidence']['schema'] = 'ymcc.input-capture-log-failures/3'
         result = self.capture_failure_view(receipt)
         self.assertEqual(result['wrapperState'], 'unsupported-schema')
         self.assertEqual(result['failureObservationStatus'], 'unknown')
@@ -19849,6 +24064,256 @@ class AuditTests(unittest.TestCase):
             self.assertNotIn('additionalActiveDeletes',view(n,at))
         self.assertEqual(sample_delete_interval(first,{}),{'state':'unreported'})
 
+    def test_frame_absence_retains_bound_activity_without_inventing_rows(self):
+        from verify_log_decision_summary import verify_periodic_sample_counts
+        fixture=GyroSampleLaneComparisonTests()
+        name='virtual-gamepad-frames.log'
+        op=json.loads(fixture.manifest().split('exportOperation=')[1])
+        def read(calls,files=(),present=False,clock='401',gate=False,extra=()):
+            claims=[dict(name=name+s,present=False,missingReason='not-created-or-not-retained')
+                    for s in ('','.1','.prev','.previous')]
+            if present:
+                claims[0]=dict(name=name,present=True)
+            activity=dict(calls=calls,streamAcceptedLines=calls,
+                          scope='writer-instance-cumulative;before-flush;not-durability-or-retained-rows')
+            slot=self.buffered_sink_slot(name,appendActivityV1=activity,pendingRows=min(1,calls))
+            receipt=dict(schemaVersion=1,evidenceScope='discovery-before-snapshot-not-packed-byte-proof',
+                         exportOperation=op,files=claims+list(extra),detailEnabled=gate,
+                         bufferedNativeLogEvidence=self.buffered_sink_wrapper([slot],domainSnapshotTickMs=clock))
+            with fixture_directory() as folder:
+                path=Path(folder)/'absent.zip'
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',fixture.manifest())
+                    z.writestr('log-export-availability.json',json.dumps(receipt))
+                    for member in files:z.writestr(member,b'')
+                ar=audit_zip(path,{'baseEvents':[]})
+                v=verify_periodic_sample_counts(dict(archives=[ar],periodicSampleProjectionVersion=4),[path])
+                return v['virtualFrameSnapshotsV1'][ar['zipSha256']]['dedicatedV1']
+        zero=read(0)
+        self.assertEqual(zero['absenceV1'],dict(gateAtExport=False,availability='not-created-or-not-retained',
+                                             writerActivity='zero-calls-reported'))
+        self.assertNotIn('retainedWriterRows',zero['writerWindowV1'])
+        pending=read(3,present=True,gate=True)
+        self.assertEqual(pending['absenceV1']['availability'],'reported-present-but-absent')
+        self.assertEqual(pending['writerWindowV1']['pendingAtAvailability'],1)
+        self.assertEqual(pending['writerWindowV1']['acceptedAtAvailability'],3)
+        history=read(3,[name+'.1'])
+        self.assertNotIn('absenceV1',history)
+        self.assertIn('activeFileAbsenceV1',history)
+        self.assertNotIn('activeFileAbsenceV1',read(0,[name]))
+        self.assertNotIn('acceptedAtAvailability',read(3,clock='399')['writerWindowV1'])
+        self.assertIsNone(read(0,gate=1)['absenceV1']['gateAtExport'])
+        self.assertEqual(read(0,extra=[dict(name=name.upper(),present=True)])['absenceV1']['availability'],
+                         'incomplete-or-ambiguous')
+
+    def _staged_periodic_files(self,snapshot,payloads):
+        import copy
+        doc=copy.deepcopy(snapshot)
+        doc.update(schemaVersion=1,evidenceScope='actual-staged-files')
+        for index,row in enumerate(doc['files']):
+            size=len(payloads[row['entry']])
+            fields=self.copy_observation_row(sourceBytesAtOpen=size,successfulReadBytes=size,
+                successfulWriteBytes=size,readCalls=int(size>0),writeCalls=int(size>0))['copyObservation']
+            row['copyObservation']={**fields,**row['copyObservation']}
+            for key in ('virtualFrameOpenV1','virtualSampleOpenV1','gyroSampleOpenV1'):
+                if key in doc and doc[key]['listIndex']==row['listIndex']:
+                    doc[key]['listIndex']=index
+            row.update(bytes=size,listIndex=index)
+        return doc
+
+    def test_joint_writer_health_uses_distinct_ordered_availability_without_staging(self):
+        from verify_log_decision_summary import verify_periodic_sample_counts
+        from build_joint_log_handoff import capture_diagnostics
+        fixture=GyroSampleLaneComparisonTests()
+        name='virtual-gamepad.log'
+        with fixture_directory() as folder:
+            paths,archives=[],[]
+            def add(n,count,pending=0,birth=fixture.BIRTH,alias=False):
+                manifest=fixture.manifest(id=f'37-{400+n}-{n}',ordinal=str(n),startedTickMs=str(400+n),
+                                          writerProcessCreation100ns=birth)
+                op=json.loads(manifest.split('exportOperation=')[1])
+                problem=dict(stage='rotation-size-still-at-limit',tickKnown=True,tick=401,
+                             bufferedRowsAtObservation=0,errorCodeObserved=False,errorCode=None) if count else None
+                slot=self.buffered_sink_slot(name,failureObservations=count,pendingRows=pending,
+                    first=problem,last=problem,appendActivityV1=dict(calls=10+n,streamAcceptedLines=10+n,
+                    scope='writer-instance-cumulative;before-flush;not-durability-or-retained-rows'))
+                doc=dict(schemaVersion=1,evidenceScope='discovery-before-snapshot-not-packed-byte-proof',
+                         files=[],exportOperation=op,bufferedNativeLogEvidence=self.buffered_sink_wrapper(
+                            [slot]+([dict(slot,file=name.upper())] if alias else []),domainSnapshotTickMs=str(500+n)))
+                path=Path(folder)/f'health-{len(paths)}.zip'
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',manifest)
+                    z.writestr('log-export-availability.json',json.dumps(doc))
+                paths.append(path)
+                archives.append(audit_zip(path,{'baseEvents':[]}))
+            add(1,0)
+            add(2,1)
+            archives.append(archives[1])
+            add(3,1,alias=True)
+            add(4,1,2)
+            add(5,1,birth='93')
+            add(6,1)
+            add(6,1,1)
+            add(7,1)
+            add(5,0)
+            def replay():
+                return verify_periodic_sample_counts(dict(archives=archives,periodicSampleProjectionVersion=4),paths[::-1])
+            verified=replay()
+            self.assertEqual(verified['state'],'verified')
+            def handoff(i,sha=None):
+                row=dict(laneAssessmentV1=dict(memberReads='reported-complete'))
+                capture_diagnostics(row,dict(inputIndex=i,archiveSha256=sha or archives[i]['zipSha256']),
+                    dict(archiveIntegrity=dict(state='verified'),periodicSampleCounts=verified))
+                return row.get('writerHealthV1')
+            self.assertEqual(handoff(1)['byMember'][name]['lastNewFailureStage'],'rotation-size-still-at-limit')
+            self.assertIsNone(handoff(2))
+            self.assertIsNone(handoff(3))
+            self.assertIsNone(handoff(4,archives[1]['zipSha256']))
+            unchanged=handoff(4)['byMember'][name]
+            self.assertEqual((unchanged['baselineInputIndex'],unchanged['baselineArchiveSha256']),
+                             (1,archives[1]['zipSha256']))
+            self.assertEqual((unchanged['additionalFailureObservations'],unchanged['pendingAfter']),(0,2))
+            self.assertTrue(unchanged['unchangedFailureHistory'])
+            self.assertNotIn('lastNewFailureStage',unchanged)
+            self.assertEqual(handoff(5)['byMember'][name]['state'],'initial')
+            for i in (6,7):
+                self.assertEqual(handoff(i)['state'],'ambiguous-operation')
+                self.assertNotIn('byMember',handoff(i))
+            self.assertEqual(handoff(8)['byMember'][name]['state'],'initial')
+            self.assertEqual(handoff(9)['byMember'][name]['state'],'repeat-or-older')
+            archives[0]['memberReadCoverageComplete']=False
+            self.assertNotIn('writerHealthWindowsV1',replay())
+
+    def test_periodic_handoff_keeps_mixed_event_writer_separate(self):
+        from verify_log_decision_summary import verify_periodic_sample_counts
+        from build_joint_log_handoff import capture_diagnostics
+        fixture=GyroSampleLaneComparisonTests()
+        op=json.loads(fixture.manifest().split('exportOperation=')[1])
+        name='virtual-gamepad.log'
+        payload=json.dumps(dict(fixture.row(),event='legacy-event')).encode()+b'\n'
+        activity=dict(calls=9,streamAcceptedLines=9,
+            scope='writer-instance-cumulative;before-flush;not-durability-or-retained-rows')
+        slot=self.buffered_sink_slot(name,appendActivityV1=activity,pendingRows=1,
+            rotationObservationsV1=dict(attempts=0,reopenedBelowLimit=0,reopenedAtOrAboveLimit=0))
+        receipt=dict(schemaVersion=1,evidenceScope='discovery-before-snapshot-not-packed-byte-proof',files=[],
+            exportOperation=op,bufferedNativeLogEvidence=self.buffered_sink_wrapper([slot],domainSnapshotTickMs='500'))
+        opening=dict(schema=1,listIndex=0,calls=12,streamAcceptedLines=11,tickMs='510',flushReturned=True,
+            scope=name+';writer-cumulative-after-source-open;not-durability',
+            rotationAtOpenV1=dict(attempts=1,reopenedBelowLimit=0,reopenedAtOrAboveLimit=1),
+            rotationCallsAtOpenV1=dict(replaced=0,belowLimit=0,sizeErrors=0,replaceErrors=1,
+                lastError=dict(stage='replace',attemptTickMs=505,code=32)))
+        source=dict(entry=name,listIndex=0,copyObservation=dict(virtualGamepadWriterBoundary='captured-under-writer-lock'))
+        context=dict(schema=1,attempt=1,maxAttempts=2,exportOperation=op,
+                     scope='ordinary-export-staging-attempt;diagnostic-only')
+        snapshot=self._staged_periodic_files(dict(archiveAttemptContext=context,files=[source],
+                                                  virtualEventOpenV1=opening),{name:payload})
+        def check(*,members=(name,),data=payload,version=4,available=receipt):
+            with fixture_directory() as folder:
+                path=Path(folder)/'events.zip'
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',fixture.manifest())
+                    z.writestr('log-export-availability.json',json.dumps(available))
+                    z.writestr('log-export-snapshot.json',json.dumps(snapshot))
+                    for member in members:
+                        z.writestr(member,data)
+                report=audit_zip(path,{'baseEvents':[]})
+                v=verify_periodic_sample_counts(dict(archives=[report],periodicSampleProjectionVersion=version),[path])
+                self.assertEqual(v['state'],'verified')
+                def project(sha,state='verified',coverage='reported-complete'):
+                    row=dict(laneAssessmentV1=dict(memberReads=coverage))
+                    capture_diagnostics(row,dict(inputIndex=0,archiveSha256=sha),
+                        dict(archiveIntegrity=dict(state=state),periodicSampleCounts=v))
+                    return row.get('virtualEventWriterV1')
+                sha=report['zipSha256']
+                self.assertIsNone(project('0'*64))
+                self.assertIsNone(project(sha,'invalid'))
+                self.assertIsNone(project(sha,coverage='partial'))
+                return project(sha)
+        window=check()
+        self.assertEqual((window['acceptedAtAvailability'],window['pendingAtAvailability'],
+                          window['additionalAccepted'],window['acceptedAtSourceOpen']),(9,1,2,11))
+        self.assertEqual(window['rotationIntervalV1']['callbackDeltaV1']['replaceErrors'],1)
+        self.assertNotIn('retainedWriterRows',window)
+        self.assertFalse(window['lossProven'])
+        for opts,state in ((dict(data=b''),'empty'),(dict(members=(name+'.1',)),'missing'),
+                           (dict(members=(name,name.upper())),'ambiguous')):
+            invalid=check(**opts)
+            self.assertEqual(invalid['activeMemberState'],state)
+            self.assertNotIn('acceptedAtSourceOpen',invalid)
+            self.assertEqual(invalid['acceptedAtAvailability'],9)
+        self.assertIsNone(check(available=dict(receipt,schemaVersion=True)))
+        self.assertIsNone(check(version=3))
+
+    def test_dedicated_frame_open_bound_to_active_file(self):
+        from verify_log_decision_summary import verify_periodic_sample_counts
+        fixture=GyroSampleLaneComparisonTests()
+        op=json.loads(fixture.manifest().split('exportOperation=')[1])
+        name='virtual-gamepad-frames.log'
+        context=dict(schema=1,attempt=1,maxAttempts=2,exportOperation=op,
+                     scope='ordinary-export-staging-attempt;diagnostic-only')
+        file=dict(entry=name,listIndex=7,copyObservation=dict(copyComplete=True,
+                  virtualGamepadFramesWriterBoundary='captured-under-writer-lock'))
+        record=dict(schema=1,listIndex=7,calls=12,streamAcceptedLines=11,tickMs='510',flushReturned=True,
+                    scope=name+';writer-cumulative-after-source-open;not-durability')
+        activity=dict(calls=9,streamAcceptedLines=9,
+                      scope='writer-instance-cumulative;before-flush;not-durability-or-retained-rows')
+        receipt=dict(exportOperation=op,bufferedNativeLogEvidence=self.buffered_sink_wrapper(
+            [self.buffered_sink_slot(name,appendActivityV1=activity)],domainSnapshotTickMs='500'))
+        frame=dict(fixture.row(),event='input-host-frame-evidence',diagnosticOnly=True,
+                   formatVersion=2,snapshotReason='periodic',frameScopeSchema=1,diagnosticRecoveryReoffer=False)
+        receipt.update(schemaVersion=1,files=[],evidenceScope='discovery-before-snapshot-not-packed-byte-proof')
+        def read(active=name,opening=record,source=file,initial=receipt,short=False):
+            with fixture_directory() as folder:
+                path=Path(folder)/'frames.zip'
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',fixture.manifest())
+                    z.writestr('log-export-availability.json',json.dumps(initial))
+                    payload=json.dumps(frame).encode()
+                    doc=self._staged_periodic_files(dict(archiveAttemptContext=context,files=[source],
+                                                    virtualFrameOpenV1=opening),{name:payload})
+                    z.writestr('log-export-snapshot.json',json.dumps(doc))
+                    z.writestr(active,payload[:-1] if short else payload)
+                ar=audit_zip(path,{'baseEvents':[]})
+                v=verify_periodic_sample_counts(dict(archives=[ar],periodicSampleProjectionVersion=4),[path])
+                return v['virtualFrameSnapshotsV1'][ar['zipSha256']]['dedicatedV1']['writerWindowV1']
+        view=read()
+        self.assertEqual((view['acceptedAtAvailability'],view['additionalCalls'],view['additionalAccepted'],
+                          view['acceptedAtSourceOpen'],view['elapsedMs']),(9,3,2,11,10))
+        self.assertFalse(view['lossProven'])
+        wrapper=receipt['bufferedNativeLogEvidence']
+        alias=dict(wrapper,sinks=wrapper['sinks']+[self.buffered_sink_slot(name.upper())])
+        for change in (dict(short=True),dict(initial=dict(receipt,schemaVersion=True)),
+                       dict(active=name+'.1'),dict(active=name.upper()),dict(opening=dict(record,tickMs='499')),
+                       dict(initial=dict(receipt,bufferedNativeLogEvidence=alias)),
+                       dict(initial=dict(receipt,bufferedNativeLogEvidence=dict(wrapper,domainSnapshotTickMs='399'))),
+                       dict(opening=dict(record,listIndex=8)),dict(opening=dict(record,flushReturned=False)),
+                       dict(initial=dict(receipt,exportOperation=dict(op,ordinal='2',id='37-400-2'))),
+                       dict(source=dict(file,copyObservation=dict(copyComplete=True,
+                            virtualGamepadSamplesWriterBoundary='captured-under-writer-lock')))):
+            self.assertNotIn('acceptedAtSourceOpen',read(**change))
+
+    def test_sample_open_callback_results_do_not_repeat_old_errors(self):
+        from log_lane_audit import rotation_call_interval
+        error=dict(stage='replace',attemptTickMs=411,code=32)
+        old=dict(replaced=1,belowLimit=0,sizeErrors=0,replaceErrors=1,lastError=error)
+        def compare(after,prior=old):
+            slot={} if prior is None else dict(rotationCallsV1=prior)
+            record=dict(rotationAtOpenV1=dict(attempts=3),rotationCallsAtOpenV1=after,tickMs='550')
+            return rotation_call_interval(slot,record,dict(attemptsAtAvailability=2,additionalAttempts=1))
+        self.assertEqual(compare(dict(old,replaced=2)),dict(state='reported',replaced=1,belowLimit=0,
+                         sizeErrors=0,replaceErrors=0,unclassifiedAttempts=0))
+        self.assertEqual(compare(old)['unclassifiedAttempts'],1)
+        self.assertEqual(compare(old,None),dict(state='baseline-unreported'))
+        self.assertEqual(compare(dict(old,replaced=0,replaceErrors=2)),dict(state='counter-conflict'))
+        self.assertEqual(compare(dict(old,replaceErrors=True)),dict(state='invalid-fields'))
+        self.assertEqual(compare(dict(old,lastError=dict(error,code=5))),dict(state='last-error-conflict'))
+        self.assertEqual(compare(dict(old,sizeErrors=1)),dict(state='last-error-conflict'))
+        self.assertEqual(compare(dict(old,replaceErrors=2,lastError=dict(error,attemptTickMs=551))),
+                         dict(state='last-error-conflict'))
+        size=dict(stage='file-size',attemptTickMs=530,code=2)
+        current=compare(dict(old,sizeErrors=1,lastError=size))
+        self.assertEqual((current['lastError'],current['errorDomain']),(size,'filesystem-error-code'))
+
     def test_virtual_sample_open_delta_requires_matching_source_and_clock(self):
         from log_lane_audit import virtual_sample_open_delta
         op = json.loads(GyroSampleLaneComparisonTests().manifest().split('exportOperation=')[1])
@@ -19905,14 +24370,24 @@ class AuditTests(unittest.TestCase):
             dual = Path(folder)/'dual.zip'
             clear = dict(count=0,acceptedAtLast=0,scope='local-deleteCurrent-or-domainClear;active-file-only')
             both['gyroSampleOpenV1'] = dict(gyro_record,activeFileDeletesV1=dict(clear,count=1,acceptedAtLast=325))
-            both['virtualSampleOpenV1'] = dict(record,activeFileDeletesV1=clear)
+            rotation=dict(attempts=5,reopenedBelowLimit=3,reopenedAtOrAboveLimit=1)
+            both['virtualSampleOpenV1'] = dict(record,activeFileDeletesV1=clear,rotationAtOpenV1=rotation)
             dual_receipt = dict(exportOperation=op,bufferedNativeLogEvidence=self.buffered_sink_wrapper(
-                [self.buffered_sink_slot(n,appendActivityV1=dict(activity,activeFileDeletesV1=clear))
+                [self.buffered_sink_slot(n,appendActivityV1=dict(activity,activeFileDeletesV1=clear),
+                     rotationObservationsV1=dict(attempts=2,reopenedBelowLimit=2,reopenedAtOrAboveLimit=0))
                  for n in (gyro,name)],domainSnapshotTickMs='99421'))
+            for change,state in ((dict(attempts=True),'invalid-fields'),(dict(attempts=2**53-1),'saturated'),
+                    (dict(attempts=45),'inconsistent-snapshots'),(dict(reopenedBelowLimit=1),'inconsistent-snapshots'),
+                    (dict(attempts=3),'inconsistent-snapshots')):
+                altered=dict(snapshot,virtualSampleOpenV1=dict(record,rotationAtOpenV1=dict(rotation,**change)))
+                delta=virtual_sample_open_delta(altered,op,dual_receipt,slot)
+                self.assertEqual(delta['rotationIntervalV1'],dict(state=state))
+                self.assertEqual(delta['additionalStreamAcceptedLines'],42)
+            dual_receipt.update(schemaVersion=1,files=[],evidenceScope='discovery-before-snapshot-not-packed-byte-proof')
             with zipfile.ZipFile(dual,'x') as z:
                 z.writestr('YeManCC-export-manifest.txt',GyroSampleLaneComparisonTests().manifest())
                 z.writestr('log-export-availability.json',json.dumps(dual_receipt))
-                z.writestr('log-export-snapshot.json',json.dumps(both))
+                z.writestr('log-export-snapshot.json',json.dumps(self._staged_periodic_files(both,{gyro:b'',name:b''})))
                 for n in (gyro,name):
                     z.writestr(n,b'')
             item = audit_zip(dual,{'baseEvents':[]})
@@ -19924,6 +24399,83 @@ class AuditTests(unittest.TestCase):
             self.assertEqual([streams[n]['openDeltaV1']['additionalStreamAcceptedLines'] for n in (gyro,name)],[11,42])
             self.assertEqual(verify_report_lane_counts(dual_report)['state'],'verified')
             self.assertEqual(verify_periodic_sample_counts(dual_report,[dual])['state'],'verified')
+            reread = verify_periodic_sample_counts(dual_report,[dual])
+            slots = reread['writersByArchiveV1'][item['zipSha256']]['sinks']
+            self.assertEqual(slots[name]['writerWindowV1']['acceptedAtAvailability'],317)
+            self.assertEqual(slots[name]['writerWindowV1']['additionalAccepted'],42)
+            self.assertEqual(slots[name]['writerWindowV1']['acceptedAtSourceOpen'],359)
+            self.assertEqual(slots[name]['writerWindowV1']['retainedWriterRows'],0)
+            timed=Path(folder)/'active-ticks.zip'
+            def encoded(tick):
+                return json.dumps(dict(GyroSampleLaneComparisonTests().row(),event='input-capture-ui-cost',
+                                       domainEncodeTickV1=tick)).encode()+b'\r\n'
+            raw=b''.join(encoded(t) for t in (99420,99421,100000,109046,109050))
+            idle=dict(GyroSampleLaneComparisonTests().row(),event='input-idle-window',windowStartTick=100000,
+                      windowEndTick=101000,windowMs=1000)
+            with zipfile.ZipFile(timed,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',GyroSampleLaneComparisonTests().manifest())
+                z.writestr('log-export-availability.json',json.dumps(dual_receipt))
+                payloads={name:raw+json.dumps(idle).encode()+b'\n',
+                          gyro:json.dumps(GyroSampleLaneComparisonTests().row(sampleTickMs=109046)).encode()}
+                timed_snapshot=self._staged_periodic_files(both,payloads)
+                z.writestr('log-export-snapshot.json',json.dumps(timed_snapshot))
+                z.writestr(name,payloads[name])
+                z.writestr(name+'.1',raw)
+                z.writestr(gyro,payloads[gyro])
+            timed_ar=audit_zip(timed,{'baseEvents':[]})
+            verified=verify_periodic_sample_counts(dict(archives=[timed_ar],periodicSampleProjectionVersion=4),[timed])
+            members=verified['writersByArchiveV1'][timed_ar['zipSha256']]['sampleVolumeV1']['members']
+            active=members[name]['byWriter']['exportWriter']
+            clock=active['input-capture-ui-cost']['activeCopyClockV1']
+            self.assertEqual(clock['rows'],dict(beforeSnapshot=1,atSnapshot=1,between=1,atOpenObservation=1,later=1))
+            self.assertEqual(clock['firstLater']['laterByMs'],4)
+            self.assertEqual(clock['firstLater']['rawLineSha256'],hashlib.sha256(encoded(109050)).hexdigest())
+            self.assertEqual(active['input-idle-window']['activeCopyClockV1']['rows'],dict(between=1))
+            self.assertEqual(members[gyro]['byWriter']['exportWriter']['gyro-status-second']['activeCopyClockV1']['rows'],
+                             dict(atOpenObservation=1))
+            self.assertNotIn('activeCopyClockV1',members[name+'.1']['byWriter']['exportWriter']['input-capture-ui-cost'])
+            for tag,modified,reason in (
+                    ('reversed',dict(timed_snapshot,gyroSampleOpenV1=dict(timed_snapshot['gyroSampleOpenV1'],
+                        tickMs='109045')),'open-order-conflict'),
+                    ('legacy',both,'copy-unqualified')):
+                bad=Path(folder)/(tag+'.zip')
+                with zipfile.ZipFile(timed) as src,zipfile.ZipFile(bad,'x') as dst:
+                    for key in src.namelist():
+                        dst.writestr(key,json.dumps(modified) if key=='log-export-snapshot.json' else src.read(key))
+                original=audit_zip(bad,{'baseEvents':[]})
+                raw_slot=original['commonEvidence']['sampleSinkActivityV1']['sinks'][gyro]
+                self.assertEqual(raw_slot['openDeltaV1']['state'],'reported')
+                replayed=verify_periodic_sample_counts(dict(archives=[original],periodicSampleProjectionVersion=4),[bad])
+                self.assertEqual(replayed['state'],'verified')
+                shown=replayed['writersByArchiveV1'][original['zipSha256']]
+                for key,event in ((gyro,'gyro-status-second'),(name,'input-capture-ui-cost')):
+                    window=shown['sinks'][key]['writerWindowV1']
+                    self.assertEqual(window['sourceOpenState'],reason)
+                    self.assertEqual(window['acceptedAtAvailability'],317)
+                    self.assertNotIn('acceptedAtSourceOpen',window)
+                    self.assertNotIn('rotationIntervalV1',window)
+                    volume=shown['sampleVolumeV1']['members'][key]['byWriter']['exportWriter'][event]
+                    self.assertNotIn('activeCopyClockV1',volume)
+            self.assertEqual(slots[gyro]['writerWindowV1']['acceptedAtSourceOpen'],328)
+            self.assertEqual(slots[gyro]['writerWindowV1']['additionalActiveDeletes'],1)
+            self.assertFalse(slots[gyro]['writerWindowV1']['lossProven'])
+            self.assertEqual(slots[name]['writerWindowV1']['rotationObservationsV1']['attempts'],2)
+            self.assertEqual(slots[name]['writerWindowV1']['rotationIntervalV1'],dict(state='reported',
+                attemptsAtAvailability=2,additionalAttempts=3,reopenedBelowLimit=1,reopenedAtOrAboveLimit=1,unknownReopenSize=1))
+            self.assertNotIn('rotationIntervalV1',slots[gyro]['writerWindowV1'])
+            self.assertNotIn('rotationCallsV1',slots[name]['writerWindowV1'])
+            for alias in ('log-export-availability.json','log-export-snapshot.json',name):
+                with self.subTest(alias=alias):
+                    alias_path=Path(folder)/(alias+'.zip')
+                    with zipfile.ZipFile(dual) as src,zipfile.ZipFile(alias_path,'x') as z:
+                        for member in src.namelist():
+                            z.writestr(member,src.read(member))
+                        z.writestr(alias.upper(),b'{}')
+                    alias_ar=audit_zip(alias_path,{'baseEvents':[]})
+                    alias_v=verify_periodic_sample_counts(dict(archives=[alias_ar],periodicSampleProjectionVersion=4),[alias_path])
+                    self.assertEqual(alias_v['state'],'verified')
+                    slot=alias_v['writersByArchiveV1'][alias_ar['zipSha256']]['sinks'][name]
+                    self.assertNotIn('acceptedAtSourceOpen',slot['writerWindowV1'])
             self.assertEqual(streams[gyro]['openDeltaV1']['deleteIntervalV1']['acceptedSinceLastDeleteAtOpen'],3)
             self.assertEqual(streams[name]['openDeltaV1']['deleteIntervalV1']['additionalActiveDeletes'],0)
             mutation = item['commonEvidence']['sampleSinkActivityV1']['sinks'][gyro]['openDeltaV1']['deleteIntervalV1']
@@ -20008,10 +24560,28 @@ class AuditTests(unittest.TestCase):
                     z.writestr('YeManCC-export-manifest.txt',manifest)
                     z.writestr('log-export-availability.json',json.dumps(dict(exportOperation=op,
                         bufferedNativeLogEvidence=self.buffered_sink_wrapper([slot],domainSnapshotTickMs=tick))))
-                    z.writestr(name,'\n'.join(map(json.dumps,[row,dict(row,windowEndTick=600),
-                        dict(row,writerPid=38,windowEndTick=800,windowMs=390)])))
-                view = audit_zip(path,{'baseEvents':[]})['commonEvidence']['sampleSinkActivityV1']['sinks'][name]
+                    z.writestr(name+'.1',json.dumps(row)+'\r\n')
+                    z.writestr(name,'\n'.join(map(json.dumps,[dict(row,windowEndTick=600),
+                        dict(row,writerPid=38,windowEndTick=800,windowMs=390),
+                        dict(row,windowStartTick=900,windowEndTick=900,windowMs=0),
+                        dict(row,windowStartTick=900,windowEndTick=910)])))
+                from verify_log_decision_summary import verify_periodic_sample_counts
+                ar=audit_zip(path,{'baseEvents':[]})
+                view=ar['commonEvidence']['sampleSinkActivityV1']['sinks'][name]
                 self.assertEqual(view.get('idleWindowVsSnapshotV1',{}).get('deltaMs'),expected)
+                report=dict(archives=[ar],periodicSampleProjectionVersion=4)
+                replay=verify_periodic_sample_counts(report,[path])
+                self.assertEqual(replay['state'],'verified',replay)
+                sink=replay['writersByArchiveV1'][ar['zipSha256']]['sinks'][name]
+                self.assertEqual(sink.get('idleWindowVsSnapshotV1'),view.get('idleWindowVsSnapshotV1'))
+                if expected is not None:
+                    clock=view['idleWindowVsSnapshotV1']
+                    self.assertEqual(clock['file'],name+'.1')
+                    clock['line']=True
+                    self.assertEqual(verify_periodic_sample_counts(report,[path])['countsByState'],
+                                     {'sample-idle-clock-mismatch':1})
+                    del view['idleWindowVsSnapshotV1']
+                    self.assertNotIn('writersByArchiveV1',verify_periodic_sample_counts(report,[path]))
 
     def test_sample_activity_binds_operation_and_counts_each_file_once(self):
         manifest = GyroSampleLaneComparisonTests().manifest()
@@ -24334,6 +28904,41 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(read()[carrier]['copyState'],'duplicate-receipt')
         self.assertNotIn('sizeMatches',read()[carrier])
 
+    def test_writer_size_clock_uses_each_locked_active_copy_and_matching_operation(self):
+        op=dict(schema=1,id='37-200-1',writerPid=37,writerProcessCreation100ns='92',
+                startedTickMs='200',ordinal='1',scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        detail,virtual='native-detail.log','virtual-gamepad.log'
+        def read(tick='280',wall='134401550065418552',boundary='captured-under-writer-lock',extra=None,
+                 foreign=False,short=False):
+            rows=[dict(self.copy_observation_row(nativeDetailWriterBoundary='captured-under-writer-lock',
+                       writerSizeClockV1=dict(tickMs='250',utc100ns='134401550065218552')),entry=detail),
+                  dict(self.copy_observation_row(virtualGamepadWriterBoundary=boundary,
+                       writerSizeClockV1=dict(tickMs=tick,utc100ns=wall)),entry=virtual)]
+            if extra:rows.append(dict(rows[1],entry=extra))
+            context=dict(schema=1,attempt=1,maxAttempts=2,scope='ordinary-export-staging-attempt;diagnostic-only',
+                         exportOperation=dict(op,writerProcessCreation100ns='93') if foreign else op)
+            doc=dict(schemaVersion=1,evidenceScope='actual-staged-files',archiveAttemptContext=context,files=rows)
+            with fixture_directory() as folder:
+                path=Path(folder)/'clock.zip'
+                with zipfile.ZipFile(path,'w') as archive:
+                    archive.writestr('YeManCC-export-manifest.txt','processId=37\nexportOperation='+json.dumps(op)+'\n')
+                    archive.writestr('log-export-snapshot.json',json.dumps(doc))
+                    archive.writestr(detail,b'{"x":1}\n')
+                    archive.writestr(virtual,b'{}\n' if short else b'{"x":1}\n')
+                return audit_zip(path,{'baseEvents':[]})['commonEvidence']['copyObservationEvidence']['writerSizeClocksV1']
+        self.assertEqual(read()['virtualMinusDetail'],dict(tickMs=30,utc100ns='200000',order='virtual-later'))
+        self.assertEqual(read('250')['virtualMinusDetail']['order'],'equal-tick')
+        self.assertEqual(read('230')['virtualMinusDetail']['order'],'clock-order-conflict')
+        self.assertEqual(read('230','134401550065018552')['virtualMinusDetail']['order'],'native-detail-later')
+        for kwargs,state in [({'tick':True},'invalid-clock'),({'tick':'199'},'before-export'),
+                             ({'wall':'0'},'invalid-clock'),({'tick':'01'},'invalid-clock'),
+                             ({'wall':str(2**64)},'invalid-clock'),({'boundary':'flush-failed'},'copy-unqualified'),
+                             ({'short':True},'copy-unqualified'),({'extra':virtual.upper()},'missing-or-ambiguous')]:
+            v=read(**kwargs)
+            self.assertEqual(v['byMember'][virtual]['state'],state)
+            self.assertNotIn('virtualMinusDetail',v)
+        self.assertEqual(read(foreign=True),dict(state='operation-unqualified'))
+
     def test_copy_observation_exact_uint64_and_known_empty_are_distinct(self):
         large=self.copy_observation_row(sourceBytesAtOpen=(1<<53)+1,successfulReadBytes=(1<<53)+1,successfulWriteBytes=(1<<53)+1,readCalls=(1<<37)+1,writeCalls=(1<<37)+1)
         empty=self.copy_observation_row(sourceBytesAtOpen=0,successfulReadBytes=0,successfulWriteBytes=0,readCalls=0,writeCalls=0)
@@ -27323,6 +31928,32 @@ class TdpHelperStartContextTests(unittest.TestCase):
             other['syntaxShapeV1']='unterminated-json-string'
             self.assertEqual(check()['countsByState']['warning-syntax-shape-mismatch'],1)
 
+    def test_warning_exact_nul_runs_only_after_verified_original_bytes(self):
+        from log_lane_audit import audit_input_counts, lane_audit_decision_summary
+        from verify_log_decision_summary import verify_warning_locations
+        with fixture_directory() as folder:
+            path = Path(folder)/'nul-runs.zip'
+            data = b'\0'*94443+b'\n'+b'\0'*7191+b'{"private":1}\r\n{\n\0\0'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('sleep-facts.log.previous',data)
+            ar = audit_zip(path,{'baseEvents':[]})
+            archives = [ar,ar]
+            report = dict(archives=archives)
+            summary = dict(laneAuditDecisionSummary=lane_audit_decision_summary(archives,audit_input_counts(archives)))
+            def check(full=True):
+                return verify_warning_locations(summary,report,[path],check_unlisted=full)
+            self.assertEqual(ar['coverageWarnings'][0]['validObjectRows'],0)
+            view = check()['leadingNulRunsV1']
+            self.assertEqual((view['allNulRows'],view['mixedRows'],view['leadingNulBytes']),(2,1,101636))
+            self.assertEqual(view['examplesOmitted'],0)
+            self.assertEqual([r['leadingBytes'] for r in view['examples']],[94443,7191,2])
+            self.assertEqual([r['remainingBytes'] for r in view['examples']],[0,14,0])
+            self.assertFalse(view['examples'][-1]['terminatedByLf'])
+            self.assertNotIn('private',json.dumps(view))
+            self.assertEqual(check(False)['leadingNulRunsV1']['allNulRows'],1)
+            ar['coverageWarnings'][0]['invalidLineByteEvidence']['observations'][0]['rawLineSha256']='0'*64
+            self.assertNotIn('leadingNulRunsV1',check())
+
     def test_warning_nul_count_rechecked_against_original_member(self):
         from log_lane_audit import audit_input_counts, lane_audit_decision_summary
         from verify_log_decision_summary import verify_warning_locations
@@ -28741,6 +33372,58 @@ class TdpHelperStartContextTests(unittest.TestCase):
             refused = verify_warning_locations(summary, report, paths[:2])
             self.assertEqual(refused['state'], 'incomplete-or-mismatch')
             self.assertNotIn('displayedLongMemberNamesV1', refused)
+
+    def test_joint_handoff_neptune_and_monitor_require_independent_replay(self):
+        from build_joint_log_handoff import build_handoff
+        counts = dict(count=0, examplesOmitted=0)
+        motion = dict(statusRows={'current-with-receipt':3},selectionRows={'current':3},
+                      reports=dict(captureKeys=2,matchedKeys=1,keyLimitExceeded=False,
+                                   adjacentCaptureBytesV1=dict(members={'input-capture.jsonl':dict(
+                                       rows=9,packedRows=2,additionalCopies=10)}),
+                                   retainedRowsV1=dict(capture=dict(rows=9))),
+                      processPackingV1=dict(queuedSlots=12,foldedOffers=17,limitReached=False),
+                      motionAndHostRows={'enabled-host-alive':{'current-with-receipt':3}},
+                      snapshot=dict(operationBindingV1='reported-operation-matched',sampleCurrent=True,axes='private',
+                          writerIdentityVerified=False,reportsWithMotion=11,currentZeroRun=0,
+                          lastNonzeroRelationV1='same-revision',batchMotionV1=dict(state='reported',
+                          multiReportBatches=2,earlierValid=3,earlierInvalid=0,earlierMotion=1,
+                          motionBeforeZeroTail=1,axes='private')))
+        ops = dict(status='reported',fileFailures=4,droppedIo=4,last=dict(stage='active-rename',errorCode=32))
+        item = dict(inputIndex=0,archiveSha256='a'*64,violations=0,coverageWarnings=0,
+                    memberReadCoverageComplete=True,memberReadFailures=0,
+                    neptuneMotionV1=motion,monitorWriterV1=dict(fileOperations=ops))
+        raw = json.dumps(dict(laneAuditDecisionSummary=dict(inputs=[item],inputsOmitted=0,
+            evidence=dict(violations=counts,coverageWarnings=counts)))).encode()
+        verified = dict(state='verified',replayVersion=3)
+        verifier = dict(state='verified',auditedZipInputs=verified,reportLaneCounts=verified,
+                        archiveIntegrity=verified,neptuneStreams=verified,monitorWriterWitnesses=verified,
+                        laneInputBindingV1=dict(summary=dict(byteLength=len(raw),sha256=hashlib.sha256(raw).hexdigest())),
+                        keyFeedbackLaneInputAlignmentV1=dict(state='comparison-inputs-not-verified'),
+                        keyFeedbackComparisonVerification=dict(state='comparison-content-mismatch'))
+        def project(**changes):
+            return build_handoff(raw,json.dumps(dict(verifier,**changes)).encode())['lane']['inputs'][0]
+        row = project()
+        deck = row['neptuneMotionV1']
+        self.assertEqual(deck['reports']['retainedRowsV1']['capture']['rows'],9)
+        self.assertEqual(deck['selectionRows'],{'current':3})
+        self.assertEqual(deck['motionAndHostRows'],motion['motionAndHostRows'])
+        snap=deck['snapshot']
+        self.assertIs(snap['writerIdentityVerified'],False)
+        self.assertEqual((snap['reportsWithMotion'],snap['currentZeroRun'],snap['lastNonzeroRelationV1']),
+                         (11,0,'same-revision'))
+        self.assertEqual(snap['batchMotionV1']['motionBeforeZeroTail'],1)
+        self.assertEqual(deck['reports']['captureMembersV1']['input-capture.jsonl']['additionalCopies'],10)
+        self.assertEqual(deck['processPackingV1']['foldedOffers'],17)
+        self.assertNotIn('private',json.dumps(deck))
+        self.assertEqual(row['monitorFileOperationsV1']['fileFailures'],4)
+        for old in ({},dict(state='verified',replayVersion=2),dict(state='incomplete-or-mismatch',replayVersion=3)):
+            self.assertNotIn('neptuneMotionV1',project(neptuneStreams=old))
+            self.assertIn('monitorFileOperationsV1',project(neptuneStreams=old))
+            self.assertNotIn('monitorFileOperationsV1',project(monitorWriterWitnesses=old))
+            self.assertIn('neptuneMotionV1',project(monitorWriterWitnesses=old))
+        for key in ('reportLaneCounts','archiveIntegrity'):
+            self.assertNotIn('neptuneMotionV1',project(**{key:{}}))
+            self.assertNotIn('monitorFileOperationsV1',project(**{key:{}}))
 
     def test_joint_handoff_projects_only_verified_tdp_overlap(self):
         from build_joint_log_handoff import build_handoff
@@ -32105,8 +36788,17 @@ class AiReaderTests(unittest.TestCase):
                  ('gyro-motion.log.1',payload(row(event='gyro-status-second'),row(event='gyro-power-start'))),
                  ('monitor-detail.log',payload(row(event='monitor-data-snapshot',lane='high-frequency'),
                      row(event='monitor-data-snapshot'),row(event='unknown')))]
+        periodic=row(event='input-host-frame-evidence',diagnosticOnly=True,formatVersion=2,writerEnvelopeSchema=1,
+                     snapshotReason='periodic',diagnosticRecoveryReoffer=False,frameScopeSchema=1)
+        entries.extend([('virtual-gamepad.log.1',payload(periodic,row(event='input-idle-window',writerEnvelopeSchema=1),
+                            dict(periodic,ok=False),row(event='input-host-frame-evidence',writerEnvelopeSchema=1))),
+                        ('virtual-gamepad-samples.log',payload(row(event='input-capture-tick-cost',writerEnvelopeSchema=1),
+                            row(event='system-xinput-heartbeat',writerPid=38,writerEnvelopeSchema=1))),
+                        ('virtual-gamepad-frames.log',payload(periodic,dict(periodic,frameScopeSchema=True),
+                            row(event='input-idle-window',writerEnvelopeSchema=1)))])
         frames=list(map(json.loads,self.mismatch_rescue_index(entries).splitlines()))
-        for i,label in enumerate(('frame-detail-and-events','events-or-legacy-mixed','gated-monitor-snapshots')):
+        for i,label in enumerate(('frame-detail-and-events','events-or-legacy-mixed','gated-monitor-snapshots',
+                                  'virtual-events-or-legacy-mixed','virtual-performance-samples','virtual-periodic-frames')):
             frames[3+2*i]['cadenceV1']=label
         with fixture_directory() as folder:
             path=Path(folder)/'mixed.zip'
@@ -32115,7 +36807,13 @@ class AiReaderTests(unittest.TestCase):
                     z.writestr(name,data)
                 z.writestr('ai-log-index.jsonl','\n'.join(map(json.dumps,frames)))
             views=[r['cadenceWriterRowsV1'] for r in iter_ai_records(path) if 'cadenceWriterRowsV1' in r]
-        self.assertEqual(len(views),3)
+        self.assertEqual(len(views),6)
+        self.assertEqual(views[3]['classesByRelation']['export-writer'],{'frame-periodic':1,'input-idle-window':1,
+                         'frame-explicit-failure':1,'frame-unverified':1})
+        self.assertEqual(views[4]['classesByRelation']['export-writer'],{'input-capture-tick-cost':1})
+        self.assertEqual(views[4]['classesByRelation']['other-writer'],{'system-xinput-heartbeat':1})
+        self.assertEqual(views[5]['classesByRelation']['export-writer'],{'frame-periodic':1,'frame-unverified':1,
+                         'input-idle-window':1})
         for v in views:
             self.assertEqual({k:sum(counts.values()) for k,counts in v['classesByRelation'].items()},v['byRelation'])
         self.assertEqual(views[0]['classesByRelation']['export-writer'],{'sample':1,'controller-family-imu':1,
@@ -32123,6 +36821,50 @@ class AiReaderTests(unittest.TestCase):
         self.assertEqual(views[0]['classesByRelation']['other-writer'],{'sample':1})
         self.assertEqual(views[1]['classesByRelation']['export-writer'],{'gyro-status-second':1,'other':1})
         self.assertEqual(views[2]['classesByRelation']['export-writer'],{'monitor-data-snapshot':1,'other':1,'unclassified':1})
+
+    def test_virtual_legacy_row_evidence_never_invents_index_cadence(self):
+        from ai_log_reader import iter_ai_records
+        op=dict(schema=1,id='37-400-1',writerPid=37,writerProcessCreation100ns='123',
+                ordinal='1',startedTickMs='400',scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        event=dict(writerPid=37,writerProcessCreation100ns='123',writerEnvelopeSchema=1,event='input-host-frame-evidence',
+                   diagnosticOnly=True,formatVersion=2,frameScopeSchema=1,
+                   diagnosticRecoveryReoffer=False,snapshotReason='periodic')
+        data='\r\n'.join(map(json.dumps,[event,event,dict(event,writerPid=38),dict(event,ok=False),
+                                         dict(event,event='input-idle-window'),dict(event,writerEnvelopeSchema=True),
+                                         {k:v for k,v in event.items() if k!='writerEnvelopeSchema'}]))
+        def read(name='virtual-gamepad.log.1',only=False,corrupt=False,alias=False,**opts):
+            entries=[('YeManCC-export-manifest.txt','processId=37\nexportOperation='+json.dumps(op)+'\n'),(name,data)]
+            if alias:
+                entries.append((name.upper(),'{}'))
+            frames=list(map(json.loads,self.mismatch_rescue_index(entries).splitlines()))
+            frames[3].update(dict(dict(stream='virtual-gamepad.log',format='json-lines',
+                                       sourceScope='YMCC-export-evidence'),**opts))
+            with fixture_directory() as folder:
+                path=Path(folder)/'legacy.zip'
+                with zipfile.ZipFile(path,'x') as z:
+                    for key,value in entries:
+                        z.writestr(key,value+' ' if key==name and corrupt else value)
+                    z.writestr('ai-log-index.jsonl','\n'.join(map(json.dumps,frames)))
+                records=list(iter_ai_records(path,index_only=only,retain_index_mismatches=True))
+            begin,end=[r for r in records if r.get('entry')==name and r['record'] in ('file_begin','file_end')]
+            self.assertNotIn('indexDeclaredCadenceV1',begin)
+            return end.get('cadenceWriterRowsV1')
+        view=read()
+        self.assertEqual(view['basis'],'matched-virtual-member-without-cadence')
+        self.assertEqual(view['classesByRelation']['export-writer'],
+                         {'frame-periodic':2,'frame-explicit-failure':1,'input-idle-window':1})
+        self.assertEqual(view['classesByRelation']['other-writer'],{'frame-periodic':1})
+        self.assertEqual(view['classesByRelation']['writer-unresolved'],{'frame-periodic':2})
+        refs=view['firstByExportClassV1']
+        self.assertEqual([refs[k]['line'] for k in ('frame-periodic','frame-explicit-failure','input-idle-window')],[1,4,5])
+        for ref in refs.values():
+            raw=data.encode()[ref['byteOffset']:ref['byteOffset']+ref['byteLength']]
+            self.assertEqual(raw,data.encode().splitlines(keepends=True)[ref['line']-1])
+            self.assertEqual(hashlib.sha256(raw).hexdigest(),ref['rawLineSha256'])
+        for bad in (dict(only=True),dict(corrupt=True),dict(alias=True),dict(cadenceV1=None),
+                    dict(name='virtual-gamepad.log.pending'),dict(name='nested/virtual-gamepad.log'),
+                    dict(stream='gyro-motion.log'),dict(sourceScope='third-party-steam')):
+            self.assertIsNone(read(**bad))
 
     def test_index_cadence_requires_matching_member_and_role(self):
         from ai_log_reader import iter_ai_records
@@ -32160,6 +36902,9 @@ class AiReaderTests(unittest.TestCase):
                 ('x!monitor-detail.log','gated-monitor-snapshots',{}),
                 ('monitor-detail.log','gated-monitor-snapshots',dict(corrupt=True)),
                 ('monitor-detail.log','gated-monitor-snapshots',dict(stream='gyro-motion.log')),
+                ('virtual-gamepad-frames.log.pending','virtual-periodic-frames',{}),
+                ('virtual-gamepad.log','virtual-periodic-frames',{}),
+                ('virtual-gamepad-samples.log.1','virtual-performance-samples',dict(corrupt=True)),
                 ('gyro-motion.log',[],{}),('input-capture.jsonl',None,{})]:
             for begin in read(name,label,**opts):
                 self.assertNotIn('indexDeclaredCadenceV1',begin)

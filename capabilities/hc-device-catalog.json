@@ -21909,8 +21909,8 @@
     },
     "controller": {
       "schemaVersion": 1,
-      "registeredInputProviders": 3,
-      "sourceAliases": 4,
+      "registeredInputProviders": 4,
+      "sourceAliases": 5,
       "sourceControllerFiles": 29,
       "sourceOnlyControllerDeclarations": 28,
       "frozenControllerSources": [
@@ -22154,6 +22154,35 @@
           "vendorExtrasAdmitted": false,
           "motionAdmitted": false,
           "feedbackAdmitted": false
+        },
+        {
+          "index": 3,
+          "id": "controller.input.sony-dual.standard",
+          "kind": "SonyDual",
+          "sourceAliases": [
+            "sony-dual-hid"
+          ],
+          "requiresConnectedMask": false,
+          "frozenReferences": [
+            "Controllers/IController.cs",
+            "Controllers/SDL/DualSenseController.cs"
+          ],
+          "origin": "sony-dualsense-physical-hid",
+          "provenance": [
+            {
+              "file": "Controllers/IController.cs",
+              "sha256": "4a9da4fe7e2f257df5c78b9af843f0bf424c80d92410a675e3e59c0c3ae68c8a"
+            },
+            {
+              "file": "Controllers/SDL/DualSenseController.cs",
+              "sha256": "631c73803a52ff87b239ce192a1d1d033beddc8b859e2d5dcd49bc980f982a42"
+            }
+          ],
+          "standardFrameConsumer": true,
+          "runtimeAvailability": "live-read-and-original-final-consumer-owned",
+          "vendorExtrasAdmitted": false,
+          "motionAdmitted": false,
+          "feedbackAdmitted": false
         }
       ],
       "consumer": "inputHostFrameSubmissionSample",
@@ -22178,7 +22207,7 @@
         "virtual output and hiding proof binding"
       ],
       "chassisIdentityUsed": false,
-      "catalogSha256": "a1fde1a457ff217db28ef26336b6c1084ed20f29b03c66aa3d4e4f6d322d96e3",
+      "catalogSha256": "ea1814ea10f05170839574abe52b51eefa805be8d36bb0ad9801ea5256851b2a",
       "onexVirtual": {
         "schemaVersion": 1,
         "scope": "immutable-OneX-source-identity-only",

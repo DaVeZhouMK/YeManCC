@@ -96,7 +96,7 @@ inline constexpr StickInterest stickInterest(const Profile& p) noexcept {
     return {static_cast<std::uint8_t>(p.deadzone),static_cast<std::uint8_t>((p.left!=Disabled?1u:0u)|(p.right!=Disabled?2u:0u)|
         (p.left==Pointer?4u:0u)|(p.right==Pointer?8u:0u))};
 }
-enum SourceKind : unsigned { Xbox=1, MsiDinput=2, NeptuneHid=3 };
+enum SourceKind : unsigned { Xbox=1, MsiDinput=2, NeptuneHid=3, SonyDualHid=4 };
 struct Source {
     std::uint64_t topology=0;unsigned slot=0,kind=0;
     std::uint64_t identity=0,power=0,binding=0,mode=0;

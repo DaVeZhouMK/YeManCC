@@ -21,6 +21,7 @@ struct ScaleResult {
     int enabled = -1;
     std::string reason;
     ScaleSnapshot receipt;
+    ScaleInvoke gameReturn;
     bool stopInvoked = false, restarted = false;
     WindowRefreshResult refresh;
     ScaleFailureReset failureReset;
@@ -36,7 +37,7 @@ template<class Ports> ScaleResult ensureScaling(Ports& p) {
     const auto attempt=[&]() -> ScaleResult {
     if (!p.begin()) { r.reason="no-focus-automation-unavailable"; return r; }
     const auto started=p.now();auto nextRead=started,stoppedAt=started;
-    bool pinned=false,newCycle=false,joinedCountdown=false;
+    bool pinned=false,newCycle=false,joinedCountdown=false,returnChecked=false;
     for (;;) {
         if (!p.ready()) { r.pending=r.invoked||r.stopInvoked; r.reason="context-changed"; return r; }
         if (!p.valid()) { r.reason="process-identity-changed"; return r; }
@@ -46,7 +47,16 @@ template<class Ports> ScaleResult ensureScaling(Ports& p) {
         // the first foreground pin, stop, or invoke.
         if(!pinned&&p.waitForGameReturn()){
             if(p.now()-started>=4200){r.reason="target-not-foreground";return r;}
-            if(!p.foregroundMatches()){p.pauseForGameReturn();continue;}
+            if(!p.foregroundMatches()){
+                // One handoff from our own menu only. A successful OS request
+                // never substitutes for observing the original game in front.
+                if(!returnChecked){
+                    returnChecked=true;
+                    r.gameReturn=p.returnGameOnce();
+                    if(!p.ready()||!p.valid()){r.reason="context-changed";return r;}
+                }
+                p.pauseForGameReturn();continue;
+            }
             pinned=true;
             if(!p.ready()||!p.valid()){r.reason="context-changed";return r;}
         }

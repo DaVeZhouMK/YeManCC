@@ -288,7 +288,7 @@ export function startMonitorNoticeHost(){
    if(state.inspect().current?.id===value.id)state.clear();
    note('feedback-rejected',own,{reason:'stale-power-scope'});return false;
   }
-  const frame={type:'monitor-notice',protocol:1,hudId:own.id,nonce:own.nonce,seq:++sequence,expiresAt:value.expiresAtUnixMs,feedback:value,appearance:noticeAppearance({opacity:preferences.ymcc.opacity,theme:theme()})};
+  const frame={type:'monitor-notice',protocol:1,hudId:own.id,nonce:own.nonce,seq:++sequence,expiresAt:value.expiresAtUnixMs,feedback:value,lang:document.documentElement.lang,appearance:noticeAppearance({opacity:preferences.ymcc.opacity,theme:theme()})};
   const recipient=own;
   return invoke<boolean>('monitorNotice.frame',{hudId:own.id,nonce:own.nonce,frame,...power.wire},{timeoutMs:2000}).then(result=>{
    const accepted=result===true&&own===recipient&&desired()&&power.current(value.origin==='controller-shortcut'&&value.powerPublicationRevision!==undefined);

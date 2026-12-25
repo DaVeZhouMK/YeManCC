@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {spawnSync} from 'node:child_process';
+import {trackChild} from './fixtures/monitor_native_publication.mjs';
 import {resolveHwinfoBaseline,withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
 import {monitorWorkspaceMsvc} from './fixtures/monitor_workspace_msvc.mjs';
 import {createFixtureCaseScratch} from './boot_modes_fixture/harness.mjs';
@@ -19,6 +19,7 @@ const baseline=prior?fs.readFileSync(prior):null;
 if(baseline)assert.equal(hash(baseline),expected);
 const pins={currentOnly,before:baseline?hash(baseline):null,after:hash(current),test:hash(fs.readFileSync(import.meta.filename))};
 const explicit=process.env.YMCC_MONITOR_PRESSURE_TASK;
+const child=trackChild();
 const result=withHwinfoFixtureOutput(explicit,'detail-backpressure',out=>{
  const scratch=explicit?createFixtureCaseScratch(out):null;
  const cwd=scratch?.root??out;
@@ -164,7 +165,7 @@ int main(int argc,char**argv){if(argc!=2)return 3;json checks=json::array(),work
   function invoke(command,args){
    const timeout=Math.floor(deadline-performance.now());
    assert(timeout>0,'Backpressure compile and execution timeout');
-   const run=spawnSync(command,args,{cwd,env,encoding:'utf8',windowsHide:true,timeout,maxBuffer:2e6});
+   const run=child.run(command,args,{cwd,env,encoding:'utf8',windowsHide:true,timeout,maxBuffer:2e6});
    assert.ifError(run.error);
    assert.equal(run.status,0,((run.stdout||'')+(run.stderr||'')).slice(-3500));
   }
@@ -182,6 +183,6 @@ int main(int argc,char**argv){if(argc!=2)return 3;json checks=json::array(),work
    fs.writeFileSync(path.join(out,'RESULT.json'),raw,{flag:'wx'});
   }
   return {currentOnly,checks:r.checks.length,work:r.deterministicWork};
- }finally{scratch?.remove();}
-});
+ }finally{if(!child.pending())scratch?.remove();}
+},{retainScratch:child.pending});
 console.log(JSON.stringify(result));

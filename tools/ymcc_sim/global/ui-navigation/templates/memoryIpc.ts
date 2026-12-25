@@ -576,7 +576,7 @@ export async function invoke(cmd:string,args:any={}){
   const restored=settingsFeedback?.deleteReply!=='restore-fail';
   fixture().logTrace.push('clear','restore');fixture().loggingEnabled=restored&&before;
   if(settingsFeedback?.deleteReply==='malformed')return {ok:true};
-  return {protocol:'ymcc.current-diagnostic-logs.v3',ok:restored,busy:false,captured:true,pauseAcknowledged:true,deleteAttempted:true,restored,originalGates:{gyro:before,virtual:before},restoredGates:{gyro:restored&&before,virtual:restored&&before},files:fixture().currentLogFiles.map(name=>({name,state:'deleted',error:''})),pauseError:'',deleteError:'',restoreError:restored?'':'fixture-restore-unconfirmed'};
+  return {protocol:'ymcc.current-diagnostic-logs.v4',ok:restored,busy:false,captured:true,pauseAcknowledged:true,deleteAttempted:true,restored,originalGates:{gyro:before,virtual:before},restoredGates:{gyro:restored&&before,virtual:restored&&before},files:fixture().currentLogFiles.map(name=>({name,state:'deleted',error:''})),pauseError:'',deleteError:'',restoreError:restored?'':'fixture-restore-unconfirmed'};
  }
  if(cmd==='logs.exportAll'){
   if(settingsFeedback){settingsFeedback.exportCalls++;await holdSettingsFeedback();}

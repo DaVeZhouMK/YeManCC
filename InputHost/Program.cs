@@ -82,6 +82,7 @@ internal static partial class Program
     };
     private static readonly HashSet<string> FrameFields = new(BaseFields, StringComparer.Ordinal)
     {
+        "sonyDualRevision", "sonyDualPadClickRevision",
         "buttons", "lx", "ly", "rx", "ry", "lt", "rt", "sampleSequence",
         "monotonicTick", "normalizedInputHash", "motionPairProofId",
         "ltRaw", "rtRaw",   // G8/HC parity raw wire triggers (native sends these
@@ -3865,6 +3866,7 @@ internal static partial class Program
         private string DetachGameOutputObservation()
         {
             // Invalidate first: an event invocation may already hold the old delegate.
+            _dualEffectsArmed = false;
             _gameOutputObservation.Revoke();
             var controller = _gameOutputController;
             var callback = _gameOutputCallback;
@@ -3884,6 +3886,7 @@ internal static partial class Program
             return "";
         }
 
+        private bool _dualEffectsArmed;
         private string AppendGameOutputObservation(string response, CommandEnvelope? envelope, bool ok)
         {
             var bindingReply = envelope?.Command is "PREPARE_TARGET" or "RECREATE_TARGET";
@@ -3891,12 +3894,19 @@ internal static partial class Program
             // The raw mailbox is diagnostic evidence. Explicit stats can read it
             // even while detailed logging is off; ordinary frames need motors.
             var includeRaw = _costFlagEnabled || envelope?.Command == "TUPLE_SUBMIT_STATS";
-            if ((!_gameOutputObservation.HasPendingFor(includeRaw, includeMotors) && !bindingReply) || !ok || envelope is null || _gameOutputTuple is null || _controller is null ||
+            bool dualFrame = (includeMotors && (envelope!.SonyDualRevision != 0 || _dualEffectsArmed)) ||
+                (_dualEffectsArmed && envelope?.Command == "SUBMIT_NEUTRAL");
+            if ((!dualFrame && !_gameOutputObservation.HasPendingFor(includeRaw, includeMotors) && !bindingReply) || !ok || envelope is null || _gameOutputTuple is null || _controller is null ||
                 !ReferenceEquals(_controller, _gameOutputController) || !SameTuple(_gameOutputTuple, envelope) ||
                 _phase is not (Phase.Prepared or Phase.Neutralized or Phase.Active)) return response;
             // Reserve space for the existing bounded optional evidence appenders.
             if (bindingReply) response = _gameOutputObservation.TryAppendBinding(response, _controller, MaxMessageBytes - 2048);
-            return _gameOutputObservation.TryAppend(response, _controller, MaxMessageBytes - 2048,
+            if (!dualFrame)
+                return _gameOutputObservation.TryAppend(response, _controller, MaxMessageBytes - 2048,
+                    includeMotors: includeMotors, includeRaw: includeRaw);
+            _dualEffectsArmed = includeMotors && envelope.SonyDualRevision != 0;
+            return _gameOutputObservation.AppendDualEffects(response, _controller,
+                _dualEffectsArmed ? envelope.SonyDualRevision : 0, MaxMessageBytes - 2048,
                 includeMotors: includeMotors, includeRaw: includeRaw);
         }
 
@@ -3989,7 +3999,9 @@ internal static partial class Program
             if (ok && status == "target-prepared" && envelope?.Command is ("PREPARE_TARGET" or "RECREATE_TARGET") &&
                 _compactFrameReplies.TryGetToken(_controller, out var replyBinding))
             {
-                var suffix = ",\"compactFrameRequestVersion\":1,\"frameReplyBinding\":" + JsonSerializer.Serialize(replyBinding) + "}";
+                var click = envelope.Persona == "dualsense-edge" && envelope.ProfileIdentity == "dualsense-edge"
+                    ? ",\"sonyDualPadClickVersion\":1" : "";
+                var suffix = click + ",\"compactFrameRequestVersion\":1,\"frameReplyBinding\":" + JsonSerializer.Serialize(replyBinding) + "}";
                 if (Encoding.UTF8.GetByteCount(response) + Encoding.UTF8.GetByteCount(suffix) - 1 <= MaxMessageBytes)
                     response = response[..^1] + suffix;
             }
@@ -4603,12 +4615,27 @@ internal static partial class Program
                     { error = "invalid-frame-reply-binding"; return false; }
                     frameReplyBinding = token;
                 }
+                ulong sonyDualRevision = 0;
+                if (properties.ContainsKey("sonyDualRevision") &&
+                    (compactRequest || persona != "dualsense-edge" || profileIdentity != "dualsense-edge" ||
+                     !TryReadUInt64(properties, "sonyDualRevision", out sonyDualRevision) || sonyDualRevision == 0))
+                { error = "invalid-sony-dual-source"; return false; }
+                // Independent of the effects subscription. A switch-only frame
+                // cannot also supply touches or change another persona's buttons.
+                ulong sonyDualPadClickRevision = 0;
+                if (properties.ContainsKey("sonyDualPadClickRevision") &&
+                    (compactRequest || padsPresent || persona != "dualsense-edge" || profileIdentity != "dualsense-edge" ||
+                     !TryReadUInt64(properties, "sonyDualPadClickRevision", out sonyDualPadClickRevision) ||
+                     sonyDualPadClickRevision == 0 || (sonyDualRevision != 0 && sonyDualPadClickRevision != sonyDualRevision)))
+                { error = "invalid-sony-dual-pad-click"; return false; }
                 // Populate the validated frame directly instead of cloning a base envelope.
                 parsed = new CommandEnvelope(command, requestId, sequence, runId, epoch, powerGeneration, targetId, ownerIdentity, persona, profileIdentity, startupNonce, configRevision, configHash)
                 {
                     SharedPowerBinding = sharedPowerBinding,
                     PhysicalBaseContainerInstanceId = physicalBaseContainerInstanceId,
                     PhysicalDeviceInstanceId = physicalDeviceInstanceId,
+                    SonyDualRevision = sonyDualRevision,
+                    SonyDualPadClickRevision = sonyDualPadClickRevision,
                     FrameReplyBinding = frameReplyBinding,
                     ScreenButtons=screenButtons,
                     ScreenPadsPresent = padsPresent, ScreenPadLeft = padLeft, ScreenPadRight = padRight,
@@ -4858,9 +4885,10 @@ internal static partial class Program
         data[6] = (byte)(frameIndex & 0xFF);
         data[7] = (byte)(MapHatOctant(envelope.Buttons) | MapFaceButtons(envelope.Buttons));
         data[8] = MapDigitalButtons(envelope.Buttons, envelope.LtRaw > 0f, envelope.RtRaw > 0f);
-        // buttons[2]（wire 10）：PS(bit0) + 触摸板(bit1) + Mute(bit2)。产品当前无
-        // 屏幕单触摸板 click 来源；不映射 Mute。
+        // buttons[2] (wire 10): PS, independent touchpad switch, Mute, Edge keys.
         data[9] = (byte)((((envelope.Buttons & 0x0400) != 0 || (envelope.ScreenButtons&1)!=0) ? 0x01 : 0x00) | (edgePaddles & 0xF0));
+        if(envelope.SonyDualPadClickRevision!=0 && !envelope.ScreenPadsPresent && envelope.Persona=="dualsense-edge")
+            data[9]|=0x02;
         if((envelope.ScreenButtons&2)!=0)data[9]|=0x04; // Real DualSense Mute.
         if(envelope.Persona=="dualsense-edge") {
             if((envelope.ScreenButtons&4)!=0)data[9]|=0x10; // LFn
@@ -5184,6 +5212,10 @@ internal static partial class Program
         public string MotionPairProofId { get; init; } = "";
         public string PhysicalBaseContainerInstanceId { get; init; } = "";
         public string PhysicalDeviceInstanceId { get; init; } = "";
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+        public ulong SonyDualRevision { get; init; }
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+        public ulong SonyDualPadClickRevision { get; init; }
         // HIDHIDE 屏蔽命令参数（native 经 pipe 下发，API→CLI fallback）。
         public string HidHidePath { get; init; } = "";
         public bool HidHideOn { get; init; }

@@ -8,7 +8,7 @@ using json=nlohmann::json;
 using ULONGLONG=unsigned long long;
 static json recorded;static unsigned appended=0,clockReads=0;static ULONGLONG now=300;
 static ULONGLONG GetTickCount64(){++clockReads;return now;}
-static void appendNativeLifecycleLog(const char* event,const json& detail){if(std::string(event)!="http-request-failed")throw std::runtime_error("foreign log");++appended;recorded=detail;}
+static void appendNativeLifecycleLog(const char* event,const json& detail){if(std::string(event)!="http-request-failed"&&std::string(event)!="update-manifest")throw std::runtime_error("foreign log");++appended;recorded=detail;}
 static void produce(const json& error,bool expired=false){json resp={{"error",error}},args={{"timeoutMs",5000},{"_nativeHttpDeadlineTick",expired?100ULL:1000ULL}};const ULONGLONG tq=100,ts=150;@@PRODUCER@@}
 int main(){unsigned checks=0;std::vector<std::string> names;std::string failure;
  const auto check=[&](const char* name,bool ok){++checks;names.push_back(name);if(!ok)throw std::runtime_error(name);};
@@ -36,6 +36,27 @@ int main(){unsigned checks=0;std::vector<std::string> names;std::string failure;
   check("oversize and private text are never copied into metadata",v["kind"]=="unknown"&&v.dump().size()<300&&v.dump().find("credential")==std::string::npos);
   const std::vector<std::string> fixed={"url is required","Invalid URL","Only http and https URLs are supported","Invalid HTTP method","Invalid HTTP header","WinHttpOpen failed","WinHttpConnect failed","WinHttpOpenRequest failed","WinHTTP callback registration failed","WinHTTP request context failed","Fan request headers rejected","HTTP response exceeded 8 MiB limit","HTTP request cancelled during shutdown","POWER_RESUMING: Fan request power context retired before transport","FAN_PUBLIC_POWER_UNAVAILABLE: original Fan operation has no current write grant","AI_FAN_OWNED_MOCK_REQUIRED","native error: http.request"};
   for(const auto& text:fixed){auto r=detail(text);check("original fixed messages retain finite classification",r["kind"]!="unknown"&&r["code"].is_null());}
+  const bool background=true,systemDefaultProxy=false;
+  const ULONGLONG deadline=40100,request=5;
+  @@MANIFEST_RECORD@@
+  const auto verify=[&](const char* reason,const char* domain,unsigned long code,json phase){
+   const auto priorCalls=appended,priorClock=clockReads;
+   record("api","request-failed",2,reason);
+   check("manifest code domain, phase and original timing",appended==priorCalls+1&&clockReads==priorClock+1&&
+     recorded["manifestCodeDomainV1"]==domain&&recorded["manifestPhaseV1"]==phase&&recorded["code"]==code&&
+     recorded["request"]==5&&recorded["attempt"]==2&&recorded["elapsedMs"]==200&&
+     recorded.dump().find("private")==std::string::npos);
+  };
+  verify("Update manifest HTTP 503","http-status-text",503,nullptr);
+  verify("HTTP request failed (WinHTTP 503, phase=send)","winhttp-text",503,"send");
+  verify("HTTP request failed (WinHTTP 12029, phase=headers)","winhttp-text",12029,"headers");
+  verify("HTTP request failed (WinHTTP 4294967295, phase=body)","winhttp-text",4294967295UL,"body");
+  for(const auto bad:{"Update manifest HTTP 503 private","Update manifest HTTP 200","Update manifest HTTP 099",
+     "HTTP request failed (WinHTTP 4294967296, phase=body)","HTTP request failed (WinHTTP 05, phase=send)",
+     "HTTP request failed (WinHTTP 12, phase=private)","HTTP request failed (WinHTTP 42, phase=send)private"})
+    verify(bad,"none",0,nullptr);
+  record("queue","busy");
+  check("no inferred code on admission",recorded["manifestCodeDomainV1"]=="none"&&recorded["manifestPhaseV1"].is_null());
   const auto prior=appended;produce("HTTP request cancelled during shutdown",true);produce("HTTP request cancelled during shutdown",true);
   check("separate failed requests keep every original receipt",appended==prior+2&&recorded["deadlineExpired"]==true&&recorded["httpFailure"]["kind"]=="cancelled");
   check("classification never copies raw error or endpoint",recorded.dump().find("shutdown")==std::string::npos&&recorded["httpFailure"]["scope"]=="exact-existing-error-string;not-independent-api-observation");

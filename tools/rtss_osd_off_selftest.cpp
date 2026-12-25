@@ -1,4 +1,5 @@
 #include "../native/rtss/osd_off.h"
+#include "../native/rtss/osd_policy.h"
 #define wmain profileMain
 #include "../native/rtss/profile_helper.cpp"
 #undef wmain
@@ -20,6 +21,33 @@ extern "C" __declspec(dllexport) DWORD SetFlags(DWORD mask,DWORD toggle) {
 }
 int wmain(int argc,wchar_t** argv){
     if(argc!=2)return 1;
+    using namespace ymcc::rtss;
+    using json=nlohmann::json;
+    const json legacy={{"rtss",{{"monitorOutput",{{"enabled",false}}}}}};
+    assert(documentOsdPolicy(legacy).blocked);
+    auto manual=legacy;
+    manual["rtss"]["osdBlocked"]=false;
+    assert(prepareOsdPolicy(legacy,manual)&&!documentOsdPolicy(manual).blocked);
+    auto unrelated=manual;
+    unrelated["rtss"]["monitorOutput"]["ymccTemplate"]="B";
+    assert(!prepareOsdPolicy(manual,unrelated)&&!documentOsdPolicy(unrelated).blocked);
+    auto on=manual;
+    on["rtss"]["monitorOutput"]["enabled"]=true;
+    assert(prepareOsdPolicy(manual,on)&&on["rtss"]["osdBlocked"]==true);
+    auto rejected=on;
+    rejected["rtss"]["osdBlocked"]=false;
+    assert(!prepareOsdPolicy(on,rejected)&&rejected==on);
+    auto off=manual;
+    assert(prepareOsdPolicy(on,off)&&off["rtss"]["osdBlocked"]==true);
+    assert(prepareOsdPolicy(off,manual)&&!documentOsdPolicy(manual).blocked);
+    auto rearmed=manual;
+    rearmed["rtss"]["osdBlocked"]=true;
+    assert(prepareOsdPolicy(manual,rearmed)&&documentOsdPolicy(rearmed).blocked);
+    assert(!prepareOsdPolicy(off,rearmed));
+    auto invalid=manual;
+    invalid["rtss"]["osdBlocked"]=0;
+    assert(documentOsdPolicy(invalid).blocked);
+    std::puts("PASS OSD default, explicit release, unrelated saves, both master edges, forced lock, rearm");
     const auto root=fs::absolute(argv[1]),profiles=root/L"Profiles";
     if(!fs::create_directory(root)||!fs::create_directory(profiles))return 2;
     const auto config=profiles/L"Config",global=profiles/L"Global";

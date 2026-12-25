@@ -3,7 +3,7 @@ import {computed, onBeforeUnmount, onMounted, ref} from 'vue';
 import {invoke, isNativeRuntime} from '@/bridge/ipc';
 import {captureSharedPowerPublicationPermit} from '@/bridge/powerLifecycleState';
 import {captureKeyFeedbackAction} from '@/bridge/keyFeedback';
-import {HUD_LAYOUTS,HUD_VISIBILITIES,HUD_CROSSHAIRS,GAMEPAD_MAPPING_APPEARANCES,CPU_ALERT_TEMPERATURES,HUD_POSITIONS,
+import {HUD_LAYOUTS,HUD_VISIBILITIES,HUD_LANGUAGES,HUD_CROSSHAIRS,GAMEPAD_MAPPING_APPEARANCES,CPU_ALERT_TEMPERATURES,HUD_POSITIONS,
   monitorStyle,selectMonitorStyle,normalizeMonitorOutput,setCpuAlert,switchMonitorHudTemplate,type MonitorOutputPreferences} from '@/bridge/monitorHudModel';
 import {cloneBootValue,type BootConfig} from '@/bridge/bootModeModel';
 import Dropdown from './Dropdown.vue';
@@ -16,6 +16,7 @@ const throttleOn=computed(()=>prefs.value.popupEnabled && prefs.value.cpuThrottl
 const selectedCpuLimit=computed(()=>prefs.value.popupEnabled && prefs.value.cpuTemperatureAlert ? prefs.value.cpuTemperatureLimit : 0);
 import {modes as outputModes} from '@/bridge/monitorOverview';
 const mode=computed(()=>monitorStyle(prefs.value.ymcc.layout));
+const backdropKey=computed(()=>mode.value==='steamOs'?'steamBackdrop':'retroBackdrop');
 const fixedLayout=computed(()=>mode.value!=='desktop');
 const layouts=HUD_LAYOUTS.filter(l=>l.value!=='rtssClassic');
 const appearances=[...GAMEPAD_MAPPING_APPEARANCES];
@@ -107,9 +108,11 @@ onBeforeUnmount(()=>{alive=false});
    <strong>监控输出</strong>
    <div class="three"><button type="button" v-for="style in outputModes" :key="style.value" :disabled="disabled" :aria-pressed="mode===style.value" @click="change(p=>selectMonitorStyle(p,style.value))">{{style.label}}</button></div>
    <Slider v-if="fixedLayout" :label="mode==='steamOs'?'横板大小':'复古模板大小'" :disabled="disabled" :min="20" :max="120" :step="5" :model-value="Math.round(prefs.ymcc.scale*100)" unit="%" @update:model-value="v=>change(p=>p.ymcc.scale=v/100)"/>
+   <Slider v-if="fixedLayout" label="黑色底板可见度" unit="%" :min="0" :max="100" :step="1" :model-value="Math.round((prefs.ymcc[backdropKey]??(backdropKey==='steamBackdrop'?1:40/255))*100)" :key="backdropKey" :disabled="disabled" @update:model-value="v=>change(p=>p.ymcc[backdropKey]=v/100)"/>
    <label v-else>监控样式<Dropdown width="100%" :disabled="disabled" aria-label="监控样式" :model-value="prefs.ymcc.layout" :options="layouts" @update:model-value="v=>change(p=>p.ymcc.layout=layouts.find(x=>x.value===v)!.value)"/></label>
-   <div class="pair">
+   <div class="three">
     <label>监控出现<Dropdown aria-label="监控出现" width="100%" :disabled="disabled" :options="timingOptions" :model-value="prefs.enabled?prefs.ymccVisibility:'off'" @update:model-value="updateTiming"/></label>
+    <label>监控语言<Dropdown width="100%" :disabled="disabled" :model-value="prefs.ymcc.language??'en'" aria-label="监控语言" :options="[...HUD_LANGUAGES]" @update:model-value="v=>change(p=>p.ymccLanguage=HUD_LANGUAGES.find(x=>x.value===v)!.value)"/></label>
     <label>屏幕准星<Dropdown width="100%" :disabled="disabled" :model-value="prefs.ymcc.crosshair" aria-label="屏幕准星" :options="[...HUD_CROSSHAIRS]" @update:model-value="v=>change(p=>p.ymcc.crosshair=HUD_CROSSHAIRS.find(x=>x.value===v)!.value)"/></label>
    </div>
    <div class="three"><button type="button" v-for="[key,label] in keys" :key="key" :disabled="disabled||scene&&key==='popupEnabled'" :aria-pressed="key==='dragLocked'?prefs.ymcc.dragLocked:prefs[key]" @click="toggle(key)"><i/>{{label}}</button></div>

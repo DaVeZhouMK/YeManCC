@@ -11,10 +11,17 @@ static json launch(const wchar_t* uri){
     const auto code=reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr,L"open",uri,nullptr,nullptr,SW_SHOWNORMAL));
     return code>32?json{{"ok",true}}:fail("无法打开系统页面");
 }
-template<class Op> static auto waitFor(Op op) {
+template<class Op> static auto waitFor(Op op,bool* restoreCanceled=nullptr) {
     using winrt::Windows::Foundation::AsyncStatus;
     const auto status=op.wait_for(std::chrono::seconds(8));
-    if(status!=AsyncStatus::Completed){op.Cancel();throw std::runtime_error("device operation unavailable");}
+    if(status!=AsyncStatus::Completed){
+        op.Cancel();
+        // Cancellation requested is not cancellation confirmed. Never replay a
+        // still-running, denied or failed write. Only sleep restore opts in.
+        if(restoreCanceled&&status==AsyncStatus::Started)
+            *restoreCanceled=op.Status()==AsyncStatus::Canceled;
+        throw std::runtime_error("device operation unavailable");
+    }
     return op.GetResults();
 }
 static bool foreground(const json& a){
@@ -273,7 +280,7 @@ struct RadioWriteEvidence {
     ULONGLONG accessTick=0,accessReturnTick=0,requestTick=0,submittedTick=0,returnedTick=0;
     ULONGLONG initialTick=0,readbackTick=0;
     RadioState initialState=RadioState::Unknown,readbackState=RadioState::Unknown;
-    bool allowed=false;
+    bool allowed=false,restoreCanceled=false;
 };
 static json selectRadio(bool wifi,bool unique,Radio& device){
     for(auto radio:waitFor(Radio::GetRadiosAsync())){
@@ -320,7 +327,8 @@ static json setRadioPower(const Radio& device,RadioState desired,RadioAction act
         static_assert(noexcept(afterSubmit()));
         afterSubmit();
     }
-    const auto result=waitFor(std::move(pending));
+    const auto result=waitFor(std::move(pending),
+        action==RadioAction::Restore&&evidence?&evidence->restoreCanceled:nullptr);
     if(evidence){
         evidence->returnedTick=GetTickCount64();
         evidence->allowed=result==RadioAccessStatus::Allowed;

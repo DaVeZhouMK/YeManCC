@@ -122,6 +122,7 @@ type NativeSnapshotFacts = {generation:number;ready:boolean;connectedAgeMs:numbe
 interface TdpActionFacts { generation:number;elapsedMs:number|null;outcome:TdpOutcome;connectedAgeAtSendMs:number|null; }
 interface PendingTdp { generation:number;started:number|null;connectedAgeAtSendMs:number|null; }
 export interface ClientDeps {
+  languageChanged?: (lang:'zh-CN'|'en'|'ja')=>void;
   bootstrap: () => Bootstrap | undefined;
   socket: (url: string) => WebSocket;
   schedule: (action: () => void, delay: number) => ReturnType<typeof setTimeout>;
@@ -1164,6 +1165,9 @@ export class MirrorClient {
           return;
         }
       }
+      if (!closing && published && message.type==='ymcc-language' &&
+          (message.lang==='ja'||message.lang==='en'||message.lang==='zh-CN')) this.deps.languageChanged?.(message.lang);
+      if (message.type==='ymcc-language') return;
       if (message.type === 'snapshot') {
         if(message.displayOnly===true){
           // Update only the two display fields on the accepted view. No ready
@@ -1240,6 +1244,7 @@ export class MirrorClient {
            snap.revision>acceptedRevision)
           probe.deferredCopy={revision:snap.revision,generation:snap.generation,identity:snap.game?.identity,ready:snap.ready};
         acceptedRevision=snap.revision;
+        if(message.lang==='ja'||message.lang==='en'||message.lang==='zh-CN') this.deps.languageChanged?.(message.lang);
         if(!validSnapshotGameSteam(snap,snap.gameSteam)){snap={...snap};delete snap.gameSteam;}
         if((exactProbe||probe?.dispatched)&&this.listeners.size&&provenance==='ymcc-native'&&currentSnapshot?.revision===snap.revision&&
            sameReadyTarget(snap,currentSnapshot)&&sameProbePayload(snap,currentSnapshot))snap=currentSnapshot;

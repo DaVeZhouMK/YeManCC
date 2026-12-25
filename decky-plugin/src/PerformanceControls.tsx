@@ -1,3 +1,5 @@
+/** @jsx localizedElement */
+import { localizedElement } from './language';
 // Steam owns the controls and focus tree; the shared owner supplies all values.
 import {normalizeSliderValue,visiblePerformanceControls,cpuGpuPreferenceText,type PerformanceMirrorView,type PerformanceScalar,type PerformanceControl} from './performanceModel';
 import {AnchoredDropdown} from './AnchoredDropdown';

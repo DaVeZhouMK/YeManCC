@@ -13,6 +13,7 @@ internal sealed partial class RealHcBackend
     private bool sourceConsumerForSelfTest;
     private Func<IPinnedFanTransport>? sourceTerminalForSelfTest;
     private PinnedSourceFanSession? sourceFanSession;
+    private long maximumReceiptGeneration=-1;
     private long sourceFanAdmissionEpoch,sourceFanControlCycle;
     private bool sourceFanOpening;
     private static readonly FanRoute SourceFanRoute = new(FanRouteKind.GenericDuty,
@@ -61,6 +62,7 @@ internal sealed partial class RealHcBackend
         if(SourceCloseIsOwed)throw new FanApiException(409,"SOURCE_FAN_RETURN_PENDING","Previous source owner has not retired");
         var source=pinnedFanSource!;sourceFanAdmissionEpoch=Volatile.Read(ref suspendGateEpoch);
         sourceFanControlCycle=ControlCycleId;
+        bankedNextCheck=0;bankedFloorRepairs=0;
         if(Volatile.Read(ref closeWriteBlocked)!=0)throw new FanApiException(409,"SOURCE_FAN_CLOSED","Source Host is closed");
         sourceFanOpening=true;openAttempted=true;closed=false;
         oemRestoreVerified=false;oemRestoreEvidence="none";oemReleaseActionKind="not-attempted";
@@ -73,6 +75,7 @@ internal sealed partial class RealHcBackend
                 ()=>SourcePermit(sourceFanAdmissionEpoch),()=>sourceConsumerForSelfTest
                     ? (sourceTerminalForSelfTest?.Invoke()??throw new InvalidOperationException("SOURCE_FIXTURE_TERMINAL_MISSING"))
                     : PinnedSourceFanTransports.Open(assembly!,source));
+            if(op3G3eFanGate)sourceFanSession.UseOp3G3eGate();
             sourceFanSession.Open();
             if(!SourcePermit(sourceFanAdmissionEpoch))throw new InvalidOperationException("SOURCE_FAN_OPEN_SUPERSEDED");
             IsOpen=true;oemBaselineCaptured=true;baselineRestoreRoute=source.ModelClass;
@@ -125,12 +128,85 @@ internal sealed partial class RealHcBackend
         RequireCurrentPublicPower();
         var owner=sourceFanSession??throw new InvalidOperationException("SOURCE_FAN_OWNER_MISSING");
         var operation=CaptureFanDispatchOwner(admittedEpoch);
-        var receipt=owner.ApplyPercent(duty,()=>RequireCurrentPublicPower()&&SourcePermit(sourceFanAdmissionEpoch)&&
-            IsFanDispatchOwnerCurrent(operation)&&!operationTimedOut&&
-            (admittedEpoch==sourceFanAdmissionEpoch||!AreTemperatureWritesBlocked()));
+        PinnedFanWriteReceipt receipt;
+        try
+        {
+            receipt=owner.ApplyPercent(duty,()=>RequireCurrentPublicPower()&&SourcePermit(sourceFanAdmissionEpoch)&&
+                IsFanDispatchOwnerCurrent(operation)&&!operationTimedOut&&
+                (admittedEpoch==sourceFanAdmissionEpoch||!AreTemperatureWritesBlocked()));
+        }
+        catch(Exception error) when(owner.Descriptor.Transport==PinnedFanTransportKind.WmiBankedEc && duty==100d)
+        {
+            lastControlWriteEvidence="banked-maximum-not-confirmed";
+            Diagnostic?.Invoke("source.banked-maximum.failed",new { owner.Descriptor.DeviceId,owner.Generation,
+                expected=owner.Descriptor.Maximum,error=error.Message,physicalEffectVerified=false });
+            throw;
+        }
         lastControlWriteEvidence="source-transport-returned-physical-effect-not-observed";
+        if(op3G3eFanGate && op3GateLoggedGeneration!=receipt.Generation)
+        {
+            op3GateLoggedGeneration=receipt.Generation;
+            Diagnostic?.Invoke("source.op3-gate.observed",new { receipt.DeviceId,receipt.Generation,
+                receipt.RegisterValue,physicalEffectVerified=false });
+        }
+        if(receipt.FinalDutyReadback.HasValue && maximumReceiptGeneration!=receipt.Generation)
+        {
+            maximumReceiptGeneration=receipt.Generation;
+            Diagnostic?.Invoke("source.banked-maximum.observed",receipt);
+        }
         Diagnostic?.Invoke("source.fan-duty.returned",new { receipt.DeviceId,receipt.Generation,
             receipt.RegisterValue,receipt.SourceCommit,receipt.PhysicalEffectVerified });
+    }
+    private long op3GateLoggedGeneration=-1;
+    private long bankedNextCheck,bankedObservedGeneration=-1,bankedFloorRepairs;
+    private void VerifyHeldBankedTarget(long epoch)
+    {
+        var owner=sourceFanSession;
+        if(owner is not {Phase:PinnedFanPhase.Active,Descriptor.Transport:PinnedFanTransportKind.WmiBankedEc} ||
+            Environment.TickCount64<bankedNextCheck || currentVerificationDeadline==long.MaxValue)return;
+        if(AreTemperatureWritesBlocked())return;
+        var request=SharedPowerContext.Borrowed;
+        using var control=EnterControlPublicPower();
+        var target=MonitorTargetForRead();
+        if(target is null)return;
+        bool Current()
+        {
+            if(Environment.TickCount64>=currentVerificationDeadline || HeartbeatCrossedSuspend(epoch) ||
+                !ReferenceEquals(owner,sourceFanSession) || !ReferenceEquals(target,MonitorTargetForRead()) ||
+                (request is not null && !request.IsCurrent))return false;
+            if(target.TemperatureIndependent)return IsMaximumFanCurve(activeCurveDuties);
+            return !temperatureStaleSignaled && cpuTemperatureMonitor is { } monitor &&
+                monitor.SampleBoundary==lastDispatchedSampleBoundary && monitor.SampleBoundaryCurrent &&
+                Environment.TickCount64-lastTemperatureTick<=TemperatureStaleTimeoutMs;
+        }
+        if(!Current())return;
+        bankedNextCheck=Environment.TickCount64+3000;
+        try
+        {
+            var result=owner.VerifyBankedTarget(target.Percent,Current,pacedLease:true);
+            if(result is not { } observation)return;
+            var repaired=observation.Before!=observation.Expected;
+            // Keep sustained refresh diagnostics bounded: first, second, fourth, ...
+            var floorRepair=repaired && owner.Descriptor.DeviceId=="ymcc.device.OneXPlayer3" &&
+                observation.Before==owner.ScalePercent(20);
+            if(floorRepair)bankedFloorRepairs++;
+            if(floorRepair && (bankedFloorRepairs & (bankedFloorRepairs-1))!=0)return;
+            if(repaired || bankedObservedGeneration!=owner.Generation)
+            {
+                bankedObservedGeneration=owner.Generation;
+                Diagnostic?.Invoke(repaired?"source.banked-hold.repaired":"source.banked-hold.observed",
+                    new { owner.Descriptor.DeviceId,owner.Generation,observation.Expected,observation.Before,
+                        observation.After,target.TemperatureIndependent,op3G3eFanGate,bankedFloorRepairs,physicalEffectVerified=false });
+            }
+        }
+        catch(Exception error)
+        {
+            Volatile.Write(ref monitorTarget,null);
+            lastControlWriteEvidence="banked-hold-not-confirmed";
+            Diagnostic?.Invoke("source.banked-hold.failed",new { owner.Descriptor.DeviceId,owner.Generation,
+                target.Percent,error=error.Message,physicalEffectVerified=false });
+            throw;
+        }
     }
     private void RetirePinnedSourceCore()
     {
@@ -157,10 +233,12 @@ internal sealed partial class RealHcBackend
         IsOpen=false;openAttempted=false;oemBaselineCaptured=false;closed=true;
         sessionRouteMarker=null;retiredControlCycleId=ControlCycleId;
     }
-    internal void InstallPinnedSourceConsumerForSelfTest(string manufacturer,string product,Func<IPinnedFanTransport> factory)
+    internal void InstallPinnedSourceConsumerForSelfTest(string manufacturer,string product,Func<IPinnedFanTransport> factory,
+        string? systemModel=null,string? processor=null)
     {
         if(device is not null||assembly is not null||IsOpen)throw new InvalidOperationException("Fixture requires dormant Host");
         if(!SelectPinnedSourceFanIdentity(manufacturer,product))throw new InvalidOperationException("Fixture source identity missing");
+        SelectOp3FanProfile(systemModel,processor);
         sourceTerminalForSelfTest=factory;sourceConsumerForSelfTest=true;
         Volatile.Write(ref hcCoreInitialized,true);
     }

@@ -619,6 +619,12 @@ class LogZipDeltaTests(unittest.TestCase):
         self.assertEqual([(g['stage'], g['example']['line']) for g in cold_groups], [('execution-deferred', 141)])
         self.assertEqual(sum(g['bytes'] for g in member['eventWriterVolumeV1']), len(prefix + cold))
 
+    def test_virtual_frame_export_rotation_aliases(self):
+        names=['virtual-gamepad.log.previous','virtual-gamepad-frames.log.prev','virtual-gamepad-frames.log.previous']
+        self.archive(self.a,12,1,[(spelling,b'{}\n') for name in names for spelling in (name,name.upper())])
+        rows=measure_snapshot(self.a,names)['members']
+        self.assertEqual([r['state'] for r in rows],['ambiguous-member']*3)
+
     def test_virtual_sample_classification_keeps_explicit_failures_and_wrong_lane_witnesses(self):
         name = 'virtual-gamepad-samples.log'
         data = [b'{"event":"input-idle-window","ok":true}\n',
@@ -861,6 +867,46 @@ class LogZipDeltaTests(unittest.TestCase):
                                              e['byteOffset'], e['byteLength'], e['rawLineSha256'])['state'],
                                  'verified-line-bytes')
 
+    def test_fan_boundary_cadence_matches_joint_without_counting_summary_as_samples(self):
+        from log_lane_audit import load_rows,fan_host_lane_evidence
+        fault='fan-host-fault.log'
+        runtime='yeman-fan-host-runtime.12.log'
+        def line(count,event='oem.power-boundary',*,scope='fan:37:1',version=2):
+            row=dict(eventName=event,schemaVersion=version,diagnosticSchemaVersion=1,
+                processId=37,hostInstanceId='a'*32,details=dict(state='entered',repeatCount=count,
+                metadata=dict(powerObservationScopeSchema=1,operationId=scope,fanScope=scope),
+                evidenceScope='repeated-Host-boundaries-only-not-WMI-or-physical-success'))
+            return json.dumps(row).encode()+b'\r\n'
+        raw=b''.join([line(1),line(2),line(3,scope='fan:38:2'),line(True),
+                      line(32,'oem.power-boundary-summary'),line(3,'oem.power-boundary-summary'),
+                      line(4,'oem.power-boundary-sample'),line(5,'oem.power-boundary-sample',version=1)])
+        self.archive(self.a,12,1,[(fault,raw),(runtime,raw)])
+        self.archive(self.b,21,2,[(fault,raw+line(2))])
+        parsed,_=load_rows(raw)
+        for volume in measure_snapshot(self.a,[fault,runtime])['members']:
+            groups=volume['fanPowerBoundaryVolumeV1']
+            is_fault=volume['member']==fault
+            reference,hits,_,_=fan_host_lane_evidence(raw,parsed,is_fault)
+            self.assertEqual(sum(g['rows'] for g in groups),8)
+            self.assertEqual(sum(g['bytes'] for g in groups),len(raw))
+            self.assertEqual(sum(g['rows'] for g in groups if g['repeatInFaultLedger']),2 if is_fault else 0)
+            observed={}
+            for g in groups:
+                label=g['cadenceV1']
+                observed[label]=observed.get(label,0)+g['rows']
+                e=g['example']
+                self.assertEqual(verify_line(self.a,e['archiveSha256'],e['member'],0,e['line'],
+                    e['byteOffset'],e['byteLength'],e['rawLineSha256'])['state'],'verified-line-bytes')
+            self.assertEqual(observed,reference['counts'])
+            self.assertEqual(observed['first-boundary'],1)
+            self.assertEqual(observed['bounded-repeat-summary'],1)
+            self.assertEqual(observed['repeat-marked-boundary'],1)
+            self.assertEqual(observed['unverified-boundary'],3)
+        suffix,=measure(self.a,self.b,[fault])['members']
+        only,=suffix['fanPowerBoundaryVolumeV1']
+        self.assertEqual((only['cadenceV1'],only['rows'],only['example']['byteOffset']),
+                         ('repeat-marked-boundary',1,len(raw)))
+
     def test_fan_background_boundary_keeps_submitted_modes_separate(self):
         name = 'fan-host-fault.log'
         def row(mode, owner='FanHost.HC.ProfileCallback', call='ApplyPowerProfile/Background'):
@@ -876,6 +922,418 @@ class LogZipDeltaTests(unittest.TestCase):
             'Software': dict(rows=1, bytes=len(software)),
             'Hardware': dict(rows=1, bytes=len(hardware)),
             'unreported-or-unrecognized': dict(rows=1, bytes=len(unknown))})
+
+    def test_gyro_legacy_plane_and_repair_are_not_motion_evidence(self):
+        name = 'gyro-motion.log'
+        labels = ['input-host-xinput-plane','fxsound-auto-repair','fxsound-auto-repair-start-failed',
+                  'network-acceleration-pair-maintenance','gyro-sleep','input-source-readback-pair','sensor-repair']
+        payload = b''.join(json.dumps(dict(event=e,writerPid=37,writerEnvelopeSchema=1,
+                         writerProcessCreation100ns='92')).encode()+b'\n' for e in labels)
+        self.archive(self.a,12,1,[(name,payload)])
+        groups = measure_snapshot(self.a,[name])['members'][0]['gyroFrequencyV1']['groups']
+        self.assertEqual({g['nonGyroEventFamily']:g['rows'] for g in groups},
+                         {'xinput-plane':1,'fxsound-repair':2,'network-maintenance':1,None:3})
+        self.assertFalse(any(g['browserRtssRepair'] for g in groups))
+
+    def test_browser_repair_is_not_gyro_failure_even_in_legacy_mirror(self):
+        name = 'gyro-motion.log'
+        rows = [dict(event=e,ok=False,writerPid=37,writerEnvelopeSchema=1,writerProcessCreation100ns='92')
+                for e in ('browser-rtss-exclusion-repair','input-source-readback-pair','gyro-sleep')]
+        self.archive(self.a,12,1,[(name,b''.join(json.dumps(r).encode()+b'\n' for r in rows))])
+        member, = measure_snapshot(self.a,[name])['members']
+        groups = member['gyroFrequencyV1']['groups']
+        self.assertEqual({g['browserRtssRepair']:g['rows'] for g in groups},{True:1,False:2})
+        self.assertTrue(all(g['kind']=='explicit-failure' and not g['statusEvent'] for g in groups))
+
+    def test_gyro_event_and_sample_shape_uses_rows_not_file_role(self):
+        def line(**fields):
+            row = dict(writerPid=37, writerProcessCreation100ns='92', writerEnvelopeSchema=1)
+            row.update(fields)
+            return json.dumps(row).encode()+b'\n'
+        sample = 'gyro-status-second'
+        prefix = b'\xef\xbb\xbf'+line(eventName=sample)
+        suffix = (line(event=sample, ok=False, success=0) + line(kind=sample,success='false') +
+                  line(event='gyro-sleep') + line(event=sample,writerPid=38) +
+                  line(event=sample,writerEnvelopeSchema=None,pid=37) + b'bad\n')
+        for name in ('gyro-motion.log','gyro-motion-samples.log'):
+            self.archive(self.a,12,1,[(name,prefix)])
+            self.archive(self.b,21,2,[(name,prefix+suffix)])
+            full, = measure_snapshot(self.b,[name])['members']
+            view = full['gyroFrequencyV1']
+            self.assertEqual(view['fileRole'],'periodic-status' if 'samples' in name else 'events-or-legacy-mixed')
+            self.assertEqual(sum(g['bytes'] for g in view['groups']),len(prefix+suffix))
+            self.assertEqual(sum(g['rows'] for g in view['groups']),7)
+            self.assertEqual(full['rowsByReportedWriter'],{'export-writer':4,'other-writer':1,'writer-unresolved':2})
+            expected = {('explicit-failure',True,'export-writer'),('unknown-result-fields',True,'export-writer'),
+                        ('other-event',False,'export-writer'),('periodic-sample',True,'other-writer'),
+                        ('periodic-sample',True,'writer-unresolved'),('unclassified',False,'writer-unresolved')}
+            for rotated in (False,True):
+                if rotated:
+                    self.archive(self.b,21,2,[(name,line(event='new')), (name+'.1',prefix+suffix)])
+                result, = measure(self.a,self.b,[name],recover_first_rotation=True)['members']
+                delta = result['rotatedSuffix'] if rotated else result
+                groups = delta['gyroFrequencyV1']['groups']
+                self.assertEqual({(g['kind'],g['statusEvent'],g['reportedWriter']) for g in groups},expected)
+                self.assertEqual(sum(g['bytes'] for g in groups),len(suffix))
+                for group in groups:
+                    e = group['example']
+                    self.assertEqual(e['member'],name+'.1' if rotated else name)
+                    self.assertEqual(verify_line(self.b,e['archiveSha256'],e['member'],0,e['line'],
+                        e['byteOffset'],e['byteLength'],e['rawLineSha256'])['state'],'verified-line-bytes')
+            self.archive(self.b,21,2,[(name,prefix+suffix+b'partial')])
+            partial, = measure_snapshot(self.b,[name])['members']
+            self.assertEqual(sum(g['rows'] for g in partial['gyroFrequencyV1']['groups']),7)
+            self.assertEqual(partial['unterminatedTailBytes'],7)
+            self.archive(self.b,21,2,[(name,prefix+suffix),(name.upper(),suffix)])
+            self.assertEqual(measure(self.a,self.b,[name])['members'][0]['state'],'ambiguous-member')
+
+    def test_gyro_neptune_suffix_keeps_only_complete_target_rows(self):
+        name='gyro-motion-samples.log'
+        receipt=dict(sequence=0,revision=4,powerGeneration=1,rawGeneration=2,capturedTickMs=80,ageMs=20)
+        base=dict(event='gyro-status-second',writerPid=37,writerProcessCreation100ns='92',writerEnvelopeSchema=1,
+                  sampleTickMs=100,sourceFamily='neptune-hid',neptuneSelectionV1='current',neptuneSampleCurrent=True,
+                  processorReady=True,neptuneReceiptV1=receipt,neptunePairGateV1='admitted',neptuneProcessorPathV1='reused')
+        def line(**kw):
+            return json.dumps(dict(base,**kw)).encode()+b'\r\n'
+        prefix=line()
+        suffix=[line(processorReady=False,neptunePairGateV1='no-processor-result',neptuneProcessorPathV1='session-reset'),
+                line(neptuneSampleCurrent=False,neptuneSelectionV1='motion-unobserved',neptuneReceiptV1=None,
+                     processorReady=False,neptunePairGateV1='no-snapshot',neptuneProcessorPathV1='no-snapshot'),
+                line(neptuneReceiptV1=dict(receipt,sequence=True)),line(neptuneReceiptV1=dict(receipt,ageMs=19)),
+                line(writerPid=38),line(neptuneProcessorPathV1=['private']),line(neptuneSelectionV1='other-route')]
+        self.archive(self.a,120,1,[(name,prefix)])
+        for rotated in (False,True):
+            target=name+'.1' if rotated else name
+            entries=[(target,prefix+b''.join(suffix))]
+            if rotated:
+                entries.append((name,line(sampleTickMs=101)))
+            self.archive(self.b,220,2,entries)
+            member,=measure(self.a,self.b,[name],recover_first_rotation=True)['members']
+            delta=member['rotatedSuffix'] if rotated else member
+            view=delta['gyroFrequencyV1']['neptuneStatusV1']
+            self.assertNotIn('private',json.dumps(view))
+            groups={(g['reportedWriter'],g['selectionState']):g for g in view['groups'] if g['processorReadiness']=='ready'}
+            self.assertEqual(groups['export-writer','invalid-receipt']['processorPaths'],{'unqualified':2})
+            self.assertEqual(groups['other-writer','current-with-receipt']['processorPaths'],{'reused':1})
+            self.assertEqual(groups['export-writer','current-with-receipt']['processorPaths'],{'invalid':1})
+            self.assertEqual(sum(g['bytes'] for g in view['groups']),sum(map(len,suffix)))
+            for g in view['groups']:
+                ref=g['first']
+                self.assertEqual(ref['member'],target)
+                self.assertGreater(ref['line'],1)
+                self.assertEqual(ref['rawLineSha256'],measurement.hashlib.sha256(suffix[ref['line']-2]).hexdigest())
+        self.archive(self.b,220,2,[(name,prefix+suffix[0]+line()[:-2])])
+        view=measure_snapshot(self.b,[name])['members'][0]['gyroFrequencyV1']['neptuneStatusV1']
+        self.assertEqual(sum(g['rows'] for g in view['groups']),2)
+
+    def test_gyro_sample_delta_never_borrows_business_pid_or_legacy_birth(self):
+        name = 'gyro-motion-samples.log'
+        base = dict(event='gyro-status-second', pid=37, writerProcessCreation100ns='92')
+        rows = [base, dict(base, writerPid=37), dict(base, writerEnvelopeSchema=1),
+                dict(base, writerEnvelopeSchema=True, writerPid=37),
+                dict(base, writerEnvelopeSchema=1, writerPid=37, writerProcessCreation100ns='93'),
+                dict(base, writerEnvelopeSchema=1, writerPid=37, pid=98)]
+        suffix = b''.join(json.dumps(row).encode()+b'\n' for row in rows)
+        self.archive(self.a, 12, 1, [(name,b'{}\n')])
+        self.archive(self.b, 21, 2, [(name,b'{}\n'+suffix), (name+'.1',suffix)])
+        delta, = measure(self.a,self.b,[name],compare_source_open=True)['members']
+        expected = {'writer-unresolved':4,'same-pid-other-birth':1,'export-writer':1}
+        self.assertEqual(delta['rowsByReportedWriter'],expected)
+        self.assertEqual(delta['sourceOpenComparisonV1'],dict(state='suffix-writer-unqualified'))
+        old, = measure_snapshot(self.b,[name+'.1'])['members']
+        self.assertEqual(old['rowsByReportedWriter'],expected)
+        with self.assertRaisesRegex(ValueError,'active virtual'):
+            measure(self.a,self.b,[name+'.1'],compare_source_open=True)
+
+    def test_source_open_receipts_read_once_and_never_reparse_active_members(self):
+        names = measurement.OPEN_COUNTER_MEMBERS
+        for path,tick,ordinal in [(self.a,12,1),(self.b,21,2)]:
+            self.archive(path,tick,ordinal,[(n,b'{}\n'*ordinal) for n in names] +
+                [('log-export-availability.json',b'{}'),('log-export-snapshot.json',b'{}')])
+        original = ZipFile.read
+        reads = []
+        def capture(z, entry, *args, **kwargs):
+            reads.append((z.filename,getattr(entry,'filename',entry)))
+            return original(z,entry,*args,**kwargs)
+        with patch.object(ZipFile,'read',capture):
+            result = measure(self.a,self.b,names,compare_source_open=True)
+        for n in (*names,'log-export-availability.json','log-export-snapshot.json'):
+            self.assertEqual(sum(key==n for _,key in reads),2)
+        for member in result['members']:
+            self.assertEqual(member['sourceOpenComparisonV1']['state'],'suffix-writer-unqualified')
+        self.assertNotIn('sourceOpenComparisonV1',measure(self.a,self.b,names)['members'][0])
+
+    def test_decky_read_outcomes_require_same_row_context_and_bounded_labels(self):
+        name='decky-sidebar.log'
+        busy=dict(reason='live-busy',modeReadBusyKind='native-transport-lock',
+                  modeTransportWaitResult='busy',modeTransportWaitMs=750,
+                  modeTransportHolderAtBusy='sleep',modeTransportObservedHeldMs=1422,
+                  modeTransportHolderSampleTick=5000,modeTransportSleepOperationAtBusy='sleep.inspect')
+        cancel=dict(reason='shared-mode-read-cancelled',modeReadCancelCheck='observer-fence',
+                    modeReadStartPowerGeneration=31,modeReadStartSuspendSerial=0)
+        cases=[dict(reason=''),busy,dict(busy,modeTransportWaitMs=True),cancel,
+               dict(cancel,modeReadStartPowerGeneration=True),dict(reason='private'),
+               dict(reason='live-ui-read-timeout',modeTransportTimeoutStage='after-dispatch'),
+               dict(reason='live-ui-read-timeout',modeTransportTimeoutStage='before-dispatch'),
+               dict(reason='live-busy',modeReadBusyKind='steam-renderer-busy'),
+               dict(reason='live-busy',modeReadBusyKind=['private']),dict(reason=['private'])]
+        base=dict(event='steam-mode-read',diagnosticSchema=2,processPid=37,writerProcessCreation100ns='92',
+                  modeReadPath='live-path',elapsedMs=0)
+        raw=[json.dumps(dict(base,**c)).encode()+b'\r\n' for c in cases]
+        self.archive(self.a,12,1,[(name,b''.join(raw))])
+        member,=measure_snapshot(self.a,[name])['members']
+        group,=member['deckyModeReadVolumeV1']['groups']
+        outcomes=group['outcomesV1']
+        self.assertEqual(sum(v['rows'] for v in outcomes.values()),len(raw))
+        self.assertEqual(sum(v['bytes'] for v in outcomes.values()),group['bytes'])
+        self.assertEqual(outcomes['busy-native-transport-lock']['rows'],2)
+        witness=outcomes['busy-native-transport-lock']['first']
+        self.assertEqual((witness['waitMs'],witness['observedHeldMs'],witness['sleepOperation']),
+                         (750,1422,'sleep.inspect'))
+        self.assertEqual(witness['byteOffset'],len(raw[0]))
+        self.assertEqual(witness['rawLineSha256'],sha256(raw[1]).hexdigest())
+        self.assertEqual(outcomes['cancelled-observer-fence']['first']['startSuspendSerial'],0)
+        for kind in ('empty-reason','timeout-before-dispatch','timeout-after-dispatch','busy-steam-renderer-busy',
+                     'cancelled-check-unverified','busy-kind-unverified'):
+            self.assertEqual(outcomes[kind]['rows'],1)
+        self.assertNotIn('private',json.dumps(outcomes))
+        project=measurement._decky_read_outcome
+        for change in (dict(modeTransportWaitMs=True),dict(modeTransportWaitResult='acquired'),
+                       dict(modeTransportWaitMs=60001)):
+            self.assertEqual(project(dict(busy,**change),'live-path')[1],{})
+        self.assertEqual(project(busy,'budget-cache')[1],{})
+        self.assertNotIn('sleepOperation',project(dict(busy,modeTransportHolderAtBusy='menu'),'live-path')[1])
+        self.assertNotIn('holderSampleTick',project(dict(busy,modeTransportHolderSampleTick=1),'live-path')[1])
+        self.assertEqual(project(cases[6],'budget-cache')[0],'timeout-stage-unverified')
+
+    def test_decky_wait_window_does_not_infer_ticks_from_elapsed(self):
+        base=dict(event='steam-mode-read',diagnosticSchema=2,processPid=37,writerProcessCreation100ns='92',
+                  modeReadPath='live-path',reason='live-busy',modeReadBusyKind='native-transport-lock',
+                  modeTransportWaitResult='busy',modeTransportWaitMs=750,modeTransportHolderAtBusy='sleep',
+                  modeTransportObservedHeldMs=1422,modeTransportHolderSampleTick=2000)
+        def project(**changes):
+            groups={}
+            row=dict(base,**changes)
+            measurement.observe_decky_mode(groups,row,('37','92'),'a'*64,'decky-sidebar.log',1,0,json.dumps(row).encode())
+            return groups['export-writer','live-path']['transportWaitV1']['byResult']['busy']
+        self.assertNotIn('windowCoverageV1',project())
+        for bad in ([True,751],[2000,1250],[1250,2001],[0],None,'private',[2**53,2**53+750]):
+            group=project(modeTransportWindowV1=bad)
+            self.assertEqual(group['windowCoverageV1'],{'invalid':1})
+            self.assertNotIn('waitStartTick',group['maxObserved'])
+        self.assertEqual(project(modeTransportWindowV1=[1200,1950])['windowCoverageV1'],{'holder-clock-conflict':1})
+        self.assertEqual(project(modeTransportWindowV1=[1250,2000])['maxObserved']['waitStartTick'],1250)
+        self.assertEqual(project(modeTransportWindowV1=[100,61000],modeTransportWaitMs=60000)
+                         ['maxObserved']['waitEndTick'],61000)
+
+    def test_decky_separate_loader_sink_ack_is_not_a_read(self):
+        from verify_log_decision_summary import replay_decky_modes
+        name='decky-sidebar.log'
+        row=dict(event='bootstrap-watch',scope='loader-stop',bootstrapStage='loader-stop-started',
+                 diagnosticSchema=2,processPid=37,writerProcessCreation100ns='92',pid=42)
+        rows=[row,dict(row,loaderRetentionV1='flushed'),dict(row,loaderRetentionV1='rotation-failed'),
+              dict(row,loaderRetentionV1='append-failed',processPid=38),dict(row,loaderRetentionV1=['private']),
+              dict(row,loaderRetentionV1='flushed',scope='private')]
+        lines=[json.dumps(v).encode()+b'\r\n' for v in rows]
+        self.archive(self.a,20,1,[(name,b''.join(lines))])
+        snap=measure_snapshot(self.a,[name])
+        view=snap['members'][0]['deckyModeReadVolumeV1']
+        with ZipFile(self.a) as z:
+            op=dict(writerPid=37,writerProcessCreation100ns='92',startedTickMs='20')
+            replay=replay_decky_modes(z,op,snap['archiveSha256'])[name]
+        self.assertEqual(view['loaderRetentionV1'],replay['loaderRetentionV1'])
+        self.assertEqual(view['groups'],[])
+        self.assertNotIn('private',json.dumps(view))
+        by={v['status']:v for v in view['loaderRetentionV1']['groups']}
+        self.assertEqual(by['invalid']['rows'],2)
+        self.assertEqual(by['flushed']['rows'],1)
+        self.assertEqual(by['append-failed']['reportedWriter'],'other-writer')
+        self.assertEqual(by['rotation-failed']['first']['rawLineSha256'],measurement.hashlib.sha256(lines[2]).hexdigest())
+
+    def test_decky_superseded_first_cause_is_not_the_whole_burst(self):
+        bins={}
+        base=dict(event='steam-mode-read-superseded',diagnosticSchema=2,processPid=37,
+                  writerProcessCreation100ns='92',hintCount=1001,hintCause='window-refresh')
+        rows=[base]+[dict(base,hintCountsV1=v) for v in (
+            [0,1,1000],[500,1,500],[1001,0,0],[0,1,999],[0,True,1000],
+            [0,1,1000,0],[-1,2,1000],'private',None)]
+        for i,row in enumerate(rows,1):
+            measurement.observe_decky_mode({},row,('37','92'),'a'*64,'decky-sidebar.log',i,0,
+                json.dumps(row).encode(),superseded=bins)
+        g,=bins.values()
+        split=g['hintSplitV1']
+        self.assertEqual((g['rows'],split['reportedRows'],split['invalidRows']),(10,2,7))
+        self.assertEqual(split['retainedHints'],dict(mode=500,window=2,connection=1500))
+        self.assertEqual(split['first']['line'],2)
+        self.assertNotIn('private',json.dumps(g))
+
+    def test_decky_supersession_is_not_a_read_or_an_executed_retry(self):
+        from verify_log_decision_summary import replay_decky_modes
+        name='decky-sidebar.log.1'
+        base=dict(event='steam-mode-read-superseded',diagnosticSchema=2,processPid=37,
+                  writerProcessCreation100ns='92',hintCount=2,hintOriginLine=154,readStartedTick=11)
+        def line(**changes):
+            return json.dumps(dict(base,**changes)).encode()+b'\n'
+        rows=[line(nextReadMs=500),line(nextReadMs=5000),line(hintCause='mode-refresh',retryParked=True),
+              line(nextReadMs=0,processPid=39,steamPid=37,hintCause='connection-refresh'),
+              line(nextReadMs=0,retryParked=True,hintCount=True,hintCause=['private']),
+              line(nextReadMs=True),line(nextReadMs=0xffffffff),line(diagnosticSchema=True,nextReadMs=500),
+              line(),line(hintCause='window-refresh',nextReadMs=500,hintCount=1001),
+              line(event='steam-mode-read',modeReadPath='live-path')]
+        self.archive(self.a,20,1,[(name,b''.join(rows))])
+        snap=measure_snapshot(self.a,[name])
+        view=snap['members'][0]['deckyModeReadVolumeV1']
+        with ZipFile(self.a) as z:
+            op=dict(writerPid=37,writerProcessCreation100ns='92',startedTickMs='20')
+            replay=replay_decky_modes(z,op,snap['archiveSha256'])[name]
+            self.assertEqual(view['supersededV1'],replay['supersededV1'])
+        self.assertEqual([g['rows'] for g in view['groups']],[1])
+        self.assertNotIn('private',json.dumps(view))
+        bins={(g['reportedWriter'],g['hintCause'],g['retryPlan']):g for g in view['supersededV1']['groups']}
+        self.assertEqual(sum(g['rows'] for g in bins.values()),10)
+        self.assertEqual(sum(g['bytes'] for g in bins.values()),sum(map(len,rows[:-1])))
+        current='export-writer'
+        self.assertEqual(bins[current,'window-refresh','delayed']['first']['hintCount'],1001)
+        delayed=bins[current,'unreported','delayed']
+        self.assertEqual((delayed['rows'],delayed['first']['nextReadMs']),(2,500))
+        self.assertEqual(delayed['first']['rawLineSha256'],measurement.hashlib.sha256(rows[0]).hexdigest())
+        self.assertEqual(delayed['shortestPlan']['line'],1)
+        self.assertEqual(delayed['longestPlan']['nextReadMs'],5000)
+        self.assertEqual(delayed['longestPlan']['rawLineSha256'],measurement.hashlib.sha256(rows[1]).hexdigest())
+        self.assertEqual(bins[current,'mode-refresh','parked']['first']['hintCount'],2)
+        self.assertEqual(bins['other-writer','connection-refresh','immediate']['first']['nextReadMs'],0)
+        self.assertNotIn('hintCount',bins[current,'unrecognized','invalid']['first'])
+        self.assertEqual(bins[current,'unreported','invalid']['rows'],2)
+        self.assertNotIn('nextReadMs',bins['writer-unresolved','schema-unverified','schema-unverified']['first'])
+
+    def test_decky_wait_relative_to_own_export_start_and_elapsed(self):
+        from verify_log_decision_summary import replay_decky_modes
+        name='decky-sidebar.log'
+        def line(a,b,pid=37,**extras):
+            row=dict(event='steam-mode-read',diagnosticSchema=2,processPid=pid,writerProcessCreation100ns='92',
+                     modeReadPath='live-path',modeTransportWaitResult='acquired',modeTransportWaitMs=b-a,
+                     modeTransportWindowV1=[a,b],**extras)
+            return json.dumps(row).encode()+b'\n'
+        rows=[line(1,9,elapsedMs=8),line(10,19),line(20,23),line(15,20),line(20,20),
+              line(12,27,elapsedMs=16),line(21,23),line(1,99,elapsedMs=97),line(1,25,pid=38)]
+        self.archive(self.a,20,1,[(name,b''.join(rows))])
+        snap=measure_snapshot(self.a,[name])
+        member,=snap['members']
+        groups=member['deckyModeReadVolumeV1']['groups']
+        with ZipFile(self.a) as z:
+            op=dict(writerPid=37,writerProcessCreation100ns='92',startedTickMs='20')
+            replay=replay_decky_modes(z,op,snap['archiveSha256'])
+            self.assertEqual(groups,replay[name]['groups'])
+        waits={g['reportedWriter']:g['transportWaitV1']['byResult']['acquired'] for g in groups}
+        self.assertNotIn('exportStartV1',waits['other-writer'])
+        view=waits['export-writer']
+        self.assertEqual(view['windowCoverageV1'],{'reported':7,'elapsed-clock-conflict':1})
+        self.assertEqual(view['firstRejectedWindowV1']['line'],8)
+        self.assertEqual(view['maxObserved']['waitWindowState'],'elapsed-clock-conflict')
+        self.assertEqual(view['longestQualifiedWindowV1']['relativeToExportStart'],'crosses')
+        bins=view['exportStartV1']['byRelation']
+        self.assertEqual({k:(v['rows'],v['first']['line']) for k,v in bins.items()},
+                         dict(before=(2,1),tied=(3,3),crosses=(1,6),after=(1,7)))
+
+    def test_decky_longest_window_uses_uncapped_duration_and_preserves_legacy_max(self):
+        name='decky-sidebar.log'
+        base=dict(event='steam-mode-read',diagnosticSchema=2,processPid=37,writerProcessCreation100ns='92',
+                  modeReadPath='live-path',reason='live-busy',modeReadBusyKind='native-transport-lock',
+                  modeTransportWaitResult='busy',modeTransportWaitMs=60000)
+        rows=[base,dict(base,modeTransportWindowV1=[0,61000]),
+              dict(base,modeTransportWindowV1=[1,99001],modeTransportHolderAtBusy='sleep',
+                   modeTransportObservedHeldMs=100,modeTransportHolderSampleTick=99002),
+              dict(base,modeTransportWindowV1=[2,72002],modeTransportSleepInspectExtraSlices=2),
+              dict(base,modeTransportWindowV1=[3,72003]),base,dict(base,modeTransportWindowV1=None)]
+        lines=[json.dumps(r).encode()+b'\n' for r in rows]
+        self.archive(self.a,12,1,[(name,b''.join(lines))])
+        member,=measure_snapshot(self.a,[name])['members']
+        group,=member['deckyModeReadVolumeV1']['groups']
+        busy=group['transportWaitV1']['byResult']['busy']
+        self.assertEqual(busy['windowCoverageV1'],{'unreported':2,'reported':3,'holder-clock-conflict':1,'invalid':1})
+        self.assertEqual(busy['maxObserved']['line'],1)
+        self.assertEqual(busy['firstRejectedWindowV1']['line'],3)
+        best=busy['longestQualifiedWindowV1']
+        self.assertEqual((best['line'],best['durationMs'],best['waitMs'],best['sleepInspectExtraSlices']),
+                         (4,72000,60000,2))
+        self.assertEqual(best['rawLineSha256'],measurement.hashlib.sha256(lines[3]).hexdigest())
+
+    def test_decky_wait_tracks_same_read_extensions_and_distinct_wait_results(self):
+        name='decky-sidebar.log'
+        def line(result,ms,**fields):
+            row=dict(event='steam-mode-read',diagnosticSchema=2,processPid=37,
+                     writerProcessCreation100ns='92',modeReadPath='live-path',reason='',
+                     modeTransportWaitResult=result,modeTransportWaitMs=ms)
+            return json.dumps(dict(row,**fields)).encode()+b'\n'
+        busy=dict(reason='live-busy',modeReadBusyKind='native-transport-lock')
+        parts=[line('busy',250,**busy,modeTransportHolderAtBusy='documents-worker'),
+               line('busy',750,**busy,modeTransportHolderAtBusy='sleep',modeTransportObservedHeldMs=1422,
+                    modeTransportSleepOperationAtBusy='sleep.inspect',modeTransportSleepInspectExtraSlices=2),
+               line('busy',750,**busy,modeTransportHolderAtBusy='private',modeTransportSleepInspectExtraSlices=2),
+               line('acquired',0),line('acquired',46,modeTransportSleepInspectExtraSlices=1),
+               line('cancelled',60000,modeTransportSleepInspectExtraSlices=True),
+               line('busy',-1),line('private',20),line('busy',True),line('busy',60001),
+               line('busy',20,modeReadPath='budget-cache'),line('acquired',25,processPid=38)]
+        self.archive(self.a,12,1,[(name,b''.join(parts))])
+        member,=measure_snapshot(self.a,[name])['members']
+        groups={(g['reportedWriter'],g['modeReadPath']):g for g in member['deckyModeReadVolumeV1']['groups']}
+        current=groups['export-writer','live-path']
+        self.assertEqual(current['rows'],10)
+        view=current['transportWaitV1']
+        self.assertNotIn('private',json.dumps(view))
+        self.assertEqual(view['invalidRows'],4)
+        self.assertEqual(groups['export-writer','budget-cache']['transportWaitV1']['invalidRows'],1)
+        waits=view['byResult']
+        self.assertEqual(sum(v['rows'] for v in waits.values()),6)
+        self.assertEqual(waits['busy']['extraSlicesUnreported'],1)
+        self.assertEqual(waits['busy']['byExtraSlices']['two']['rows'],2)
+        self.assertEqual(waits['acquired']['zeroMsRows'],1)
+        self.assertEqual(waits['acquired']['maxObserved']['waitMs'],46)
+        self.assertEqual(waits['cancelled']['invalidExtraSlices'],1)
+        self.assertEqual(waits['cancelled']['atCapRows'],1)
+        self.assertNotIn('sleepInspectExtraSlices',waits['cancelled']['maxObserved'])
+        witness=waits['busy']['maxObserved']
+        self.assertEqual((witness['line'],witness['waitMs'],witness['observedHeldMs'],
+                          witness['sleepOperation'],witness['sleepInspectExtraSlices']),
+                          (2,750,1422,'sleep.inspect',2))
+        self.assertEqual(witness['rawLineSha256'],sha256(parts[1]).hexdigest())
+        self.assertEqual(current['outcomesV1']['busy-native-transport-lock']['first']['observedHolder'],'documents-worker')
+        self.assertEqual(groups['other-writer','live-path']['transportWaitV1']['byResult']['acquired']['rows'],1)
+
+    def test_decky_mode_volume_uses_writer_envelope_not_payload_and_never_guesses_cache(self):
+        name='decky-sidebar.log'
+        def line(**changes):
+            row=dict(event='steam-mode-read',processPid=37,diagnosticSchema=2,writerProcessCreation100ns='92',
+                     pid=38,writerPid=38,steamPid=38,elapsedMs=0)
+            return json.dumps(dict(row,**changes)).encode()+b'\r\n'
+        prefix=b'\xef\xbb\xbf'+line(modeReadPath='live-path')
+        extra=b''.join([line(modeReadPath='budget-cache'),line(modeReadPath='pre-live',elapsedMs=True),
+               line(modeReadPath='budget-paused',elapsedMs=11),line(),line(modeReadPath=['private-path']),
+               line(processPid=45,pid=37,writerPid=37),line(processPid=None,pid=37,writerPid=37),
+               line(writerProcessCreation100ns='91'),line(diagnosticSchema=True,modeReadPath='live-path')])
+        self.archive(self.a,12,1,[(name,prefix)])
+        self.archive(self.b,21,2,[(name,prefix+extra),(name+'.1',extra)])
+        full,rot=measure_snapshot(self.b,[name,name+'.1'])['members']
+        self.assertEqual(full['rowsByReportedWriter'],{'export-writer':6,'other-writer':1,
+                         'same-pid-other-birth':1,'writer-unresolved':2})
+        groups=full['deckyModeReadVolumeV1']['groups']
+        by={(g['reportedWriter'],g['modeReadPath']):g for g in groups}
+        self.assertEqual(sum(g['bytes'] for g in groups),len(prefix+extra))
+        for branch in ('live-path','budget-cache','unreported','unrecognized'):
+            self.assertEqual(by['export-writer',branch]['zeroElapsedRows'],1)
+        self.assertEqual(by['export-writer','pre-live']['unknownElapsedRows'],1)
+        self.assertEqual(by['export-writer','budget-paused']['positiveElapsedRows'],1)
+        self.assertNotIn('private-path',json.dumps(groups))
+        suffix,=measure(self.a,self.b,[name])['members']
+        for segment in (rot,suffix):
+            samples=segment['deckyModeReadVolumeV1']['groups']
+            self.assertEqual(sum(g['rows'] for g in samples),9)
+            for g in samples:
+                e=g['example']
+                self.assertEqual(verify_line(self.b,e['archiveSha256'],e['member'],0,e['line'],
+                    e['byteOffset'],e['byteLength'],e['rawLineSha256'])['state'],'verified-line-bytes')
+        self.archive(self.b,21,2,[(name,extra),(name.upper(),prefix)])
+        self.assertEqual(measure_snapshot(self.b,[name])['members'][0]['state'],'ambiguous-member')
 
     def test_virtual_writer_requires_supported_same_row_envelope(self):
         name = 'virtual-gamepad-samples.log'

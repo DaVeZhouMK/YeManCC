@@ -50,7 +50,7 @@ struct SettingsProducer {
 struct SensorJournalOperations {
     std::wstring destination, executable;
     bool verifiedLegacy = false;
-    static constexpr auto currentBytes = ymcc::hwinfo::SensorJournalOperations::currentBytes;
+    static constexpr auto supportsFallbacks = ymcc::hwinfo::SensorJournalOperations::supportsFallbacks;
     explicit SensorJournalOperations(std::wstring path) : destination(std::move(path)) {}
     bool verified() const { ++fixture::state.verifiedImages; return true; }
     static bool preferencesEnabled(const std::vector<Entry>& validated) {

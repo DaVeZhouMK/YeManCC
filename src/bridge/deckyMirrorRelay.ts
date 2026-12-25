@@ -781,6 +781,11 @@ export class ReadOnlyMirrorRelay {
             globalControlPowerPermit:scopedGlobalControl ? powerPermit ?? undefined : undefined});
         return {type:'reply',runId:event.runId,id:request.id,ok:true,result,notice:result.notice};
       } catch(error) {
+        // Keep this a failed action so the client retains the notice across
+        // snapshot refresh. Never forward arbitrary owner messages or paths.
+        if(command==='game.setField'&&field==='losslessScaling'&&(args as Record<string,unknown>).value==='on'&&
+           (error as {code?:string})?.code==='LOSSLESS_PROFILE_UNREADABLE')
+          return {type:'reply',runId:event.runId,id:request.id,ok:false,error:'小黄鸭状态不可读，请退出小黄鸭后重试'};
         const sourceChanged=['GAME_MIRROR_SOURCE_CHANGED','PERFORMANCE_MIRROR_SOURCE_CHANGED','FRAME_MIRROR_SOURCE_CHANGED'].includes(String((error as {message?:unknown})?.message));
         return {type:'reply',runId:event.runId,id:request.id,ok:false,error:sourceChanged
           ? 'YMCC 原方案已变化；未保存，请查看更新后的侧栏再选择，不自动重试'

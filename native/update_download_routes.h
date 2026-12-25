@@ -12,9 +12,27 @@ namespace ymcc::update_download {
 enum class Route : int { github, cdn, v6, backup };
 inline constexpr std::string_view manifestUrl = "https://raw.githubusercontent.com/DaVeZhouMK/YeManCC/main/version.json";
 inline constexpr std::string_view manifestApiUrl = "https://api.github.com/repos/DaVeZhouMK/YeManCC/contents/version.json?ref=main";
-inline constexpr uint64_t manifestPrimaryMs = 7000;
+inline constexpr uint64_t manifestPrimaryMs = 4500, manifestBackupMs = 6500, manifestLastMs = 9000;
+inline constexpr uint64_t firstPackageByteMs = 12000;
 inline constexpr uint64_t probeBytes = 128 * 1024, probeMs = 5000, idleMs = 30000;
 inline constexpr uint64_t mirrorProgressBytes = 16 * 1024, mirrorProgressMs = 30000;
+// AsyncRequest exposes both synchronous and callback failures with this
+// fixed format. Accept only the WinHTTP range, never a status, a partial
+// match or an application cancellation code from untrusted response text.
+inline constexpr uint32_t reportedWinHttpError(std::string_view reason) noexcept {
+    constexpr std::string_view prefix="HTTP request failed (WinHTTP ";
+    if (!reason.starts_with(prefix)) return 0;
+    reason.remove_prefix(prefix.size());
+    if (reason.size()<5 || !reason.starts_with("12")) return 0;
+    const auto suffix=reason.substr(5);
+    if (suffix!=", phase=send)" && suffix!=", phase=headers)" && suffix!=", phase=body)") return 0;
+    uint32_t code=0;
+    for (const auto ch:reason.substr(0,5)) {
+        if (ch<'0' || ch>'9') return 0;
+        code=code*10+(ch-'0');
+    }
+    return code>=12001 && code<=12199 ? code : 0;
+}
 inline std::string packageUrl(const std::string& version) {
     return "https://github.com/DaVeZhouMK/YeManCC/releases/download/v" + version + "/YeManCC.zip";
 }
@@ -90,6 +108,7 @@ struct RouteRequest {
     std::string* sample = nullptr;
     std::function<std::string(uint64_t,uint64_t,uint64_t,const std::string&)> challenge{};
     bool strictResume = false;
+    bool systemDefaultProxy = false; // transport hint only, never package authority
 };
 
 // Only probes run together, consuming at most one bounded sample per node.

@@ -936,11 +936,13 @@ export const registry = {
     powerScope?: SharedPowerWriteScope,
     powerPublicationRevision?: number,
     verifyPowerReadback = false,
-  ) => invoke<{ ok: boolean; written: number; verified?: boolean; failed: Array<{ setting: string; code: number }> }>(
+    cpuLatencyHints = false,
+  ) => invoke<{ ok: boolean; written: number; verified?: boolean; cpuPolicyBatchId?: number; latencyStatus?: string; failed: Array<{ setting: string; code: number }> }>(
     'registry.writePowerBatch',
     { scheme, subGroup, valueName, entries, ...(powerScope ? { powerScope } : {}),
       ...(powerPublicationRevision === undefined ? {} : { powerPublicationRevision }),
-      ...(verifyPowerReadback ? { verifyPowerReadback } : {}) },
+      ...(verifyPowerReadback ? { verifyPowerReadback } : {}),
+      ...(cpuLatencyHints ? { cpuLatencyHints } : {}) },
   ),
   exists: (root: string, path: string) => invoke<boolean>('registry.exists', { root, path }),
 };

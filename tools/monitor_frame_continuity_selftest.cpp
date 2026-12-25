@@ -64,6 +64,19 @@ int main(int argc,char**argv){
  check("tracked foreground rejection cannot start another cooldown",scans==3&&back.is_object()&&back["fpsObservedAt"]==now+34000);
  step(35000,true,true,100);
  check("alternate cannot cross PID reuse",text.empty()&&focus.source==HudReading::any);
+ focus={};scans=reads=0;
+ step(0,true,false);step(500,true,true);
+ check("same producer poll cannot recover before binding",reads==0&&text.empty());
+ step(3000,true,true);
+ check("first fresh slow poll recovers without ten second warmup",scans==1&&reads==1&&!text.empty());
+ step(6000,true,false);step(6500,true,true);
+ check("a lost tracked row never replays a packet or spins",reads==2&&text.empty());
+ step(9000,true,true);
+ check("next slow poll retries just the tracked map",reads==3&&scans==1&&!text.empty());
+ step(12000,true,false);step(15000,true,false);
+ check("two missed rows withdraw tracked ownership",text.empty()&&focus.source==HudReading::any);
+ step(18000,true,true);
+ check("tracked misses do not consume the next due search",scans==2&&!text.empty());
  json packets={{"hardwareGood",good},{"hardwareRecovery",recovered}};
  bool ok=true;for(const auto& item:checks)ok=ok&&item["ok"].get<bool>();std::ofstream(argv[1])<<json{{"ok",ok},{"cases",checks},{"packets",packets},{"scope","Current native HWiNFO Output and History; no live hardware or RTSS"}}.dump(2);return ok?0:1;
 }

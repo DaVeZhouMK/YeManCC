@@ -13,7 +13,7 @@ export const pollingOptions = [
   {value:'slow',label:'慢:3000 ms',ms:3000}, {value:'medium',label:'中:1000 ms',ms:1000}, {value:'fast',label:'快:500 ms',ms:500},
 ] as const;
 export type PollPreset = typeof pollingOptions[number]['value'];
-export type HwSettings = { linked?: boolean; preset: PollPreset|'custom'; sensorSaving: boolean|null; sensorSavingAvailable: boolean; sensorCheckNeeded?: boolean; globalMs:number; runtimePeriodMs:number; monitorInputsConfirmed?: boolean };
+export type HwSettings = { linked?: boolean; preset: PollPreset|'custom'; sensorSaving: boolean|null; sensorSavingAvailable: boolean; sensorCheckNeeded?: boolean; sensorPolicy?: string; cStateRows?: number; globalMs:number; runtimePeriodMs:number; monitorInputsConfirmed?: boolean };
 export function confirmedHwSaving(state?:HwSettings): boolean|null {
   if (state?.sensorSavingAvailable!==true || state.sensorCheckNeeded) return null;
   if (!Number.isInteger(state.runtimePeriodMs) || state.runtimePeriodMs <= 0 || state.runtimePeriodMs !== state.globalMs) return null;

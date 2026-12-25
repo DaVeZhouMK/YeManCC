@@ -132,6 +132,7 @@ struct Refocus {
     uint64_t birth=0,started=0,checked=0,lastPoll=0;
     uint32_t source=HudReading::any;
     const char* lastStatus=nullptr;
+    bool searched=false, retryTracked=false;
 
     // Runs only on missing primary packets. Probe all four names at most once
     // per interval. While recovered, follow just the proved map at HUD cadence.
@@ -147,26 +148,39 @@ struct Refocus {
             return;
         }
         const bool searching=source==HudReading::any;
-        if(searching&&(tick-checked<intervalMs||primaryPoll==lastPoll))return;
+        // Binding is not a scan. The first post-bind publication can recover
+        // immediately; only an actual all-map search spends the 10 s budget.
+        if(searching&&((searched&&tick-checked<intervalMs)||primaryPoll==lastPoll))return;
+        if(retryTracked&&primaryPoll==lastPoll)return;
         // A background game cannot spend the scan budget. Keep the due
         // scan pending until foreground ownership is proved on a new poll.
         if(searching)lastPoll=primaryPoll;
         const auto status=[&](const char* reason){
             if(!lastStatus||std::string_view(lastStatus)!=reason){lastStatus=reason;report(reason,source);}
         };
-        const auto withdraw=[&](const char* reason,bool attempted=true){
+        const auto withdraw=[&](const char* reason){
             if(!searching){
                 source=HudReading::any;lastPoll=primaryPoll;
-                if(attempted)checked=tick;
+                retryTracked=false;
                 output.reset();output.bind(pid,birth,now);
             }
             status(reason);
         };
-        if(!verify()){withdraw("foreground-unconfirmed",false);return;}
-        if(searching)checked=tick;
+        if(!verify()){withdraw("foreground-unconfirmed");return;}
+        if(searching){checked=tick;searched=true;}
         HudReading match;
         match.source=source;
-        if(!read(match)){withdraw("no-matching-row");return;}
+        if(!read(match)){
+            // One lost row does not justify a full rescan or a new cooldown.
+            // Keep only the map index, never the old frame or its deadline.
+            if(!searching&&!retryTracked&&verify()){
+                retryTracked=true;lastPoll=primaryPoll;
+                output.reset();output.bind(pid,birth,now);
+                status("retry-tracked-map");return;
+            }
+            withdraw("no-matching-row");return;
+        }
+        retryTracked=false;
         if(!output.acceptsHardwarePoll(match.poll,now)){withdraw("sample-outside-game");return;}
         if(!verify()){withdraw("foreground-changed");return;}
         // No CPU/GPU readings from this independent mapping are used.

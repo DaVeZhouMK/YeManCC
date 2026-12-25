@@ -274,6 +274,8 @@ export async function setCcdMode(mode: CcdMode, permit = captureSharedPowerPubli
     const mask = ccdMaskValue(result?.targetMask);
     const accepted = leaseMatches && result?.ok === true && result?.accepted === true && result?.mode === mode &&
       text(result?.requestId) && finiteInt(result?.generation) && result.generation >= 1 &&
+      // Older hosts omit verification. Explicitly contradictory evidence cannot authorize a global save.
+      (result.verification === undefined || result.verification === 'per_process_affinity_readback') &&
       result?.operation === 'process_affinity' && text(result?.effectScope) &&
       text(result?.mechanism) && result?.physicalCcdPowerOff === false &&
       mask !== 0n && (expectedMask === undefined || expectedMask === mask) && validState && sweepMatches &&

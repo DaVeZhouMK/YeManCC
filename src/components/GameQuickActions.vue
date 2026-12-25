@@ -17,6 +17,7 @@ import GameCustomProfilePanel from '@/components/GameCustomProfilePanel.vue';
 import MenuBubble from './MenuBubble.vue';
 import { menuTool,scheduleCapture } from '@/bridge/gameMenuTools';
 import GameRulePanel from '@/components/GameRulePanel.vue';
+import {menuError as displayError} from '@/bridge/menuDisplay';
 import GameMenuLevels from '@/components/GameMenuLevels.vue';
 import Dropdown from '@/components/Dropdown.vue';
 import SwitchControl from '@/components/SwitchControl.vue';
@@ -110,6 +111,9 @@ const gear = ref<HTMLButtonElement|null>(null);
 const settings = ref<{origin:KeyFeedbackScope|null;permit:LosslessPermit;path:string;current:()=>boolean}|null>(null);
 const savedSettings = ref<YLosslessOptions>();
 const losslessHint = computed(()=>{
+  if(!targetGame.value)return '未识别游戏';
+  if(!losslessState.value)return losslessReading.value?'读取中…':'小黄鸭状态待确认';
+  if(!losslessState.value.controlAvailable)return losslessState.value.reason||'小黄鸭状态待确认';
   const frame=savedSettings.value?.frame;
   const profile=losslessState.value?.profile;
   const label=profile ? gameFrameSetting(profile.block)||'游戏配置' : (frame==='LSFG3'?'LSFG 3.1':frame==='NONE'?'缩放':'LSFG 4.0');
@@ -1381,7 +1385,7 @@ onBeforeUnmount(() => {
       <img :key="banner||steamGrid" :src="banner||steamGrid" alt="" :class="{ambient: !targetGame, playing: !targetGame && showArtwork}"
            @error="banner ? banner='' : fallbackGrid()"/>
       <div class="game-quick-target">
-        <slot name="feedback" />
+        <slot name="feedback" :display-error="displayError" />
         <AppIcon name="gamepad" /><OverflowGameName :name="targetName" />
       </div>
     </div>

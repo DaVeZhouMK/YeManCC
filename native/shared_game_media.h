@@ -784,22 +784,28 @@ private:
                 throw;
             }
         };
-        const bool dynamicMode=e["wallpaperMode"]=="dynamic";
+        // The persisted mode remembers the editor tab, not playback permission.
+        // Project the same pair for old and new bindings without rewriting storage.
+        const bool dynamicMode=e.value("dynamicReady",false);
+        if(dynamicMode&&e["wallpaperMode"]!="dynamic"){
+            e["asset"]=e["assets"]["dynamic"];
+            e["manual"]=e["manualSlots"].value("dynamic",false);
+        }
         const bool hasSelection=e.contains("asset");
         // Normalization projects the usable slot into asset, including the static fallback.
-        const std::string_view selectedSlot=dynamicMode&&e["dynamicReady"].get<bool>()?"dynamic":"static";
-        const bool selectedReady=hasSelection&&fileReady(e["asset"]);
+        const std::string_view selectedSlot=dynamicMode?"dynamic":"static";
+        const bool selectedReady=hasSelection&&!e.value("deleted",false)&&fileReady(e["asset"]);
         if(hasSelection)e["ready"]=selectedReady;
         for(const auto* slot:{"static","dynamic"}){
             auto& ready=e[std::string(slot)+"Ready"];
             ready=ready.get<bool>()&&(hasSelection&&selectedSlot==slot?selectedReady:fileReady(e["assets"][slot]));
         }
-        // Do not expose a URL for a disappeared selection. Preserve the slot
-        // metadata for repair, and honor explicit static mode even if missing.
+        // Keep the poster available independently of the video file.
         if(!selectedReady){
             e.erase("asset");
             if(!e.value("deleted",false)&&dynamicMode&&e.value("staticReady",false)){
                 e["asset"]=e["assets"]["static"];e["ready"]=true;
+                e["manual"]=e["manualSlots"].value("static",false);
             }
         }
         return e;
@@ -809,7 +815,6 @@ private:
     Json currentGameVideo(const Json& j,const Json& a,const Json& exact,const std::function<void()>& check)const{
         if(!stringField(exact,"key").starts_with("exe-")||exact.value("dynamicReady",false)||exact.value("deleted",false)||
            exact.value("identityVerified",false)||exact.value("manual",false)||exact.value("playbackExplicit",false)||
-           (exact.value("modeExplicit",false)&&stringField(exact,"wallpaperMode")=="static")||
            exact.value("deletedSlots",Json::object()).value("dynamic",false)||
            exact.value("manualSlots",Json::object()).value("dynamic",false)||exact.value("manualSlots",Json::object()).value("static",false)||
            exact.value("invalidSlots",Json::object()).contains("dynamic")||exact.contains("selectedVideo"))return Json::object();
@@ -1059,9 +1064,11 @@ public:
                !steamDemand::integer(*cadence,"timescale",UINT32_MAX,true)||!steamDemand::integer(*cadence,"ticks",UINT64_MAX,true);
     }
     static std::string wallpaperPlaybackStamp(const Json& entry) {
-        const auto selected=entry.find("asset");
-        if(!entry.value("ready",false)||entry.value("deleted",false)||selected==entry.end()||
-           stringField(*selected,"kind")!="video"||preferredVideoHeight(entry)==1080)return {};
+        if(entry.value("deleted",false)||preferredVideoHeight(entry)==1080)return {};
+        const auto assets=entry.find("assets");
+        if(assets==entry.end()||!entry.value("dynamicReady",false))return {};
+        const auto selected=assets->find("dynamic");
+        if(selected==assets->end()||stringField(*selected,"kind")!="video")return {};
         // Recording cadence alone does not change the currently playable asset.
         const auto* variant=playback30Asset(*selected);
         return variant?stringField(*variant,"id"):stringField(*selected,"id");
@@ -1141,7 +1148,7 @@ private:
         const auto key=claim.value("key",std::string{});
         if(!safeKey(key))return nullptr;
         const auto& entries=document["entries"];const auto row=entries.find(key);
-        if(row==entries.end()||row->value("deleted",false)||row->value("wallpaperMode",std::string{})!="dynamic"||
+        if(row==entries.end()||row->value("deleted",false)||
            !row->value("dynamicReady",false)||preferredVideoHeight(*row)==1080)return nullptr;
         const auto& source=(*row)["assets"]["dynamic"];
         if(source.value("playback30RejectedPolicy",0)==playback30Policy)return nullptr;

@@ -26,6 +26,15 @@ public:
         std::uint64_t lastErrorTick=0;
         DWORD lastErrorCode=0;
         const char* lastErrorStage=nullptr;
+        template<class Json>
+        void addCalls(Json& result,const char* key) const {
+            if(!replaced&&!belowLimit&&!sizeErrors&&!replaceErrors)return;
+            Json error=nullptr;
+            if(lastErrorStage)error={{"stage",lastErrorStage},{"attemptTickMs",lastErrorTick},
+                {"code",lastErrorCode?Json(lastErrorCode):Json(nullptr)}};
+            result[key]={{"replaced",replaced},{"belowLimit",belowLimit},
+                {"sizeErrors",sizeErrors},{"replaceErrors",replaceErrors},{"lastError",error}};
+        }
         void observe(LogRotationResult value,std::uint64_t tick) noexcept {
             using State=LogRotationResult::State;
             auto increment=[](auto& n){if(n<CounterLimit)++n;};
@@ -207,6 +216,7 @@ struct SampleOpenActivity {
     bool observed = false, flushed = false;
     std::uint64_t calls = 0, accepted = 0, tick = 0;
     std::uint64_t activeDeletes = 0, acceptedAtDelete = 0;
+    BufferedDomainLog::RotationObservations rotation;
     template<class Sync, class Capture>
     bool observe(const Sync& sync, const Capture& capture, const BufferedDomainLog& stream) {
         observed = false;
@@ -217,19 +227,27 @@ struct SampleOpenActivity {
             accepted = snapshot.acceptedLines;
             activeDeletes = snapshot.activeDeletes;
             acceptedAtDelete = snapshot.acceptedAtDelete;
+            rotation = snapshot.rotation;
             tick = GetTickCount64();
             observed = true;
         });
         return flushed;
     }
+    enum class Lane { Virtual, Gyro, Frames, Events };
     template<class Json>
-    Json asJson(std::size_t index, bool gyro=false) const {
-        return {{"schema",1},{"listIndex",index},{"tickMs",std::to_string(tick)},
+    Json asJson(std::size_t index, Lane lane=Lane::Virtual) const {
+        Json result={{"schema",1},{"listIndex",index},{"tickMs",std::to_string(tick)},
                 {"calls",calls},{"streamAcceptedLines",accepted},{"flushReturned",flushed},
+                {"rotationAtOpenV1",{{"attempts",rotation.attempts},{"reopenedBelowLimit",rotation.reopenedBelowLimit},
+                    {"reopenedAtOrAboveLimit",rotation.reopenedAtOrAboveLimit}}},
                 {"activeFileDeletesV1",{{"count",activeDeletes},{"acceptedAtLast",acceptedAtDelete},
                     {"scope","local-deleteCurrent-or-domainClear;active-file-only"}}},
-                {"scope",gyro ? "gyro-motion-samples.log;writer-cumulative-after-source-open;not-durability"
+                {"scope",lane==Lane::Gyro ? "gyro-motion-samples.log;writer-cumulative-after-source-open;not-durability"
+                              : lane==Lane::Events ? "virtual-gamepad.log;writer-cumulative-after-source-open;not-durability"
+                              : lane==Lane::Frames ? "virtual-gamepad-frames.log;writer-cumulative-after-source-open;not-durability"
                               : "virtual-gamepad-samples.log;writer-cumulative-after-source-open;not-durability"}};
+        rotation.addCalls(result,"rotationCallsAtOpenV1");
+        return result;
     }
 };
 }

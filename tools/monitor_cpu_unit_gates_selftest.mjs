@@ -2,7 +2,7 @@ import {adaptCurrentGpuCases} from './fixtures/monitor_folded_corpus.mjs';
 // Compare frozen/current complete parsers and consumers of copied HWiNFO rows.
 // Unit-first CPU admission; full packet precedence/threshold corpus.
 // Deterministic classification work only, no live hardware or timing benchmark.
-import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import crypto from 'node:crypto';import {spawnSync} from 'node:child_process';
+import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import crypto from 'node:crypto';import {trackChild} from './fixtures/monitor_native_publication.mjs';
 import {fileURLToPath} from 'node:url';
 import {monitorWorkspaceMsvc} from './fixtures/monitor_workspace_msvc.mjs';
 import {withMonitorModelOutput,withHwinfoFixtureOutput,resolveHwinfoInput,resolveHwinfoBaseline,retireMonitorScratch,withFinalCheck,monitorReportJson} from './fixtures/hwinfo_fixture_output.mjs';
@@ -23,6 +23,7 @@ const hash=file=>crypto.createHash('sha256').update(fs.readFileSync(file)).diges
 const pins=()=>Object.fromEntries(sources.map(f=>[f,hash(f)]));
 const original=pins();
 const explicit=process.env[gpu?'YMCC_GPU_ROUTING_OUT':'YMCC_CPU_GATES_OUT'];
+const child=trackChild();
 await withHwinfoFixtureOutput(explicit,gpu?'gpu-family-routing':'cpu-unit-gates',async(owner,_env,measure)=>{
 const scratch=createFixtureCaseScratch(owner);
 return withFinalCheck(async()=>{
@@ -35,7 +36,7 @@ const names=[...new Set(['CPU Package Power','CPU Pkg Power','CPU Package Core P
 names.push(...gpuNames);
 const units=['W','watts','mW','MHz','kHz','C','\u00b0C','\u2103','V','mV','%','MB','FPS','ms','h','min','s','yes/no','bad',''];
 fs.writeFileSync(task+'/CORPUS.json',JSON.stringify({names,units,modes:['50','0','-1','NaN','Infinity','150','151','1999','2000','10000','10001','5000'],scope:'CPU power/clock/temperature exclusions and conflicting battery/frame/virtual/voltage labels, unit and value boundaries; synthetic strings.'},null,2));
-const gen=spawnSync(process.execPath,['tools/monitor_memory_publication_selftest.mjs','--emit-source'],{encoding:'utf8',env,timeout:30000,windowsHide:true});
+const gen=child.run(process.execPath,['tools/monitor_memory_publication_selftest.mjs','--emit-source'],{encoding:'utf8',env,timeout:30000,windowsHide:true});
 assert.equal(gen.status,0,gen.stderr);
 const generated=gen.stdout;
 const structure=cut(read(sides[0],'main.cpp'),'struct NativeMonitorHw {','\n};')+'\n};',scalar=[];
@@ -117,7 +118,7 @@ for(const side of sides){
  }
  const prefix='#include <cstddef>\nstatic std::size_t deviceInitializations=0,foldedBytes=0,equalCalls=0,prefixCalls=0,findCalls=0;\n'+header+cut(source,'struct NativeMonitorHw {','\n};')+'\n};\n'+cut(source,'static bool monitorParseHWiNFOView(','static bool monitorReadHWiNFO(')+'\n'+cut(source,'static std::string nativeMonitorTopPayloadText(','\n}')+'\n}';const file=out+'/'+side;fs.writeFileSync(file+'.cpp',prefix+'\n'+harness);
  const run=(exe,args)=>{
-  const r=spawnSync(exe,args,{cwd:task,env,timeout:60000,encoding:'utf8',windowsHide:true,maxBuffer:4194304});
+  const r=child.run(exe,args,{cwd:task,env,timeout:60000,encoding:'utf8',windowsHide:true,maxBuffer:4194304});
   assert.ifError(r.error);assert.equal(r.status,0,(r.stdout+r.stderr).split('\n').filter(line=>/error |FAIL|assertion/i.test(line)).join('\n').slice(0,1600)||(r.stdout+r.stderr).slice(-1400));
   return r.stdout;
  };
@@ -160,7 +161,7 @@ if(explicit){
  fs.writeFileSync(path.join(owner,'CORPUS.json'),fs.readFileSync(task+'/CORPUS.json'),{flag:'wx'});
 }
 console.log(JSON.stringify(summary));
-},()=>retireMonitorScratch(scratch,measure));
-});
+},()=>{if(!child.pending())retireMonitorScratch(scratch,measure);});
+},{retainScratch:child.pending});
 }
 if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url))await runUnitGates();

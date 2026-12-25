@@ -7,7 +7,7 @@ import MonitorHudTemplate from '../components/MonitorHudTemplate.vue';
 import MonitorCrosshair from '../components/MonitorCrosshair.vue';
 import { hudPlacement } from './monitorHudProtocol';
 import { validHudViewport, type HudViewport } from './monitorHudViewport';
-import { boundedHudData, hudFromUniformSnapshot, normalizeHudDisplayPreferences, sameHudAppearance, sameHudLayoutAppearance, sameHudDisplayInput, sameHudData, type HudData, type HudDisplayPreferences } from './monitorHudModel';
+import { hudBaseLayout, boundedHudData, hudFromUniformSnapshot, normalizeHudDisplayPreferences, sameHudAppearance, sameHudLayoutAppearance, sameHudDisplayInput, sameHudData, type HudData, type HudDisplayPreferences } from './monitorHudModel';
 export type HudUpdateOutcome='reused'|'updated'|'measuring';
 export function mountMonitorHud(container:HTMLElement, options:{preferences:HudDisplayPreferences;data?:HudData;viewport?:HudViewport;onSize?:(width:number,height:number,fitScale:number)=>void;onError?:(error:unknown)=>void}) {
   const initialPreferences=normalizeHudDisplayPreferences(options.preferences);
@@ -26,11 +26,11 @@ export function mountMonitorHud(container:HTMLElement, options:{preferences:HudD
     // Its unzoomed shrink-wrap parent occupies the actual painted footprint.
     const box=el.parentElement!;
     if(observer&&observed!==box){if(observed)observer.unobserve(observed);observed=box;observer.observe(box);}
-    if(preferences.value.ymcc.layout==='cinema'&&!el.style.width)return;
     // Never publish an oversized intermediate layout while the template packs.
     // Transform only the panel. The crosshair and saved zoom remain unchanged.
     const area=viewport.value?.workArea??viewport.value;
-    const single=preferences.value.ymcc.layout==='singleRow';
+    const layout=preferences.value.ymcc.layout;
+    const single=layout!=='steamOs'&&layout!=='rtssClassic'&&hudBaseLayout(layout)==='singleRow';
     // Let complete groups flow to the next line only when a single row
     // would require a tiny text scale. Min-content protects the widest group.
     const wrap=area&&single?Math.floor(area.width*7/8/0.5)+'px':'';

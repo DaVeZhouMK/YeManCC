@@ -10,6 +10,8 @@ import { admitDesktopHudFrame } from './bridge/desktopHudProtocol';
 import { createHudTransportLease } from './bridge/monitorHudTransportLease';
 import { sameHudLayoutAppearance, type HudDisplayAppearance } from './bridge/monitorHudModel';
 import './styles/monitorHudOutput.css';
+import { followMonitorLocale } from './locale/render';
+const stopFollowingLocale=followMonitorLocale();
 const params=new URLSearchParams(location.search),nonce=params.get('nonce')??'',hudId=Number(params.get('hudId'));
 let seq=0,position=1,disposed=false;
 let activeTemplate:string|undefined,templateRevision=0,committedPlacement:Partial<HudDragPlacement>|null=null;
@@ -62,7 +64,7 @@ const offInteraction=on<{id:number;nonce:string;seq:number;dragging:boolean;auto
  dragPreview={value:p,dragging:event.dragging,automatic:event.automatic===true};
  if(crosshairEnabled){lastDisplayReused=false;renderer?.setPlacement(p);}if(event.dragging&&!p.dragLocked){container.classList.remove('radial-holding','radial-hold-ready','radial-monitor-return');document.documentElement.dataset.hudDragging='true';}
 });
-function dispose(){if(disposed)return;disposed=true;offInteraction();clearInteractionFeedback();window.removeEventListener('blur',clearInteractionFeedback);document.removeEventListener('visibilitychange',onVisibility);container.removeEventListener('animationend',onFeedbackAnimationEnd);layoutLane.dispose();off();offViewport();expiryLease.dispose();layoutAppearance=null;renderer?.dispose();renderer=null;}
+function dispose(){if(disposed)return;disposed=true;stopFollowingLocale();offInteraction();clearInteractionFeedback();window.removeEventListener('blur',clearInteractionFeedback);document.removeEventListener('visibilitychange',onVisibility);container.removeEventListener('animationend',onFeedbackAnimationEnd);layoutLane.dispose();off();offViewport();expiryLease.dispose();layoutAppearance=null;renderer?.dispose();renderer=null;}
 const off=on<unknown>('desktopHud.frame',raw=>{
   if(!trusted||disposed)return;
   const frame=admitDesktopHudFrame(raw,hudId,nonce,Date.now(),seq);if(!frame)return;

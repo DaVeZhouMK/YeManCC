@@ -20,6 +20,7 @@ export interface PredownloadDependencies {
   clearTimer(timer: unknown): void;
   online(): boolean;
   canRun?(): boolean;
+  pauseMessage?(): string;
   capturePolicyScope?(): () => boolean;
   capturePolicyReadScope?(): () => boolean;
   readPolicy(): Promise<PredownloadPolicy>;
@@ -30,14 +31,14 @@ export interface PredownloadDependencies {
   initialize(): Promise<boolean | void>;
   refresh(): Promise<void | 'retired'>;
   current(): { info: UpdateInfo | null; progress: UpdateProgressState };
-  check(): Promise<boolean | void | 'retired' | 'busy'>;
+  check(): Promise<boolean | void | 'retired' | 'busy' | 'paused' | 'observing' | 'idle-scope'>;
   prepare(cacheOnly: boolean): Promise<boolean | 'retired'>;
   cancel(): Promise<void>;
   notify(version: string): Promise<boolean>;
   notified(policy: PredownloadPolicy, info: UpdateInfo, permit?: PredownloadWritePermit): Promise<boolean>;
 }
 const CHECK_INTERVAL = 6 * 60 * 60 * 1000;
-const RETRY_DELAYS = [60000, 5 * 60000, 15 * 60000, 60 * 60000];
+const RETRY_DELAYS = [60000, 5 * 60000, 15 * 60000];
 const busyPhases = ['checking', 'downloading', 'validating', 'installing'];
 const identity = (info: UpdateInfo) => info.version + ':' + info.sha256.toUpperCase();
 
@@ -47,13 +48,14 @@ export function createUpdatePredownloadScheduler(deps: PredownloadDependencies):
   start(): void; stop(): void; wake(recover?: boolean): void; wakeInitialization(): void;
   hasEnabledPolicy(): boolean; invalidateCache(): void; progress(): void; run(): Promise<void>;
 } {
+  const pauseMessage = () => deps.pauseMessage?.() || '后台更新等待空闲状态确认，仍可手动检查';
   let policy: PredownloadPolicy | null = null, loading: Promise<void | 'retired'> | null = null;
   let writingPolicy = false, policyReadbackOwed = false;
   let ended = false, running = false, started = false, timer: unknown = null;
   let verified = '', probed = '', verifiedAt = 0, revision = 0, lastRecovery = -Infinity;
   // A loaded policy does not prove that Native transfer state was recovered.
   let managerInitialized = false;
-  let quietUntil = 0;
+  let quietUntil = 0, wakeAfterRun = false;
   let noticeAccepted = ''; // An ack write failure must not replay an already accepted popup.
   let state: UpdatePredownloadSnapshot = { enabled: false, phase: 'waiting', message: '正在读取后台更新策略' };
   const listeners = new Set<(state: UpdatePredownloadSnapshot) => void>();
@@ -130,7 +132,8 @@ export function createUpdatePredownloadScheduler(deps: PredownloadDependencies):
       const deadline = (time: number | undefined, limit: number) =>
         time !== undefined && Number.isSafeInteger(time) && time > 0 && time <= readAt + limit ? time : 0;
       const next = { ...saved, failureCount: Math.max(0, Math.min(32, Math.floor(saved.failureCount))),
-        nextCheckAt: deadline(saved.nextCheckAt, CHECK_INTERVAL) };
+        // Retire old hour-long failure penalties, never the user's OFF or cleanup quiet window.
+        nextCheckAt: deadline(saved.nextCheckAt, saved.failureCount > 0 ? RETRY_DELAYS[RETRY_DELAYS.length - 1] : CHECK_INTERVAL) };
 
       if (!managerInitialized && deps.canInitialize?.() !== false) {
         const initialized = await deps.initialize();
@@ -180,10 +183,20 @@ export function createUpdatePredownloadScheduler(deps: PredownloadDependencies):
   function progress() {
     if (ended) return;
     const { info, progress: current } = deps.current();
+    if (policy?.enabled && deps.canRun?.() === false) {
+      publish({phase:'paused',message:pauseMessage()});
+      if (!running) arm(1000);
+      return;
+    }
     if (current.phase === 'downloading' || current.phase === 'validating') {
+      if (current.background === false) return;
       publish({ phase: policy?.enabled && deps.canRun?.() !== false ? 'downloading' : 'paused', version: info?.version || current.version,
-        percent: current.percent, message: deps.canRun?.() === false ? '游戏运行或状态待确认，已暂停自动更新并保留下载进度' : policy?.enabled ? current.message || '正在后台下载更新' : '正在停止后台下载，已下载部分会保留' });
-    } else if (!running) arm(1000);
+        percent: current.percent, message: deps.canRun?.() === false ? pauseMessage() : policy?.enabled ? current.message || '正在后台下载更新' : '正在停止后台下载，已下载部分会保留' });
+    } else if (!running) {
+      if (current.phase === 'latest' && state.phase === 'failed')
+        publish({phase:'idle', message:'手动检查已完成，当前已是最新版本'});
+      arm(1000);
+    }
   }
   async function run() {
     if (ended || running || writingPolicy || policyReadbackOwed && !canReadBackPolicy()) return;
@@ -209,7 +222,7 @@ export function createUpdatePredownloadScheduler(deps: PredownloadDependencies):
         managerInitialized = true;
       }
       if (deps.now() < quietUntil) { publish({phase:'waiting',version:'',percent:0,message:'更新缓存已清理，稍后再自动检查；也可手动检查更新'}); return; }
-      if (deps.canRun?.() === false) { publish({phase:'paused',message:'游戏运行或状态待确认，已暂停自动更新并保留下载进度'}); return; }
+      if (deps.canRun?.() === false) { publish({phase:'paused',message:pauseMessage()}); return; }
       const refreshTicket = revision;
       currentPower = deps.capturePolicyScope?.() ?? (() => true);
       const stillAdmitted = () => !ended && refreshTicket === revision && currentPower() && deps.canRun?.() !== false;
@@ -263,7 +276,7 @@ export function createUpdatePredownloadScheduler(deps: PredownloadDependencies):
         if (state.phase !== 'ready') publish({ phase: 'paused', message: '后台预下载已关闭，下载缓存已保留' });
         return;
       }
-      if (deps.canRun?.() === false) { publish({phase:'paused',message:'游戏运行或状态待确认，已暂停自动更新并保留下载进度'}); return; }
+      if (deps.canRun?.() === false) { publish({phase:'paused',message:pauseMessage()}); return; }
       if (!deps.online()) {
         if (state.phase !== 'ready') publish({ phase: 'waiting', message: '等待网络恢复，已有下载进度会保留' });
         return;
@@ -281,6 +294,10 @@ export function createUpdatePredownloadScheduler(deps: PredownloadDependencies):
       if (checked === 'retired') { retryRetiredRead = true; return; }
       if (powerRetired()) return;
       if (checked === 'busy') return;
+      if (checked === 'paused' || checked === 'observing' || checked === 'idle-scope') {
+        publish({ phase: 'paused', message: pauseMessage() });
+        return; // no failure counter or persisted backoff; retry with the normal recovery clock
+      }
       current = deps.current();
       if (checked === false) {
         if (current.progress.phase === 'failed') throw Error(current.progress.error || '后台检查更新失败');
@@ -307,7 +324,7 @@ export function createUpdatePredownloadScheduler(deps: PredownloadDependencies):
         if (prepared === 'retired') { retryRetiredRead = true; return; }
         if (powerRetired()) return;
         if (!prepared) {
-          if(deps.current().progress.backgroundPaused){policy.nextCheckAt=0;publish({phase:'paused',message:'后台下载已暂停，空闲后自动继续'});return;}
+          if(deps.current().progress.backgroundPaused){policy.nextCheckAt=0;publish({phase:'paused',message:pauseMessage()});return;}
           throw Error(deps.current().progress.error || '后台下载未完成');
         }
         current = deps.current();
@@ -321,7 +338,7 @@ export function createUpdatePredownloadScheduler(deps: PredownloadDependencies):
     } catch (error) {
       if (!ended && runRevision === revision) {
         if (powerRetired()) return;
-        if (deps.canRun?.() === false) { publish({phase:'paused',message:'游戏运行或状态待确认，已暂停自动更新并保留下载进度'}); return; }
+        if (deps.canRun?.() === false) { publish({phase:'paused',message:pauseMessage()}); return; }
         const message = error instanceof Error ? error.message : String(error);
         publish({ phase: policy?.enabled === false ? 'paused' : 'failed', message: policy?.enabled === false ? '后台预下载已关闭，下载缓存已保留' : '稍后自动重试：' + message });
         if (powerRetired() || ended || runRevision !== revision || deps.canRun?.() === false) return;
@@ -329,7 +346,11 @@ export function createUpdatePredownloadScheduler(deps: PredownloadDependencies):
       }
     } finally {
       running = false;
-      if (retryRetiredRead && (policy ? deps.canRun?.() !== false : canReadBackPolicy())) arm(1000);
+      // A fast observation can finish before the denied check unwinds. Keep
+      // that wake so the 15s proof is not already stale at the next 30s tick.
+      const retry = retryRetiredRead || wakeAfterRun;
+      wakeAfterRun = false;
+      if (retry && (policy ? deps.canRun?.() !== false : canReadBackPolicy())) arm(1000);
       else scheduleNext();
     }
   }
@@ -369,6 +390,7 @@ export function createUpdatePredownloadScheduler(deps: PredownloadDependencies):
     stop() { if (ended) return; ended = true; revision++; clearTimer(); listeners.clear(); void deps.cancel().catch(() => {}); },
     wake(recover = false) {
       if (ended) return;
+      if (running) wakeAfterRun = true;
       if (recover && policy && deps.now() - lastRecovery >= 15000) { policy.nextCheckAt = Math.max(quietUntil, Math.min(policy.nextCheckAt, deps.now())); lastRecovery = deps.now(); }
       arm(1000);
     },

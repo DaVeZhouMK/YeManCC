@@ -43,7 +43,7 @@ inline std::string decimalTime(FILETIME t){
 }
 inline constexpr const char* logNames[]={"model-adaptation","virtual-adaptation","virtual-gamepad",
     "input-host-signal","input-host-cost","focus-trace","hardware-coordinator","fan-lifecycle","gyro-motion","tdp",
-    "gyro-motion-samples","virtual-gamepad-samples","tdp-detail"};
+    "gyro-motion-samples","virtual-gamepad-samples","virtual-gamepad-frames","tdp-detail"};
 inline Json readLog(const std::wstring& root,const Json& request){
     const auto name=request.value("name",std::string{});
     bool known=false;

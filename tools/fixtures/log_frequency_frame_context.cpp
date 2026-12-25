@@ -32,6 +32,8 @@ static struct Source {
     unsigned long long readAttemptSequence=0,readStartedTick=0,readCompletedTick=0,readPowerGeneration=0,
         readTopologyGeneration=0,readContinuityGeneration=0;
     unsigned primarySlot=0;bool live=false,readContextStable=false;
+    unsigned connectedMask=0;uint64_t neptuneRevision=0,neptuneRawGeneration=0,neptuneTick=0;
+    struct {bool observed=false;unsigned sequence=0;} neptuneMotion;
     struct {unsigned short wButtons=0;unsigned char bLeftTrigger=0,bRightTrigger=0;short sThumbLX=0,sThumbLY=0,sThumbRX=0,sThumbRY=0;}pad;
 }*t_commonFrameSource=nullptr;
 
@@ -111,11 +113,53 @@ int main(int argc,char**argv){try{
     allocations=0;tracking=true;virtualAdaptationFrameReceipt(saturated,frame,wire,request,receipt);tracking=false;
     check("context-evidence-rejected-receipt-still-skips-json-and-fact-build",allocations==0&&virtualAdaptationFacts().status()==factsBefore&&virtualAdaptationSelector().capacityDrops()==1);
     const json sdk={{"sdkFirstWitnesses",json::array({{{"outcome","returned"},{"sample",{{"ordinal",1},{"selection","live"}}}}})}};
+    Source deck;deck.inputSource="neptune-hid";deck.live=deck.readContextStable=true;
+    deck.readPowerGeneration=7;deck.readAttemptSequence=11;deck.readTopologyGeneration=9;
+    deck.readContinuityGeneration=saturated.sourceGeneration;
+    deck.readStartedTick=deck.readCompletedTick=saturated.wireTick;
+    deck.neptuneRevision=17;deck.neptuneRawGeneration=3;deck.neptuneTick=290;
+    deck.neptuneMotion.observed=true;deck.neptuneMotion.sequence=0;t_commonFrameSource=&deck;
     virtualAdaptationFrameReceipt(saturated,frame,wire,request,sdk);size_t index=0;ymcc::adaptlog::Fact stored;
     const bool taken=virtualAdaptationFacts().take(index,stored);
     check("context-evidence-sdk-witness-still-bypasses-selector-capacity-rejection",taken&&stored.category=="virtual-sdk-first-witness"&&stored.sample["requestId"]==request&&stored.sample["replayRequest"]["buttons"]==1&&!stored.sample["replayRequest"].contains("startupNonce")&&virtualAdaptationSelector().capacityDrops()==2&&g_virtualAdaptationBuildFailures==0);
+    check("sdk-deck-read-in-sample-only",taken&&stored.sample["source"]["sdkNeptuneReadV1"]==json::array({3,290,17,0})
+        &&!stored.sample["source"].contains("sdkNeptuneOmissionV1")
+        &&stored.identity.dump().find("sdkNeptuneReadV1")==std::string::npos);
+    t_commonFrameSource=nullptr;
     const auto status=virtualAdaptationStatus();
     check("context-evidence-actual-export-status-links-selector-evidence-and-existing-drop-counts",status["frameContextEvidence"]["knownContextsAtSnapshot"]==64&&status["frameContextEvidence"]["capacityFirstOutcomes"].size()==1&&status["frameCapacityDrops"]==2&&status["frameContextLimitReached"]==true);
+    bool excluded=true;
+    const char* reasons[]={"connected-mask",nullptr,"after-wire",nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,
+        "no-revision","motion-unobserved","no-tick","connected-mask"};
+    for(unsigned mode=0;mode<14;++mode){
+        Source other=deck;auto reply=sdk;
+        if(mode==0)other.connectedMask=1;
+        if(mode==1)other.readPowerGeneration=8;
+        if(mode==2)other.neptuneTick=saturated.wireTick+1;
+        if(mode==3)other.readContextStable=false;
+        if(mode==4)reply["sdkFirstWitnesses"]=json::array();
+        if(mode==5)++other.readTopologyGeneration;
+        if(mode==6)++other.readContinuityGeneration;
+        if(mode==7)other.readStartedTick=0;
+        if(mode==8)--other.readCompletedTick;
+        if(mode==9)++other.readCompletedTick;
+        if(mode==10)other.neptuneRevision=0;
+        if(mode==11)other.neptuneMotion.observed=false;
+        if(mode==12)other.neptuneTick=0;
+        if(mode==13){other.connectedMask=1;other.neptuneRevision=0;}
+        if(mode!=4)reply["sdkFirstWitnesses"][0]["sample"]["ordinal"]=mode+2;
+        t_commonFrameSource=&other;
+        virtualAdaptationFrameReceipt(saturated,frame,wire,request,reply);
+        ymcc::adaptlog::Fact skipped;size_t slot=0;
+        excluded&=virtualAdaptationFacts().take(slot,skipped)&&!skipped.sample["source"].contains("sdkNeptuneReadV1");
+        if(excluded){
+            const auto& src=skipped.sample.at("source");
+            excluded&=reasons[mode]?src.value("sdkNeptuneOmissionV1","")==reasons[mode]:!src.contains("sdkNeptuneOmissionV1");
+            excluded&=skipped.identity.dump().find("sdkNeptuneOmissionV1")==std::string::npos;
+        }
+        t_commonFrameSource=nullptr;
+    }
+    check("sdk-deck-excludes-mask-power-future-unstable-empty-stamp-and-clock-conflicts",excluded);
     json performance=json::array();bool cost=true;
     for(unsigned mode=0;mode<3;++mode){std::vector<double> ratios;json samples=json::array();
         for(unsigned pair=0;pair<7;++pair){FrameSelector tested;ymcc::virtualAdaptation::FrameSelectorBefore before;fill(tested);fill(before);

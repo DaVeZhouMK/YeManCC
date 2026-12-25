@@ -82,6 +82,7 @@ export interface FanTemperatureSafetyHandoff {
   powerOperationGeneration: number;
 }
 export interface FanState {
+  lastError?: string | null;
   temperatureSafetyHandoff?: FanTemperatureSafetyHandoff | null;
   win4OpenFailure?: { generation: number; cleanupComplete: boolean };
   fanCapabilitySupported?: boolean | null;

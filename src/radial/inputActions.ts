@@ -4,11 +4,20 @@ import type { GameCustomProfile, PerformanceScheduleConfig } from '@/bridge/perf
 import type { DetectedGame } from '@/bridge/gamedetect';
 import type { MirrorMutationContext } from '@/bridge/deckyFanActions';
 import type { VirtualTargetPolicy } from '@/bridge/virtualTargetPolicy';
-import { canonicalizeInputConfiguration, projectInputConfiguration } from '@/bridge/inputConfigHash';
+import { canonicalizeInputConfiguration, computeInputConfigHash, projectInputConfiguration } from '@/bridge/inputConfigHash';
 import { RADIAL_INPUT_OPTIONS, emptyRadialInput, inputFieldsFor, type RadialInputFrame, type RadialInputGroup, type RadialInputIntent, type RadialInputField } from './input';
 export type RadialInputRead={policy:VirtualTargetPolicy|null;locked:boolean;busy:boolean}&(
  {scope:'global';global:GlobalMirrorRead}|{scope:'game';game:DetectedGame;entry:GameCustomProfile|undefined;schedule:PerformanceScheduleConfig;gyro:GameMirrorGyroDefaults;label:string});
 export interface RadialInputDeps {read:()=>Promise<RadialInputRead>;global:Parameters<typeof createGlobalMirrorActions>[0];game?:GameMirrorDeps;nextRevision:()=>string;}
+// A persisted status alone (including legacy "applied") is not a receipt for this configuration.
+function hasInputReceipt(input:GlobalMirrorRead['input']) {
+ const { revision, pendingConfigHash: hash } = input;
+ if (input.applyStatus !== 'active' || !Number.isSafeInteger(revision) || revision < 0 || !hash ||
+     input.appliedRevision !== revision || input.hostAcknowledgedRevision !== revision ||
+     input.appliedConfigHash !== hash || input.hostAcknowledgedConfigHash !== hash) return false;
+ try { return computeInputConfigHash(input) === hash; }
+ catch { return false; }
+}
 function sameInputCommit(accepted:GlobalMirrorRead['input'], current:GlobalMirrorRead['input']) {
  if(accepted.revision!==current.revision)return false;
  try{return canonicalizeInputConfiguration(projectInputConfiguration(accepted))===canonicalizeInputConfiguration(projectInputConfiguration(current));}
@@ -41,9 +50,9 @@ export function createRadialInputActions(deps: RadialInputDeps) {
    return { key, value: String(field?.value ?? ''), enabled: available && !busy && field?.supported === true && (key !== 'gyroPreset' || fields.gyroEnabled?.value === 'on'),
     choices: RADIAL_INPUT_OPTIONS[key].map(option => { const actual = field?.choices.find(choice => choice.data === option.data); return { value: option.data, label: actual?.label ?? option.label, enabled: !!actual && !actual.disabled }; }) };
   });
-  const pending = source.input.applyStatus !== 'active';
+  const pending = !hasInputReceipt(source.input);
   const value: RadialInputFrame = { sourceRevision: '', scope: 'global', label: '全局输入', available, busy, pending, controls,
-   notice: !available ? '当前输入操作尚未完成，请稍后重试' : busy ? '请先完成当前输入操作' : pending ? '全局输入已保存；等待输入服务确认' : '全局输入状态已由 YMCC 输入服务确认' };
+   notice: !available ? '当前输入操作尚未完成，请稍后重试' : busy ? '请先完成当前输入操作' : pending ? '全局输入已保存；等待输入服务确认' : '输入服务已确认此版全局配置' };
   const next = JSON.stringify([source.source, raw.policy, raw.locked, value]);
   if (next !== fingerprint) { fingerprint = next; frame = { ...value, sourceRevision: deps.nextRevision() }; }
   return { frame: { ...frame, controls: frame.controls.map(control => ({ ...control, choices: control.choices.map(choice => ({ ...choice })) })) }, source };

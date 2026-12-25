@@ -3,7 +3,7 @@ import fs from 'node:fs';import path from 'node:path';import {spawnSync} from 'n
 import {monitorWorkspaceMsvc} from './fixtures/monitor_workspace_msvc.mjs';
 import {pinMonitorBuild} from './fixtures/baseline_build_storage.mjs';
 import {withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
-let uncertain=false;
+let uncertain=false,readerPending=false;
 const root=process.cwd();
 await withHwinfoFixtureOutput(process.env.YMCC_MONITOR_DETAIL_OUT,'detail-bounds',(out)=>{
  if(fs.readdirSync(out).length||/[%"\r\n]/.test(out))throw Error('Fresh ordinary fixture output required');
@@ -17,25 +17,40 @@ const native=String.raw`
 #include <thread>
 #include <chrono>
 #include "monitor_detail_log.h"
+#include "log_jsonl_boundary.h"
+#include "input_capture_log_evidence.h"
 #include "monitor_export_state.h"
 #include "log_export_evidence.h"
 #include "steam_log_export.h"
 using namespace ymcc::monitordetail;
 using json=nlohmann::json;
 int main(int argc,char**argv){if(argc<2)return 3;
- if(argc==3&&std::string_view(argv[1])=="--hold"){
+ if(argc==3&&(std::string_view(argv[1])=="--hold"||std::string_view(argv[1])=="--pipe")){
+    if(std::string_view(argv[1])=="--pipe"){
+        DWORD n=0;
+        if(!WriteFile(GetStdHandle(STD_OUTPUT_HANDLE),"O",1,&n,nullptr)||n!=1||
+           !WriteFile(GetStdHandle(STD_ERROR_HANDLE),"E",1,&n,nullptr)||n!=1)return 23;
+    }
     HANDLE gate=OpenEventA(SYNCHRONIZE,FALSE,argv[2]);
     if(!gate)return 12;
     const DWORD status=WaitForSingleObject(gate,5000);CloseHandle(gate);
     return status==WAIT_OBJECT_0?0:13;
  }
- const std::filesystem::path root=argv[1];std::filesystem::create_directories(root);int failures=0;json checks=json::array();auto check=[&](const char* name,bool ok){checks.push_back({{"name",name},{"ok",ok}});if(!ok){++failures;std::cerr<<"FAIL "<<name<<"\n";}};
+ const std::filesystem::path root=argv[1];std::filesystem::create_directories(root);int failures=0;unsigned launchedChildren=0,terminalChildren=0;json checks=json::array();auto check=[&](const char* name,bool ok){checks.push_back({{"name",name},{"ok",ok}});if(!ok){++failures;std::cerr<<"FAIL "<<name<<"\n";}};
 {
  // Exit only this isolated writer, without unwinding its stream destructors.
  const auto p=root/"exit-current.log",q=root/"exit-flushed.log",r=root/"exit-control.log";
  const auto row=[](size_t n){return std::string("{\"s\":\"")+std::string(n-9,'x')+"\"}";};
  const auto block=row(32768),first=block+"\n";
+ // Synthetic UTF-8 boundary: first byte of a three-byte character at byte 4096.
+ const auto legacyPath=root/"exit-utf8-4k.log",modernPath=root/"exit-utf8-current.log";
+ auto mixed=row(4608);mixed.replace(4095,3,"\xe4\xb8\xad");
  if(argc==3&&std::string_view(argv[2])=="--writer-exit"){
+    std::ofstream legacy(legacyPath,std::ios::binary);
+    StrictFile modern([&]{return modernPath;});
+    if(!legacy.rdbuf()->pubsetbuf(nullptr,4096)||!modern.append(mixed,0))return 20;
+    legacy<<mixed<<'\n';
+    if(!legacy)return 21;
     StrictFile current([&]{return p;}),published([&]{return q;});
     for(auto* owner:{&current,&published}){
        if(!owner->append(block,0)||!owner->append(block,0)||!owner->append("{}",0))return 7;
@@ -50,6 +65,16 @@ int main(int argc,char**argv){if(argc<2)return 3;
  }
  const auto read=[](const auto& file){std::ifstream in(file,std::ios::binary);return std::string(std::istreambuf_iterator<char>(in),{});};
  const auto cut=read(r);
+ const auto fragment=mixed.substr(0,4096);
+ const auto visible=read(modernPath);
+ check("4K writer exit splits a UTF-8 scalar",json::accept(mixed)&&read(legacyPath)==fragment&&
+       static_cast<unsigned char>(fragment.back())==0xe4&&!json::accept(fragment));
+ check("current writer exit exposes no split UTF-8 scalar",std::filesystem::exists(modernPath)&&
+       (visible.empty()||visible==mixed+"\n"));
+ StrictFile nextUtf8([&]{return legacyPath;});
+ const bool resumed=nextUtf8.append("{}",1000);nextUtf8.close();
+ check("successor separates but does not rewrite torn UTF-8",resumed&&read(legacyPath)==fragment+"\n{}\n"&&
+       nextUtf8.tailSeparatorEvidence()["accepted"]==1&&nextUtf8.tailSeparatorEvidence()["last"]["offsetBytes"]==4096);
  check("writer exit retains flushed boundary, no partial next row",read(p)==first);
  check("explicit stream flush before writer exit retains all rows",read(q)==first+first+"{}\n");
  check("4K control exit leaves exact interrupted third row",cut==row(4611)+"\n"+row(4631)+"\n"+row(4631).substr(0,3046));
@@ -215,9 +240,13 @@ struct Harness{bool enabled=false,reject=false;std::vector<std::function<void()>
 {
  // Only launch this offline fixture. The child never opens either log;
  // vary inheritance while holding the parent writer open through creation.
- for(BOOL inherit:{FALSE,TRUE}){
-    const auto log=root/(inherit?"inherit-on.log":"inherit-off.log");
-    const auto name=std::string("Local\\YMCCMonitorGate-")+std::to_string(GetCurrentProcessId())+"-"+std::to_string(inherit);
+ for(int mode:{0,1,2,3}){
+    const bool limited=mode==3,withPipe=limited||mode==1;
+    const BOOL inherit=mode!=0;
+    const bool closedFirst=mode==2;
+    const auto readLog=[](const auto& path){std::ifstream in(path,std::ios::binary);return std::string(std::istreambuf_iterator<char>(in),{});};
+    const auto log=root/(limited?"inherit-list.log":closedFirst?"inherit-closed.log":inherit?"inherit-on.log":"inherit-off.log");
+    const auto name=std::string("Local\\YMCCMonitorGate-")+std::to_string(GetCurrentProcessId())+"-"+std::to_string(mode);
     const auto gate=CreateEventA(nullptr,TRUE,FALSE,name.c_str());
     if(!gate||GetLastError()==ERROR_ALREADY_EXISTS)return 14;
     Limits limits;limits.fileBytes=128;limits.recordBytes=128;
@@ -228,26 +257,221 @@ struct Harness{bool enabled=false,reject=false;std::vector<std::function<void()>
     const auto length=GetModuleFileNameW(nullptr,image,MAX_PATH);
     if(!length||length>=MAX_PATH)return 15;
     std::wstring command=L"\""+std::wstring(image)+L"\" --hold "+std::wstring(name.begin(),name.end());
-    STARTUPINFOW si{};si.cb=sizeof(si);PROCESS_INFORMATION pi{};
-    const bool started=CreateProcessW(image,command.data(),nullptr,nullptr,inherit,CREATE_NO_WINDOW,nullptr,nullptr,&si,&pi)!=0;
+    // Compare broad inheritance to a single output pipe allowlist. This
+    // is a fixture control, not the production runCapture launcher.
+    STARTUPINFOEXW ex{};auto& si=ex.StartupInfo;si.cb=limited?sizeof(ex):sizeof(si);
+    PROCESS_INFORMATION pi{};HANDLE reader=nullptr,writer=nullptr;
+    std::vector<unsigned char> attributes;
+    if(withPipe){
+        command.replace(command.find(L" --hold "),8,L" --pipe ");
+        SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};
+        if(!CreatePipe(&reader,&writer,&sa,0)||!SetHandleInformation(reader,HANDLE_FLAG_INHERIT,0))return 24;
+        si.dwFlags=STARTF_USESTDHANDLES;si.hStdOutput=si.hStdError=writer;
+    }
+    if(limited){
+        SIZE_T bytes=0;
+        InitializeProcThreadAttributeList(nullptr,1,0,&bytes);
+        if(!bytes||bytes>65536)return 25;
+        attributes.resize(bytes);
+        ex.lpAttributeList=reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributes.data());
+        if(!InitializeProcThreadAttributeList(ex.lpAttributeList,1,0,&bytes))return 26;
+        if(!UpdateProcThreadAttribute(ex.lpAttributeList,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                &writer,sizeof(writer),nullptr,nullptr))return 27;
+    }
+    // Scaled input-capture rotation: actual JSONL open, MoveFileEx and
+    // retry counters. Only the clock and threshold are synthetic.
+    const auto input=root/("input-"+std::to_string(mode)+".jsonl");
+    auto prev=input;prev+=L".prev";
+    const std::string old="{\"old\":1}\n",crossed=prior+"\n",next="{\"input\":2}\n";
+    {std::ofstream out(prev,std::ios::binary);out<<old;}
+    std::ofstream capture;
+    std::uint64_t opened=0;
+    const auto reopen=[&]{return ymcc::logging::openJsonLineAppend(capture,input,nullptr,nullptr,nullptr,16384,&opened);};
+    if(!reopen()||opened!=0||!(capture<<crossed<<std::flush))return 22;
+    ymcc::logging::CaptureLogFailureEvidence evidence;
+    if(closedFirst){owner.close();capture.close();}
+    const bool started=CreateProcessW(image,command.data(),nullptr,nullptr,inherit,
+        CREATE_NO_WINDOW|(limited?EXTENDED_STARTUPINFO_PRESENT:0),nullptr,nullptr,&si,&pi)!=0;
+    if(limited)DeleteProcThreadAttributeList(ex.lpAttributeList);
+    if(withPipe)CloseHandle(writer);
     if(!started)return 16;
+    ++launchedChildren;
     CloseHandle(pi.hThread);
     owner.close();
     const bool rotated=owner.append("{\"next\":1}",1000);owner.close();
+    if(capture.is_open())capture.close();
+    const bool moved=!capture.fail()&&MoveFileExW(input.c_str(),prev.c_str(),MOVEFILE_REPLACE_EXISTING);
+    const DWORD moveError=moved?0:GetLastError();
+    evidence.observeRotation(446546,!capture.fail(),moved,moveError);
+    bool intact=reopen()&&opened==(moved?0:crossed.size())&&bool(capture<<next<<std::flush);
+    capture.close();
+    intact=intact&&!capture.fail()&&readLog(input)==(moved?next:crossed+next)&&readLog(prev)==(moved?crossed:old);
     const bool live=WaitForSingleObject(pi.hProcess,0)==WAIT_TIMEOUT;
     SetEvent(gate);
     DWORD exitCode=0;
-    const bool retired=WaitForSingleObject(pi.hProcess,6500)==WAIT_OBJECT_0&&GetExitCodeProcess(pi.hProcess,&exitCode)&&exitCode==0;
+    const DWORD waited=WaitForSingleObject(pi.hProcess,6500);
+    if(waited!=WAIT_OBJECT_0){
+        std::cerr<<"Unconfirmed fixture child termination; wait="<<waited<<"\n";
+        return 28;
+    }
+    ++terminalChildren;
+    const bool retired=GetExitCodeProcess(pi.hProcess,&exitCode)&&exitCode==0;
     CloseHandle(pi.hProcess);CloseHandle(gate);
+    if(withPipe){
+        char out[2]{};DWORD available=0,n=0;
+        const bool delivered=retired&&PeekNamedPipe(reader,nullptr,0,nullptr,&available,nullptr)&&available==2&&
+            ReadFile(reader,out,2,&n,nullptr)&&n==2&&std::string_view(out,2)=="OE";
+        CloseHandle(reader);
+        check(limited?"allowlist delivers both output streams":"broad inheritance delivers both output streams",delivered);
+    }
+    std::cout<<"input rotation "<<mode<<" moved="<<moved<<" error="<<moveError<<"\n";
+    if(!moved){
+        intact=intact&&mode==1&&moveError==ERROR_SHARING_VIOLATION&&!evidence.rotationDue(447545)&&
+            evidence.rotationDue(447546)&&retired&&MoveFileExW(input.c_str(),prev.c_str(),MOVEFILE_REPLACE_EXISTING);
+        if(intact){
+            evidence.observeRotation(447546,true,true,0);
+            intact=readLog(prev)==crossed+next&&reopen()&&opened==0&&bool(capture<<"{}\n");
+            capture.close();intact=intact&&!capture.fail()&&readLog(input)=="{}\n";
+        }
+    }
+    const auto stats=evidence.snapshot(false,true).rotation;
+    check(limited?"capture pipe-only immediate rotation":mode==0?"capture no inheritance":mode==1?"capture inherited writer preserves overflow and retries":"capture preclosed writer",
+        live&&retired&&intact&&stats.replaced==1&&stats.replaceFailures==(moved?0u:1u)&&!stats.retryDelayed);
     const auto error=owner.failureEvidence();
-    std::cout<<"inheritance "<<inherit<<" rotated="<<rotated<<" last="<<error["last"].dump()<<"\n";
-    check(inherit?"inheriting child held through rename":"non-inheriting child held through rename",seeded&&live&&retired);
-    check(inherit?"inheritance control preserves original on sharing refusal":"no inheritance allows immediate rotation",
+    std::cout<<"inheritance "<<mode<<" rotated="<<rotated<<" last="<<error["last"].dump()<<"\n";
+    check(limited?"allowlist child held through rename":closedFirst?"closed writer before inheriting child launch":inherit?"inheriting child held through rename":"non-inheriting child held through rename",seeded&&live&&retired);
+    check(limited?"allowlist allows immediate rotation":closedFirst?"closed writer allows immediate rotation":inherit?"inheritance control preserves original on sharing refusal":"no inheritance allows immediate rotation",
        rotated?owner.rotations()==1&&owner.failures()==0:
-        inherit&&owner.rotations()==0&&error["last"]["stage"]=="active-rename"&&
-        error["last"]["errorCode"]==ERROR_SHARING_VIOLATION&&std::filesystem::file_size(log)==prior.size()+1);
+        mode==1&&owner.failures()==1&&owner.rotations()==0&&error["last"]["stage"]=="active-rename"&&
+        error["last"]["errorCode"]==ERROR_SHARING_VIOLATION&&readLog(log)==prior+"\n");
     const bool ok=rotated||owner.append("{\"next\":1}",2000);owner.close();
-    check(inherit?"writer recovers after inheriting child exits":"no-inherit control needs no retry",ok&&owner.rotations()==1);
+    auto saved=log;saved+=L".1";
+    check(limited?"allowlist preserves both generations":closedFirst?"preclosed writer preserves both generations":inherit?"writer recovers after inheriting child exits":"no-inherit control needs no retry",ok&&owner.rotations()==1&&
+        readLog(saved)==prior+"\n"&&readLog(log)=="{\"next\":1}\n");
+ }
+}
+{
+ // SD counts and the +953/+1000 ms endpoints are field observations.
+ // Earlier failure ticks are synthetic, not reconstructed from the exports.
+ using Evidence=ymcc::logging::CaptureLogFailureEvidence;
+ for(unsigned count:{3u,8u}){
+    const auto path=root/("input-retries-"+std::to_string(count)+".jsonl");
+    auto previous=path;previous+=L".prev";
+    const auto read=[](const auto& p){std::ifstream in(p,std::ios::binary);return std::string(std::istreambuf_iterator<char>(in),{});};
+    std::string expected="{\"seed\":1}\n";
+    {std::ofstream out(path,std::ios::binary);out<<expected;}
+    {std::ofstream out(previous,std::ios::binary);out<<"{}\n";}
+    const auto guard=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,
+        nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(guard==INVALID_HANDLE_VALUE)return 29;
+    Evidence evidence;
+    const std::uint64_t last=count==3?33208859:31071968;
+    const auto append=[&](std::uint64_t tick){
+        std::ofstream stream;std::uint64_t bytes=0;
+        if(!ymcc::logging::openJsonLineAppend(stream,path,nullptr,nullptr,nullptr,16384,&bytes)||bytes!=expected.size())return false;
+        const auto line=json{{"t",tick}}.dump()+"\n";
+        stream<<line;stream.close();expected+=line;
+        return !stream.fail()&&read(path)==expected;
+    };
+    bool ok=true;
+    for(unsigned i=0;i<count;++i){
+        const auto now=last-1000*(count-1-i);
+        if(!evidence.rotationDue(now)){ok=false;break;}
+        const bool moved=MoveFileExW(path.c_str(),previous.c_str(),MOVEFILE_REPLACE_EXISTING)!=0;
+        const DWORD error=moved?0:GetLastError();
+        evidence.observeRotation(now,true,moved,error);
+        if(moved||error!=ERROR_SHARING_VIOLATION||!append(now)||read(previous)!="{}\n"||
+           evidence.rotationDue(now+953)||!append(now+953)||evidence.rotationDue(now+999)){
+            ok=false;break;
+        }
+    }
+    CloseHandle(guard);
+    const auto before=evidence.snapshot(false,true).rotation;
+    ok=ok&&before.retryDelayed&&before.replaceFailures==count&&before.lastFailureTick==last&&
+       evidence.rotationDue(last+1000)&&MoveFileExW(path.c_str(),previous.c_str(),MOVEFILE_REPLACE_EXISTING);
+    if(ok){
+        evidence.observeRotation(last+1000,true,true,0);
+        ok=read(previous)==expected;expected.clear();
+        ok=ok&&append(last+1000);
+    }
+    const auto report=Evidence::describe(evidence.snapshot(false,true),GetCurrentProcessId());
+    const auto& rotation=report.at("rotationV1");
+    check(count==3?"three blocked moves preserve SD retry boundary":"eight blocked moves preserve SD retry boundary",
+        ok&&rotation.at("replaced")==1&&rotation.at("replaceFailures")==count&&rotation.at("lastAttemptFailed")==false&&
+        rotation.at("lastFailure")==json{{"stage","replace"},{"tickMs",last},{"win32Error",32}}&&report.at("failureObservations")==0);
+ }
+}
+{
+ // Isolate the reader's filename from the export callback and writer state.
+ for(int role=0;role<3;++role){
+    const auto active=root/("reader-control-"+std::to_string(role)+".log");
+    auto backup=active;backup+=L".1";
+    const auto read=[](const auto& p){std::ifstream in(p,std::ios::binary);return std::string(std::istreambuf_iterator<char>(in),{});};
+    const std::string original=std::string(117,' ')+"{}\n",prior="{\"old\":true}\n",row="{\"sample\":2}";
+    {std::ofstream out(active,std::ios::binary);out<<original;}
+    {std::ofstream out(backup,std::ios::binary);out<<prior;}
+    Limits limits;limits.recordBytes=64;limits.fileBytes=128;
+    StrictFile file([&]{return active;},limits);
+    const auto reader=CreateFileW((role==0?active:backup).c_str(),GENERIC_READ,
+        FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL|FILE_FLAG_SEQUENTIAL_SCAN,nullptr);
+    if(reader==INVALID_HANDLE_VALUE)return 17;
+    if(role==2&&!CloseHandle(reader))return 18;
+    const bool rotated=file.append(row,1000);file.close();
+    bool stable=true;
+    if(role!=2){
+        char buf[128]{};DWORD n=0;
+        stable=ReadFile(reader,buf,sizeof(buf),&n,nullptr)&&std::string(buf,n)==(role==0?original:prior);
+        if(!CloseHandle(reader))return 19;
+    }
+    const auto failure=file.failureEvidence();
+    std::cout<<"reader-control "<<role<<" rotated="<<rotated<<" last="<<failure["last"].dump()<<"\n";
+    if(!rotated){
+        stable=stable&&role==1&&file.rotations()==0&&file.failures()==1&&
+            failure["last"]["stage"]=="active-rename"&&failure["last"]["errorCode"]==ERROR_ACCESS_DENIED&&
+            read(active)==original&&read(backup)==prior&&file.append(row,2000);
+        file.close();
+    }
+    check(role==0?"shared active reader retains original":role==1?"shared backup reader preserves both generations":"closed backup reader permits rotation",
+        stable&&file.rotations()==1&&read(active)==row+"\n"&&read(backup)==original);
+ }
+}
+{
+ // Export cancellation must release the old backup and never leave a
+ // partial staging file. Exercise the real second read and both close paths.
+ using namespace ymcc::logexport;
+ const auto read=[](const auto& p){std::ifstream in(p,std::ios::binary);return std::string(std::istreambuf_iterator<char>(in),{});};
+ const std::string original=std::string(65533,' ')+"{}\n",prior=original+"{}\n",row="{\"sample\":3}";
+ for(int stop=0;stop<3;++stop){
+    const auto active=root/("cancel-backup-"+std::to_string(stop)+".log");
+    auto backup=active,copy=active;backup+=L".1";copy+=L".stage";
+    {std::ofstream out(active,std::ios::binary);out<<original;}
+    {std::ofstream out(backup,std::ios::binary);out<<prior;}
+    Limits limits;limits.recordBytes=64;limits.fileBytes=65540;
+    StrictFile file([&]{return active;},limits);
+    SnapshotCopyEvidence e;DWORD error=0;
+    bool closed=false,immediate=false;
+    const auto schedule=[&]{
+        if(stop==1&&e.successfulWriteBytes==65536)return true;
+        if(!closed&&std::string_view(e.stage)=="destination-close"){
+            closed=true;
+            immediate=file.append(row,1000);file.close();
+            return stop==2;
+        }
+        return false;
+    };
+    const bool copied=snapshotSharedLog(backup,copy,error,0,&e,nullptr,"monitorWriterBoundary",schedule);
+    if(stop==1){
+        immediate=read(backup)==prior&&read(active)==original&&file.append(row,1000);file.close();
+    }
+    const bool complete=e.sourceSizeKnown&&e.sourceBytesAtOpen==prior.size()&&e.destinationCreated&&
+        e.successfulWriteBytes==(stop==1?65536:prior.size())&&e.successfulReadBytes==e.successfulWriteBytes&&
+        e.readCalls==e.writeCalls&&e.readCalls==(stop==1?1u:2u)&&closed==(stop!=1);
+    const bool staging=stop==0?copied&&e.copyComplete&&error==0&&read(copy)==prior:
+        !copied&&!e.copyComplete&&error==ERROR_CANCELLED&&std::string_view(e.stage)=="canceled"&&!std::filesystem::exists(copy);
+    check(stop==0?"backup complete releases before return":stop==1?"backup mid-copy cancel releases and removes partial":
+        "backup post-close cancel removes staged bytes",complete&&staging&&immediate&&file.failures()==0&&
+        file.rotations()==1&&read(backup)==original&&read(active)==row+"\n");
  }
 }
 {
@@ -460,7 +684,7 @@ struct Harness{bool enabled=false,reject=false;std::vector<std::function<void()>
  auto oversized=summary;oversized["forged"]=std::string(1024*1024,'x');const auto fallback=ymcc::monitorexport::encode(oversized);check("final export cap yields complete JSON rather than byte-truncated JSON",fallback.size()+1<=32768&&!json::parse(fallback,nullptr,false).is_discarded()&&json::parse(fallback)["summaryOmitted"]==true);
  check("export inspector recognizes detailed monitor file and its rotation as JSONL",ymcc::logexport::jsonLinesEvidenceName("monitor-detail.log")&&ymcc::logexport::jsonLinesEvidenceName("monitor-detail.log.1"));
 }
-json result={{"ok",failures==0},{"cases",checks},{"failures",failures},{"hardwareReads",false},{"installedFilesChanged",false}};std::ofstream(root/"DETAIL-BOUNDS-RESULT.json")<<result.dump(2);std::cout<<"Detailed monitor: "<<checks.size()<<" cases, "<<failures<<" failed\n";return failures?2:0;
+json result={{"launchedChildren",launchedChildren},{"terminalChildren",terminalChildren},{"ok",failures==0},{"cases",checks},{"failures",failures},{"hardwareReads",false},{"installedFilesChanged",false}};std::ofstream(root/"DETAIL-BOUNDS-RESULT.json")<<result.dump(2);std::cout<<"Detailed monitor: "<<checks.size()<<" cases, "<<failures<<" failed\n";return failures?2:0;
 }
 `;
 fs.writeFileSync(out+'/detail-bounds.cpp',native);
@@ -471,11 +695,14 @@ function execute(stage,program,args,expected){
  const timeout=Math.floor(deadline-performance.now());
  if(timeout<=0)throw Error('Detail bounds wall budget exhausted before '+stage);
  uncertain=true;
+ // A reader process exit alone cannot release files used by its children.
+ if(stage==='reader')readerPending=true;
  const run=spawnSync(program,args,{cwd:out,env,windowsHide:true,encoding:'utf8',timeout,maxBuffer:3e6});
  uncertain=!!run.error||!!run.signal||!Number.isInteger(run.status);
  const text=(run.stdout||'')+(run.stderr||'');
  fs.writeFileSync(log,stage+' exit='+run.status+'\n'+text,{flag:stage==='compile'?'wx':'a'});
  if(text)console.log(text.slice(-4000));
+ if(!uncertain&&stage==='reader'&&run.status===2)return 2;
  if(uncertain||run.status!==expected)throw Error(stage+' failed: '+(run.error?.message||run.signal||run.status));
 }
 const exe=path.join(out,'detail-bounds.exe'),fixtures=path.join(out,'fixtures');
@@ -484,13 +711,50 @@ execute('compile',vc,['/nologo','/std:c++20','/utf-8','/EHsc','/MT','/W4',path.j
 const build=pinMonitorBuild(out,'detail-bounds');
 if(!process.env.YMCC_MONITOR_DETAIL_OUT)build.releaseObject();
 execute('interrupted writer',exe,[fixtures,'--writer-exit'],73);
-execute('reader',exe,[fixtures],0);
+const readerStatus=execute('reader',exe,[fixtures],0)??0;
 const result=JSON.parse(fs.readFileSync(path.join(fixtures,'DETAIL-BOUNDS-RESULT.json'),'utf8'));
-if(result.ok!==true||result.failures!==0||result.hardwareReads!==false||result.installedFilesChanged!==false||
-   !Array.isArray(result.cases)||result.cases.length<105||result.cases.some(c=>c.ok!==true))
- throw Error('Incomplete detail bounds receipt');
+// A completed native assertion failure still needs a complete receipt.
+// Do not let extra retry checks mask a missing inheritance or reader control.
+function validateReceipt(result,status){
+ const required=[
+  'allowlist delivers both output streams','broad inheritance delivers both output streams',
+  'capture pipe-only immediate rotation','allowlist child held through rename',
+  'allowlist allows immediate rotation','allowlist preserves both generations',
+  'three blocked moves preserve SD retry boundary','eight blocked moves preserve SD retry boundary',
+  'capture no inheritance','capture inherited writer preserves overflow and retries','capture preclosed writer',
+  '4K writer exit splits a UTF-8 scalar','current writer exit exposes no split UTF-8 scalar',
+  'successor separates but does not rewrite torn UTF-8',
+  'row cap is strict during a stalled executor','all queue memory released after drain',
+  'closed writer before inheriting child launch','inheriting child held through rename',
+  'non-inheriting child held through rename','closed writer allows immediate rotation',
+  'inheritance control preserves original on sharing refusal','no inheritance allows immediate rotation',
+  'preclosed writer preserves both generations','writer recovers after inheriting child exits',
+  'no-inherit control needs no retry','shared active reader retains original',
+  'shared backup reader preserves both generations','closed backup reader permits rotation',
+  'backup deny-delete preserves both log generations','backup export reads original generation during replacement',
+  'backup complete releases before return','backup mid-copy cancel releases and removes partial',
+  'backup post-close cancel removes staged bytes',
+  'backup export handle permits replacement','close emits all accepted monitor rows in order'
+ ];
+ const rows=result?.cases;
+ if(result?.launchedChildren!==4||result?.terminalChildren!==result.launchedChildren)
+  throw Error('Incomplete fixture child termination evidence');
+ if(!Array.isArray(rows)||rows.length<138||rows.some(c=>typeof c?.name!=='string'||!c.name||typeof c.ok!=='boolean')||
+    result.hardwareReads!==false||result.installedFilesChanged!==false)
+  throw Error('Incomplete detail bounds receipt');
+ for(const name of required)if(rows.filter(c=>c.name===name).length!==1)
+  throw Error('Missing or duplicate detail bounds case: '+name);
+ const failed=rows.filter(c=>!c.ok);
+ if(result.failures!==failed.length||result.ok!==(failed.length===0)||status!==(failed.length?2:0))
+  throw Error('Inconsistent detail bounds exit or failure count');
+ return failed;
+}
+const failed=validateReceipt(result,readerStatus);
+readerPending=false;
+console.log('Receipt verified:',result.cases.length,'cases;',failed.length,'failed');
+if(failed.length)throw Error('Detail bounds failed: '+failed.map(c=>c.name).join('; '));
 if(!process.env.YMCC_MONITOR_DETAIL_OUT){
  const retired=build.retire(false);
  console.log('Detail bounds retired bytes:',retired.removedObject.bytes+retired.executable.bytes);
 }
-},{retainScratch:()=>uncertain});
+},{retainScratch:()=>uncertain||readerPending});

@@ -1,3 +1,5 @@
+/** @jsx localizedElement */
+import { localizedElement, useDeckyLanguage } from './language';
 import {quickAppGlyph} from '../../src/bridge/quickAppGlyphs'
 
 // Steam can overlap its old and new panels. The host accepts one owner
@@ -72,6 +74,7 @@ const gearStyle=`
 .ymcc-gear .gear-entry:is(:focus,.gpfocus,:hover) .gear-name{white-space:normal;overflow-wrap:anywhere;}
 `
 export function MenuSettings({host,ui,client,children}:any){
+  useDeckyLanguage();
  const {Focusable,DialogButton,SliderField}=ui
  const [state,setState]=React.useState({} as any),[kind,setKind]=React.useState(''),[notice,setNotice]=React.useState('')
  const [pending,setPending]=React.useState(false)
@@ -232,6 +235,7 @@ export function MenuSettings({host,ui,client,children}:any){
 // Share the existing controls transport, but only lease display data while
 // the settings panel is visible. The host owns choices, profile transitions and writes.
 export function DisplaySettings({host,ui,client,Dropdown,fallbackFocus,disabled}:any){
+  useDeckyLanguage();
  const [view,setView]=React.useState(null as any),[opened,setOpened]=React.useState('')
  const [busy,setBusy]=React.useState(true),[notice,setNotice]=React.useState('')
  const sender=React.useRef(null as any)
@@ -341,6 +345,7 @@ const pageStyle=`
 // These are transient UI drafts only. Every new panel, peer or game opens
 // with a fresh YMCC receipt; no write is replayed after a reconnect.
 export function MenuPage({host,ui,client,kind,identity='',nativePanel,Dropdown,fallbackFocus,disabled,slots}:any){
+  useDeckyLanguage();
  const {PanelSection,PanelSectionRow:Row,Focusable,DialogButton,SliderField,ToggleField}=ui
  const [view,setView]=React.useState(null as any),[busy,setBusy]=React.useState(true)
  const [primary,setPrimary]=React.useState([] as any[])

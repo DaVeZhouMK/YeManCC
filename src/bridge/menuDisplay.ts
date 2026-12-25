@@ -5,7 +5,7 @@ import {getPolicyGame,gamePolicyKey,subscribePolicyGameStatus,subscribePolicyGam
 import {getSettingsGeneration} from './settingsRepository'
 import {loadGameCustomConfig,onGameCustomConfigChanged} from './performanceSchedule'
 type Choice={id:string;size:string;hz:number}
-type Screen={current:string;options:Choice[];key:string;angle:number}
+type Screen={current:string;options:Choice[];key:string;angle:number;canRotate?:boolean}
 // Match GameMenuDisplay::request before comparing panel ownership. A broken
 // observation is not evidence of rotation, a new panel or an external edit.
 function validScreen(screen:Screen|null|undefined):screen is Screen{
@@ -159,6 +159,57 @@ export async function chooseDisplay(next:Setting,accept:()=>void,admit?:()=>bool
  const ticket=epoch+1
  await schedule(next,false,admit)
  if(ticket===epoch&&acceptedTicket===ticket&&!menuError.value)accept()
+}
+// Rotation is a direct session action, never a saved game setting. Angles are
+// relative to the panel's native raster, which can itself be portrait.
+export function rotationOptions(screen=menuScreen.value){
+ const size=screen?.options.find(o=>o.id===screen.current)?.size.match(/^(\d+)\s*[×x]\s*(\d+)$/)
+ if(!screen?.canRotate||!size||+size[1]===+size[2])return []
+ const nativeWide=(+size[1]>+size[2]) !== !!(screen.angle&1)
+ return [0,1,2,3].map(value=>({
+  value,label:nativeWide!==!!(value&1)?'横屏':'竖屏',sub:(value*90)+'°'
+ }))
+}
+function rotatedId(id:string,from:number,to:number){
+ const match=/^(\d+)x(\d+)@(\d+)\/([0-3])$/.exec(id)
+ if(!match||Number(match[4])!==from)return ''
+ const [,w,h,hz]=match
+ return ((from^to)&1?h+'x'+w:w+'x'+h)+'@'+hz+'/'+to
+}
+export async function rotateDisplay(angle:number,accept:()=>void,alive:()=>boolean){
+ const screen=menuScreen.value
+ if(!open||menuBusy.value||!screen||angle===screen.angle||!rotationOptions(screen).some(o=>o.value===angle))return
+ const power=captureSharedPowerPublicationPermit(),owner=identity(),expected=displayedMode
+ const target=rotatedId(expected,screen.angle,angle)
+ if(!power||!target||!isPolicyGameCurrent())return
+ const view=JSON.parse(displayed)
+ if(view[0]!==owner||view[1]!==power.operationKey){refreshOpenDisplay();return}
+ cancelReadRetry()
+ const ticket=++epoch
+ menuBusy.value=true
+ let confirmed=false
+ chain=chain.then(async()=>{
+  if(ticket!==epoch||!alive()||!power.current()||identity()!==owner||!isPolicyGameCurrent())return
+  const result=await invoke<{ok:boolean;current:string}>('game.menuDisplay',{
+   ...power.wire,key:screen.key,expected,rotateTo:angle,expires:Date.now()+3000
+  })
+  if(!result?.ok||result.current!==target)return
+  // An exit queued during the write must restore the original resolution
+  // at the NEW angle. Never transfer a lease to another screen.
+  if(active&&active.key===screen.key&&active.angle===screen.angle&&active.last===expected){
+   const base=rotatedId(active.base,screen.angle,angle)
+   active=base?{...active,angle,base,last:target}:undefined
+  }
+  confirmed=true
+ }).catch(()=>{ /* Always reconcile the actual screen; never retry a write. */ })
+ await chain
+ if(ticket!==epoch)return
+ menuBusy.value=false
+ if(!open)return
+ await schedule(undefined,false,undefined,'topology')
+ if(epoch!==ticket+1||!alive())return
+ if(confirmed&&menuScreen.value?.key===screen.key&&menuScreen.value.angle===angle&&displayedMode===target)accept()
+ else menuError.value='旋转未确认'
 }
 // Both the YMCC menu and the visible Decky panel use this same owner.
 export function showDisplay(){

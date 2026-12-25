@@ -1302,6 +1302,19 @@ await test('machine-specific paths/account/controller index/type/modeid never ha
 await test('SteamDeck request never changes generic controller even when its percentage matches',async()=>{
   const f=fixture({controllers:[{eControllerType:30,nControllerIndex:0}]});const r=await f.fn(f.request);assert.equal(r.reason,'live-controller-not-connected');assert.equal(f.stats.edits,0);assert.equal(f.stats.saves,0);
 });
+await test('controller toast uses one live boolean only, never sound, overlay or a mixed batch',async()=>{
+  const f=fixture(),key='controllerconnect_notification_toast',s=f.settings.clientSettings;
+  s[key]=true;s.controllerconnect_notification_sound=true;
+  const set=(value,extra={},account=42)=>f.fn({operation:'settings.set',account,values:{[key]:value,...extra}});
+  for(const attempt of [()=>set(0),()=>set(false,{enable_overlay:true}),()=>set(false,{},43)]){
+    assert(!(await attempt()).ok);assert.equal(f.stats.overlayWrites,0);
+  }
+  for(const enabled of [false,false,true]){
+    const r=await set(enabled);assert(r.ok&&r.runtimeAccepted&&r.via==='live');assert.equal(r.values[key],enabled);
+    assert.equal(s[key],enabled);assert.equal(s.controllerconnect_notification_sound,true);assert.equal(s.enable_overlay,false);
+  }
+  assert.equal(f.stats.overlayWrites,2);
+});
 await test('unified client batch applies monitor and overlay together through Steam wrappers',async()=>{
   const f=fixture();const values={enable_overlay:true,overlay_fps_counter_corner:5,overlay_fps_counter_detail_level:4,overlay_fps_counter_scale_factor:1.4,overlay_fps_counter_saturation_factor:0,overlay_fps_counter_bgopacity:.7};
   const result=await f.fn({operation:'settings.set',account:42,values});assert(result.ok);assert.deepEqual(JSON.parse(JSON.stringify(result.values)),values);assert.equal(f.stats.overlayWrites,6);assert.equal(f.stats.edits,0);

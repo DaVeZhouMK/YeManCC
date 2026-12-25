@@ -20,7 +20,11 @@ public interface IPinnedFanTransport : IDisposable
 }
 public enum PinnedFanPhase { Reserved, Opening, Ready, Active, Retiring, Closed }
 public sealed record PinnedFanWriteReceipt(string DeviceId, long Generation, byte RegisterValue,string SourceCommit)
-{ public bool PhysicalEffectVerified => false; }
+{
+    public bool PhysicalEffectVerified => false;
+    public byte? InitialDutyReadback { get; init; }
+    public byte? FinalDutyReadback { get; init; }
+}
 
 public sealed class PinnedSourceFanSession : IDisposable
 {
@@ -48,12 +52,44 @@ public sealed class PinnedSourceFanSession : IDisposable
     public string? LastFailure {get{lock(stateGate)return lastFailure;}}
     public string? Endpoint {get{lock(stateGate)return endpoint;}}
 
+    // OP3 G3 Extreme only: group 4, offset EB is shared with OEM functions.
+    // Never replace an unknown bit pattern or inherit another program's takeover.
+    private const ushort Op3Gate=0x04EB;
+    private const byte Op3Oem=0x02,Op3Host=0x66;
+    private bool op3Gated,op3ModeIssued;
+    public void UseOp3G3eGate()
+    {
+        lock(stateGate)
+        {
+            if(phase!=PinnedFanPhase.Reserved || inFlight!=0 ||
+               Descriptor.DeviceId!="ymcc.device.OneXPlayer3" || Descriptor.Transport!=PinnedFanTransportKind.WmiBankedEc)
+                throw new InvalidOperationException("OP3_GATE_PROFILE_REJECTED");
+            op3Gated=true;
+        }
+    }
+    private static void RequireGate(byte actual,byte expected)
+    {
+        if(actual!=expected)
+            throw new IOException($"OP3_GATE_MISMATCH: expected=0x{expected:X2}, observed=0x{actual:X2}");
+    }
+    private void ReturnOp3Gate(IPinnedFanTransport target)
+    {
+        GuardTarget(target);
+        var gate=target.ReadByte(Op3Gate);
+        if(gate!=Op3Oem)
+        {
+            RequireGate(gate,Op3Host);
+            GuardTarget(target);target.WriteByte(Op3Gate,Op3Oem);
+            GuardTarget(target);RequireGate(target.ReadByte(Op3Gate),Op3Oem);
+        }
+    }
     public byte ScalePercent(double percent)
     {
         if(!double.IsFinite(percent)||percent<0||percent>100)
             throw new ArgumentOutOfRangeException(nameof(percent),"Fan percentage must be finite and within0..100");
         if(Descriptor.SecondaryDutyRegister.HasValue)
             return checked((byte)Math.Max(1,(int)(Descriptor.Maximum*((float)(int)percent/100f))));
+        if(op3Gated)percent=Math.Max(5d,percent); // raw 0..8 can stall this fan
         return checked((byte)Math.Round(percent*(Descriptor.Maximum-Descriptor.Minimum)/100d+Descriptor.Minimum,
             MidpointRounding.ToEven));
     }
@@ -150,7 +186,32 @@ public sealed class PinnedSourceFanSession : IDisposable
                 return new PinnedFanWriteReceipt(Descriptor.DeviceId,Generation,value,Descriptor.SourceCommit);
             }
             var mode=target.ReadByte(Descriptor.ControlRegister);StepGuard();
+            // A transient zero must not trigger either a takeover or immediate lockout.
+            if(Descriptor.Transport==PinnedFanTransportKind.WmiBankedEc && controlAttempted && mode==Descriptor.ControlOff)
+            {
+                GuardTarget(target);mode=target.ReadByte(Descriptor.ControlRegister);StepGuard();
+            }
             bool first;lock(stateGate)first=!controlAttempted;
+            void CheckGate()
+            {
+                if(!op3Gated)return;
+                StepGuard();GuardTarget(target);
+                var gate=target.ReadByte(Op3Gate);StepGuard();
+                RequireGate(gate,Op3Host);
+            }
+            if(op3Gated && first)
+            {
+                if(mode!=Descriptor.ControlOff)throw new IOException("OP3_MANUAL_MODE_BUSY");
+                GuardTarget(target);
+                var prior=target.ReadByte(Op3Gate);StepGuard();
+                RequireGate(prior,Op3Oem);
+                GuardTarget(target);
+                // The provider may change firmware and then throw. Return debt
+                // starts before dispatch, even if PWM enable is never reached.
+                lock(stateGate){controlAttempted=true;automaticObserved=false;}
+                target.WriteByte(Op3Gate,Op3Host);StepGuard();
+            }
+            CheckGate();
             if(first)
             {
                 if(mode!=Descriptor.ControlOff&&mode!=Descriptor.ControlOn)
@@ -159,16 +220,113 @@ public sealed class PinnedSourceFanSession : IDisposable
                 // Only the imminent call incurs return debt. A prior guard refusal
                 // must not clear a manual mode this session never wrote.
                 lock(stateGate){controlAttempted=true;automaticObserved=false;}
+                if(op3Gated)op3ModeIssued=true;
                 target.WriteByte(Descriptor.ControlRegister,Descriptor.ControlOn);StepGuard();
                 if(target.ReadByte(Descriptor.ControlRegister)!=Descriptor.ControlOn)
                     throw new IOException("PINNED_FAN_CONTROL_NOT_OBSERVED");
-                StepGuard();
+                StepGuard();CheckGate();
             }
             else if(mode!=Descriptor.ControlOn)throw new InvalidOperationException($"PINNED_FAN_OWNERSHIP_LOST: register=0x{Descriptor.ControlRegister:X4}, observed=0x{mode:X2}, expected=0x{Descriptor.ControlOn:X2}");
             StepGuard();GuardTarget(target);target.WriteByte(Descriptor.DutyRegister,value);StepGuard();
+            byte? initialDuty=null,finalDuty=null;
+            // A constant maximum curve has no temperature edge to resend a dropped
+            // command. Verify the banked setpoint, not RPM. Never reclaim manual mode.
+            if(Descriptor.Transport==PinnedFanTransportKind.WmiBankedEc && percent==100d)
+            {
+                byte ReadCurrent(ushort register)
+                {
+                    StepGuard();GuardTarget(target);
+                    var observed=target.ReadByte(register);StepGuard();return observed;
+                }
+                initialDuty=finalDuty=ReadCurrent(Descriptor.DutyRegister);
+                if(initialDuty<value)
+                {
+                    var currentMode=ReadCurrent(Descriptor.ControlRegister);
+                    if(currentMode==Descriptor.ControlOff)currentMode=ReadCurrent(Descriptor.ControlRegister);
+                    if(currentMode!=Descriptor.ControlOn)
+                        throw new InvalidOperationException($"PINNED_FAN_OWNERSHIP_LOST: register=0x{Descriptor.ControlRegister:X4}, observed=0x{currentMode:X2}, expected=0x{Descriptor.ControlOn:X2}");
+                    StepGuard();GuardTarget(target);
+                    CheckGate();
+                    target.WriteByte(Descriptor.DutyRegister,value);StepGuard();
+                    finalDuty=ReadCurrent(Descriptor.DutyRegister);
+                }
+                if(finalDuty!=value)
+                    throw new IOException($"PINNED_FAN_DUTY_MISMATCH: register=0x{Descriptor.DutyRegister:X4}, expected={value}, first={initialDuty}, final={finalDuty}");
+            }
             lock(stateGate){if(phase is not (PinnedFanPhase.Ready or PinnedFanPhase.Active))throw new InvalidOperationException("PINNED_FAN_OWNER_REVOKED");phase=PinnedFanPhase.Active;}
             failed=false;
-            return new PinnedFanWriteReceipt(Descriptor.DeviceId,Generation,value,Descriptor.SourceCommit);
+            return new PinnedFanWriteReceipt(Descriptor.DeviceId,Generation,value,Descriptor.SourceCommit)
+                { InitialDutyReadback=initialDuty,FinalDutyReadback=finalDuty };
+        }
+        catch(Exception error){Failure(error);throw;}
+        finally{End(failed);}
+    }
+    // Called only from a live, leased verification. Never issue control-on here.
+    // Normally one repair per drift episode. Only a paced OP3 lease may
+    // refresh the recurrent 20% readback observed on December 23.
+    private bool bankedRepairPending;
+    private byte lastRepairedFrom;
+    public (byte Expected,byte Before,byte After)? VerifyBankedTarget(double percent,Func<bool> current,
+        bool pacedLease=false)
+    {
+        if(Descriptor.Transport!=PinnedFanTransportKind.WmiBankedEc || Phase!=PinnedFanPhase.Active)
+            throw new InvalidOperationException("PINNED_FAN_NOT_ACTIVE_BANKED");
+        var expected=ScalePercent(percent);
+        Begin(false);bool failed=true;
+        try
+        {
+            var target=Target();
+            bool Ready(){Guard();GuardTarget(target);return current();}
+            bool ManualStillHeld()
+            {
+                if(!Ready())return false;
+                var mode=target.ReadByte(Descriptor.ControlRegister);
+                if(!Ready())return false;
+                if(mode==Descriptor.ControlOff)
+                {
+                    mode=target.ReadByte(Descriptor.ControlRegister);
+                    if(!Ready())return false;
+                }
+                if(mode!=Descriptor.ControlOn)
+                    throw new IOException($"PINNED_FAN_OWNERSHIP_LOST: register=0x{Descriptor.ControlRegister:X4}, observed=0x{mode:X2}, expected=0x{Descriptor.ControlOn:X2}");
+                if(op3Gated)
+                {
+                    var gate=target.ReadByte(Op3Gate);
+                    if(!Ready())return false;
+                    RequireGate(gate,Op3Host);
+                }
+                return true;
+            }
+            if(!ManualStillHeld()){failed=false;return null;}
+            var before=target.ReadByte(Descriptor.DutyRegister);
+            if(!Ready()){failed=false;return null;}
+            if(before==expected){bankedRepairPending=false;failed=false;return (expected,before,before);}
+            // Do not fight a higher cooling request or an external writer.
+            var op3Floor=pacedLease && Descriptor.DeviceId=="ymcc.device.OneXPlayer3" &&
+                before==ScalePercent(20) && before<expected;
+            if(before>expected || (bankedRepairPending && !(op3Floor && lastRepairedFrom==before)))
+                throw new IOException($"PINNED_FAN_DUTY_DRIFT: expected={expected}, observed={before}, priorRepair={bankedRepairPending}");
+            if(!(op3Gated && op3Floor) && !ManualStillHeld()){failed=false;return null;}
+            if(op3Floor)
+            {
+                // Do not overwrite an intervening cooling request. A fresh
+                // manual observation is mandatory; never write the mode here.
+                var confirmed=target.ReadByte(Descriptor.DutyRegister);
+                if(!Ready()){failed=false;return null;}
+                if(confirmed==expected){bankedRepairPending=false;failed=false;return (expected,expected,expected);}
+                if(confirmed!=before)
+                    throw new IOException($"PINNED_FAN_DUTY_UNSTABLE: expected={expected}, before={before}, confirmed={confirmed}");
+                if(!ManualStillHeld()){failed=false;return null;}
+            }
+            bankedRepairPending=true;
+            lastRepairedFrom=before;
+            target.WriteByte(Descriptor.DutyRegister,expected);
+            if(!Ready()){failed=false;return null;}
+            var after=target.ReadByte(Descriptor.DutyRegister);
+            if(!Ready()){failed=false;return null;}
+            if(after!=expected)
+                throw new IOException($"PINNED_FAN_DUTY_MISMATCH: expected={expected}, first={before}, final={after}");
+            failed=false;return (expected,before,after);
         }
         catch(Exception error){Failure(error);throw;}
         finally{End(failed);}
@@ -216,14 +374,21 @@ public sealed class PinnedSourceFanSession : IDisposable
                     }
                     else
                     {
+                        if(op3Gated)ReturnOp3Gate(target);
                         GuardTarget(target);var mode=target.ReadByte(Descriptor.ControlRegister);
                         if(mode!=Descriptor.ControlOff)
                         {
                             if(mode!=Descriptor.ControlOn)throw new InvalidOperationException($"PINNED_FAN_FOREIGN_RETURN_MODE: register=0x{Descriptor.ControlRegister:X4}, observed=0x{mode:X2}, manual=0x{Descriptor.ControlOn:X2}, automatic=0x{Descriptor.ControlOff:X2}");
+                            if(op3Gated)
+                            {
+                                if(!op3ModeIssued)throw new IOException("OP3_FOREIGN_MANUAL_MODE");
+                                GuardTarget(target);RequireGate(target.ReadByte(Op3Gate),Op3Oem);
+                            }
                             GuardTarget(target);target.WriteByte(Descriptor.ControlRegister,Descriptor.ControlOff);
                             GuardTarget(target);mode=target.ReadByte(Descriptor.ControlRegister);
                         }
                         if(mode!=Descriptor.ControlOff)throw new IOException("PINNED_FAN_OEM_RETURN_NOT_OBSERVED");
+                        if(op3Gated){GuardTarget(target);RequireGate(target.ReadByte(Op3Gate),Op3Oem);}
                         lock(stateGate)automaticObserved=true;
                     }
                 }

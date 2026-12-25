@@ -799,6 +799,7 @@ static bool sgAbnormalObserveOwnedRetry(ULONGLONG human,ULONGLONG request){
 static void sgAbnormalOwnedRetryResult(ULONGLONG human,ULONGLONG request,bool){assert(human && request>=human);}
 
 static void sleepRecoveryAutoArm(unsigned long long){} // automatic owner separately tested; this fixture keeps opt-in off
+template<class Current> static void sgStaticScanResumeButtonDelay(ULONGLONG,ULONGLONG,Current){} // schedule-original owns timer delivery
 bool sgBeginWakeGameRecovery(ULONGLONG g,const SgWorkItem* =nullptr){(void)sgResumeSleepTarget(g,true);return true;}
 static bool sgKernelPowerWakePredatesLatestEntry(int,ULONGLONG,ULONGLONG*);
 static bool sgButtonEntryConflicted(ULONGLONG);

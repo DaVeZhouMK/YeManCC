@@ -1334,12 +1334,12 @@ export async function refreshPerformanceScheduleCoreMode(origin: SharedPowerWrit
     // reapply TDP/CPU settings while reasserting the boot interval.
     if (rule) rule.refreshing = true;
     try {
-      await setCoreModeForPowerScope(snapshot.side, toPowerCoreMode(mode), origin, publication);
+      const batchId = await setCoreModeForPowerScope(snapshot.side, toPowerCoreMode(mode), origin, publication);
       if (!stillCurrent()) return false;
       const activeScheme = await getActiveScheme(reader);
       assertScheduleOpCurrent();
       if (!stillCurrent() || activeScheme.toLowerCase() !== PW.YEMAN.toLowerCase()) return false;
-      await setActiveSchemeForPowerScope(PW.YEMAN, origin, publication, true);
+      await setActiveSchemeForPowerScope(PW.YEMAN, origin, publication, true, batchId);
       assertScheduleOpCurrent();
       if (!stillCurrent()) return false;
       rule?.confirmRefresh(architecture, mode, watts);
@@ -3104,8 +3104,9 @@ async function applyContinuousBankUnsafe(side: PowerSide, requested: ContinuousS
   onTdpWrite?.({ ...tdpApplication });
   if (!await bankCheckpoint()) return false;
   if (systemManaged) {
-    if (bank.mode === 'auto') observePerformanceReceipt('performance.auto-cpu', { requestedMode: side,
-      scope: expectedTarget ? 'dedicated' : 'global', bias: bank.auto.bias, generation: bankPower?.[0], cpuReceipt: 'windows-managed' });
+    observePerformanceReceipt('performance.manual-cpu', { requestedMode: side, mode: selectedScheme,
+      scope: expectedTarget ? 'dedicated' : 'global', generation: bankPower?.[0], cpuReceipt: 'windows-managed',
+      verificationScope: 'cpu-parameters-not-submitted' });
     setFloatRtssLinked(false);
     receiptFrames ??= await ensureGlobalFrameRates();
     const current = await bankCheckpoint();
@@ -3116,12 +3117,13 @@ async function applyContinuousBankUnsafe(side: PowerSide, requested: ContinuousS
   const aggr = bank.mode === 'auto' ? automatic.aggressiveness : bank.manual.aggressiveness;
   const turbo = bank.mode === 'auto' ? automatic.turbo : bank.manual.turbo;
   const minState = bank.mode === 'auto' ? automatic.minState : manualCpuMinimum(bank);
+  const trace: import('./yeman').CpuPolicyTrace = {};
   let cpuReceipt = bank.cpuValid !== false ? 'batch-unconfirmed' : 'invalid-policy';
   let activationReceipt = 'not-requested';
   try {
     if (bank.cpuValid !== false) {
       const cpuApplied = await applyManualPowerParams({ acFreq: freq, dcFreq: freq, acAggr: aggr, dcAggr: aggr, acTurbo: turbo, dcTurbo: turbo,
-        acMinState: minState, dcMinState: minState, sides: [side], restoreMaxState: false }, { maxMHz: freq, isCurrent: cachedCpuOwnerCurrent,
+        acMinState: minState, dcMinState: minState, sides: [side], restoreMaxState: false }, { maxMHz: freq, trace, isCurrent: cachedCpuOwnerCurrent,
           power: { scope: bankPower, publication: bankPublication } });
       cpuReceipt = cpuApplied ? 'batch-ack' : 'batch-unconfirmed';
       if (!cpuApplied || !cachedCpuOwnerCurrent()) return false;
@@ -3130,12 +3132,14 @@ async function applyContinuousBankUnsafe(side: PowerSide, requested: ContinuousS
     if (!await bankCheckpoint()) return false;
     wake?.check();
     activationReceipt = 'unconfirmed';
-    await setActiveSchemeForPowerScope(PW.YEMAN, bankPower, bankPublication);
+    await setActiveSchemeForPowerScope(PW.YEMAN, bankPower, bankPublication, false, trace.cpuPolicyBatchId);
     if (!bankOwnerPower.current()) return false;
     activationReceipt = 'command-ack';
   } finally {
-    if (bank.mode === 'auto') observePerformanceReceipt('performance.auto-cpu', { requestedMode: side,
-      scope: expectedTarget ? 'dedicated' : 'global', generation: bankPower?.[0], bias: bank.auto.bias,
+    observePerformanceReceipt(bank.mode === 'auto' ? 'performance.auto-cpu' : 'performance.manual-cpu', {
+      ...trace, requestedMode: side, scope: expectedTarget ? 'dedicated' : 'global', generation: bankPower?.[0],
+      policyGamePid: game?.pid ?? null, policyGameBirth: game?.processCreated ?? null,
+      ...(bank.mode === 'auto' ? { bias: bank.auto.bias } : {}),
       maxMHz: freq, aggressiveness: aggr, eppIndex: sliderAggrToWindowsValue(aggr), minState,
       turboIndex: freq > 0 && freq <= 2000 ? 0 : turbo ? 2 : 0, cpuReceipt, activationReceipt,
       verificationScope: 'policy-commands-not-runtime-frequency' });
@@ -3174,9 +3178,9 @@ async function applyContinuousBankUnsafe(side: PowerSide, requested: ContinuousS
     let confirmed = false;
     ++coreWrites;
     try {
-      await setCoreModeForPowerScope(side, mode, origin.scope, origin.publication);
+      const batchId = await setCoreModeForPowerScope(side, mode, origin.scope, origin.publication);
       if (!powerCurrent() || !await current() || !powerCurrent()) return;
-      await setActiveSchemeForPowerScope(PW.YEMAN, origin.scope, origin.publication, true);
+      await setActiveSchemeForPowerScope(PW.YEMAN, origin.scope, origin.publication, true, batchId);
       if (!powerCurrent()) return;
       coreState = next;
       confirmed = true;

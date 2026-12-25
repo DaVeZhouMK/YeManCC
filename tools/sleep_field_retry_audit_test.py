@@ -1999,6 +1999,110 @@ class FieldAudit(unittest.TestCase):
                           for r in disputed["controllerEpisodeDiagnostics"]},
                          {(str(BASE), 7), (str(BASE), 9), (str(BASE-1), 8)})
 
+    @staticmethod
+    def display_edge(**window):
+        return dict(pid=20, writerProcessCreation100ns=str(BASE), powerGeneration=8,
+                    source="GUID_SESSION_DISPLAY_STATUS", event="display-idle-state", state=0, meaning="off",
+                    actionScope="sensors-only", displaySensorWindowV1=dict(
+                        clock="precise-utc", previousState=1, startFileTime100ns=str(BASE + 10),
+                        returnFileTime100ns=str(BASE + 50),
+                        generationBefore=8, generationAfter=8, boundaryBefore=6, boundaryAfter=7) | window)
+
+    def test_display_sensor_timing_matches_exact_boundary_not_nearest_time(self):
+        event = self.display_edge()
+        old = dict(event)
+        old.pop("displaySensorWindowV1")
+        result = self.run_audit(
+            dict(broadcast(11, receipt=6, time=BASE + 11), writerPowerGeneration=8),
+            dict(broadcast(12, receipt=7, time=BASE + 49), writerPowerGeneration=8),
+            receipts=[("native-lifecycle.log", [old, event, self.display_edge(boundaryBefore=7),
+                                                dict(event, source="notification-registration")])])
+        block = result["sameWriterDisplaySensorTiming"]
+        self.assertEqual(block["counts"], {"off": 2, "boundaryAdvanced": 1, "noTiming": 1})
+        first, stable = block["recent"]
+        self.assertEqual((first["line"], first["wall100ns"]), (2, "40"))
+        self.assertEqual(first["lastBoundaryReceipt"], dict(writerSequence=12, writerGeneration=8, code=4,
+                         source="callback", fileTime100ns=str(BASE + 49), relativeToStart100ns="39",
+                         timestampPosition="within-or-equal"))
+        self.assertNotIn("lastBoundaryReceipt", stable)
+        self.assertEqual(result["status"], self.run_audit()["status"])
+
+    def test_display_sensor_timing_excludes_ambiguous_or_unbound_receipts(self):
+        good = dict(broadcast(11, time=BASE + 9), writerPowerGeneration=8)
+        def report(*facts):
+            return self.run_audit(*facts, receipts=[("native-lifecycle.log", self.display_edge())])[
+                "sameWriterDisplaySensorTiming"]
+        for facts in [(), (good, dict(good, writerSequence=12)), (good, row(11, "other", {})),
+                      (dict(good, writerPid=21),), (dict(good, writerPowerGeneration=9),),
+                      (dict(good, writerProcessCreation100ns=str(BASE - 1)),),
+                      (dict(broadcast(11, source="??"), writerPowerGeneration=8),),
+                      (dict(broadcast(11, time=BASE - 1), writerPowerGeneration=8),),
+                      (dict(broadcast(11, code=7), writerPowerGeneration=8),)]:
+            block = report(*facts)
+            self.assertEqual(block["counts"]["unresolvedBoundary"], 1)
+            self.assertNotIn("lastBoundaryReceipt", block["recent"][0])
+        self.assertEqual(report(good)["recent"][0]["lastBoundaryReceipt"]["relativeToStart100ns"], "-1")
+        after = report(dict(broadcast(11, time=BASE + 51, source="window", code=0), writerPowerGeneration=8))
+        self.assertEqual(after["recent"][0]["lastBoundaryReceipt"]["timestampPosition"], "after")
+        self.assertEqual(after["recent"][0]["lastBoundaryReceipt"]["code"], 0)
+
+    def test_display_sensor_timing_limits_and_invalid_fields(self):
+        edge = self.display_edge
+        bad = [edge(clock="unknown"), edge(previousState=True), edge(previousState=0), edge(generationAfter=9),
+               edge(startFileTime100ns=str(BASE - 1)), edge(returnFileTime100ns=str(BASE + 9)),
+               edge(boundaryBefore=8), edge(boundaryAfter=2**64), edge(boundaryAfter=2**64 - 1),
+               edge(boundaryBefore=False), dict(edge(), state=True), dict(edge(), meaning="on"),
+               dict(edge(), displaySensorWindowV1=None), dict(edge(), actionScope="other")]
+        newer = dict(edge(previousState=-1, generationBefore=7, boundaryBefore=0, boundaryAfter=0),
+                     state=2, meaning="dim")
+        stable = dict(edge(previousState=0, boundaryBefore=7), state=1, meaning="on")
+        logs = bad + [dict(stable, pid=1), dict(stable, writerProcessCreation100ns=str(BASE + 1)),
+                      newer] + [stable] * 37
+        b = self.run_audit(receipts=[("native-lifecycle.log", logs)])["sameWriterDisplaySensorTiming"]
+        self.assertEqual(b["counts"], {"invalid": len(bad), "otherOrUnknownWriter": 2, "dim": 1,
+                                       "initialPublication": 1, "generationChanged": 1, "on": 37})
+        self.assertEqual([v["line"] for v in b["recent"]], list(range(len(logs) - 31, len(logs) + 1)))
+        self.assertEqual(self.run_audit()["sameWriterDisplaySensorTiming"]["recent"], [])
+
+    def test_s0_ingress_separates_delivery_parse_and_original_readback(self):
+        def ingress(seq, event_id, source, **changes):
+            detail = dict(eventId=event_id, reason=1, callbackGeneration=8, consumerSource=source,
+                          originalFileTime100ns=str(BASE + 1), consumerEnteredFileTime100ns=str(BASE + 10020001),
+                          parsedFileTime100ns=str(BASE + 10020123))
+            return dict(row(seq, "kernel-power", detail | changes), writerPowerGeneration=8)
+        live = ingress(3, 506, "live-subscription")
+        readback = ingress(4, 507, "original-readback", reason=7)
+        legacy = dict(row(2, "kernel-power", dict(eventId=506, reason=1)), writerPowerGeneration=8)
+        result = self.run_audit(live, readback, ingress(5, 107, "live-subscription"),
+                                dict(live, writerPid=91), previous=(legacy, live))
+        block = result["sameWriterS0IngressTiming"]
+        self.assertEqual(block["counts"], {"live-subscription": 1, "original-readback": 1, "noIngressFields": 1})
+        first, second = block["recent"]
+        self.assertEqual((first["eventId"], first["writerSequence"], first["consumerSource"]), (506, 3, "live-subscription"))
+        self.assertEqual((first["eventToConsumer100ns"], first["consumerToParsed100ns"]), ("10020000", "122"))
+        self.assertEqual((second["eventId"], second["reason"], second["consumerSource"]), (507, 7, "original-readback"))
+        self.assertEqual(result["status"], self.run_audit(legacy)["status"])
+
+    def test_s0_ingress_rejects_unbound_or_unordered_and_retains_latest_32(self):
+        def fact(seq, **changes):
+            detail = dict(eventId=507, reason=7, originalFileTime100ns=str(BASE + 1),
+                          consumerEnteredFileTime100ns=str(BASE + 2), parsedFileTime100ns=str(BASE + 2),
+                          callbackGeneration=8, consumerSource="live-subscription")
+            return dict(row(seq, "kernel-power", detail | changes), writerPowerGeneration=8)
+        bad = [fact(1, originalFileTime100ns=str(BASE - 1)), fact(2, consumerEnteredFileTime100ns=str(BASE)),
+               fact(3, parsedFileTime100ns=str(BASE + 1)), fact(4, consumerSource="unknown"),
+               fact(5, parsedFileTime100ns=None), fact(6, consumerEnteredFileTime100ns=True),
+               fact(7, parsedFileTime100ns=str(2**64)), fact(8, reason=False), fact(9, callbackGeneration=9),
+               fact(10), row(10, "unrelated", {}), dict(fact(11), writerProcessCreation100ns=str(BASE + 1)),
+               fact(0), fact(2**64 - 1)]
+        block = self.run_audit(*bad)["sameWriterS0IngressTiming"]
+        self.assertEqual(block["counts"], {"conflictingSequence": 1, "invalidOrUnordered": 8, "generationMismatch": 1})
+        self.assertEqual(block["recent"], [])
+        block = self.run_audit(*(fact(i) for i in range(40, 0, -1)))["sameWriterS0IngressTiming"]
+        self.assertEqual(block["counts"], {"live-subscription": 40})
+        self.assertEqual([x["writerSequence"] for x in block["recent"]], list(range(9, 41)))
+        self.assertEqual(block["recent"][0]["consumerToParsed100ns"], "0")
+
     def test_s4_tail_requires_matching_control_and_residency(self):
         def fact(seq, event, **detail):
             return dict(row(seq, event, detail), writerPowerGeneration=8)

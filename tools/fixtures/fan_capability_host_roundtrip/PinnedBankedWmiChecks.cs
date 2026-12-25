@@ -213,6 +213,194 @@ internal static class PinnedBankedWmiChecks
                 }
                 finally { Cleanup(world,owner); }
             }
+            if(source.DeviceId=="ymcc.device.OneXPlayer3")
+            foreach(var edge in new[]{"foreign","busy","canceled","takeover-dropped","return-dropped","lost","changed","floor"})
+            {
+                using var sim=new World();
+                var gated=sim.Own(source,sim.Transport());
+                var name="banked:op3-gate-"+edge;
+                try
+                {
+                    sim.Write(0x04EB,edge=="foreign"?(byte)0x42:edge=="busy"?(byte)0x66:(byte)2);
+                    gated.UseOp3G3eGate();gated.Open();
+                    bool current=true;
+                    sim.BeforeInvoke=c=>{
+                        if(c.Method=="WriteECReg" && c.Input==0x0066EB04 && edge=="canceled")current=false;
+                    };
+                    if(edge=="takeover-dropped")sim.ReadReply=r=>r==0x04EB?"00,02":null!;
+                    if(edge is "foreign" or "busy" or "canceled" or "takeover-dropped")
+                    {
+                        Reject(()=>gated.ApplyPercent(100,()=>current),check,name);
+                        sim.ReadReply=null;
+                        check(gated.TryStop() && sim.Writes.All(c=>(c.Input&0xffff)==0xEB04) &&
+                            (edge is "foreign" or "busy"?sim.Writes.Length==0:sim.Read(0x04EB)==2),name+"-no-pwm");
+                    }
+                    else
+                    {
+                        var result=gated.ApplyPercent(0);
+                        check(result.RegisterValue==9 && sim.Read(source.DutyRegister)==9,name+"-spin-floor");
+                        if(edge=="lost")
+                        {
+                            sim.Write(0x04EB,2);
+                            Reject(()=>gated.VerifyBankedTarget(100,()=>true,true),check,name+"-lost");
+                            check(sim.Writes.Length==3,name+"-no-reclaim");
+                        }
+                        if(edge is "return-dropped" or "changed")
+                        {
+                            if(edge=="changed")sim.Write(0x04EB,0x42);
+                            else sim.ReadReply=r=>r==0x04EB?"00,66":null!;
+                            check(!gated.TryStop() && !gated.AutomaticReturnObserved && sim.Read(source.ControlRegister)==1 &&
+                                (edge!="changed"||sim.Writes.Length==3),name+"-pending");
+                            sim.ReadReply=null;sim.Write(0x04EB,2);
+                        }
+                        check(gated.TryStop() && gated.AutomaticReturnObserved && sim.Read(0x04EB)==2 &&
+                            sim.Read(source.ControlRegister)==0,name+"-return");
+                    }
+                }
+                finally { sim.ReadReply=null;Cleanup(sim,gated); }
+            }
+            // Counterexamples to the clean OP3 trace: gate loss between PWM and
+            // duty, or an old-style 37 readback stuck against a 184 target.
+            if(source.DeviceId=="ymcc.device.OneXPlayer3")
+            foreach(bool loseGate in new[]{true,false})
+            {
+                using var sim=new World();
+                sim.Write(0x04EB,2);
+                var gated=sim.Own(source,sim.Transport());
+                try
+                {
+                    gated.UseOp3G3eGate();gated.Open();
+                    if(loseGate)
+                    {
+                        sim.BeforeInvoke=c=>{
+                            if(c.Method=="WriteECReg" && c.Input==0x00014A04)sim.Write(0x04EB,2);
+                        };
+                        Reject(()=>gated.ApplyPercent(100),check,"op3-gate-lost-before-duty");
+                        check(sim.Writes.Select(c=>c.Input).SequenceEqual(new uint[]{0x0066EB04,0x00014A04}),
+                            "banked:op3-no-duty-or-reclaim-after-gate-loss");
+                    }
+                    else
+                    {
+                        gated.ApplyPercent(100);
+                        sim.ReadReply=r=>r==source.DutyRegister?"00,25":null!;
+                        Reject(()=>gated.VerifyBankedTarget(100,()=>true,true),check,"op3-stuck-37-not-success");
+                        check(sim.Writes.Select(c=>c.Input).SequenceEqual(new uint[]{0x0066EB04,0x00014A04,0x00B84B04,0x00B84B04}),
+                            "banked:op3-stuck-37-one-repair-only");
+                    }
+                    sim.ReadReply=null;sim.ClearFaults();
+                    check(gated.TryStop() && gated.AutomaticReturnObserved && sim.Read(0x04EB)==2 &&
+                        sim.Read(0x044A)==0,"banked:op3-fault-retired-"+loseGate);
+                }
+                finally { sim.ReadReply=null;Cleanup(sim,gated); }
+            }
+            foreach(var scenario in new[]{"clean","zero","lost","lost-late","cancel","higher","repeat","stuck"})
+            {
+                using var live=new World();
+                var held=live.Own(source,live.Transport());
+                try
+                {
+                    held.Open();held.ApplyPercent(50);
+                    int modes=0;bool current=true;
+                    var tag="banked:hold-"+scenario+"-"+source.DeviceId;
+                    live.Write(source.DutyRegister,scenario=="higher"?(byte)120:scenario=="clean"?(byte)92:(byte)37);
+                    live.ReadReply=reg=>{
+                        if(reg==source.ControlRegister)
+                        {
+                            modes++;
+                            if(scenario=="lost" || (scenario=="zero" && modes==1) || (scenario=="lost-late" && modes>=2))return "00,00";
+                            if(scenario=="cancel" && modes==2)current=false;
+                        }
+                        if(reg==source.DutyRegister && scenario=="stuck")return "00,25";
+                        return null!;
+                    };
+                    if(scenario is "lost" or "lost-late" or "higher" or "stuck")
+                        Reject(()=>held.VerifyBankedTarget(50,()=>current),check,tag);
+                    else
+                    {
+                        var result=held.VerifyBankedTarget(50,()=>current);
+                        check(scenario=="cancel"?result is null:result?.After==92,tag+"-receipt");
+                        if(scenario=="repeat")
+                        {
+                            live.Write(source.DutyRegister,37);
+                            Reject(()=>held.VerifyBankedTarget(50,()=>true),check,tag+"-refused");
+                        }
+                    }
+                    check(live.Writes.Length==(scenario is "zero" or "repeat" or "stuck"?3:2) &&
+                        live.Writes.Skip(1).All(c=>c.Input==0x005C4B04),tag+"-writes");
+                }
+                finally { live.ReadReply=null;Cleanup(live,held); }
+            }
+            foreach(var scenario in new[]{"repeat","changed","different-low","lost","cancel","stuck","recovered","higher"})
+            {
+                using var live=new World();
+                var held=live.Own(source,live.Transport());
+                try
+                {
+                    var tag="banked:paced-floor-"+scenario+"-"+source.DeviceId;
+                    held.Open();held.ApplyPercent(50);
+                    live.Write(source.DutyRegister,37);
+                    check(held.VerifyBankedTarget(50,()=>true,true)?.After==92,tag+"-first");
+                    live.Write(source.DutyRegister,scenario=="different-low"?(byte)35:scenario=="higher"?(byte)150:(byte)37);
+                    int modes=0,reads=0;bool current=true;
+                    live.ReadReply=reg=>{
+                        if(reg==source.ControlRegister && ++modes>=3 && scenario=="lost")return "00,00";
+                        if(reg==source.DutyRegister && ++reads>=2)
+                        {
+                            if(scenario=="cancel")current=false;
+                            if(scenario=="changed")return "00,96";
+                            if(scenario=="recovered")return "00,5C";
+                            if(scenario=="stuck")return "00,25";
+                        }
+                        return null!;
+                    };
+                    var op3=source.DeviceId=="ymcc.device.OneXPlayer3";
+                    if(op3 && scenario is "repeat" or "recovered")
+                        check(held.VerifyBankedTarget(50,()=>current,true)?.After==92,tag);
+                    else if(op3 && scenario=="cancel")
+                        check(held.VerifyBankedTarget(50,()=>current,true) is null,tag);
+                    else Reject(()=>held.VerifyBankedTarget(50,()=>current,true),check,tag);
+                    check(live.Writes.Length==(op3 && scenario is "repeat" or "stuck"?4:3) &&
+                        live.Writes.Skip(1).All(c=>c.Input==0x005C4B04),tag+"-bounded-writes");
+                }
+                finally { live.ReadReply=null;Cleanup(live,held); }
+            }
+            foreach(var scenario in new[]{"ok","dropped","stuck","lost","revoked","invalid","read-error"})
+            {
+                using var world=new World();
+                var owner=world.Own(source,world.Transport());
+                try
+                {
+                    owner.Open();int reads=0;
+                    world.ReadReply=register=>{
+                        if(register!=source.DutyRegister)return null!;
+                        reads++;
+                        if(scenario=="revoked")owner.Revoke();
+                        if(scenario=="lost")world.Write(source.ControlRegister,source.ControlOff);
+                        if(scenario=="read-error")throw new IOException("read failed");
+                        if(scenario=="invalid")return "00,FF";
+                        return scenario=="ok" || (scenario=="dropped" && reads==2) ? null! : "00,25";
+                    };
+                    var tag="banked:max-"+scenario+"-"+source.DeviceId;
+                    if(scenario is "ok" or "dropped")
+                    {
+                        var result=owner.ApplyPercent(100);
+                        check(result.InitialDutyReadback==(scenario=="ok"?184:37) &&
+                            result.FinalDutyReadback==184 && !result.PhysicalEffectVerified,tag+"-receipt");
+                    }
+                    else
+                    {
+                        Reject(()=>owner.ApplyPercent(100),check,tag);
+                        check(owner.Phase==PinnedFanPhase.Retiring && owner.ControlWasAttempted,tag+"-debt");
+                        if(scenario=="stuck")check(owner.LastFailure!.Contains("PINNED_FAN_DUTY_MISMATCH"),tag+"-reason");
+                    }
+                    int expected=scenario is "dropped" or "stuck"?2:1;
+                    check(world.Writes.Length==expected+1 && world.Writes[0].Input==0x14A04 &&
+                        world.Writes.Skip(1).All(c=>c.Input==0xB84B04) && reads==expected,tag+"-bounded");
+                    world.ReadReply=null;
+                    check(owner.TryStop() && owner.AutomaticReturnObserved,tag+"-return");
+                }
+                finally { world.ReadReply=null;Cleanup(world,owner); }
+            }
             foreach(var invalid in new[]{"empty","missing-invoke","missing-path"})
             {
                 using var world=new World { RowCount=invalid=="empty" ? 0 : 1,
@@ -339,6 +527,64 @@ internal static class PinnedBankedWmiChecks
             }
         }
     }
+    // 2026-12-24 OP3 212557: replay two separate generation-1 owners.
+    // Only the register sequence is from the device. Curves, temperature,
+    // verification deadlines and WMI are synthetic; no RPM claim.
+    private static void Op3FieldSession(Action<bool,string> check,string authorization,
+        string tag,byte[] duties,int[] verifyAfter)
+    {
+        using var sim=new World();
+        sim.Write(0x04EB,2);
+        using var host=new RealHcBackend(HostOptions.Parse(Array.Empty<string>()) with {
+            AllowHardwareWrites=true,AuthorizationPath=authorization,Confirmation=Token,SessionToken=Token });
+        host.InstallPinnedSourceConsumerForSelfTest("ONE-NETBOOK","ONEXPLAYER 3",sim.Transport,
+            "ONEXPLAYER 3","INTEL(R) ARC(TM) G3 EXTREME");
+        var events=new List<string>();
+        host.Diagnostic=(name,_)=>events.Add(name);
+        var expected=new List<uint>{0x0066EB04,0x00014A04};
+        host.LoadAndHandshake();host.Open();host.OpenEvents();
+        var generation=host.SourceGeneration;
+        try
+        {
+            check(generation>0 && sim.Writes.Length==0,tag+"-no-write-before-curve");
+            for(int i=0;i<duties.Length;i++)
+            {
+                var raw=duties[i];
+                double pct=raw*100d/184;
+                host.ApplyCurve(new[]{new FanNode(0,pct),new FanNode(30,pct),
+                    new FanNode(70,pct),new FanNode(100,100)});
+                if(raw!=184)host.DeliverPinnedSourceTemperatureForSelfTest(50);
+                expected.Add(((uint)raw<<16)|0x4B04u);
+                check(host.SourceGeneration==generation && sim.Read(0x04EB)==0x66 &&
+                    sim.Read(0x044A)==1 && sim.Read(0x044B)==raw &&
+                    sim.Writes.Select(c=>c.Input).SequenceEqual(expected),tag+"-duty-"+i);
+                for(int beat=0;beat<verifyAfter.Count(index=>index==i+1);beat++)
+                {
+                    // Move only the fixture deadline, not the shared lease or production cadence.
+                    typeof(RealHcBackend).GetField("bankedNextCheck",BindingFlags.Instance|BindingFlags.NonPublic)!
+                        .SetValue(host,0L);
+                    int before=sim.Calls.Length;
+                    host.VerifyLeasedCurveSession(Environment.TickCount64+15000,host.SuspendGateEpochForResume);
+                    check(sim.Calls.Skip(before).Where(c=>c.Method=="ReadECReg").Select(c=>c.Input)
+                        .SequenceEqual(new uint[]{0x4A04,0xEB04,0x4B04}) && sim.Writes.Length==expected.Count,
+                        tag+"-held-without-repair-"+i+"-"+beat);
+                }
+            }
+            check(events.Count(e=>e=="source.op3-gate.observed")==1 &&
+                events.Count(e=>e=="source.banked-maximum.observed")==1 &&
+                events.Count(e=>e=="source.banked-hold.observed")==1 &&
+                !events.Any(e=>e is "source.banked-hold.repaired" or "source.banked-hold.failed" or "source.banked-maximum.failed"),
+                tag+"-one-gate-no-drift");
+        }
+        finally { host.BlockWritesForClose();host.Close(); }
+        expected.AddRange(new uint[]{0x0002EB04,0x4A04});
+        check(host.SourceAutomaticReturnObserved && host.SourceTransportCloseConfirmed &&
+            sim.Writes.Select(c=>c.Input).SequenceEqual(expected) && sim.Read(0x04EB)==2 && sim.Read(0x044A)==0,
+            tag+"-ordered-auto-return");
+        int retired=sim.Calls.Length;host.Close();
+        check(sim.Calls.Length==retired,tag+"-no-duplicate-close");
+        sim.CheckClosed(check,tag.Substring("banked:".Length));
+    }
     private static void HostCurve(Action<bool,string> check,string evidenceRoot)
     {
         var directory=Path.Combine(evidenceRoot,"banked-host-consumer");Directory.CreateDirectory(directory);
@@ -346,6 +592,16 @@ internal static class PinnedBankedWmiChecks
         {
             var authorization=Path.Combine(directory,source.DeviceId+"-auth.txt");
             File.WriteAllText(authorization,"hardwareWriteAuthorizationGranted: true\nallMappedFanRoutesAuthorized: true\n");
+            if(source.DeviceId=="ymcc.device.OneXPlayer3")
+            {
+                // Four logged Ready heartbeats after writes 4/22/26/26. A commanded
+                // 37 (20%) is not the old failure of reading 37 against a target of 184.
+                Op3FieldSession(check,authorization,"banked:op3-201429",
+                    new byte[]{184,184,151,110,111,109,86,68,52,49,49,49,42,42,40,38,184,79,184,85,38,37,39,37,38,37,36,37},
+                    new[]{4,22,26,26});
+                // Only three checkpoints survived for this separate Host; Close below is synthetic.
+                Op3FieldSession(check,authorization,"banked:op3-212527",new byte[]{50,52,184},new[]{2});
+            }
             using var world=new World();
             using var host=new RealHcBackend(HostOptions.Parse(Array.Empty<string>()) with {
                 AllowHardwareWrites=true,AuthorizationPath=authorization,Confirmation=Token,SessionToken=Token });
@@ -364,6 +620,9 @@ internal static class PinnedBankedWmiChecks
                 int count=world.Calls.Length;host.DeliverPinnedSourceTemperatureForSelfTest(50);
                 host.DeliverPinnedSourceTemperatureForSelfTest(65,foreignMonitor:true);
                 check(world.Calls.Length==count,"banked:actual-host-duplicate-and-foreign-sensor-guards-"+source.DeviceId);
+                world.Write(source.DutyRegister,37);
+                host.VerifyLeasedCurveSession(Environment.TickCount64+15000,host.SuspendGateEpochForResume);
+                check(world.Read(source.DutyRegister)==83,"banked:held-fresh-temperature-duty-"+source.DeviceId);
                 host.DeliverPinnedSourceTemperatureForSelfTest(95);
                 check(world.Writes.Last().Input==0x00B84B04,"banked:actual-host-thermal-trip-max184-"+source.DeviceId);
                 host.ApplyCurve(curve);host.DeliverPinnedSourceTemperatureForSelfTest(85);
@@ -377,6 +636,88 @@ internal static class PinnedBankedWmiChecks
                 world.CheckClosed(check,"host-"+source.DeviceId);
             }
             finally { world.ClearFaults();host.Close(); }
+            foreach(var chip in new[]{"Intel(R) Arc(TM) G3 Extreme  ","AMD Ryzen AI",""})
+            {
+                using var sim=new World();
+                sim.Write(0x04EB,2);
+                using var ctl=new RealHcBackend(HostOptions.Parse(Array.Empty<string>()) with {
+                    AllowHardwareWrites=true,AuthorizationPath=authorization,Confirmation=Token,SessionToken=Token });
+                ctl.InstallPinnedSourceConsumerForSelfTest(source.Manufacturers[0],source.Products[0],sim.Transport,
+                    "ONEXPLAYER 3",chip);
+                var gated=chip.StartsWith("Intel",StringComparison.Ordinal)&&source.DeviceId=="ymcc.device.OneXPlayer3";
+                var name="banked:g3e-"+source.DeviceId+"-"+chip;
+                ctl.LoadAndHandshake();ctl.Open();ctl.OpenEvents();
+                try
+                {
+                    check(sim.Writes.Length==0,name+"-dormant");
+                    ctl.ApplyCurve(new[]{new FanNode(0,100),new FanNode(30,100),new FanNode(70,100),new FanNode(100,100)});
+                    // Model the field reset when only the PWM bit was set.
+                    if(gated && sim.Read(0x04EB)!=0x66)sim.Write(source.DutyRegister,37);
+                    ctl.VerifyLeasedCurveSession(Environment.TickCount64+15000,ctl.SuspendGateEpochForResume);
+                    check(sim.Writes.Select(c=>c.Input).SequenceEqual(gated ?
+                        new uint[]{0x0066EB04,0x00014A04,0x00B84B04}:new uint[]{0x00014A04,0x00B84B04}),name+"-takeover");
+                }
+                finally { ctl.BlockWritesForClose();ctl.Close(); }
+                check(sim.Read(0x04EB)==2 && ctl.SourceAutomaticReturnObserved &&
+                    (!gated || sim.Writes.TakeLast(2).Select(c=>c.Input).SequenceEqual(new uint[]{0x0002EB04,0x4A04})),name+"-ordered-return");
+                check(gated || !sim.Calls.Any(c=>(c.Input&0xffff)==0xEB04),name+"-no-cross-device");
+            }
+            foreach(bool stuck in new[]{false,true})
+            {
+                using var live=new World();
+                using var controller=new RealHcBackend(HostOptions.Parse(Array.Empty<string>()) with {
+                    AllowHardwareWrites=true,AuthorizationPath=authorization,Confirmation=Token,SessionToken=Token });
+                controller.InstallPinnedSourceConsumerForSelfTest(source.Manufacturers[0],source.Products[0],live.Transport);
+                var events=new List<string>();
+                controller.Diagnostic=(name,_)=>events.Add(name);
+                controller.LoadAndHandshake();controller.Open();controller.OpenEvents();
+                var maximum=new[]{new FanNode(0,100),new FanNode(30,100),new FanNode(70,100),new FanNode(100,100)};
+                live.ReadReply=reg=>stuck && reg==source.DutyRegister?"00,25":null!;
+                try
+                {
+                    if(stuck)
+                    {
+                        Reject(()=>controller.ApplyCurve(maximum),check,"host-stuck-"+source.DeviceId);
+                        check(controller.LastDutyPercent==null && events.Contains("source.banked-maximum.failed") &&
+                            !events.Contains("fan.maximum-duty-submitted"),"banked:host-no-false-maximum-"+source.DeviceId);
+                    }
+                    else
+                    {
+                        check(controller.ApplyCurve(maximum) && controller.ApplyCurve(maximum) &&
+                            controller.LastDutyPercent==100 && events.Count(n=>n=="source.banked-maximum.observed")==1,
+                            "banked:host-constant-maximum-no-sensor-once-"+source.DeviceId);
+                        live.Write(source.DutyRegister,37);
+                        int before=live.Calls.Length;
+                        controller.VerifyActiveCurveSession();
+                        check(live.Calls.Length==before,"banked:no-unleased-replay-"+source.DeviceId);
+                        void Beat()=>controller.VerifyLeasedCurveSession(Environment.TickCount64+15000,controller.SuspendGateEpochForResume);
+                        Beat();
+                        check(live.Read(source.DutyRegister)==184 && events.Contains("source.banked-hold.repaired") &&
+                            live.Writes.Last().Input==0x00B84B04,"banked:held-maximum-repair-"+source.DeviceId);
+                        before=live.Calls.Length;Beat();
+                        check(live.Calls.Length==before,"banked:heartbeat-rate-bound-"+source.DeviceId);
+                        if(source.DeviceId=="ymcc.device.OneXPlayer3")
+                        {
+                            // Replay the Dec 23 OP3 trace without sleeping or touching hardware.
+                            var due=typeof(RealHcBackend).GetField("bankedNextCheck",
+                                System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)!;
+                            for(int i=0;i<3;i++)
+                            {
+                                live.Write(source.DutyRegister,37);
+                                var writes=live.Writes.Length;
+                                due.SetValue(controller,0L);Beat();
+                                check(live.Writes.Length==writes+1 && live.Writes.Last().Input==0x00B84B04 &&
+                                    live.Read(source.DutyRegister)==184,"banked:op3-recurrent-20pct-"+i);
+                                before=live.Calls.Length;Beat();
+                                check(live.Calls.Length==before,"banked:op3-rate-bound-"+i);
+                            }
+                        }
+                    }
+                }
+                finally { live.ReadReply=null;controller.BlockWritesForClose();controller.Close(); }
+                check(controller.SourceAutomaticReturnObserved && live.Writes.Last().Input==0x4A04,
+                    "banked:host-maximum-auto-return-"+stuck+"-"+source.DeviceId);
+            }
         }
     }
 }

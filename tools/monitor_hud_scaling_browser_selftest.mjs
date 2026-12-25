@@ -141,7 +141,7 @@ try{
     activeArea={width,height};
     const workArea={left:width<height?32:0,top:12,width:width-(width<height?32:0),height:height-72};
     await page.evaluate(v=>window.__viewport(v),{id:1,width,height,workArea,fitRetry:width===720});
-    for(const layout of ['singleRow','capsule','transparent','honeycomb','verticalLedger','cinema','rtssClassic']){
+    for(const layout of ['singleRow','capsule','verticalLedger','evaWide','evaTall','cyberWide','cyberTall','rtssClassic']){
       await page.evaluate(k=>window.__scaleSet(k,k==='capsule'?.5:.7,false,k==='capsule'?'minimal':'simple','dot','hwinfo-presented',{},{
         dragLocked:false,dragX:0,dragY:0,hideUnavailable:true,underlay:'ac8-pink'
       }),layout);
@@ -233,8 +233,8 @@ try{
       await wait(100);await resizeQueue;
       const fps=page.locator('[data-hud-metric="fps"]');
       assert.equal(await fps.locator('strong').textContent(),String(value));
-      assert.equal(await fps.locator('.hud-fps-label').textContent(),source.includes('lossless')?'LS FPS':'FPS帧数');
-      assert.equal((await page.locator('[data-hud-metric="fps1"]').textContent()).replace(/\s/g,''),'1%Low'+low+'FPS');
+      assert.equal(await fps.locator('.hud-fps-label').textContent(),source.includes('lossless')?'LS FPS':'FPS');
+      assert.equal((await page.locator('[data-hud-metric="fps1"]').textContent()).replace(/\s/g,''),'1%LOW'+low);
       cases.push(area.width+' '+source+' '+crosshair+' '+scale+': FPS '+value+', 1% Low '+low);
     }
     cases.push(area.width+': actual output entry: five crosshairs, full physical viewport, taskbar inset, same-sequence display resize, foreign event rejected, off restores compact window');

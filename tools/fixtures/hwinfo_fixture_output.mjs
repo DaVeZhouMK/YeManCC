@@ -460,6 +460,9 @@ export function compileFixtureText(transform,text,loader,jsx){
 
 const compactMonitorNative=new Set(['top-string','top-payload','detail-backpressure','parse-reuse-after','parse-reuse-before','amd-csv-after','amd-csv-before','amd-d3d-used','text-routing-bounds','gpu-active-copy','gpu-active-slots','fold-length','fold-search','sensor-classification','gpu-family-routing','cpu-unit-gates']);
 
+// Keep profile admission and fixed scratch ownership on the same list.
+const monitorNativeSlots=new Set([...compactMonitorNative,...['voltage','gpu','memory','gpu-memory-evidence','game-lifetime','hud-continuity-native','fps1-bound','fps1-proof','fps-publisher','battery-publisher','session-cleanup','detail-bounds','process-exclusions','snapshot-envelope','sleep-api']]);
+
 export function retireMonitorScratch(scratch,measure){
     return withFinalCheck(()=>measure(scratch.root),()=>scratch.remove());
 }
@@ -480,7 +483,8 @@ export function withHwinfoFixtureOutput(explicit, prefix, run, { logCleanup = co
     // lock or let a deferred callback reuse an already released reservation.
     const owner = standaloneScope.getStore();
     const scratch = (limits,writer) => runFixture(null,prefix,run,logCleanup,limits,writer,retainScratch);
-    const profile=compactMonitorNative.has(prefix)||['voltage','gpu','memory','gpu-memory-evidence','game-lifetime','hud-continuity-native','fps1-bound','fps1-proof','fps-publisher','session-cleanup','detail-bounds','process-exclusions','snapshot-envelope','sleep-api'].includes(prefix)?'monitor-native':prefix;
+    const profile=monitorNativeSlots.has(prefix.toLowerCase())?'monitor-native':
+        prefix==='cold-return'?'native-scratch':prefix;
     return owner?.active ? scratch(owner.limits) : reserveStandaloneWriter(scratch,profile);
 }
 
@@ -580,12 +584,25 @@ function runFixture(explicit,prefix,run,logCleanup,limits,writer,retainScratch) 
         const stem=`hwinfo-${prefix}-`;
         // A stopped publisher may still have a compiler or consumer using
         // its files. Under the writer lock, refuse another slot of that kind.
-        if (retainScratch||['gpu','memory','voltage','detail-bounds'].includes(prefix)) {
-            const prior=fs.readdirSync(tempRoot).find(name=>name.toLowerCase().startsWith(stem) &&
+        const fixed=monitorNativeSlots.has(prefix.toLowerCase())||prefix==='cold-return';
+        if (retainScratch||fixed) {
+            const prior=fs.readdirSync(tempRoot).find(name=>name.toLowerCase().startsWith(stem.toLowerCase()) &&
                 /^[a-z0-9]{6}$/i.test(name.slice(stem.length)));
             if(prior)throw Error('FIXTURE_STORAGE_PENDING_SCRATCH: '+path.join(tempRoot,prior));
         }
-        output = fs.mkdtempSync(path.join(tempRoot, stem));
+        if(fixed){
+            // The legacy six-character scan above also catches this fixed
+            // slot. Exclusive creation closes the race between scan and use.
+            output=path.join(tempRoot,stem+'single');
+            try { fs.mkdirSync(output); }
+            catch(error){
+                if(error?.code==='EEXIST')throw Error('FIXTURE_STORAGE_PENDING_SCRATCH: '+output);
+                throw error;
+            }
+            checkDirectory(output);
+        }else{
+            output = fs.mkdtempSync(path.join(tempRoot, stem));
+        }
     }
     const created = fs.lstatSync(output, {bigint:true});
     const childEnv = { ...process.env, TEMP: output, TMP: output, TMPDIR: output };

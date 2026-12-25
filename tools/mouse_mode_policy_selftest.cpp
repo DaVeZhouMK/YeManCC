@@ -12,6 +12,8 @@
 
 // Only OS identity and existing game/rule snapshots are memory leaves. The
 // production consumer below is extracted verbatim from main.cpp by the runner.
+// The policy matrix models an absent Dual; physical Sony gates run in the full TU.
+namespace ymcc::sonydual::desktop { inline std::uint64_t preferred(){return 0;} }
 using HWND=void*;
 static ymcc::mousePolicy::Context applicationForeground;
 static std::uintptr_t applicationWindow=0;
@@ -1404,6 +1406,18 @@ int main(int argc,char** argv){try{
     const auto before=applyAutoOverrides(observed,image,overrides);
     applyAutoOverrideName(observed,foldedForegroundExecutable(image),!image.empty(),overrides);
     need(observed==before,"shared-executable-preserves-custom-override-precedence-and-empty-image");
+   }
+   {
+    Context c;c.identityKnown=true;c.created=11;
+    const auto facts=classifyApplicationFacts(c,L"C:/360Safe/safemon/360Tray.EXE",{L"360tray"},{L"*"},true);
+    need(!facts.game&&!facts.gameLibrary,"360 tray is not a game even with stale identity and saved whitelist");
+    need(classifyApplicationFacts(c,L"360Tray-Racing.exe",{L"360*"},{},false).game,"tray lookalike remains eligible");
+   }
+   for(const auto* exe:{L"DSX.exe",L"DSX.Steam.exe",L"DSX.Engine.Tray.Windows.exe"}){
+    Context c;c.identityKnown=true;c.created=11;
+    const auto facts=classifyApplicationFacts(c,exe,{L"dsx*"},{L"*"},true);
+    need(!facts.game&&!facts.gameLibrary,"DSX is neither a game nor a launcher even with stale game proof");
+    need(classifyApplicationFacts(c,L"DSX-racing.exe",{L"dsx*"},{},false).game,"DSX lookalike remains a game");
    }
    for(const auto& stem:ymcc::gameApplications::kGameLibraryRules){
     std::wstring upper(stem);

@@ -61,20 +61,42 @@ assert.deepEqual(send(false,false),[false,'等待读数',0]);
 console.log('PASS: independent page preview, stationary, raw zero, timeout, recovery and loss');
 
 // Render the real header and power row with virtual output off, as in the field screenshot.
+const legacy=page.includes('<div v-if="deckSteamDirect" class="deck-steam-status"');
 const render=compile('<div>'+part('<div class="gyro-heading-status"', '</header>')+
-  part('<div v-if="deckSteamDirect" class="deck-steam-status"', '<p v-if="busy ||')+'</div>');
+  part(legacy?'<div v-if="deckSteamDirect" class="deck-steam-status"':'<div class="gyro-gate">', '<p v-if="busy ||')+'</div>');
+if(!legacy){
+  Object.assign(context,{shortcutVirtualTarget:{value:null},virtualPadEnabled:{value:false},
+    virtualPersona:{value:'elite'},targetPolicy:{value:null}});
+  vm.runInNewContext(transformSync(
+    part('const shortcutTargetUnconfirmed =','function retireVirtualTarget(')+
+    part('const physicalDeck =','const steamOnline ='),{loader:'ts'}).code,context);
+}
 const direct=vm.runInNewContext('() => deckSteamDirect.value', context);
 async function checkStatus(preset, tone, expected, builtIn=true) {
   context.preset={value:preset};
+  if(!legacy){
+    context.virtualPadEnabled.value=tone==='warning';
+    vm.runInNewContext('shortcutTargetUnconfirmed.value='+String(tone==='pending'),context);
+  }
   context.virtualControllerStatus={value:{tone}};
   vm.runInNewContext('deckBuiltIn.value='+builtIn,context);
   const state={deckSteamDirect:direct(),deckBuiltIn:builtIn,gyroConnected:vm.runInNewContext('gyroConnected.value',context),
     deckMotionLabel:vm.runInNewContext('deckMotionLabel.value',context),virtualControllerReady:false,
     virtualControllerStatus:{tone,detail:'detail',text:'虚拟手柄状态'},gyroPowerState:'warning',gyroPowerLabel:'虚拟手柄不可用',
-    gyroRequested:true,virtualPadLink:true,controlsLocked:false,openSimulation(){},toggleVirtualPadLink(){},toggleGyroPower(){}};
+    gyroRequested:true,virtualPadLink:true,controlsLocked:false,openSimulation(){},toggleVirtualPadLink(){},toggleGyroPower(){},
+    targetLocked:false,commitGyroPower(){},switching:false,draftTarget:null,displayedTarget:'disabled',outputChoices:[],
+    commitTarget(){},steamWarning:false};
   const app=createSSRApp({render,setup:()=>state});
-  app.component('InlineIcon',{render:()=>null});
+  for(const name of ['InlineIcon','Toggle','Dropdown'])app.component(name,{render:()=>null});
   const html=await renderToString(app);
+  if(!legacy){
+    const native=preset==='steam'&&builtIn&&tone==='off';
+    assert.equal(state.deckSteamDirect,native,html);
+    assert.equal(html.includes('Steam Deck 真机手柄'),native,html);
+    assert.equal(html.includes('gyro-simulation-open'),!native,html);
+    if(expected==='读取成功') expected='Steam Deck 内置陀螺仪 · 有读数';
+    if(expected==='虚拟手柄不可用'&&tone==='off')expected='未启用虚拟手柄';
+  }
   assert(html.includes(expected),html);
   assert.equal(html.includes('读取成功'),expected==='读取成功');
   assert.equal(html.includes('虚拟手柄不可用'),expected==='虚拟手柄不可用');
@@ -91,4 +113,5 @@ now+=1001;expiry();
 await checkStatus('steam','off','等待读数');
 send(true,true,-0.1);
 await checkStatus('steam','off','读取成功');
-console.log('PASS: 7 Steam Deck status renders including virtual fault and non-Deck controls');
+if(!legacy)await checkStatus('steam','pending','等待手柄就绪');
+console.log('PASS:',legacy?7:8,'Steam Deck status renders including virtual fault and non-Deck controls');

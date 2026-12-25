@@ -21,6 +21,7 @@ static ULONGLONG fixtureGetTickCount64();
 #include "windows_motion_submission.h"
 #include "legion_motion_source.h"
 #include "neptune_gamepad.h"
+#include "sony_dual_surface.h"
 #include "msi_virtual_report_diagnostic.h"
 #include "input_host_shared_power.h"
 #include "input_host_compact_frame_reply.h"
@@ -34,15 +35,17 @@ static ULONGLONG fixtureGetTickCount64();
 #include <string>
 #include <vector>
 // Explicit policy facts; no installed application or output device is used.
-static struct{bool enabled=true,virtualTargetEnabled=true;std::string virtualTargetPersona="steamdeck";}g_realStickTest;
+static struct{bool enabled=true,virtualTargetEnabled=true;std::string virtualTargetPersona="steamdeck";
+ bool steamControlled=false,targetGyroEnabled=false,motionEnabled=false,motionActionEnabled=false,motionTriggerResolved=false;}g_realStickTest;
 static std::atomic<bool> g_inputHostRequestedPersonaMatchesBound{true};
 using json=nlohmann::json;
 static bool g_xinputSpecialButton=true;static DWORD g_xinputPrimarySlot=0,g_xinputConnectedMask=1;
-static ULONGLONG now=100;static ULONGLONG GetTickCount64(){return now;}
+static ULONGLONG fixtureTick=100;static ULONGLONG GetTickCount64(){return fixtureTick;}
 static std::atomic<ULONGLONG> fixturePowerGeneration{1},g_inputHostVirtualIntentRevision{0},g_msiMainSourceRevision{1},g_msiFeedbackModeGeneration{1};
 static std::atomic<unsigned> g_inputHostVirtualIntentWriters{0},g_xinputTopologyEpoch{1},g_xinputSlotIdentityEpoch{1};
 static std::atomic<bool> g_inputReady{true},g_inputHostPowerAdmissionRevoked{false},g_inputHostFaultHoldsStart{false},g_msiDinputRouteDinputArmed{false};
 static std::mutex g_inputHostPersonaMx;
+static struct { int available=1; int steamPresence() const {return available;} } g_steamSettingsObserver;
 static std::string g_inputHostBuildPersona,g_inputHostBoundPersona="steamdeck";
 static std::string g_inputHostRunId="native-rog-submission-fixture",g_inputHostStartupNonce="native-rog-submission-fixture-nonce";
 static unsigned long long g_inputHostBoundPowerGeneration=1,g_inputHostSequence=0,g_inputHostSampleSequence=0,g_inputHostConfigRevision=1;
@@ -89,14 +92,18 @@ static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1&) {
 @@SNAPSHOT_TYPE@@
 static InputCaptureGamepadSnapshot g_inputCaptureGamepadSnapshot;
 static ymcc::input::frameSubmission::ReadProgress g_inputHostReadProgress;
-static void captureReadSnapshot(const std::string& inputSource="xinput",DWORD admittedMask=1){
+struct DualRead { std::uint64_t revision{};ymcc::sonydual::Surface surface{}; };
+static void captureReadSnapshot(const std::string& inputSource="xinput",DWORD admittedMask=1,bool dualVirtual=false,DualRead dualRead={}){
+ const bool dualLive=dualVirtual && dualRead.revision!=0;
  const bool live=true;const XINPUT_GAMEPAD pad{};const bool rogRawInputSubstitution=inputSource=="rog-hid-raw";
  const bool usedCommonHid=inputSource=="xinput-hid";
  const CommonControllerHidRead commonHidRead{1,100,false,true,32768};
 @@SNAPSHOT_GUIDE@@
  g_inputCaptureGamepadSnapshot.sharedPower=fixtureReadPublicPower();
 }
-static json sourceDiagnostic(){return json{
+static json sourceDiagnostic(bool uiSony=false){
+ const struct {bool sony;} externalUi{uiSony};
+ return json{
 @@UI_SOURCE_FIELD@@
 };}
 static const InputCaptureGamepadSnapshot* t_commonFrameSource=nullptr;
@@ -120,8 +127,37 @@ static bool inputHostOneXStartMayIssue(){throw std::logic_error("OneX lifecycle 
 static thread_local bool t_inputHostDeferredPhysicalHideRefreshIssueActive=false;
 static bool inputHostDeferredPhysicalHideReserveRefreshIssue(){throw std::logic_error("visibility refresh outside frame fixture");}
 @@ADAPTERS@@
+static bool msiControllerRepairScope(){return knownMsi;}
+// Synthetic policy/writer inputs only. No physical I/O or HID visibility calls.
+static std::atomic<std::uint64_t> g_inputHostEpochMirror{7};
+@@HEALTH_SOURCE@@
+@@HEALTH_DURATION@@
+static std::atomic<bool> g_exitRequested{},g_inputCaptureStop{},g_externalPriorityVirtualSuspended{},g_wakeHoldPhysicalUnhide{};
+namespace ymcc::sonydual {
+inline std::atomic<bool> visibilityVerified{};
+inline SurfaceGate surfaceGate;
+inline std::uint64_t padClickHost{};
+namespace stick {
+inline constexpr const char* proof="unreachable-stick-fixture";
+inline bool consumed(const InputFrameSubmission&,const InputCaptureGamepadSnapshot*,ULONGLONG){
+ throw std::logic_error("no local stick mapping in selected transport");
+}
+}
+namespace feedback {
+inline std::atomic<bool> attached{};
+inline struct { std::uint64_t intent{}; } writer;
+@@DUAL_EFFECTS@@
+inline void accepted(const InputFrameSubmission&,bool,const json&,const InputCaptureGamepadSnapshot*){}
+inline struct { void acknowledge(const InputFrameSubmission&){} } returnTicket;
+}
+}
+#include "sony_dual_motion.h"
+namespace ymcc::sonydual {
+@@DUAL_GATES@@
+}
 namespace ymcc::screenpads {using Json=nlohmann::json;
 @@SCREENPAD_TYPES@@
+@@TRANSPORT_TYPES@@
 }
 @@NORMALIZE_AXIS@@
 @@FRAME@@
@@ -159,8 +195,8 @@ static std::atomic<bool> g_exitRequested{false};
 #pragma warning(pop)
 }
 static unsigned g_xinputAdmittedMask=1;
-static std::function<void()> connectHook,afterAssemblyHook;
-static json wire=json::object(),pendingFrame,controlObservation;
+static std::function<void()> connectHook,afterAssemblyHook,issueHook;
+static json wire=json::object(),pendingFrame,controlObservation,dualCommand;
 static json issuedCommands=json::array();static bool exportIssued=false;
 static std::string caseName,caseSource="xinput";
 @@HAS_POWER_OFFER_SUFFIX@@
@@ -190,12 +226,14 @@ static bool request(const char* command,const json& payload,json* responseOut,
  if(connectHook){auto hook=std::move(connectHook);connectHook={};hook();}
  const bool connected=!connectFails;
 @@PRE_PIPE@@
+ if(issueHook){auto hook=std::move(issueHook);issueHook={};hook();}
  if(!inputHostFrameSubmissionMayIssue(t_inputFrameSubmission))return false;
  if(connectFails){++failuresFromHost;return false;}
  const auto issued=json::parse(requestText);
  if(issuedText)*issuedText=requestText;
  for(const auto& item:controlObservation.items())if(issued.at(item.key())!=item.value())throw std::runtime_error("issued controls differ from actual frame");
  ++pipeWrites;++commandSequence;g_inputHostSequence=sequenceValue;wire=controlObservation;
+ if(t_inputFrameSubmission && t_inputFrameSubmission->sample.sonyRevision)dualCommand=issued;
  if(exportIssued)issuedCommands.push_back({{"case",caseName},{"source",t_commonFrameSource?t_commonFrameSource->inputSource:"none"},{"command",issued}});
  return true;
 }
@@ -230,7 +268,10 @@ static Result submit(const InputCaptureGamepadSnapshot* sample,bool semanticNeut
 @@FRESH_WAIT@@
   t_commonFrameSource=nullptr;return {};
  }
+ struct MotionContribution { bool mapped=false; };
+ const MotionContribution busContribution{};
 @@AXIS_EFFECTIVE@@
+ (void)motionContribution;
  const int buttons=outputPad.wButtons;const short lxShort=outputPad.sThumbLX,lyShort=outputPad.sThumbLY,rx=outputPad.sThumbRX,ry=outputPad.sThumbRY;
 @@TRIGGER_SELECTION@@
  const bool imuAdmitted=!sampleControls,useMotion=!sampleControls;
@@ -238,18 +279,24 @@ static Result submit(const InputCaptureGamepadSnapshot* sample,bool semanticNeut
 @@FRAME_CONTENT@@
  if(!sampleControls){frameContent.backButtons=3;frameContent.screenButtons=1;frameContent.touchpads.present=true;}
 @@ASSEMBLY@@
- // The synthetic transport asserts canonical fields; materialize this test observation explicitly.
+@@HOST_READY@@
+@@TOUCH_READY@@
+ const bool effUseMotion=useMotion&&!semanticNeutral;
+@@DUAL_PROOF@@
+@@DUAL_MERGE@@
+ // Synthetic screen input is absent for the Sony feed. Keep the original
+ // non-Sony neutral oracle (including its intentionally non-empty raw pads).
+ if(dualSource)effectiveContent.touchpads=frameContent.touchpads;
+ // Observe controls only after the production Sony merge, not before it.
  controlObservation=materializeFrame();
  if(afterAssemblyHook){auto hook=std::move(afterAssemblyHook);afterAssemblyHook={};hook();}
-@@HOST_READY@@
  bool accepted=false,fault=false;std::string lastRejectDetail;json receipt;
  if(hostFrameReady){
   const int effButtons=effectiveContent.buttons;
   const float effLx=inputHostNormalizeAxis(effectiveContent.lxShort),effLy=inputHostNormalizeAxis(effectiveContent.lyShort),effRx=inputHostNormalizeAxis(effectiveContent.rxShort),effRy=inputHostNormalizeAxis(effectiveContent.ryShort),effLt=effectiveContent.lt,effRt=effectiveContent.rt;
-  const bool effUseMotion=useMotion&&!semanticNeutral;
   const bool frameTextReady=fast;const std::string frameRequestId=inputHostNewId();
   const unsigned long long frameSequence=g_inputHostSequence+1;
-  std::string frameRequestText=focusIsolationBuildTypedSubmitText(effectiveContent,frameRequestId,frameSequence,++g_inputHostSampleSequence,GetTickCount64(),inputHostCanonicalFrameHash(effButtons,effLx,effLy,effRx,effRy,effLt,effRt),inputCaptureMotionProofId(effUseMotion));
+  std::string frameRequestText=focusIsolationBuildTypedSubmitText(effectiveContent,frameRequestId,frameSequence,++g_inputHostSampleSequence,GetTickCount64(),inputHostCanonicalFrameHash(effButtons,effLx,effLy,effRx,effRy,effLt,effRt),frameMotionProof());
   InputHostFastReceipt fastReceipt;
 @@LEGACY_PAYLOAD@@
 @@DISPATCH@@
@@ -266,7 +313,40 @@ static Result submit(const InputCaptureGamepadSnapshot* sample,bool semanticNeut
  if(semanticNeutral!=publishedSemanticNeutral)throw std::runtime_error("reported output differs from actual full-neutral assembly");
  t_commonFrameSource=nullptr;return {accepted,publishedSemanticNeutral,frameSubmission.rejected,fault,receipt};
 }
+static const InputCaptureGamepadSnapshot* fixtureLatest();
+namespace switchFixture {
+namespace health=ymcc::input::recoveryHealth;
+@@ACCEPTED_SOURCE@@
+// Current Host, pending ticket and latest read are controlled facts. The
+// ticket checks, production source adapter and proofs below are not mocks.
+static std::atomic<std::uint64_t> g_inputHostSwitchVerificationPending{12};
+static struct {std::uint64_t revision() const {return 31;}} g_psEndpointOwnership;
+static struct {
+ struct View {std::uint64_t requestId;bool locked;std::string phase,persona;};
+ View view(std::uint64_t) const {return {12,true,"pending","dualsense-edge"};}
+} g_virtualStartProtection;
+static std::uint64_t inputHostStartProtectionNow(){return GetTickCount64();}
+static const std::string& inputHostBoundPersonaValue(){return g_inputHostBoundPersona;}
+static health::Context acceptedContextLocked(){
+ return {g_inputHostEpoch,currentPowerGeneration(),g_inputHostVirtualIntentRevision.load(),
+    g_xinputTopologyEpoch.load(),g_xinputSlotIdentityEpoch.load(),true};
+}
+static health::Source inputHostRecoveryHealthLatestSourceLocked(){return inputHostRecoveryHealthSource(fixtureLatest(),true);}
+@@ACCEPTED_GUARD@@
+static bool gamepadUiInputEligible(){return true;}
+static bool physicalReleaseWindowActive(){return false;}
+static bool uiProof(const AcceptedSource& switchAcceptedSource,bool recording){
+    const auto* commonFrameSource=t_commonFrameSource;
+    const auto commonFrameBinding=inputCapturePublishedReadBinding(commonFrameSource);
+    const bool semanticNeutral=true,physicalSourceAdmitted=true,g_inputHostStartProtectionBoundTicket=false;
+    const std::atomic<bool> g_shortcutRecordingActive{recording};
+@@UI_NEUTRAL@@
+    return expectedUiNeutral;
+}
+}
 static InputCaptureGamepadSnapshot sample;
+static const InputCaptureGamepadSnapshot* fixtureLatest(){return &sample;}
+static auto& now=fixtureTick;
 static void reset(){g_inputHostFrameReplyBinding.clear();g_inputHostCompactFrameRequest=false;t_inputHostRequestHardwareRequired=false;g_inputHostInputPowerCache.reset();t_inputHostRequestPower.reset();g_sharedPowerRevocations.revoke();fixturePublication=fixtureNotification=fixtureSuspendSerial=1;fixturePowerPhase=0;fixtureNotificationPending=false;g_inputHostReadProgress={};g_realStickTest={true,true};g_inputHostRequestedPersonaMatchesBound=true;logThrows=false;freshNeutralReady=true;freshNeutralCalls=0;now=100;fixturePowerGeneration=1;g_inputHostVirtualIntentRevision=0;g_msiMainSourceRevision=1;g_inputHostVirtualIntentWriters=0;g_xinputTopologyEpoch=g_xinputSlotIdentityEpoch=1;g_inputReady=true;g_inputHostPowerAdmissionRevoked=false;g_inputHostFaultHoldsStart=false;g_msiDinputRouteDinputArmed=false;g_inputHostEpoch=7;g_inputHostProcess=g_inputHostPrepared=g_inputHostNeutralized=g_inputHostActive=true;g_inputHostTransportFault=exitFence=knownMsi=false;writerAllowed=msiEligible=true;logs.clear();sample={};sample.live=true;sample.connectedMask=1;sample.readAttemptSequence=1;sample.readStartedTick=sample.readCompletedTick=100;sample.readPowerGeneration=1;sample.readMsiSourceRevision=sample.readMsiModeGeneration=1;sample.readTopologyGeneration=sample.readIdentityGeneration=1;sample.readContextStable=true;sample.sharedPower=fixtureReadPublicPower();sample.inputSource=caseSource;sample.commonHidReportSequence=caseSource=="xinput-hid"?1:0;sample.commonHidObservedTick=caseSource=="xinput-hid"?100:0;sample.commonHidCompleteBasic=caseSource=="xinput-hid";sample.commonHidCombinedTriggerRaw=caseSource=="xinput-hid"?32768:0;sample.specialXbox=true;g_xinputSpecialButton=true;g_xinputConnectedMask=1;g_inputCaptureGamepadSnapshot={};t_commonFrameSource=nullptr;t_inputFrameSubmission=nullptr;pipeWrites=commandSequence=failuresFromHost=0;wire=json::object();controlObservation=json::object();connectHook=afterAssemblyHook={};connectFails=false;g_inputHostSequence=g_inputHostSampleSequence=0;fixtureRequestId=0;exportIssued=false;g_inputHostBoundPowerGeneration=1;g_inputHostBoundPersona="steamdeck";g_inputHostBuildPersona.clear();}
 static json cases=json::array(),failures=json::array();static unsigned assertions=0;
 static json pairedFrames=json::object();
@@ -275,10 +355,192 @@ template<class F>static void run(const std::string& name,F fn){
 #ifdef YMCC_COMMON_HID_DIRECTED
  if(name.rfind("legacy/xinput-hid/",0)!=0&&name.rfind("prepared/xinput-hid/",0)!=0&&name.rfind("common-hid/",0)!=0)return;
 #endif
- reset();openingFixture::enabled=false;openingSample={};
+ reset();
+ namespace dual=ymcc::sonydual;
+ dual::host=dual::publishedRevision=dual::virtualRevision=0;
+ dual::visibilityVerified=dual::feedback::attached=false;dual::feedback::writer={};
+ dual::triggerGate={};dual::surfaceGate.reset();dual::motion::session={};dual::padClickHost=0;
+ g_inputHostEpochMirror=7;issueHook={};dualCommand=json::object();
+ openingFixture::enabled=false;openingSample={};
  axisCalibrationRuntime::virtualProfileHint=nullptr;axisCalibrationRuntime::published.reset();
  caseName=name;const auto before=failures.size();const auto checks=assertions;fn();require(t_inputFrameSubmission==nullptr&&t_commonFrameSource==nullptr,"thread-local scopes unwind after every path");cases.push_back({{"name",name},{"passed",before==failures.size()},{"assertions",assertions-checks},{"pipeWrites",pipeWrites},{"commandSequence",commandSequence}});}
 @@UNIFIED_CONTROLLER_INPUT@@
+static void sonyStart(){
+ namespace dual=ymcc::sonydual;
+ g_realStickTest.virtualTargetPersona=g_inputHostBoundPersona="dualsense-edge";
+ dual::host=g_inputHostEpoch;dual::visibilityVerified=true;dual::publishedRevision=dual::virtualRevision=41;
+ dual::feedback::attached=true;
+ sample.inputSource="sony-dual-hid";sample.primarySlot=4;sample.connectedMask=0;
+ sample.sonyRevision=41;sample.specialXbox=false;sample.readContinuityGeneration=1;
+ sample.sonySurface.triggers.known=true;sample.sonySurface.validContacts=sample.sonySurface.full=true;
+}
+static void sonyAdvance(unsigned elapsed=1){
+ now+=elapsed;++sample.readAttemptSequence;sample.readStartedTick=sample.readCompletedTick=now;
+}
+static void sonyFrameCases(){
+ namespace dual=ymcc::sonydual;
+ namespace health=ymcc::input::recoveryHealth;
+ namespace sw=switchFixture;
+ run("sony-dual/snapshot",[]{
+    captureReadSnapshot("xinput",1);
+    require(sourceDiagnostic(true).at("source")=="sony-dual-hid","independent Sony UI selection");
+    captureReadSnapshot("sony-dual-hid",0,true,{41,{}});
+    const auto& src=g_inputCaptureGamepadSnapshot;
+    require(src.primarySlot==4 && !src.connectedMask && src.sonyRevision==41,"actual slotless Sony snapshot");
+    require(inputCaptureBindStandardInput(&src).kind()==ymcc::capabilities::controller::InputKind::SonyDual,"slotless Sony provider");
+    captureReadSnapshot("none",0,true);
+    require(!g_inputCaptureGamepadSnapshot.sonyRevision,"offline read cannot retain the old revision");
+ });
+ run("sony-dual/health/accepted-continuity",[]{
+    sonyStart();
+    health::Window window;
+    const auto ctx=sw::acceptedContextLocked();
+    auto src=inputHostRecoveryHealthSource(&sample,true);
+    require(src.live && src.route==health::Route::SonyDual && src.incarnation==41,"current admitted Sony route must be live");
+    require(!inputHostRecoveryHealthSource(&sample,false).live,"UI neutral cannot build recovery coverage");
+    require(sw::readCurrent(src,ctx,now),"valid settings receipt proof");
+    window.accepted(ctx,src,ctx,src,now);
+    require(window.since()==100 && !window.complete(kRecoveryHealthyCompleteMs),"begin only on first current ACK");
+    // Existing window needs consecutive fresh reports, not just elapsed wall time.
+    for(ULONGLONG i=0;i<kRecoveryHealthyCompleteMs;i+=25){
+       sonyAdvance(25);
+       auto next=inputHostRecoveryHealthSource(&sample,true);
+       next.continuity=sample.readContinuityGeneration=health::nextContinuity(src,next,now);
+       window.accepted(ctx,next,ctx,next,now);src=next;
+    }
+    require(src.continuity==1 && window.complete(kRecoveryHealthyCompleteMs),"two seconds of same-lineage accepted reads extend health");
+    require(window.through()==now && window.since()==100,"coverage bounded by read endpoints");
+    require(sw::readCurrent(src,ctx,now+50) && !sw::readCurrent(src,ctx,now+51),"exact Sony age boundary, not the XInput window");
+    require(!window.observe(ctx,src,now+51) && !window.complete(kRecoveryHealthyCompleteMs),"silence cancels coverage");
+    sonyAdvance(51);
+    require(health::nextContinuity(src,inputHostRecoveryHealthSource(&sample,true),now)==src.continuity+1,"gap starts a separate lineage");
+ });
+ for(const std::string edge:{"ok","newer","suppressed","changed-device","host","epoch","intent","unpublished",
+                             "expired","lease","torn","foreign-reader","slot","xinput-mask","deck","unbound","disconnected","power","topology","no-owner","mixed-ticks","zero-tick","no-sequence"}){
+    run("sony-dual/switch/"+edge,[&]{
+       sonyStart();
+       CommonFrameSourceScope scope(&sample);
+       const auto ticket=sw::captureAcceptedSourceLocked(true);
+       if(edge=="newer")sonyAdvance();
+       if(edge=="changed-device"){++sample.sonyRevision;dual::publishedRevision=dual::virtualRevision=42;}
+       if(edge=="host")++g_inputHostEpoch;
+       if(edge=="epoch")dual::host=8;
+       if(edge=="intent")++g_inputHostVirtualIntentRevision;
+       if(edge=="unpublished")dual::publishedRevision=0;
+       if(edge=="expired")now+=51;
+       if(edge=="lease")dual::virtualRevision=0;
+       if(edge=="torn")sample.readContextStable=false;
+       if(edge=="foreign-reader")sample.physicalReaderPid=33;
+       if(edge=="slot")sample.primarySlot=0;
+       if(edge=="xinput-mask")sample.connectedMask=1;
+       if(edge=="deck")sample.neptuneRevision=5;
+       if(edge=="unbound")sample.sonyRevision=0;
+       if(edge=="disconnected")sample.live=false;
+       if(edge=="power")++fixturePowerGeneration;
+       if(edge=="topology")++g_xinputTopologyEpoch;
+       if(edge=="no-owner")dual::host=0;
+       if(edge=="mixed-ticks")--sample.readStartedTick;
+       if(edge=="zero-tick")sample.readStartedTick=sample.readCompletedTick=0;
+       if(edge=="no-sequence")sample.readAttemptSequence=0;
+       const bool ok=sw::acceptCurrentSourceLocked(ticket,edge!="suppressed");
+       require(ok==(edge=="ok" || edge=="newer"),"current ticket, same owner, fresh stable latest source only");
+    });
+ }
+ for(bool fast:{false,true}){
+    const auto prefix=std::string("sony-dual/")+(fast?"prepared/":"legacy/");
+    for(bool full:{false,true})for(bool feedback:{false,true}){
+       run(prefix+"pad-click/"+(full?"full/":"simple/")+(feedback?"feedback":"input-only"),[&]{
+          sonyStart();dual::feedback::attached=feedback;
+          auto& pad=sample.sonySurface;
+          pad.full=pad.validContacts=full;
+          const auto send=[&](bool pressed,bool expected,bool neutral=false){
+             pad.click=pressed;
+             auto r=submit(&sample,neutral,fast,{},true);
+             require(r.accepted && r.neutral==neutral && !r.fault,"pad click reaches the existing transport");
+             require(dualCommand.value("sonyDualPadClickRevision",0)==(expected?41:0) &&
+                (expected || !dualCommand.contains("sonyDualPadClickRevision")),"pad-click wire");
+             require(!dualCommand.contains("touchpads") && !wire.at("buttons").get<int>() &&
+                !wire.contains("screenButtons"),"never synthesize contacts, face keys or screen keys");
+             require(dualCommand.contains("sonyDualRevision")==(!neutral && feedback),"input switch cannot arm feedback");
+             sonyAdvance();
+          };
+          // Old or replaced Hosts must continue to receive their old frame format.
+          send(false,false);send(true,false);
+          dual::padClickHost=9;send(true,false);
+          dual::padClickHost=g_inputHostEpoch;
+          send(false,false);send(true,true);send(true,true);send(false,false);
+          send(true,false,true);send(true,false);send(false,false);send(true,true);
+          if(full) {
+             pad.validContacts=false;send(true,false);
+             pad.validContacts=true;send(true,false);send(false,false);send(true,true);
+          }
+          pad.triggers.known=false;pad.full=pad.validContacts=false;
+          send(false,false);send(true,false);
+       });
+    }
+    run(prefix+"isolation-and-handback",[&]{
+       sonyStart();
+       g_realStickTest.steamControlled=g_realStickTest.motionEnabled=g_realStickTest.targetGyroEnabled=true;
+       auto& surface=sample.sonySurface;
+       surface.motion.gyro[0]=160;surface.motion.accel[2]=8192;surface.motion.clock=4;
+       const auto send=[&](bool neutral=false){
+          const auto result=submit(&sample,neutral,fast,{},true);
+          require(result.accepted && result.neutral==neutral && !result.fault,"controlled source reaches selected sink");
+          sonyAdvance();++surface.motion.clock;
+       };
+       send();
+       require(!wire["imu"]["admitted"].get<bool>() && !wire.contains("touchpads"),"first sample establishes a baseline");
+       surface.triggers={1,30,12,true};surface.first={true,521,-262};surface.buttons=6;
+       sample.pad.wButtons=XINPUT_GAMEPAD_A;
+       send();
+       require(dualCommand.value("sonyDualRevision",0)==41 && dualCommand.at("persona")=="dualsense-edge","effects tag belongs to active Sony writer");
+       require(wire.at("raw").at("bLeftTrigger")==1 && wire.at("raw").at("bRightTrigger")==30 &&
+           wire.at("lt")==0 && wire.at("rt")==0,"recover only raw low pressure");
+       require(wire.at("buttons")==XINPUT_GAMEPAD_A && wire.at("screenButtons")==6 && wire.contains("touchpads"),"same-device controls survive assembly");
+       require(wire.at("imu").at("admitted")==true && dualCommand.at("motionPairProofId")==dual::motion::proof,"only physical motion proof");
+       const auto ticket=[&]{CommonFrameSourceScope scope(&sample);return sw::captureAcceptedSourceLocked(true);}();
+       send(true);
+       require(sw::uiProof(ticket,false) && sw::acceptCurrentSourceLocked(ticket,true),"accepted foreground neutral can verify current target");
+       require(!sw::uiProof(ticket,true) && !inputHostRecoveryHealthSource(&sample,false).live,"recording does not qualify; neutral cannot heal");
+       const auto zero=focusIsolationAssembleFrame(focusIsolationNeutralContent());
+       require(wire==zero && !dualCommand.contains("sonyDualRevision"),"foreground neutral drains controls, sensor and effects");
+       sample.pad.wButtons=0;send();
+       require(wire==zero,"held light pressure, accessory and touch must release after return");
+       surface.first={};surface.buttons=0;surface.triggers={0,0,0,true};send();
+       surface.triggers={7,0,4,true};surface.buttons=2;surface.first={true,11,21};send();
+       require(wire.at("raw").at("bLeftTrigger")==7 && wire.contains("touchpads") && wire.at("screenButtons")==2,"fresh actions restored after release");
+       auto replay=submit(&sample,false,fast,{},true);
+       require(replay.accepted && !replay.neutral,"first use of the next canonical observation");
+       replay=submit(&sample,false,fast,{},true);
+       require(replay.accepted && replay.neutral && wire==zero && !dualCommand.contains("sonyDualRevision"),"same read never reissues a live sample");
+    });
+    run(prefix+"previous-xinput",[&]{
+       sonyStart();sample.inputSource="xinput";sample.connectedMask=1;sample.primarySlot=0;sample.sonyRevision=0;
+       sample.pad.wButtons=XINPUT_GAMEPAD_A;
+       const auto r=submit(&sample,false,fast,{},true);
+       require(r.accepted && r.neutral && wire==focusIsolationAssembleFrame(focusIsolationNeutralContent()),"prior XInput cannot drive an owned Sony target");
+    });
+    for(const std::string phase:{"assembly","connect","issue"})
+    for(const std::string retire:{"lease","host","source","age","intent"}){
+       run(prefix+phase+"/"+retire,[&]{
+          sonyStart();sample.pad.wButtons=XINPUT_GAMEPAD_A;
+          bool reached=false;
+          auto& hook=phase=="assembly"?afterAssemblyHook:phase=="connect"?connectHook:issueHook;
+          hook=[&]{
+             reached=true;
+             if(retire=="lease")dual::virtualRevision=0;
+             if(retire=="host")dual::host=8;
+             if(retire=="source")dual::publishedRevision=42;
+             if(retire=="age")now+=51;
+             if(retire=="intent")++g_inputHostVirtualIntentRevision;
+          };
+          const auto r=submit(&sample,false,fast,{},true);
+          require(reached && !r.accepted && r.rejected && !r.fault,"late revocation rejects the live frame without a Host fault");
+          require(!pipeWrites && !commandSequence && dualCommand.empty(),"no retired data or feedback marker reaches the sink");
+       });
+    }
+ }
+}
 int main(){
  for(const std::string kind:{"accepted","connect-rejected","unwind","compact-unbound"})run("prepared-envelope/"+kind,[&]{
    const std::string id="test-request",token(64,'a');const unsigned long long sequence=1;
@@ -331,6 +593,20 @@ int main(){
  });
 #endif
  unifiedControllerInputCases();
+ for(const std::string persona:{"elite","dualsense-edge","steamdeck"})for(int present:{0,1})
+ for(bool semanticNeutral:{false,true})run("Neptune/guide/"+persona+"/"+std::to_string(present)+"/"+std::to_string(semanticNeutral),[&]{
+    g_realStickTest.virtualTargetPersona=g_inputHostBoundPersona=persona;
+    sample.neptuneRevision=1;sample.specialXbox=true;
+    CommonFrameSourceScope scope(&sample);
+    g_steamSettingsObserver.available=present;
+    const XINPUT_GAMEPAD pad{0x1001,42,71,321,-111,0,233};
+@@DECK_GUIDE_CHECK@@
+    g_steamSettingsObserver.available=1;
+    require(outputPad.wButtons==((semanticNeutral||(present&&persona=="elite"))?0x1001:0x1401),
+        "only Steam-owned Deck to Elite removes Guide from physical frame");
+    require(outputPad.bLeftTrigger==42&&outputPad.bRightTrigger==71&&outputPad.sThumbLX==321&&outputPad.sThumbRY==233,
+        "Deck menu route leaves physical analog values untouched");
+ });
  run("snapshot/Guide-press-is-captured",[]{g_xinputSpecialButton=true;captureReadSnapshot();require(g_inputCaptureGamepadSnapshot.specialXbox,"producer captures Guide together with physical snapshot");});
  run("snapshot/Guide-release-replaces-press",[]{g_inputCaptureGamepadSnapshot.specialXbox=true;g_xinputSpecialButton=false;captureReadSnapshot();require(!g_inputCaptureGamepadSnapshot.specialXbox,"producer clears Guide on a later complete snapshot");});
  for(const std::string route:{"xinput","msi-dinput","none"})run("diagnostic/actual-source/"+route,[&]{g_xinputConnectedMask=route=="xinput"?1:0;captureReadSnapshot(route,g_xinputConnectedMask);require(sourceDiagnostic().at("source")==route,"neutral admission reports captured source, never guesses ROG HID from zero XInput mask");});
@@ -596,6 +872,8 @@ int main(){
    require(!command.contains("source")&&!command.contains("case"),"case/source metadata stays outside production envelope");
   }
  });
+ sonyFrameCases();
  g_inputHostInputPowerCache.reset();t_inputHostRequestPower.reset();
+ if(!failures.empty())std::cerr<<failures.dump()<<std::endl;
  std::cout<<json({{"cases",cases},{"assertions",assertions},{"failures",failures},{"issuedCommands",issuedCommands},{"allTransportInert",true},{"realDeviceIo",false},{"wholeSubmitOrRequestCompiled",false}}).dump(2)<<std::endl;return failures.empty()?0:1;
 }

@@ -27,6 +27,93 @@ await check('valid XML without Profile can be enabled then precisely disabled th
  const on=await f.owner.setLosslessScalingEnabled(gamePath,true);assert.equal(on.confirmed,false);assert.equal(on.runtimeConfirmed,null);assert.equal(f.stats().profilePresent,true);
  const off=await f.owner.setLosslessScalingEnabled(gamePath,false);assert.equal(off.confirmed,true);assert.equal(f.stats().running,false);assert.equal(f.stats().profilePresent,true);assert.equal(f.stats().profileEnabled,false);assert.equal(f.stats().memoryProfileWrites,2);assertInert(f);
 });
+// The green lamp proves liveness, not permission to close for a profile write.
+function unreadableStart(recover,options={}){
+ let reads=0;
+ const f=createOriginalLosslessMemoryOwner({initialRunning:true,withProfile:false,clock:{setTimeout:fn=>queueMicrotask(fn)},...options,initialization({api}){
+  const detect=api.losslessRuntime.detect;
+  api.losslessRuntime.detect=async()=>{
+   const r=await detect();
+   return recover(++reads,r,api);
+  };
+ }});
+ return {f,reads:()=>reads};
+}
+const unknownButton=r=>({...r,readable:false,button:'',status:'',reason:'scaling-state-unavailable'});
+await check('shared start recovers an unreadable idle instance once, including a disabled custom profile',async()=>{
+ for(const existing of [false,true]){
+  const {f}=unreadableStart((i,r)=>i<3?unknownButton(r):r,existing?{settingsXml:'<Settings><GameProfiles><Profile><Title>Custom</Title><Path>C:\\Games\\Game.exe</Path><AutoScale>false</AutoScale><HdrSupport>true</HdrSupport></Profile></GameProfiles></Settings>'}:{});
+  const result=await f.owner.setLosslessScalingEnabled(gamePath,true,()=>{},target);
+  assert.equal(result.confirmed,true);
+  const s=f.stats();assert.equal(s.memoryProfileWrites,1);assert.equal(s.profileEnabled,true);
+  for(const event of ['original-normal-close','original-launch','native-ensure-scaling'])assert.equal(s.events.filter(e=>e===event).length,1,event);
+  if(existing)assert.match(f.readMemoryXml(),/<HdrSupport>true<\/HdrSupport>/);
+  assertInert(f);
+ }
+});
+await check('profile retry refuses a changed instance, countdown, other game or persistent unknown without side effects',async()=>{
+ for(const change of [{pid:99},{processCreated:'222'},{path:'D:\\other\\LosslessScaling.exe'},{known:false},{running:false},{button:'3'},{button:'取消缩放'},null]){
+  const {f,reads}=unreadableStart((i,r)=>i===1||!change?unknownButton(r):{...r,...change});
+  await assert.rejects(f.owner.setLosslessScalingEnabled(gamePath,true),/不可读|变化|另一 EXE|未确认/);
+  assert.equal(reads(),change?2:3);
+  const s=f.stats();assert.equal(s.running,true);assert.equal(s.profileXmlUnchanged,true);assert.equal(s.memoryProfileWrites,0);assert.deepEqual(s.events,[]);assertInert(f);
+ }
+});
+await check('Y start on a green lamp recovers without a second click or shows the same safe exit hint',async()=>{
+ for(const recover of [false,true]){
+  const {f}=unreadableStart((i,r)=>recover&&i>=3?r:unknownButton(r));
+  const ui=createLosslessTopActions(f,{...target,name:'Game'});
+  try{
+   await ui.refresh();const button=ui.find('lossless-scaling');
+   assert.equal(button.props.disabled,false);assert.match(ui.text(button),/插帧启动/);
+   button.props.onClick();await flush();await ui.refresh();
+   const s=f.stats();assert.equal(s.memoryProfileWrites,Number(recover));
+   assert.equal(s.events.filter(e=>e==='native-ensure-scaling').length,Number(recover));
+   if(recover)assert.match(ui.text(ui.find('lossless-scaling')),/插帧停止/);
+   else assert.ok(ui.events.some(e=>e[0]==='status'&&/不可读.*退出/.test(e[1].error)));
+   assertInert(f);
+  }finally{ui.stop();}
+ }
+});
+await check('a newer countdown revokes the recovered idle proof before close',async()=>{
+ const {f}=unreadableStart((i,r,api)=>{
+  if(i===1)return unknownButton(r);
+  if(i===2){
+   const read=api.proc.identity;
+   api.proc.identity=async pid=>{f.setObservedRuntime({button:'3'});return read(pid);};
+  }
+  return r;
+ });
+ await assert.rejects(f.owner.setLosslessScalingEnabled(gamePath,true),/状态已变化/);
+ assert.deepEqual(f.stats().events,[]);assert.equal(f.stats().memoryProfileWrites,0);assertInert(f);
+});
+await check('profile recovery checks cancellation and process birth at the close boundary',async()=>{
+ for(const cancel of [false,true]){
+  let retired=false;
+  const {f}=unreadableStart((i,r,api)=>{
+   if(i===1)return unknownButton(r);
+   retired=cancel;
+   const read=api.proc.identity;
+   api.proc.identity=async pid=>({...await read(pid),processCreated:'777'});
+   return r;
+  });
+  await assert.rejects(f.owner.setLosslessScalingEnabled(gamePath,true,()=>{if(retired)throw Error('retired');}),cancel?/retired/:/身份已变化/);
+  assert.deepEqual(f.stats().events,[]);assert.equal(f.stats().memoryProfileWrites,0);assertInert(f);
+ }
+});
+await check('Decky start recovers on a fresh idle receipt, or reports the specific unreadable state without replay',async()=>{
+ for(const recover of [false,true]){
+  const {f}=unreadableStart((i,r)=>recover&&i>=3?r:unknownButton(r));
+  const host=await hostFixture({losslessOwner:f});
+  try{
+   const snapshot=await host.read(),reply=await host.set('on',snapshot);
+   assert.equal(reply.ok,recover);
+   if(recover){assert.equal(reply.result.applied,true);assert.equal(reply.result.pending,false);}
+   else assert.match(reply.error,/不可读.*退出/);
+   const s=f.stats();assert.equal(s.events.filter(e=>e==='original-normal-close').length,Number(recover));assert.equal(s.memoryProfileWrites,Number(recover));assertInert(f);
+  }finally{host.stop();}
+ }
+});
 await check('unknown runtime without current owner proof refuses to close or write',async()=>{
  const f=createOriginalLosslessMemoryOwner({initialRunning:true,uiReadable:false});
  await assert.rejects(f.owner.setLosslessScalingEnabled(gamePath,false),/状态|未确认|不可读/);

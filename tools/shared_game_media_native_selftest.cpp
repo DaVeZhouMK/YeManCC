@@ -507,6 +507,13 @@ int main(int argc,char** argv){try{
  check(!store.resolve(target).value("ready",false),"starts missing");auto lease=store.begin(target);check(lease.value("acquired",false),"first owner acquires preparation");check(lease["playback"].value("start",0)==8&&lease["playback"].value("end",0)==38,"wire default matches8-second skip and30-second duration");auto same=store.begin(target);check(!same.value("acquired",true)&&same["taskId"]==lease["taskId"],"second request reuses lease");
  auto video=store.publish(lease,mp4,false);check(store.resolve(target).value("dynamicReady",false),"video is durable");auto pair=store.publish(video,jpg,false);check(pair["assets"].contains("static")&&pair["assets"].contains("dynamic"),"paired variants retained");check(pair["asset"]["kind"]=="video","auto selects dynamic when ready");store.finish(pair);
  auto mode=pair;mode["action"]="mode";mode["mode"]="static";auto staticMode=store.edit(mode);check(staticMode["asset"]["kind"]=="image","static selection active");check(staticMode["assets"]["dynamic"]==video["asset"],"mode switch retains video bytes");
+ const auto dual=store.resolve(target);
+ check(dual["staticReady"]==true&&dual["dynamicReady"]==true&&dual["asset"]==video["asset"]&&
+       dual["assets"]["static"]==staticMode["asset"],"static preview must not disable runtime video");
+ check(store.resolveMany(Json::array({target}))[0]["asset"]==video["asset"],"prewarm resolves the same video");
+ check(store.snapshot()["entries"]["steam-570"]["wallpaperMode"]=="static","runtime read changed editor tab");
+ check(store.refreshSnapshot()["entries"]["steam-570"]["wallpaperPlaybackStamp"]==video["asset"]["id"],
+       "static editor tab hid the runtime video refresh stamp");
  auto deletion=staticMode;deletion["action"]="delete";deletion["slot"]="dynamic";auto deleted=store.edit(deletion);check(deleted.value("staticReady",false)&&!deleted.value("dynamicReady",true),"delete only dynamic preserves static");check(!store.begin(target).value("acquired",true),"deleted dynamic not automatically recreated");
  bool stale=false;try{store.publish(lease,mp4,false);}catch(...){stale=true;}check(stale,"stale download cannot replace manual state");
  auto request=deleted;request["action"]="redownload";request["slot"]="dynamic";auto requested=store.edit(request);auto refreshed=store.begin(target);check(refreshed.value("acquired",false),"explicit dynamic refresh allowed");auto replacement=store.publish(refreshed,mp4,true);check(replacement["manualSlots"].value("dynamic",false),"manual replacement protected");store.finish(replacement);

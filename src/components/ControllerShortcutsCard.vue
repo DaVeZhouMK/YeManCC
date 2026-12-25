@@ -42,7 +42,7 @@ import {
  */
 // 2026-10-05：快捷开关与规则编辑共用同一张卡，页面负责原有编辑器生命周期。
 const emit = defineEmits<{ (e: 'open-editor', event: MouseEvent): void }>();
-const props = withDefaults(defineProps<{ steamDeckActive?: boolean; persona?: string; previewTarget?: HTMLElement | null; previewActive?: boolean; mouseSettingsOnly?: boolean; disabled?: boolean }>(), { steamDeckActive: false, persona: 'xbox', previewActive: true });
+const props = withDefaults(defineProps<{ physicalDeckArtwork?: boolean; steamDeckActive?: boolean; persona?: string; previewTarget?: HTMLElement | null; previewActive?: boolean; mouseSettingsOnly?: boolean; disabled?: boolean }>(), { steamDeckActive: false, persona: 'xbox', previewActive: true });
 const steamMouseActive = computed(() => props.steamDeckActive || (props.persona === 'disabled' && mouseModeState.value?.provider === 'steam'));
 const PAGE_SIZE = 8;
 const SYNC_EVENT = 'ipc:controller-shortcuts.updated';
@@ -380,7 +380,7 @@ onBeforeUnmount(() => {
         <span class="shortcut-count" :class="{ on: enabledCount > 0 }" role="status" aria-atomic="true">{{ enabledCount }}/{{ visibleRules.length }} 已启用</span>
       </div>
     </div>
-    <Teleport :to="props.previewTarget || 'body'" :disabled="!props.previewTarget"><GamepadVisualizer :presentation-active="previewActive" :show-test-mode="false" :persona="props.persona" :diagram-artwork="props.persona === 'disabled' ? 'legion-go-s' : undefined" :settings="gamepad" :highlight-buttons="highlightedButtons" :oem-keys="oemKeys" :highlight-oem-keys="highlightedOemKeys" minimum-press-feedback match-steam-deck-height /></Teleport>
+    <Teleport :to="props.previewTarget || 'body'" :disabled="!props.previewTarget"><GamepadVisualizer :presentation-active="previewActive" :show-test-mode="false" :persona="props.persona" :diagram-artwork="props.physicalDeckArtwork ? 'steamdeck' : props.persona === 'disabled' ? 'legion-go-s' : undefined" :settings="gamepad" :highlight-buttons="highlightedButtons" :oem-keys="oemKeys" :highlight-oem-keys="highlightedOemKeys" minimum-press-feedback match-steam-deck-height /></Teleport>
     <div v-if="!visibleRules.length" class="shortcut-empty">尚无快捷规则。请在「设置手柄快捷键」中新建或恢复默认。</div>
     <div v-else ref="gridEl" class="shortcut-grid">
       <button v-for="rule in pagedRules" :key="rule.id" class="shortcut-toggle"
@@ -391,7 +391,7 @@ onBeforeUnmount(() => {
     </div>
     <div v-if="totalPages > 1" class="shortcut-pager">
       <button type="button" :disabled="disabled || busy || page === 0" data-key-feedback-own-cue @click="changePage(-1, $event)">‹ 上一页</button>
-      <span>第 {{ page + 1 }}/{{ totalPages }} 页 · 共 {{ rules.length }} 条</span>
+      <span>{{ '第 ' + (page + 1) + '/' + totalPages + ' 页 · 共 ' + rules.length + ' 条' }}</span>
       <button type="button" :disabled="disabled || busy || page >= totalPages - 1" data-key-feedback-own-cue @click="changePage(1, $event)">下一页 ›</button>
     </div>
     </template>

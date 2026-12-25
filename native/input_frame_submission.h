@@ -22,7 +22,7 @@ struct Sample {
     Token msiRevision=0;
     bool live=false,routeKnown=false,msi=false;
     Token msiMode=0;
-    Token neptuneRevision=0;
+    Token neptuneRevision=0,sonyRevision=0;
 };
 struct Ticket {Token host=0,power=0,intent=0;bool neutral=false;};
 struct Current {
@@ -33,6 +33,10 @@ struct Current {
 };
 inline Verdict source(const Sample& s,const Current& c,Token now) noexcept {
     if(!s.live || !s.routeKnown || !c.sourceEligible)return Verdict::SourceUnavailable;
+    const auto dualHost=sonydual::host.load(std::memory_order_acquire);
+    if((dualHost!=0)!=(s.sonyRevision!=0) || (dualHost && dualHost!=c.host))return Verdict::SourceRetired;
+    if(s.sonyRevision && (s.msi || s.neptuneRevision ||
+       !sonydual::virtualCurrent(s.sonyRevision,s.window.readStartedTick,now)))return Verdict::SourceRetired;
     if(s.neptuneRevision && (s.msi || !neptune_source::currentReport(s.neptuneRevision,s.window.readStartedTick,now)))
         return Verdict::SourceRetired;
     if(!virtualOutputSourceCurrent(s.window,now,c.power,c.topology) || s.identity!=c.identity ||
@@ -47,11 +51,11 @@ class ReadProgress {
         Token sequence=0,power=0,msiRevision=0,msiMode=0;
         unsigned topology=0,identity=0;
         bool observed=false;
-    } entries_[3]{};
+    } entries_[4]{};
 public:
     bool advance(const Sample& s) noexcept {
         if(!s.window.readAttemptSequence)return false;
-        auto& p=entries_[s.neptuneRevision?2:s.msi?1:0];
+        auto& p=entries_[s.sonyRevision?3:s.neptuneRevision?2:s.msi?1:0];
         const bool same=p.observed && p.power==s.window.readPowerGeneration &&
             p.topology==s.window.readTopologyGeneration && p.identity==s.identity &&
             (!s.msi || (p.msiRevision==s.msiRevision && p.msiMode==s.msiMode));

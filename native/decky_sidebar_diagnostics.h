@@ -53,6 +53,9 @@ inline Json supersededModeReadFields(unsigned long steamPid, unsigned long long 
     Json fields{{"steamPid",steamPid},{"steamBirth",std::to_string(steamBirth)},
         {"hintCause",read.hintCause},{"hintOriginLine",read.hintOriginLine},{"hintCount",read.hintCount},
         {"readStartedTick",read.readStartedTick}};
+    if(read.hintCount>1)try{
+        fields.emplace("hintCountsV1",Json::array({read.modeHints,read.windowHints,read.connectionHints}));
+    }catch(...){} // Optional detail must not cost the original receipt.
     if(read.nextReadMs==(std::numeric_limits<decltype(read.nextReadMs)>::max)())fields["retryParked"]=true;
     else fields["nextReadMs"]=read.nextReadMs;
     return fields;
@@ -71,13 +74,15 @@ inline Json loaderLifecycleReceipt(const Json& row) {
     for(const auto* key:{"time","processPid","writerProcessCreation100ns","nativePowerGeneration","diagnosticSchema"})copy(key);
     if(exited){
         if(const auto error=row.find("error");error!=row.end()&&error->is_number_unsigned()&&*error<=0xffffffffull)copy("error");
+        copy("loaderExitKnownV1");copy("loaderExitQueryError");
         copy("loaderUptimeMs");copy("crashFailures");
     }else{
         copy("loaderBirth100ns");copy("loaderStopCause");
         if(*stage=="loader-stop-finished"){
             if(const auto elapsed=row.find("elapsedMs");elapsed!=row.end()&&elapsed->is_number_unsigned())copy("elapsedMs");
             for(const auto* key:{"loaderStopRootExited","loaderStopExitKnown","loaderStopJobEmptyConfirmed","loaderStopBindingDestroyed",
-                "loaderStopWait","loaderStopWaitError","loaderStopExitCode"})copy(key);
+                "loaderStopWait","loaderStopWaitError","loaderStopExitCode","loaderStopExitQueryErrorV1","loaderStopHadJobV1",
+                "loaderStopJobObservationV1","loaderStopJobQueryError"})copy(key);
         }
     }
     return receipt;
@@ -318,6 +323,23 @@ inline Json hostPeerRejectionRecord(const Json& args,bool wallpaper) {
     if(wallpaper){const auto seq=args.find("contextSeq");if(!safe(seq))return nullptr;row["contextSeq"]=*seq;}
     return row;
 }
+inline void copyLosslessActionEvidence(const std::string& event,const Json& source,Json& result) {
+    if(event!="lossless-action-start"&&event!="lossless-action-finished"&&event!="lossless-action-timeout")return;
+    const auto trace=source.find("actionTraceV1");
+    if(trace!=source.end()&&trace->is_array()&&trace->size()==2){
+        const auto valid=[](const Json& v){return v.is_number_unsigned()&&v>0u&&v<=9007199254740991ull;};
+        if(valid(trace->at(0))&&valid(trace->at(1)))result["actionTraceV1"]=*trace;
+    }
+    if(event=="lossless-action-start")return;
+    const auto phase=source.find("actionPhaseV1"),requested=source.find("requestedOnV1"),ok=source.find("ok");
+    if(phase==source.end()||!phase->is_string()||requested==source.end()||!requested->is_boolean()||
+       ok==source.end()||!ok->is_boolean()||ok->get<bool>())return;
+    const auto& value=phase->get_ref<const std::string&>();
+    if(value!="power-entry"&&value!="read"&&value!="admission"&&value!="power-before-owner"&&
+       value!="owner"&&value!="power-after-owner")return;
+    result["actionPhaseV1"]=value;
+    result["requestedOnV1"]=*requested;
+}
 inline Json frontendRecord(const Json& args) {
     if(!args.is_object()||!args.contains("event")||!args["event"].is_string())return Json{};
     const auto event=args["event"].get<std::string>();
@@ -335,6 +357,7 @@ inline Json frontendRecord(const Json& args) {
         if(args.contains(key)&&args[key].is_number_unsigned())result[key]=(std::min)(args[key].get<unsigned long long>(),3600000ull);
     for(const auto* key:{"readId","demandEpoch"})
         if(args.contains(key)&&args[key].is_number_unsigned())result[key]=(std::min)(args[key].get<unsigned long long>(),9007199254740991ull);
+    copyLosslessActionEvidence(event,args,result);
     for(const auto* key:{"ok","ready","subscribe","discarded","completed","applied","pending"})if(args.contains(key)&&args[key].is_boolean())result[key]=args[key];
     if(args.contains("stage")&&args["stage"].is_string()){
         const auto stage=args["stage"].get<std::string>();if(stage=="settled"||stage=="late"||stage=="failed"||stage=="partial")result["stage"]=stage;
@@ -515,9 +538,20 @@ inline Json record(const std::string& event,const Json& detail) {
     }
     if(event=="steam-mode-read-superseded"){
         const auto cause=detail.find("hintCause"),birth=detail.find("steamBirth");
-        if(cause!=detail.end()&&(*cause=="mode-refresh"||*cause=="connection-refresh"))result["hintCause"]=*cause;
+        if(cause!=detail.end()&&(*cause=="mode-refresh"||*cause=="window-refresh"||*cause=="connection-refresh"))result["hintCause"]=*cause;
         for(const auto* key:{"hintOriginLine","hintCount","readStartedTick","steamPid"})
             if(detail.contains(key)&&detail[key].is_number_unsigned())result[key]=detail[key];
+        const auto counts=detail.find("hintCountsV1"),total=detail.find("hintCount");
+        if(counts!=detail.end()&&counts->is_array()&&counts->size()==3&&
+           total!=detail.end()&&total->is_number_unsigned()&&result.contains("hintCause")&&
+           (*counts)[0].is_number_unsigned()&&(*counts)[1].is_number_unsigned()&&(*counts)[2].is_number_unsigned()){
+            const auto n=total->get<std::uint64_t>(),m=(*counts)[0].get<std::uint64_t>(),
+                       w=(*counts)[1].get<std::uint64_t>(),c=(*counts)[2].get<std::uint64_t>();
+            // A partial observation (e.g. late Decky demand) is not a complete split.
+            if(n>1&&m<=n&&w<=n-m&&c==n-m-w&&
+               (*cause=="mode-refresh"?m:*cause=="window-refresh"?w:c)>0)
+                try{result.emplace("hintCountsV1",*counts);}catch(...){}
+        }
         if(detail.value("retryParked",Json{})==true)result["retryParked"]=true;
         else if(const auto next=detail.find("nextReadMs");next!=detail.end()&&next->is_number_unsigned()&&
             next->get<std::uint64_t>()<(std::numeric_limits<std::uint32_t>::max)())result["nextReadMs"]=*next;
@@ -655,7 +689,7 @@ inline Json record(const std::string& event,const Json& detail) {
         }
     }
     if(event=="lossless-launch-receipt"||event=="lossless-scale-receipt"||event=="lossless-reset-receipt"){
-        for(const auto* key:{"started","reused","invoked","stopInvoked","restarted","cancelled","pending","paused","readable","reapply","refreshWindow","refreshAttempted","windowRefreshed","refreshHelperCreated","refreshHelperDestroyed","refreshLeftGame","refreshReturnRequested","refreshReturned","refreshCancelled","refreshApiAccepted","refreshExperiment","refreshFrameAccepted","refreshRedrawAccepted","refreshTopAccepted","refreshForegroundAccepted","failureResetRequested","failureResetAttempted","failureResetTerminated","failureResetClosed"})
+        for(const auto* key:{"gameReturnAttempted","gameReturnAccepted","started","reused","invoked","stopInvoked","restarted","cancelled","pending","paused","readable","reapply","refreshWindow","refreshAttempted","windowRefreshed","refreshHelperCreated","refreshHelperDestroyed","refreshLeftGame","refreshReturnRequested","refreshReturned","refreshCancelled","refreshApiAccepted","refreshExperiment","refreshFrameAccepted","refreshRedrawAccepted","refreshTopAccepted","refreshForegroundAccepted","failureResetRequested","failureResetAttempted","failureResetTerminated","failureResetClosed"})
             if(detail.contains(key)&&detail[key].is_boolean())result[key]=detail[key];
         if(detail.contains("processCreated")&&detail["processCreated"].is_string()){
             const auto text=detail["processCreated"].get<std::string>();
@@ -768,6 +802,7 @@ inline Json record(const std::string& event,const Json& detail) {
             if(stage=="construct"||stage=="prepare"||stage=="start"||stage=="send"||stage=="attach"||stage=="read"||stage=="reply")result["resourceWorkerStage"]=stage;
         }
     }
+    copyLosslessActionEvidence(event,detail,result);
     if(event=="lossless-action-finished")for(const auto* key:{"completed","applied","pending"})
         if(detail.contains(key)&&detail[key].is_boolean())result[key]=detail[key];
     if(event=="mirror-snapshot-request"||event=="snapshot-demand"||event=="snapshot-read-start"||event=="snapshot-read-finished") {
@@ -877,6 +912,13 @@ inline Json record(const std::string& event,const Json& detail) {
             const auto extraSlices=detail.find("modeTransportSleepInspectExtraSlices");
             if(extraSlices!=detail.end()&&extraSlices->is_number_unsigned()&&*extraSlices>=1u&&*extraSlices<=2u)
                 result["modeTransportSleepInspectExtraSlices"]=*extraSlices;
+            const auto window=detail.find("modeTransportWindowV1");
+            if(path!=detail.end()&&*path=="live-path"&&window!=detail.end()&&window->is_array()&&
+               window->size()==2&&(*window)[0].is_number_unsigned()&&(*window)[1].is_number_unsigned()){
+                const auto start=(*window)[0].get<unsigned long long>(),end=(*window)[1].get<unsigned long long>();
+                if(start<=end&&end<=9007199254740991ull&&*waitMs==(std::min)(end-start,60000ull))
+                    result["modeTransportWindowV1"]=*window;
+            }
         }
         const auto backendProbeGap=detail.find("deckyBackendProbeGap");
         if(backendProbeGap!=detail.end()&&backendProbeGap->is_string()&&
@@ -975,12 +1017,22 @@ inline Json record(const std::string& event,const Json& detail) {
         if(detail.contains("loaderUptimeMs")&&detail["loaderUptimeMs"].is_number_unsigned())result["loaderUptimeMs"]=(std::min)(detail["loaderUptimeMs"].get<unsigned long long>(),604800000ull);
         if(detail.contains("crashFailures")&&detail["crashFailures"].is_number_unsigned()&&detail["crashFailures"].get<unsigned long long>()<=5ull)result["crashFailures"]=detail["crashFailures"];
     }
+    if(event=="bootstrap-watch"&&detail.value("scope",Json{})=="loader-exit"&&
+       detail.value("bootstrapStage",Json{})=="loader-exited"&&detail.contains("loaderExitKnownV1")){
+        const auto& known=detail.at("loaderExitKnownV1");
+        // A failed query leaves an initialized DWORD, not an exit code.
+        if(known!=true)result.erase("error");
+        if(known.is_boolean())result["loaderExitKnownV1"]=known;
+        const auto query=detail.find("loaderExitQueryError");
+        if(known==false&&query!=detail.end()&&query->is_number_unsigned()&&*query<=0xffffffffull)
+            result["loaderExitQueryError"]=*query;
+    }
     if(event=="bootstrap-watch"&&detail.value("scope",Json{})=="loader-stop"&&
        (detail.value("bootstrapStage",Json{})=="loader-stop-started"||detail.value("bootstrapStage",Json{})=="loader-stop-finished")){
         if(detail.contains("loaderStopCause")&&detail["loaderStopCause"].is_string()){
             const auto& cause=detail["loaderStopCause"].get_ref<const std::string&>();
             for(const auto* known:{"job-create-failed","launch-failed","ownership-failed","environment-failed","runtime-stop","loader-exited",
-                "connection-recycle","connection-rebuild","connection-reopen","explicit-off","steam-unknown","steam-absent","wait-failed","launch-policy-blocked"})
+                "connection-recycle","connection-rebuild","connection-reopen","explicit-off","steam-unknown","steam-absent","wait-failed","launch-policy-blocked","launch-power-retired"})
                 if(cause==known){result["loaderStopCause"]=cause;break;}
         }
         if(detail.contains("loaderBirth100ns")&&detail["loaderBirth100ns"].is_string()){
@@ -990,6 +1042,22 @@ inline Json record(const std::string& event,const Json& detail) {
         if(detail.value("bootstrapStage",Json{})=="loader-stop-finished"){
             for(const auto* key:{"loaderStopRootExited","loaderStopExitKnown","loaderStopJobEmptyConfirmed","loaderStopBindingDestroyed"})
                 if(detail.contains(key)&&detail[key].is_boolean())result[key]=detail[key];
+            if(detail.contains("loaderStopHadJobV1")&&detail["loaderStopHadJobV1"].is_boolean())
+                result["loaderStopHadJobV1"]=detail["loaderStopHadJobV1"];
+            const auto observation=detail.find("loaderStopJobObservationV1");
+            if(observation!=detail.end()&&result.value("loaderStopHadJobV1",Json{})==true&&
+               result.value("loaderStopJobEmptyConfirmed",Json{})==false&&
+               (*observation=="deadline"||*observation=="closed-before-query"||*observation=="query-failed")){
+                result["loaderStopJobObservationV1"]=*observation;
+                const auto error=detail.find("loaderStopJobQueryError");
+                if(*observation=="query-failed"&&error!=detail.end()&&error->is_number_unsigned()&&*error<=0xffffffffull)
+                    result["loaderStopJobQueryError"]=*error;
+            }
+            const auto query=detail.find("loaderStopExitQueryErrorV1"),wait=detail.find("loaderStopWait");
+            if(query!=detail.end()&&query->is_number_unsigned()&&*query<=0xffffffffull&&
+               wait!=detail.end()&&wait->is_number_unsigned()&&*wait==0u&&
+               result.value("loaderStopExitKnown",Json{})==false&&result.value("loaderStopRootExited",Json{})==true&&
+               !detail.contains("loaderStopExitCode"))result["loaderStopExitQueryErrorV1"]=*query;
             for(const auto* key:{"loaderStopWait","loaderStopWaitError","loaderStopExitCode"})
                 if(detail.contains(key)&&detail[key].is_number_unsigned()&&detail[key]<=0xffffffffull&&
                    (std::strcmp(key,"loaderStopExitCode")!=0||result.value("loaderStopExitKnown",false)))result[key]=detail[key];

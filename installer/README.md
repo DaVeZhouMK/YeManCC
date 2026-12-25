@@ -1,5 +1,9 @@
 # YeManCC 核心安装器（2026-11-12）
 
+## HWiNFO 发布输入（2026-12-23）
+
+固定使用工作区 `Environment/InstallerInputs/HWiNFO64-8.70-6150/HWiNFO64.EXE`，不随本机安装文件更新。仅以原调度目录两份 INI 为底稿，在打包副本中对齐主线 PresentMon、历史平均窗口、显卡时钟测量和 USB-C PD 默认值，不带用户注册表、备份或回执。更新时同步原生传感器镜像表与 build.ps1 的 hwHash，运行 tools/test-local-installer-inputs.ps1。安装器还检查已验收程序 ZIP 内的核心包含该摘要，避免只改安装器修订号搭配旧核心。该检查不证明运行时节能生效；仍以实际发布的读数为准。
+
 ## 独立卸载与维护（试验版）
 
 - 安装成功后登记 Windows「已安装的应用」，卸载器放在 `%ProgramFiles%\YeManCC Maintenance`，不依赖 `C:\SOFT\YeMan` 仍存在。绿色版不强行注册。保留个人数据、共享驱动和运行库，不增删 Defender 排除项。

@@ -6,7 +6,8 @@ import crypto from 'node:crypto';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import {withHwinfoFixtureOutput,importMonitorBundle,resolveHwinfoInput,monitorReportJson} from './fixtures/hwinfo_fixture_output.mjs';
-import { spawnSync } from 'node:child_process';
+import {trackChild} from './fixtures/monitor_native_publication.mjs';
+import {pinMonitorBuild} from './fixtures/baseline_build_storage.mjs';
 import {monitorWorkspaceMsvc} from './fixtures/monitor_workspace_msvc.mjs';
 const root=process.cwd(),currentOnly=process.argv[2]==='--current-only';
 assert.equal(process.argv.length,currentOnly?3:2);
@@ -16,6 +17,7 @@ if(!currentOnly){
  for(const file of ['monitorHudModel','monitorFrameTime'])resolveHwinfoInput(path.join(before,'src/bridge/'+file+'.ts'));
 }
 assert(!currentOnly||!process.env.YMCC_FPS1_SNAPSHOT_LOG,'Historical comparison requires a prior consumer');
+const child=trackChild();
 await withHwinfoFixtureOutput(process.env.YMCC_MONITOR_RECHECK_OUT,'fps1-bound',async task=>{
 const out=path.join(task,'tests');fs.mkdirSync(out);
 const hash=x=>crypto.createHash('sha256').update(x).digest('hex'),pins={},checks=[];
@@ -25,12 +27,15 @@ const native=`#define NOMINMAX\n#include <windows.h>\n#include <fstream>\n#inclu
 fs.writeFileSync(out+'/native.cpp',native);
 const {vc,env}=monitorWorkspaceMsvc(out);
 const execute=(cmd,args)=>{
- const run=spawnSync(cmd,args,{cwd:out,env,encoding:'utf8',windowsHide:true,timeout:45000,maxBuffer:2e6});
+ const run=child.run(cmd,args,{cwd:out,env,encoding:'utf8',windowsHide:true,timeout:45000,maxBuffer:2e6});
  assert.ifError(run.error);
  if(run.status!==0)throw Error((run.stdout+run.stderr).slice(-2000));
 };
-execute(vc,['/nologo','/std:c++20','/utf-8','/EHsc','native.cpp','/I'+path.join(root,'deps/json'),'/Fonative.obj','/Fenative.exe']);
-execute(path.join(out,'native.exe'),['NATIVE-ROWS.json']);
+execute(vc,['/nologo','/std:c++20','/utf-8','/EHsc','native.cpp','/I'+path.join(root,'deps/json'),'/Fofps1-native.obj','/Fefps1-native.exe']);
+const linked=pinMonitorBuild(out,'fps1-native');
+linked.releaseObject();
+execute(path.join(out,'fps1-native.exe'),['NATIVE-ROWS.json']);
+linked.retire(false);
 const rows=JSON.parse(fs.readFileSync(out+'/NATIVE-ROWS.json'));
 assert.deepEqual(rows.map(r=>r.skew),[1,289,999,2000]);
 for(const row of rows){
@@ -72,4 +77,4 @@ if(archive)check('all archived snapshots change only the proven independent stat
 function viewFrom(row,m,now){const h=m.createMonitorDataHub({now:()=>now,invoke:async()=>{throw Error('No IPC')},readTextFile:async()=>{throw Error('No files')},setTimer:()=>{throw Error('No timers')},clearTimer(){}});return h.admitDisplayPublication(row.snapshot);}
 for(const [file,pin] of Object.entries(pins.after))assert.equal(hash(fs.readFileSync(root+'/'+file)),pin,'changed source '+file);for(const [file,pin] of Object.entries(nativePins))assert.equal(hash(fs.readFileSync(file)),pin);
 const result={ok:true,cases:checks.length,checks,traces,currentOnly,archivedRows,archivedChanges,sourcePins:pins,nativePins,scope:'Native FPS rows with simulated timestamp skew. Current display projection. No RTSS sampling, live process, app, game, CPU percentage measurement or deployment.'};if(process.env.YMCC_MONITOR_RECHECK_OUT)fs.writeFileSync(task+'/RESULT.json',monitorReportJson(result),{flag:'wx'});console.log(JSON.stringify({ok:true,cases:checks.length,traces,currentOnly,archivedRows,archivedChanges},null,2));
-});
+},{retainScratch:child.pending});

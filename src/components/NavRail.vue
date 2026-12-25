@@ -21,6 +21,13 @@ import { fanNavigationLevel } from '@/bridge/fanFeature';
 const router = useRouter();
 const route = useRoute();
 // Retired pages stay absent in every performance mode and device state.
+// Keep compact Japanese navigation separate from descriptive page headings.
+const japaneseRail: Record<string,string> = {
+  '/schedule':'性能制御', '/fan':'冷却制御', '/button-mapping':'手柄控制',
+  '/gyro-motion':'体感操作', '/touch-mouse':'触控鼠标', '/steam':'Steam',
+  '/power':'起動設定', '/sleep':'休眠管理', '/rtss':'性能監視',
+  '/radial':'円形操作', '/settings':'本体設定', '/quick':'簡易起動',
+};
 const visibleRoutes = computed(() => residentNavigationRoutes(ROUTES, false, radialTestingEnabled.value));
 
 const railRoot=ref<HTMLElement|null>(null),railItems=ref<HTMLElement|null>(null);
@@ -162,7 +169,8 @@ async function quit() {
       <AppIcon name="yeman" class="nb-bolt" />
       <div class="nb-titles">
         <span class="nb-title">YeManCC</span>
-        <span class="nb-sub">野蛮系统控制中心</span>
+        <span v-if="appearance.lang === 'ja'" class="nb-sub" v-text="'統合制御室'" />
+        <span v-else class="nb-sub">野蛮系统控制中心</span>
       </div>
     </div>
     <div ref="railItems" class="nav-items">
@@ -176,15 +184,15 @@ async function quit() {
       >
         <template v-if="r.path === '/touch-mouse'">
           <span class="nav-icon nav-touch-mouse"><MouseStatusIcon /></span>
-          <span class="nav-label">触控鼠标</span>
         </template>
         <template v-else>
           <span class="nav-icon">
             <FanLevelIcon v-if="r.path === '/fan'" :level="fanNavigationLevel" />
             <AppIcon v-else :name="r.path === '/button-mapping' ? controllerGlyph : r.path === '/gyro-motion' ? (inputRuntime?.gyroEnabled ? 'gyro-on' : 'gyro-off') : r.icon" :stroke-width="['gauge', 'gamepad', 'rotate'].includes(r.icon) ? 1.2 : undefined" :class="{ 'nav-gyro-status':r.path==='/gyro-motion', 'nav-controller-status':r.path==='/button-mapping' }" />
           </span>
-          <span class="nav-label">{{ r.title }}</span>
         </template>
+        <span v-if="appearance.lang === 'ja'" class="nav-label" v-text="japaneseRail[r.path] || r.title" />
+        <span v-else class="nav-label">{{ r.title }}</span>
       </button>
     </div>
     <div class="nav-foot app-region-no-drag">

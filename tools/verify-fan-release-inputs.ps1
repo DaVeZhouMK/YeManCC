@@ -15,11 +15,11 @@ if ($LASTEXITCODE -ne 0 -or $commit -ine $ExpectedCommit) {
 
 # Release approval is independent of the payload verifier selected by the checkout.
 # Advance these pins together only when a replacement carries both GPD fixes.
-$component = 'candidate-legion-go-20261219'
+$component = 'candidate-op3-gate-20261224'
 $archive = "deps/fan-host-source/$component"
-$archiveSha = '6fdbd31756da2281b6943f244a5afc7314f502294f8a720a2ea934e8e1642059'
+$archiveSha = '5d7e6d6a9e378f19248d7605c87751008b771165aa2a2c27f7515a4a666038e6'
 $payload = 'PowerControl/fan-host'
-$payloadSha = '28ed1dea14f7eb8b7a2e56258cbbfa14f226aaac09011a6d27969c670853e702'
+$payloadSha = '155d4b3c3a804ce4512f9adbdc4b36c1c6804b36eee22e5b0d29f9de14efc5cc'
 $selector = 'tools/verify-r5v9-fan-host-payload.ps1'
 
 function Read-ApprovedManifest([string]$Relative, [string]$Hash) {

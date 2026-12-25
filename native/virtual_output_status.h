@@ -4,6 +4,15 @@
 #include <atomic>
 
 namespace ymcc {
+namespace sonydual {
+// A slotless virtual feed needs a current physical report AND an owned visibility lease.
+inline std::atomic<std::uint64_t> publishedRevision{}, virtualRevision{}, host{};
+inline bool virtualCurrent(std::uint64_t revision,std::uint64_t tick,std::uint64_t now) noexcept {
+    return revision && tick && tick<=now && now-tick<=50 &&
+        publishedRevision.load(std::memory_order_acquire)==revision &&
+        virtualRevision.load(std::memory_order_acquire)==revision;
+}
+}
 namespace neptune_source {
 // Raw Input publishes the reader incarnation. Host submission and recovery
 // share the same deadline without acquiring the device cache lock.

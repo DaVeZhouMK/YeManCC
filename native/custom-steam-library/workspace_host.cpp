@@ -436,6 +436,8 @@ struct LaunchOptions {
     bool updateHealthIsolated = false;
     std::wstring updateHealthHandshakeToken;
     std::wstring updateHealthPackageVersion;
+    bool englishUi = false;
+    bool japaneseUi = false;
     bool updateHealthOnly = false;
 };
 
@@ -472,6 +474,10 @@ static LaunchOptions parseLaunchOptions() {
             } catch (...) {
                 options.parentPid = 0;
             }
+        } else if (argument == L"--ui-lang=en") {
+            options.englishUi = true;
+        } else if (argument == L"--ui-lang=ja") {
+            options.japaneseUi = true;
         } else if (argument == L"--update-health-only") {
             options.updateHealthOnly = true;
         } else if (argument == L"--update-health-isolated") {
@@ -12669,7 +12675,8 @@ static bool isWorkspaceWebMessageSource(ICoreWebView2WebMessageReceivedEventArgs
 
 static void navigateWorkspaceDocument() {
     if (!g_webview || g_shuttingDown.load()) return;
-    g_webview->Navigate(kWorkspaceUiUrl);
+    g_webview->Navigate(g_launchOptions.japaneseUi ? L"https://steam-library.localhost/index.html?lang=ja" :
+        g_launchOptions.englishUi ? L"https://steam-library.localhost/index.html?lang=en" : kWorkspaceUiUrl);
 }
 
 static void finishWorkspaceNavigationPresentation() {

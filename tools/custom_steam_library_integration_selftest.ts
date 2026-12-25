@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { createRequire } from 'node:module';
+import * as libraryRoute from '../src/bridge/customSteamLibraryRoute';
 
 const cases: { name: string; passed: boolean }[] = [];
 
@@ -148,6 +149,7 @@ function bridgeFixture(exeDir: string, existing: string[] = [], files: Record<st
     module, exports: module.exports,
     require: (name: string) => {
       if (name === '@/bridge/api') return api;
+      if (name === './customSteamLibraryRoute') return libraryRoute;
       if (name === '@/bridge/ipc') return runtime?.ipc() ?? { invoke: unexpected, on: unexpected };
       if (name === '@/robust/frontendDiagnostics') return { reportFrontendError: (where: string, message: unknown) => diagnostics.push({ where, message }) };
       if (name === './powerLifecycleState') return runtime?.power() ?? {};

@@ -454,10 +454,22 @@ button.appdetailsactivitysection_FetchMoreContainer_39Zur.DialogButton.gamepaddi
     display: none!important;
 }
 
+/* Steam Big Picture carousel. A native asset can paint above its rounded
+   parent. Clip only the artwork surface, never the label or adjacent badges. */
+:is(.basicgamecarousel_BasicGameCarouselItemMediaContainer_1HIFN,.UkS643S252c-)
+  :is(.appportrait_LibraryItemBox_WYgDg,._8yMpZzQWXLQ-,.WYgDg9NyCcMIVuMyZ_NBC) {
+  border-radius: var(--round-radius-size) !important;
+}
+:is(.basicgamecarousel_BasicGameCarouselItemMediaContainer_1HIFN,.UkS643S252c-)
+  :is(.appportrait_LibraryItemBox_WYgDg,._8yMpZzQWXLQ-,.WYgDg9NyCcMIVuMyZ_NBC)
+  :is(.libraryassetimage_Container_1R9r2,.pkvzFzigwfA-,.libraryassetimage_Image_24_Au,.K8IaOsBnrKc-) {
+  border-radius: var(--round-radius-size) !important;
+}
+
 /* YMCC: observe this theme file without changing layout or input. */
 :root { --ymcc-receipt-round: 1; }
 
 /* YMCC file receipt: current option presence; no visual rule. */
 :root { --ymcc-file-f2a3b738282d5024: 1; }
 /* YMCC content receipt: exact bundled file revision. */
-:root { --ymcc-content-b2197faa6986a2fd: 1; }
+:root { --ymcc-content-7c3af02a25b4be43: 1; }

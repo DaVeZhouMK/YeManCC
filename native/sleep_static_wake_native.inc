@@ -212,7 +212,23 @@ inline bool parseOverrides(const std::string& text,std::map<std::string,Json>& o
     return true;
 }
 struct Node {DEVINST dn=0;std::wstring id,service,hardware;std::set<std::wstring> labels;};
-struct Inventory {std::vector<Node> nodes;std::set<DEVINST> protectedNodes;DEVINST root=0;bool protectionReady=false;};
+struct Inventory {std::vector<Node> nodes;std::set<DEVINST> protectedNodes;DEVINST root=0;bool protectionReady=false;
+    std::set<std::wstring> unresolvedBases;
+};
+inline std::size_t numberedBaseEnd(const std::wstring& label) {
+    const auto suffix=label.rfind(L" (");
+    return suffix!=std::wstring::npos&&suffix>0&&label.back()==L')'&&label.size()>suffix+3&&
+        label.find_first_not_of(L"0123456789",suffix+2)==label.size()-1?suffix:std::wstring::npos;
+}
+inline bool numberedConflict(const Node& node,const std::set<std::wstring>& bases) {
+    if(bases.empty())return false;
+    for(const auto& label:node.labels){
+        if(bases.contains(label))return true;
+        const auto end=numberedBaseEnd(label);
+        if(end!=std::wstring::npos&&bases.contains(label.substr(0,end)))return true;
+    }
+    return false;
+}
 inline const Node* lookupDeviceLabel(const Inventory& inv,const std::wstring& label,const char** blocker,bool* known=nullptr) {
     const Node* match=nullptr;
     for(const auto& n:inv.nodes)if(n.labels.count(label)){
@@ -252,7 +268,9 @@ inline bool emptyArmedList(const std::vector<std::string>& ls,const Inventory& i
     return std::none_of(inv.nodes.begin(),inv.nodes.end(),[&](const Node& node){return node.labels.count(label)!=0;});
 }
 inline bool parseArmed(const std::string& text,const Inventory& inv,std::set<std::string>& names,std::string& e,
-                       std::vector<std::string>* validatedLines=nullptr,std::vector<const Node*>* validatedNodes=nullptr) {
+                       std::vector<std::string>* validatedLines=nullptr,std::vector<const Node*>* validatedNodes=nullptr,
+                       std::set<std::wstring>* unresolved=nullptr) {
+    std::set<std::wstring> blocked;
     auto ls=lines(text);
     if(ls.empty()){e="wake-armed-empty-output-unproven";return false;}
     if(text.find('\0')!=std::string::npos){e="wake-armed-embedded-nul";return false;}
@@ -260,6 +278,7 @@ inline bool parseArmed(const std::string& text,const Inventory& inv,std::set<std
         names.clear();
         if(validatedLines)validatedLines->clear();
         if(validatedNodes)validatedNodes->clear();
+        if(unresolved)unresolved->clear();
         return true;
     }
     std::set<std::string> parsed;
@@ -281,18 +300,23 @@ inline bool parseArmed(const std::string& text,const Inventory& inv,std::set<std
         else known=std::any_of(inv.nodes.begin(),inv.nodes.end(),[&](const Node& node){return node.labels.count(label)!=0;});
         if(key.empty()){e="wake-armed-label-conversion-failed";return false;}
         if(!known){
-            e="wake-armed-label-not-in-inventory";
-            // Diagnostic only. A numbered label is never an instance identifier.
-            const auto suffix=label.rfind(L" (");
-            if(suffix!=std::wstring::npos&&suffix>0&&label.back()==L')'&&
-               label.size()>suffix+3&&label.find_first_not_of(L"0123456789",suffix+2)==label.size()-1){
-                bool baseKnown=false;
-                lookupDeviceLabel(inv,label.substr(0,suffix),nullptr,&baseKnown);
-                if(baseKnown)e="wake-armed-numbered-label-base-known";
+            // A numeric suffix is never an ID. Only consumers that carry
+            // the quarantine through target validation can keep unrelated rows.
+            const auto suffix=numberedBaseEnd(label);
+            bool baseKnown=false;
+            if(suffix!=std::wstring::npos)lookupDeviceLabel(inv,label.substr(0,suffix),nullptr,&baseKnown);
+            if(!baseKnown||!unresolved){
+                e=baseKnown?"wake-armed-numbered-label-base-known":"wake-armed-label-not-in-inventory";
+                return false;
             }
-            return false;
+            blocked.insert(label.substr(0,suffix));
+            continue;
         }
         parsed.insert(std::move(key)); // Unrelated duplicate labels are harmless; target resolution is unique.
+    }
+    if(unresolved){
+        for(auto& node:resolved)if(node&&numberedConflict(*node,blocked))node=nullptr;
+        *unresolved=std::move(blocked);
     }
     names=std::move(parsed);
     if(validatedLines)*validatedLines=std::move(ls);
@@ -304,6 +328,10 @@ inline bool parseArmed(const std::string& text,const Inventory& inv,std::set<std
 struct DeviceObservation {Inventory inventory;std::set<std::string> armedNames;};
 inline bool readDeviceArmedState(const DeviceObservation& snapshot,const Node& target,
                                  bool& armed,std::string& error) {
+    if(numberedConflict(target,snapshot.inventory.unresolvedBases)){
+        error="wake-armed-numbered-label-base-known";
+        return false; // Neither armed nor disarmed is proven for this instance.
+    }
     bool ambiguousAlias=false;
     for(const auto& label:target.labels) {
         const auto labelKey=W2U(label);
@@ -775,8 +803,8 @@ struct Native {
         }
         e="device-ancestor-chain-incomplete";return true; // Never guess a virtual/fan ancestor is absent.
     }
-    bool armed(const Inventory& inv,std::set<std::string>& names,std::string& e) {
-        std::string text;return command({L"/devicequery",L"wake_armed"},text,e)&&parseArmed(text,inv,names,e);
+    bool armed(Inventory& inv,std::set<std::string>& names,std::string& e) {
+        std::string text;return command({L"/devicequery",L"wake_armed"},text,e)&&parseArmed(text,inv,names,e,nullptr,nullptr,&inv.unresolvedBases);
     }
     bool active(GUID& guid,std::string& e) const {
         if(!time(e))return false;
@@ -903,8 +931,9 @@ struct Native {
                 std::vector<std::string> armedLines;
                 // Both outputs refer to this unchanged local inventory.
                 std::vector<const Node*> armedNodes;
-                if(!parseArmed(text,inv,armedNames,deviceError,&armedLines,&armedNodes))problem("devices",deviceError);
-                else if(!armedNames.empty()) {
+                if(!parseArmed(text,inv,armedNames,deviceError,&armedLines,&armedNodes,&inv.unresolvedBases))problem("devices",deviceError);
+                else if(!armedLines.empty()) {
+                    if(!inv.unresolvedBases.empty())problem("devices","wake-armed-numbered-label-base-known");
                     // Keep the first eligible name for each confirmed instance.
                     std::set<std::wstring> collectedInstances;
                     for(std::size_t i=0;i<armedLines.size();++i) {
@@ -980,7 +1009,7 @@ struct Native {
             const auto name=target.value("name",std::string{}),instanceId=target.value("instanceId",std::string{});
             const auto now=GetTickCount64();
             const auto readInventory=[this](Inventory& snapshot,std::string& error){return inventory(snapshot,error);};
-            const auto readArmed=[this](const Inventory& snapshot,std::set<std::string>& names,std::string& error) {
+            const auto readArmed=[this](Inventory& snapshot,std::set<std::string>& names,std::string& error) {
                 return armed(snapshot,names,error);
             };
             bool isArmed=false;

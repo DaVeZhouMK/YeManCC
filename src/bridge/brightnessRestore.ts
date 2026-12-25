@@ -46,11 +46,12 @@ function readRecord(side: Side, onUnavailable?: () => void): number | undefined 
   return value
 }
 
-export function saveRestoreBrightness(side: Side, value: number) {
+export function saveRestoreBrightness(side: Side, value: number, onUnavailable?: (stage: 'create' | 'verify') => void) {
   if (!validBrightness(value)) throw Error('亮度范围无效')
-  localStorage.setItem(key(side), JSON.stringify(value))
+  try { localStorage.setItem(key(side), JSON.stringify(value)) }
+  catch (error) { onUnavailable?.('create'); throw error }
   delete pendingRemoval[side]
-  if (restoreBrightness(side) !== value) throw Error('全局亮度恢复记录未确认')
+  if (restoreBrightness(side, () => onUnavailable?.('verify')) !== value) throw Error('全局亮度恢复记录未确认')
 }
 
 // The plan was restored, but storage may still contain its old record. Never

@@ -522,9 +522,9 @@ onUnmounted(() => {
           @status="({ message, error }) => { statusMsg = message || ''; errMsg = error || ''; }"
           @close-request="closeQuickMenu"
         >
-          <template #feedback>
-            <div v-if="statusMsg || errMsg" class="game-banner-feedback" :class="{ error: !!errMsg }"
-                 :role="errMsg ? 'alert' : 'status'" :title="errMsg || statusMsg">{{ errMsg || statusMsg }}</div>
+          <template #feedback="{ displayError }">
+            <div v-if="statusMsg || errMsg || displayError" class="game-banner-feedback" :class="{ error: !!(errMsg || (!statusMsg && displayError)) }"
+                 :role="errMsg ? 'alert' : 'status'" :title="errMsg || statusMsg || displayError">{{ errMsg || statusMsg || displayError }}</div>
           </template>
         </component>
         <p v-else-if="quickLoadFailed" class="game-recognition-message error" role="alert">游戏菜单加载失败</p>

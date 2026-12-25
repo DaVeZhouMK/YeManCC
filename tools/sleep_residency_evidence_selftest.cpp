@@ -142,6 +142,9 @@ int main(int argc, char** argv) {
             check(captured.size() == 1 && captured.front().first == "s0-low-power-residency", name + ": actual callback snippet emits one fact");
             check(captured.front().second.at("generation") == 771 && captured.front().second.at("fileTime") == "fixture-original-event-time", name + ": native context preserved");
             auto emitted = captured.front().second; emitted.erase("generation"); emitted.erase("fileTime");
+            check(emitted.at("originalFileTime100ns") == "123456789" && emitted.at("eventAgeAtCallbackMs") == 0,
+                  name + ": original 507 timestamp and callback age preserved");
+            emitted.erase("originalFileTime100ns"); emitted.erase("eventAgeAtCallbackMs");
             check(emitted == evidence, name + ": emitted assessment is the production header result");
             captured.clear(); outcomes.push_back({{"name", name}, {"evidence", evidence}});
         }

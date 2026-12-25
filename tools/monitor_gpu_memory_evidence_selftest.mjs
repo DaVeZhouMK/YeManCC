@@ -1,5 +1,5 @@
 // Offline native parser and actual high-frequency recorder; no hardware reads.
-import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {spawnSync} from 'node:child_process';
+import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {trackChild} from './fixtures/monitor_native_publication.mjs';
 import {fileURLToPath} from 'node:url';
 import {bootFixtureChildEnvironment} from './boot_modes_fixture/harness.mjs';
 import {createHash} from 'node:crypto';
@@ -7,7 +7,7 @@ import {withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
 import {monitorWorkspaceMsvc} from './fixtures/monitor_workspace_msvc.mjs';
 import {compileMonitorObject} from './ymcc_sim/global/monitor-input/compile-output.mjs';
 
-export function runGpuMemoryEvidence(requested){
+export function runGpuMemoryEvidence(requested){const child=trackChild();
 return withHwinfoFixtureOutput(requested,'gpu-memory-evidence',(task,env)=>{
 assert.equal(fs.readdirSync(task).length,0,'GPU evidence directory must be empty');
 env=bootFixtureChildEnvironment(task,env);
@@ -16,11 +16,11 @@ fs.mkdirSync(out);
 const digest=data=>createHash('sha256').update(data).digest('hex');
 const inputs=['native/main.cpp','native/monitor_detail_log.h','native/monitor_gpu_memory_evidence.h','native/monitor_presented_target.h','native/monitor_game_rates.h','native/monitor_gpu_selection.h',
  'tools/monitor_memory_publication_selftest.mjs','tools/monitor_gpu_memory_evidence_selftest.mjs',
- 'tools/fixtures/hwinfo_fixture_output.mjs','tools/fixtures/monitor_workspace_msvc.mjs',
+ 'tools/fixtures/hwinfo_fixture_output.mjs','tools/fixtures/monitor_native_publication.mjs','tools/fixtures/monitor_workspace_msvc.mjs',
  'tools/ymcc_sim/global/monitor-input/compile-output.mjs','tools/boot_modes_fixture/harness.mjs'];
 const snapshot=()=>Object.fromEntries(inputs.map(file=>[file,digest(fs.readFileSync(file))]));
 const pins=snapshot();
-const generation=spawnSync(process.execPath,['tools/monitor_memory_publication_selftest.mjs','--emit-source'],
+const generation=child.run(process.execPath,['tools/monitor_memory_publication_selftest.mjs','--emit-source'],
  {cwd:root,env,windowsHide:true,encoding:'utf8',timeout:30000,maxBuffer:3e6});
 assert.ifError(generation.error);
 assert.equal(generation.status,0,generation.stderr);
@@ -97,6 +97,21 @@ int main(int argc,char**argv){assert(argc==2);json checks=json::array(),examples
  auto hw=capture(amd);auto e=ymcc::monitordetail::gpuMemoryEvidence(hw.gpuReadings.best(),true,hw.gpuReadings);examples["local-AMD-original-label-pattern"]=e;
  const std::vector<Row> temperatureRows={{"CPU Package","C",42,0},{"CPU Tdie","X",43,0},
    {"CPU Tctl","C",151,0},{"CPU Tctl Power","C",44,0},{"GPU Temperature","C",45,1}};
+ {
+  const std::vector<Row> clocks={{"Core 0 Clock","MHz",4000,0,6},{"P-core 0 T0 Effective Clock","GHz",1.5,1,6},
+   {"E-core 1 Effective Clock","MHz",0,2,6},{"Core 4 T1 Effective Clock","kHz",2400000,0,0},
+   {"Core 0 Effective Clock","mHz",700,0,6},{"Core 0 Effective Clock","MHz",11000,0,6},
+   {"GPU Effective Clock","MHz",600,1,6},{"Core 0 Effective Clock (avg)","MHz",300,0,6},{"Core 1 Effective Clock","MHz",200,0,5}};
+  const auto on=capture(clocks),off=capture(clocks,false);
+  const auto detail=on.effectiveClockEvidence(true,true,true);
+  check("effective clocks retain label, sensor, thread, zero and units, not GPU/power/aliases",
+    detail["rows"]==json::array({{1,"p",0,0,1500},{2,"e",1,nullptr,0},{0,"core",4,1,2400}})&&detail["invalid"]==2);
+  check("effective detail never changes nominal clock or off-gate HUD",on.freqMhz==4000&&rawTop(on)==rawTop(off)&&!off.effectiveClocks);
+  check("replaced, stale and unreadable clocks suppressed",!on.effectiveClockEvidence(false,true,true).contains("rows")&&
+    !on.effectiveClockEvidence(true,false,true).contains("rows")&&!on.effectiveClockEvidence(true,true,false).contains("rows"));
+  const auto many=capture(std::vector<Row>(35,clocks[1])).effectiveClockEvidence(true,true,true);
+  check("effective clocks bounded and overflow explicit",many["rows"].size()==32&&many["excess"]==3);
+ }
  const auto tempOn=capture(temperatureRows),tempOff=capture(temperatureRows,false);
  const auto tempProof=tempOn.cpuTemperatureCandidates.record(true,true,tempOn.cpuTempValid);
  check("temperature counters explain candidate rejection without changing selection",tempProof["eligible"]==1&&tempProof["wrongUnit"]==1&&tempProof["outOfRange"]==1&&tempProof["excludedLabel"]==1&&tempOn.cpuTempValid&&tempOn.tempC==42&&rawTop(tempOn)==rawTop(tempOff));
@@ -244,6 +259,7 @@ int main(int argc,char**argv){assert(argc==2);json checks=json::array(),examples
     selected["displayed"]["captionKind"]=="exe"&&selected["displayed"]["atLeastOneFps"]==false);
  check("FPS evidence omits captions and stays outside the uniform cache",
     saved.back().find("private_")==std::string::npos&&!row.at("snapshot").contains("hwinfoFpsEvidence"));
+ check("actual recorder exposes clock absence only in detail",row.contains("cpuEffectiveClocks")&&!json::parse(row["snapshot"]["top"].get<std::string>()).contains("cpuEffectiveClocks"));
  check("actual recorder attaches zero eligible temperature candidates only to detail",row["cpuTemperatureCandidateEvidence"]["eligible"]==0&&row["cpuTemperatureCandidateEvidence"]["selectedTemperatureValid"]==false&&!json::parse(row["snapshot"]["top"].get<std::string>()).contains("cpuTemperatureCandidateEvidence"));
  check("detail reports selected GPU temperature separately from other admitted groups",row["gpuTemperatureEvidence"]["selectedGpuPresent"]==true&&row["gpuTemperatureEvidence"]["selectedGpuTemperatureValid"]==false&&row["gpuTemperatureEvidence"]["otherGpuGroupsWithTemperature"]==0);
  // The shared buffer labels group 1 iGPU and group 2 dGPU. Keep both
@@ -277,7 +293,7 @@ let log='';
 try{
  const linkObject=compileMonitorObject(out,'evidence',(objectFile,scratchEnv)=>{
   const {vc,env:compilerEnv}=monitorWorkspaceMsvc(scratchEnv.TEMP);
-  const built=spawnSync(vc,['/nologo','/std:c++20','/utf-8','/EHsc','/W4','/I'+root+'/native','/I'+root+'/deps/json',
+  const built=child.run(vc,['/nologo','/std:c++20','/utf-8','/EHsc','/W4','/I'+root+'/native','/I'+root+'/deps/json',
    cpp,'/Fo'+objectFile,'/Fe'+path.join(out,'evidence.exe')],
    {cwd:out,env:compilerEnv,encoding:'utf8',windowsHide:true,timeout:45000,maxBuffer:3e6});
   log=(built.stdout??'')+(built.stderr??'');
@@ -287,7 +303,7 @@ try{
  });
  const remaining=Math.floor(45000-(performance.now()-started));
  assert(remaining>0,'GPU evidence compile exhausted the run budget');
- const run=spawnSync(path.join(out,'evidence.exe'),[resultFile],{cwd:out,env,windowsHide:true,timeout:remaining,encoding:'utf8',maxBuffer:3e6});
+ const run=child.run(path.join(out,'evidence.exe'),[resultFile],{cwd:out,env,windowsHide:true,timeout:remaining,encoding:'utf8',maxBuffer:3e6});
  log+=(run.stdout??'')+(run.stderr??'');
  assert.ifError(run.error);
  assert.equal(run.status,0,log.slice(-4500));
@@ -305,7 +321,7 @@ try{
 }finally{
  fs.writeFileSync(path.join(out,'BUILD.log'),log,{flag:'wx'});
 }
-});
+},{retainScratch:child.pending});
 }
 if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){
  assert.equal(process.argv.length,2,'Use YMCC_GPU_MEMORY_EVIDENCE_OUT for a fresh explicit output');

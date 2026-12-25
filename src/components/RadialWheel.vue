@@ -300,3 +300,37 @@ defineExpose({pointer,gamepad,back,footer});
 <style scoped>
 .radial-value-bubble{filter:drop-shadow(0 8px 18px #030c1b99)}.value-bubble-surface{fill:#13283bf7;stroke:#80d4ff;stroke-width:1.5}.value-bubble-label{fill:#cbeaff;font-size:14px;font-weight:600}.radial-value-bubble .dial-value{fill:#effbff;font-size:34px;font-weight:650;filter:drop-shadow(0 0 8px #6cd4ff88)}.radial-value-bubble .dial-value--choice{font-size:24px}.value-bubble-hint{fill:#a2bfd2;font-size:10px}.value-slider-track{stroke:#36536b;stroke-width:8;stroke-linecap:round}.value-slider-fill{stroke:#83dfff;stroke-width:8;stroke-linecap:round;filter:drop-shadow(0 0 5px #48c9ff99)}.value-slider-thumb{fill:#e8fbff;stroke:#8be2ff;stroke-width:3;filter:drop-shadow(0 0 8px #67d9ff)}.value-slider-thumb:focus-visible{outline:none;stroke:#fff;stroke-width:5}.radial-value-bubble .dial-range{fill:#9cb9ce;font-size:11px}
 </style>
+
+<style>
+/* Same sectors in the workbench and the independent transparent wheel.
+   The latter does not load the app shell or its global element resets. */
+:root[data-theme="blue-black"] .radial-wheel {
+  --wheel-action-radius:8px;--sector-picked:#163b5d;--sector-ink:#f1f8ff;--sector-bg:#0b1420f5;--sector-inner:#111e2c;--sector-edge:#34495e;
+  --sector-accent:#42b4ff;--sector-data:#88d4ff;--sector-text:#e8eef5;
+}
+:root[data-theme="red-black"] .radial-wheel {
+  --sector-bg:#190608f5;--sector-inner:#290b0e;--sector-edge:#963024;
+  --sector-accent:#ff4937;--sector-data:#fff13e;--sector-text:#fff3e3;
+}
+:root[data-theme="cyberpunk"] .radial-wheel {
+  --sector-bg:#12171bf5;--sector-inner:#242b31;--sector-edge:#94504c;
+  --sector-accent:#ffe739;--sector-data:#65ebf4;--sector-text:#f7f8ef;
+}
+:root:is([data-theme="blue-black"],[data-theme="red-black"],[data-theme="cyberpunk"]) .radial-wheel {
+  & .wheel-sector {fill:var(--sector-bg);stroke:var(--sector-edge)}
+  & .wheel-child {fill:var(--sector-inner)}
+  & .sector-parent .wheel-sector {stroke:var(--sector-data)}
+  & .sector-icon,& .level-arc {color:var(--sector-accent)}
+  & :is(.sector-label,.level-label,.value-bubble-label) {fill:var(--sector-text)}
+  & :is(.sector-control-value,.level-number,.dial-value) {fill:var(--sector-data);filter:none}
+  & .sector-selected {
+    & .wheel-sector {fill:var(--sector-picked,var(--sector-accent));stroke:var(--sector-text)}
+    & .sector-icon {color:var(--sector-ink,#100e0d)}
+    & :is(.sector-label,.sector-control-value) {fill:var(--sector-ink,#100e0d)}
+  }
+  & :is(.level-surface,.value-bubble-surface) {fill:var(--sector-bg);stroke:var(--sector-accent)}
+  & :is(.level-track,.dial-sector) {stroke:var(--sector-edge)}
+  & :is(.wheel-input-scope,.wheel-status) {color:var(--sector-text)}
+  & .wheel-actions button {background:var(--sector-bg);color:var(--sector-text);border-color:var(--sector-edge);border-radius:var(--wheel-action-radius,3px)}
+}
+</style>

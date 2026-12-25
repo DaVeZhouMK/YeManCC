@@ -368,6 +368,8 @@ ${splitSequenceCapture?'    static unsigned long long nextDiagnosticReadSequence
     [[maybe_unused]] const bool msiInputSource=false;
     const bool usedPhysicalReader=false; // This existing fixture exercises only the canonical XInput branch.
     [[maybe_unused]] const struct {ULONGLONG tick=0;} deckRead;
+    [[maybe_unused]] const bool dualLive=false; // Same XInput-only source timing.
+    [[maybe_unused]] const struct {ULONGLONG tick=0;} dualRead;
     const struct {ULONGLONG tick=0;unsigned readerPid=0,packet=0,actualSlot=4;unsigned long long sequence=0;XINPUT_GAMEPAD pad{};} physicalReaderSample;
 ${sourceCapture}
     return statusSourceWindow;
@@ -392,6 +394,10 @@ static json lifecycleNotes=json::array(),queueReasons=json::array(),protectionEd
 static bool throwNextLifecycleLog=false;
 static bool inputHostAdmitSelectedPhysicalSource(){++admissionCalls;return mockSourceAdmitted;}
 static bool inputHostTargetReturnMayQueueColdStart(){return false;} // No cold-return owner/IO is present in this display fixture.
+namespace ymcc::sonydual {
+static bool mockColdHint=false;
+static bool mayQueueColdStart(){return mockColdHint;}
+}
 static void xinputSlotsEnsurePreTargetBoundaryDiscovery(){++boundaryCalls;}
 static void appendNativeLifecycleLog(const char* event,const json& fields){lifecycleNotes.push_back({{"event",event},{"fields",fields}});if(throwNextLifecycleLog){throwNextLifecycleLog=false;throw std::runtime_error("inert log-port write failure");}}
 static bool protectionEdgeProduction(const json& virtualOutput){
@@ -542,7 +548,7 @@ static void sourceReceipt(const char* id,const json& receipt,const char* tone){p
 static auto context(){return ymcc::VirtualOutputAdmissionStatus::Context{g_inputHostEpochMirror.load(),currentPowerGeneration(),g_inputHostPresentationWorkGeneration.load()};}
 static bool waiting(){const auto r=inputHostPresentationRequest();std::lock_guard<std::mutex> l(g_inputHostPersonaMx);return g_inputHostAdmissionStatus.pending(r,context());}
 // Every display case starts a fresh actual R3 object; no algorithm is copied.
-static void reset(){mockGpd=false;g_psEndpointOwnership.clear();std::destroy_at(&g_virtualStartProtection);std::construct_at(&g_virtualStartProtection);ownerAtDispatch=false;g_inputHostLifecycleWorkRequested.afterExchange={};g_inputHostLifecycleWorkInFlight.afterExchange={};g_inputHostLifecycleWorkRequested.store(false);g_inputHostLifecycleWorkInFlight.store(false);g_inputHostPresentationWorkGeneration.store(0);g_inputHostAdmissionStatus=ymcc::VirtualOutputAdmissionStatus{};g_externalPriorityVirtualSuspended.store(false);g_inputHostFaultHoldsStart.store(false);g_inputHostRecoveryPending.store(false);g_inputHostRecoveryFallbackState.store(0);g_msiOwnedReturnWorking.store(false);g_msiOwnedReturnFailed.store(false);g_powerLifecycle.store(PowerLifecycle::Ready);g_inputHostEpoch=42;g_inputHostEpochMirror.store(42);mockPower=7;mockTick+=10000;g_xinputTopologyEpoch.store(9);mockReadStarted=mockTick-1;mockReadPower=mockPower;mockReadTopology=9;mockSourceWindow={1,mockReadStarted,mockTick,mockPower,9,true};g_realStickTest.enabled=true;configureProduction("elite",true);mockBound="elite";mockAlive=g_inputHostPrepared=g_inputHostNeutralized=g_inputHostActive=true;g_machineIdentity.resolved=false;g_machineIdentity.family=YmccFamily::Unknown;g_inputHostTransportFault=g_inputHostReleaseQuarantined=mockMsi=false;g_inputHostMx.deny=false;g_inputHostMx.afterTryLock={};g_virtualOutputSuppression={};g_xinputPhysicalSourceLocked=false;g_msiDinputRouteDinputArmed.store(false);mockSourceAdmitted=false;mockPersonaTransition=false;beforeQueue={};g_inputHostExitFence.store(false);g_inputHostExitFenceRefusals.store(0);g_inputHostExitFenceRefusalRows.store(0);g_inputHostLifecycleWorkQueue.clear();g_inputHostSwitchRecoveryStartDeadline=g_inputHostSwitchRecoveryStartRequestId=g_inputHostSwitchRecoveryStartPower=0;ymcc::inputHost::queuedPlayerStart::lastExpiredPlayerWorkNoted.store(0);timeoutNotes=json::array();g_hidHideStartDeferredLogged=false;g_hidHideStartDeferredSinceTick=g_hidHideLastStartAttemptTick=0;admissionCalls=boundaryCalls=queueCalls=dirtyCalls=0;throwNextLifecycleLog=false;lifecycleNotes=queueReasons=json::array();}
+static void reset(){mockGpd=false;ymcc::sonydual::mockColdHint=false;g_psEndpointOwnership.clear();std::destroy_at(&g_virtualStartProtection);std::construct_at(&g_virtualStartProtection);ownerAtDispatch=false;g_inputHostLifecycleWorkRequested.afterExchange={};g_inputHostLifecycleWorkInFlight.afterExchange={};g_inputHostLifecycleWorkRequested.store(false);g_inputHostLifecycleWorkInFlight.store(false);g_inputHostPresentationWorkGeneration.store(0);g_inputHostAdmissionStatus=ymcc::VirtualOutputAdmissionStatus{};g_externalPriorityVirtualSuspended.store(false);g_inputHostFaultHoldsStart.store(false);g_inputHostRecoveryPending.store(false);g_inputHostRecoveryFallbackState.store(0);g_msiOwnedReturnWorking.store(false);g_msiOwnedReturnFailed.store(false);g_powerLifecycle.store(PowerLifecycle::Ready);g_inputHostEpoch=42;g_inputHostEpochMirror.store(42);mockPower=7;mockTick+=10000;g_xinputTopologyEpoch.store(9);mockReadStarted=mockTick-1;mockReadPower=mockPower;mockReadTopology=9;mockSourceWindow={1,mockReadStarted,mockTick,mockPower,9,true};g_realStickTest.enabled=true;configureProduction("elite",true);mockBound="elite";mockAlive=g_inputHostPrepared=g_inputHostNeutralized=g_inputHostActive=true;g_machineIdentity.resolved=false;g_machineIdentity.family=YmccFamily::Unknown;g_inputHostTransportFault=g_inputHostReleaseQuarantined=mockMsi=false;g_inputHostMx.deny=false;g_inputHostMx.afterTryLock={};g_virtualOutputSuppression={};g_xinputPhysicalSourceLocked=false;g_msiDinputRouteDinputArmed.store(false);mockSourceAdmitted=false;mockPersonaTransition=false;beforeQueue={};g_inputHostExitFence.store(false);g_inputHostExitFenceRefusals.store(0);g_inputHostExitFenceRefusalRows.store(0);g_inputHostLifecycleWorkQueue.clear();g_inputHostSwitchRecoveryStartDeadline=g_inputHostSwitchRecoveryStartRequestId=g_inputHostSwitchRecoveryStartPower=0;ymcc::inputHost::queuedPlayerStart::lastExpiredPlayerWorkNoted.store(0);timeoutNotes=json::array();g_hidHideStartDeferredLogged=false;g_hidHideStartDeferredSinceTick=g_hidHideLastStartAttemptTick=0;admissionCalls=boundaryCalls=queueCalls=dirtyCalls=0;throwNextLifecycleLog=false;lifecycleNotes=queueReasons=json::array();}
 static void dead(){mockAlive=g_inputHostPrepared=g_inputHostNeutralized=g_inputHostActive=false;}
 static void test(const char* id,const std::function<void()>& body){static const std::vector<std::string> selected=${JSON.stringify(selectedCases).replace('[','{').replace(']','}')};if(!selected.empty()&&std::find(selected.begin(),selected.end(),std::string(id))==selected.end())return;reset();const unsigned before=assertions;try{body();cases.push_back({{"id",id},{"passed",true},{"assertions",assertions-before}});}catch(const std::exception& e){++failed;cases.push_back({{"id",id},{"passed",false},{"assertions",assertions-before},{"error",e.what()}});}}
 int main(){
@@ -695,6 +701,12 @@ int main(){
    require(!waiting()&&queueCalls==1&&g_inputHostLifecycleWorkRequested.load(),"late GPD source queues original Start once");
    require(g_virtualStartProtection.view(mockTick).requestId==ticket.requestId,"late GPD source never renews request");
   }
+  reset();configureProduction("dualsense-edge",true);dead();mockGpd=true;
+  const auto edge=g_virtualStartProtection.admit("dualsense-edge",mockTick);
+  admissionProduction();require(waiting()&&queueCalls==0,"no Sony report keeps GPD waiting");
+  ymcc::sonydual::mockColdHint=true;admissionProduction();
+  require(edge.accepted&&edge.requestId&&!waiting()&&queueCalls==1&&g_inputHostLifecycleWorkRequested.load()&&
+      g_virtualStartProtection.view(mockTick).requestId==edge.requestId,"Sony hint queues original worker without renewing ticket");
   reset();configureProduction("steamdeck",true);dead();mockGpd=true;mockPersonaTransition=true;
   admissionProduction();require(queueCalls==1,"old target can still reach its persona transition");
  });

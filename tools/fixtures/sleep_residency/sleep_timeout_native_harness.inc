@@ -353,6 +353,8 @@ static LRESULT s0WakeMessageNative(WPARAM w,LPARAM l){
     // replay drives the positive post-hibernate projection separately.
     const ULONGLONG g_sgAcceptedS4WakeFileTime=0;
     const auto hardwareWriteAllowed=[](){return false;};
+    // The static wake schedule harness owns scan admission and timer delivery.
+    const auto sgStaticScanResumeButtonDelay=[](ULONGLONG,ULONGLONG,auto){};
 #include "production_late_wake_message.inc"
 }
 static LRESULT s0WakeMessage(WPARAM,LPARAM reason){
@@ -473,12 +475,24 @@ static unsigned runTests(){
               facts.back().second.at("originalHumanIntent100ns")==provisional,
               "preserve both original Windows time and provisional receipt");
     });
+    scenario("delayed provisional timer after long sleep is not a confirmed 506 or a retry",[]{
+        sgSleepTimeoutObserveSuspend();at(27471779);sgSleepTimeoutTick();
+        check(facts.size()==2&&facts.back().second.at("reason")=="observation-dispatch-window-expired"&&
+              !apiCalls&&!unselectedTimeoutSourceCalls&&timerWrites==1&&!timers.count(timeoutTimerId),
+              "late timer retires without a new read, deadline or power action");
+        const auto& info=facts.back().second.at("timerDeliveryV1");
+        check(info.at("observationExpiryCheck100ns")==std::to_string(fixtureFileTime)&&
+              info.at("observationElapsedMs")==27471779&&info.at("expiredEntryFileTime100ns").is_null()&&
+              info.at("expiryCheck100ns").is_null()&&info.at("handlerVisits")==1,
+              "provisional age remains separate from missing original entry proof");
+    });
     scenario("timeout handler evidence stays bounded and scoped to the original arm",[]{
         arm();at(239998);sgSleepTimeoutTick();at(239999);sgSleepTimeoutTick();
         sgSleepTimeoutStop("test-stop");
         const auto& info=facts.back().second.at("timerDeliveryV1");
         check(info.at("handlerVisits")==2&&info.at("firstHandlerTickMs")==339998&&
               info.at("lastHandlerTickMs")==339999&&info.at("phaseAtStop")=="armed"&&
+              info.at("observationExpiryCheck100ns").is_null()&&info.at("observationElapsedMs").is_null()&&
               info.at("expiredEntryFileTime100ns").is_null()&&info.at("expiryCheck100ns").is_null(),
               "early messages are visits, not dispatches");
         check(facts.size()==2&&timerWrites==3&&!apiCalls,"no per-visit journal write or added timer");

@@ -46,7 +46,7 @@ export function pinActivationBuild(out) {
 
 export function pinMonitorBuild(out,kind) {
   if(kind==='reader'||kind==='publisher')return pinBuild(out,kind,[kind+'.obj'],kind+'-linked-artifacts.json');
-  if(kind==='fps1-native'||kind==='frame-native'||kind==='detail-bounds')return pinBuild(out,kind,[kind+'.obj']);
+  if(kind==='fps1-native'||kind==='frame-native'||kind==='detail-bounds'||kind==='snapshot-envelope'||kind==='control')return pinBuild(out,kind,[kind+'.obj']);
   if(kind==='target')return pinBuild(out,kind,['target.obj','monitor_lossless_window_selftest.obj']);
   if(kind==='producer-time')return pinBuild(out,kind,['producer-time.obj']);
   throw Error('Unsupported monitor build');

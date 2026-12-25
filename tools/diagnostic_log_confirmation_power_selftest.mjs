@@ -32,9 +32,19 @@ async function run(name,test){
     const power=load(read('src/bridge/powerLifecycleState.ts'),{'./ipc':ipc});
     const module=load(read('src/bridge/diagnosticLogMaintenance.ts'),{'./ipc':ipc,'./powerLifecycleState':power});
     const gates={gyro:true,virtual:false};
-    const receipt={protocol:'ymcc.current-diagnostic-logs.v3',ok:true,busy:false,captured:true,pauseAcknowledged:true,
+    const receipt={protocol:'ymcc.current-diagnostic-logs.v4',ok:true,busy:false,captured:true,pauseAcknowledged:true,
         deleteAttempted:true,restored:true,originalGates:gates,restoredGates:gates,pauseError:'',deleteError:'',restoreError:'',
         files:module.CURRENT_DIAGNOSTIC_LOG_FILES.map(name=>({name,state:'missing',error:''}))};
+    assert.equal(receipt.files.length,19);
+    assert.equal(receipt.files.at(-1).name,'virtual-gamepad-frames.log');
+    for(const version of [1,2,3,4]){
+        const files=receipt.files.slice(0,15+version);
+        const validate=rows=>module.deleteCurrentDiagnosticLogs({current:()=>true,wire:{}},
+            async()=>({...receipt,protocol:'ymcc.current-diagnostic-logs.v'+version,files:rows}));
+        assert.equal((await validate(files)).ok,true);
+        assert.equal((await validate(files.slice(1))).ok,false);
+        if(version<4)assert.equal((await validate(receipt.files)).ok,false);
+    }
     const first=deferred(), stop=power.onSharedPowerLifecycle(state=>{if(power.isSharedPowerLifecycleAdmitted(state))first.resolve();});
     await first.promise;
     const panel=vue.markRaw({isConnected:true,contains:()=>false}), opener=vue.markRaw({}), props=vue.reactive({active:true});
@@ -79,7 +89,7 @@ await run('terminal receipt remains visible to the owner but does not cue the re
     const terminal=hold();await open();const pending=confirm();assert.equal(calls.length,1);
     publish(ready(5,13));
     const gates={gyro:false,virtual:true};
-    terminal.resolve({protocol:'ymcc.current-diagnostic-logs.v3',ok:true,busy:false,captured:true,pauseAcknowledged:true,
+    terminal.resolve({protocol:'ymcc.current-diagnostic-logs.v4',ok:true,busy:false,captured:true,pauseAcknowledged:true,
         deleteAttempted:true,restored:true,originalGates:gates,restoredGates:gates,pauseError:'',deleteError:'',restoreError:'',
         files:module.CURRENT_DIAGNOSTIC_LOG_FILES.map(name=>({name,state:'missing',error:''}))});
     await pending;assert.equal(calls.length,1);assert.equal(cues(),0);

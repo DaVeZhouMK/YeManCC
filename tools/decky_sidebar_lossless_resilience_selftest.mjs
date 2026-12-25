@@ -102,14 +102,14 @@ await check('configuration confirmation clears processing while actual runtime n
  f.socket.emit('message',{type:'snapshot',runId,snapshot:updated});assert.equal(f.client.snapshot().snapshot.game.fields.losslessScaling.value,'on');assert.equal(f.client.snapshot().snapshot.game.fields.losslessScaling.supported,true);assert.match(f.client.snapshot().notice,/实际插帧待确认/);f.client.dispose();
 });
 await check('missing action reply preserves unrelated data and disables unknown LS state',async()=>{const f=clientFixture(),operation=f.client.mutate('game.setField',{field:'losslessScaling',value:'on'});const rejected=assert.rejects(operation,/未确认/);f.c.fire(18000);await rejected;const state=f.client.snapshot();assert.equal(state.busy,false);assert.equal(state.snapshot.ready,true);assert.equal(state.snapshot.game.fields.losslessScaling.supported,false);assert.equal(state.snapshot.game.fields.losslessScaling.value,'unknown');assert.equal(state.snapshot.fan.preset,'balanced');assert.equal(f.socket.sent.filter(x=>x.command==='game.setField').length,1);assert.equal(f.socket.sent.at(-1).command,'snapshot');f.client.dispose();});
-function adapterFixture(){
+function adapterFixture(origin=1234567890.75){
  const c=clock(),api=load('src/bridge/deckyLosslessState.ts',c),game={pid:1,processCreated:'birth',path:'fixture.exe'};
  const document={xml:'fixture-xml',profile:{enabled:true},configuredEnabled:true,controlAvailable:true,running:false,enabled:false};
  const state={game,power:{generation:1,phase:'ready',known:true,suspendSerial:0,observedNotificationSequence:1,publicationRevision:1,hardwareWritesAllowed:true},document,owner:async()=>({confirmed:false,runtimeConfirmed:null,notice:'小黄鸭实际状态待确认'}),locked:false,releases:0,calls:0,ownerArgs:null,fenced:false,powerHook:null,readHook:null};
  const shared=load('src/bridge/powerLifecycleState.ts',c,{'./ipc':{}});
- const adapter=load('src/bridge/losslessScaling.ts',c,{'../components/yLosslessOptions':{ySettings:()=>undefined},'./powerLifecycleState':{captureSharedPowerPublicationPermit:()=>shared.captureSharedPowerPublicationPermit(()=>state.power)},'./deckyLosslessState':api,'./api':{powerLifecycle:{get:async()=>{return (await state.powerHook?.())??state.power;}}},'./quickapp':{getLosslessGameState:async()=>{await state.readHook?.();return await state.document;},setLosslessScalingEnabled:async(...args)=>{state.calls++;state.ownerArgs=args;return state.owner(...args)},onLosslessScalingChanged:()=>()=>{}},'./gamePolicyTarget':{getPolicyGame:()=>state.game},'./deckyGameActions':{gameMirrorIdentity:g=>g?JSON.stringify([g.pid,g.processCreated,g.path]):''},'./quickActionLock':{tryAcquireQuickAction:()=>{if(state.locked)return null;state.locked=true;return()=>{state.locked=false;state.releases++}}}});
+ const adapter=load('src/bridge/losslessScaling.ts',{...c,performance:{get timeOrigin(){if(origin===null)throw Error('clock unavailable');return origin;}}},{'../components/yLosslessOptions':{ySettings:()=>undefined},'./powerLifecycleState':{captureSharedPowerPublicationPermit:()=>shared.captureSharedPowerPublicationPermit(()=>state.power)},'./deckyLosslessState':api,'./api':{powerLifecycle:{get:async()=>{return (await state.powerHook?.())??state.power;}}},'./quickapp':{getLosslessGameState:async()=>{await state.readHook?.();return await state.document;},setLosslessScalingEnabled:async(...args)=>{state.calls++;state.ownerArgs=args;return state.owner(...args)},onLosslessScalingChanged:()=>()=>{}},'./gamePolicyTarget':{getPolicyGame:()=>state.game},'./deckyGameActions':{gameMirrorIdentity:g=>g?JSON.stringify([g.pid,g.processCreated,g.path]):''},'./quickActionLock':{tryAcquireQuickAction:()=>{if(state.locked)return null;state.locked=true;return()=>{state.locked=false;state.releases++}}}});
  const context={gameIdentity:JSON.stringify([game.pid,game.processCreated,game.path]),generation:1,gameAdmission:{lossless:'fixture-xml'},checkpoint:()=>{if(state.fenced)throw Error('FENCE_REVOKED');}};
- return {c,state,adapter,context,run:(value='on')=>adapter.setLosslessFromMirror({field:'losslessScaling',value},{...context,gameActionPermit:shared.captureSharedPowerPublicationPermit(()=>state.power)})};
+ return {c,state,adapter,context,run:(value='on',diagnostic)=>adapter.setLosslessFromMirror({field:'losslessScaling',value},{...context,gameActionPermit:shared.captureSharedPowerPublicationPermit(()=>state.power)},diagnostic)};
 }
 await check('actual Decky adapter never fabricates confirmation from owner no-feedback',async()=>{const f=adapterFixture();const r=await f.run();assert.equal(r.pending,true);assert.equal(r.applied,false);assert.match(r.notice,/LosslessScaling/);assert.equal(f.state.calls,1);assert.equal(f.state.releases,1);});
 await check('same-generation publication retires a held Decky preflight',async()=>{
@@ -240,6 +240,50 @@ await check('unapplied action emits partial and false ok while completed remains
  const result=await api.waitForDeckyLosslessAction(async()=>({applied:false,pending:true}),()=>{},(event,detail)=>events.push({event,...detail}));await flush();
  assert.equal(result.result.applied,false);const receipt=events.find(e=>e.event==='lossless-action-finished');
  assert.equal(receipt.ok,false);assert.equal(receipt.completed,true);assert.equal(receipt.applied,false);assert.equal(receipt.pending,true);assert.equal(receipt.stage,'partial');assert.equal(c.timers.size,0);
+});
+await check('action trace links two identical failures and one timeout without changing actions',async()=>{
+ const f=adapterFixture(),events=[],emit=(event,detail)=>events.push({event,...detail});
+ f.state.owner=async()=>{throw Error('private');};
+ for(let i=0;i<2;i++)await assert.rejects(f.run('on',emit));
+ const held=deferred();f.state.owner=()=>held.promise;
+ const action=f.run('off',emit);await flush();f.c.fire(40000);await action;
+ held.reject(Error('private'));await flush();
+ assert.equal(events.length,7);
+ assert.deepEqual(events.map(r=>Array.from(r.actionTraceV1)),[1,1,2,2,3,3,3].map(i=>[1234567890,i]));
+ assert.equal(f.state.releases,3);assert.equal(f.state.calls,3);
+ assert.equal(f.c.timers.size,0);assert(!JSON.stringify(events).includes('private'));
+ fs.writeFileSync(path.join(task,'validation/lossless-action-traces.jsonl'),events.map(r=>JSON.stringify(r)+'\n').join(''));
+ for(const origin of [null,0,Number.NaN,Number.MAX_SAFE_INTEGER+1]){
+  const other=adapterFixture(origin),seen=[];
+  await other.run('on',(event,detail)=>seen.push(detail));await flush();
+  assert.equal(other.state.calls,1);assert.equal(other.state.releases,1);
+  assert.equal(seen.length,2);assert(seen.every(r=>!('actionTraceV1' in r)));
+ }
+});
+await check('failure telemetry separates read, admission, owner and power without raw errors',async()=>{
+ const receipts=[];
+ for(const phase of ['power-entry','read','admission','power-before-owner','owner','power-after-owner']){
+  const f=adapterFixture(),events=[];let powers=0;
+  const fail=()=>{throw Error('private-path-or-game');};
+  f.state.powerHook=()=>{if(++powers===({'power-entry':1,'power-before-owner':2,'power-after-owner':3})[phase])fail();};
+  if(phase==='read')f.state.readHook=fail;
+  if(phase==='admission')f.state.document.controlAvailable=false;
+  if(phase==='owner')f.state.owner=fail;
+  await assert.rejects(f.run('on',(event,detail)=>events.push({event,...detail})));await flush();
+  assert.equal(events.length,2);assert.equal(events[1].stage,'failed');
+  assert.equal(events[1].actionPhaseV1,phase);assert.equal(events[1].requestedOnV1,true);
+  receipts.push(events[1]);
+  assert(!JSON.stringify(events).includes('private'));assert.equal(f.c.timers.size,0);assert.equal(f.state.releases,1);
+ }
+ const f=adapterFixture(),events=[],held=deferred();f.state.owner=()=>held.promise;
+ const action=f.run('off',(event,detail)=>events.push({event,...detail}));await flush();
+ f.c.fire(40000);await flush();assert.equal((await action).pending,true);
+ assert.equal(events.at(-1).actionPhaseV1,'owner');assert.equal(events.at(-1).requestedOnV1,false);
+ held.reject(Error('private'));await flush();assert.equal(events.at(-1).stage,'late');
+ assert.equal(events.at(-1).actionPhaseV1,'owner');assert.equal(f.state.releases,1);
+ receipts.push(...events.slice(1));
+ assert.equal(receipts.length,8);assert(!JSON.stringify(receipts).includes('private'));
+ fs.writeFileSync(path.join(task,'validation/lossless-failure-receipts.jsonl'),receipts.map(r=>JSON.stringify(r)+'\n').join(''));
 });
 const requested=[];for(let i=2;i<process.argv.length;i++){if(process.argv[i]!=='--case'||!process.argv[i+1])throw Error('Use repeated --case with an exact original name');requested.push(process.argv[++i]);}
 assert.equal(new Set(requested).size,requested.length,'Duplicate case selection');assert.equal(new Set(registry.map(r=>r.name)).size,registry.length,'Duplicate original case');

@@ -138,6 +138,7 @@ struct SnapshotCopyEvidence {
     unsigned long long readCalls = 0, writeCalls = 0;
     const char* writerBoundaryField = nullptr;
     const char* writerBoundaryState = nullptr;
+    unsigned long long writerSizeTickMs = 0, writerSizeUtc100ns = 0;
     const char* sourceReadDigestState = nullptr;
     std::array<unsigned char, 32> sourceReadSha256{};
 };
@@ -195,6 +196,19 @@ inline bool snapshotSharedLog(const fs::path& source, const fs::path& destinatio
             return;
         }
         boundary = "captured-under-writer-lock";
+        // Two clock domains observed after size capture, before releasing the
+        // existing writer lock. No clock reads on ordinary appends or rotations.
+        if (evidence && writerSync && writerBoundaryField) {
+            const std::string_view field(writerBoundaryField);
+            if (field == "nativeDetailWriterBoundary" || field == "nativeLifecycleWriterBoundary" ||
+                field == "virtualGamepadWriterBoundary") {
+                evidence->writerSizeTickMs = GetTickCount64();
+                FILETIME utc{};
+                GetSystemTimeAsFileTime(&utc);
+                evidence->writerSizeUtc100ns = (static_cast<unsigned long long>(utc.dwHighDateTime) << 32) |
+                                               utc.dwLowDateTime;
+            }
+        }
         if (evidence) { evidence->sourceSizeKnown = true; evidence->sourceBytesAtOpen = static_cast<unsigned long long>(size.QuadPart); }
     };
     if (writerSync) {

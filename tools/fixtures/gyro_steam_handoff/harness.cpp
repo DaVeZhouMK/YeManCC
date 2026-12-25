@@ -22,6 +22,17 @@ static std::string inputHostConfiguredPersona(){return "steamdeck";}
 static void appendNativeLifecycleLog(const char*,const json&){}
 // PRODUCTION_FUNCTIONS
 // PRODUCTION_BLEND
+static json admissionOwnerReceipt() {
+    return json{
+        // PRODUCTION_OWNER_WIRE
+    };
+}
+static json triggerReceipt(const XINPUT_GAMEPAD& canonicalPad) {
+    // PRODUCTION_TRIGGER_CALL
+    return json{
+        // PRODUCTION_TRIGGER_WIRE
+    };
+}
 static void configure(const json& motion) {
     const bool targetGyroEnabled=true;
     const bool triggerResolved=motion.value("fixtureTriggerResolved",true);
@@ -90,7 +101,10 @@ int main(){try {
         configure(json{{"activePreset","steam"},{"motionMode",mode},{"motionTrigger","LT"}});
         pad.bLeftTrigger=pressed?255:0;pad.sThumbRX=3123;pad.sThumbRY=-4321;
         check(g_realStickTest.motionEnabled&&g_realStickTest.motionActionEnabled,"Steam retains sensor lifecycle demand");
-        check(!inputCaptureMotionTriggered(pad),"Steam bypasses all local trigger modes");
+        const auto receipt=triggerReceipt(pad);
+        check(receipt.at("motionTriggered")==false,"Steam bypasses all local trigger modes");
+        check(receipt.at("motionTriggerGateV1")=="steam-controlled","Steam trigger receipt");
+        check(admissionOwnerReceipt().at("triggerOwner")=="steam","Steam admission owner");
         g_realStickTest.velocityAccumulatedX=999;g_realStickTest.velocityAccumulatedY=-456;
         // Even a stale caller claiming triggered=true must not map Steam locally.
         const auto c=inputCaptureProcessMotionContribution(sensor,1.0/120.0,true,true,true,pad);
@@ -109,19 +123,32 @@ int main(){try {
     check(g_realStickTest.motionEnabled&&g_realStickTest.motionActionEnabled&&!inputCaptureMotionTriggered(pad),"stale local trigger and output cannot block Steam sensor lifecycle");
     configure(json{{"activePreset","fps"},{"motionMode","off"},{"motionTrigger","LT"}});
     pad.sThumbRX=pad.sThumbRY=0;pad.bLeftTrigger=0;
-    check(!inputCaptureMotionTriggered(pad),"FPS remains LT-held after Steam");
+    const auto hold=triggerReceipt(pad);
+    check(hold.at("motionTriggered")==false,"FPS remains LT-held after Steam");
+    check(hold.at("motionTriggerGateV1")=="hold","hold trigger receipt");
+    check(admissionOwnerReceipt().at("triggerOwner")=="ymcc","local owner after Steam");
     pad.bLeftTrigger=255;
     const auto fps=inputCaptureProcessMotionContribution(sensor,1.0/120.0,true,inputCaptureMotionTriggered(pad),true,pad);
     check(fps.mapped&&fps.shortX!=0&&fps.shortY!=0,"FPS resumes local motion on LT");
     check(sensorAck(fps,false)&&!sensorAck(MotionContribution{},true),"local ACK still requires mapped motion");
     configure(json{{"activePreset","custom"},{"motionMode","toggle"},{"motionTrigger","LT"}});
-    check(inputCaptureMotionTriggered(pad),"custom toggle turns on");
+    const auto toggle=triggerReceipt(pad);
+    check(toggle.at("motionTriggered")==true,"custom toggle turns on");
+    check(toggle.at("motionTriggerGateV1")=="toggle" && g_realStickTest.motionToggleStatus,"toggle trigger receipt");
     configure(json{{"activePreset","steam"},{"motionMode","toggle"},{"motionTrigger","LT"}});
     check(!g_realStickTest.motionToggleStatus&&!g_realStickTest.motionTogglePressed,"owner switch clears toggle");
     configure(json{{"activePreset","custom"},{"motionMode","toggle"},{"motionTrigger","LT"}});
     check(!g_realStickTest.motionToggleStatus&&!g_realStickTest.motionTogglePressed,"returning local starts without stale toggle");
     configure(json{{"activePreset","racing"},{"motionMode","on"},{"motionTrigger",""}});
-    check(inputCaptureMotionTriggered(pad),"racing always-on remains local");
+    const auto inverse=triggerReceipt(pad);
+    check(inverse.at("motionTriggered")==true,"racing always-on remains local");
+    check(inverse.at("motionTriggerGateV1")=="inverse","inverse trigger receipt");
+    configure(json{{"activePreset","fps"},{"fixtureTriggerResolved",false}});
+    const auto unresolved=triggerReceipt(pad);
+    check(unresolved.at("motionTriggered")==false && unresolved.at("motionTriggerGateV1")=="unresolved","unresolved trigger receipt");
+    configure(json{{"activePreset","fps"},{"fixtureTriggerResolved",false},{"enabled",false}});
+    const auto disabled=triggerReceipt(pad);
+    check(disabled.at("motionTriggered")==false && disabled.at("motionTriggerGateV1")=="action-disabled","disabled before unresolved");
     configure(json{{"activePreset","steam"},{"enabled",false}});
     check(!g_realStickTest.motionEnabled&&!inputCaptureMotionTriggered(pad),"explicit gyro OFF remains off");
     std::cout<<json{{"status","pass"},{"checks",checks},{"deviceIo",false},{"physicalAcceptance",false}}.dump()<<std::endl;return 0;

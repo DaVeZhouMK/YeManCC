@@ -284,6 +284,48 @@ for(const fault of ['presence','value','persistent','power','malformed']){
 }
 side='ac'
 console.log('PASS bounded AC/DC recovery after a journal read exception, without stale or invalid writes')
+for(const source of ['ac','dc'])for(const fault of ['once','persistent','readback','peer','external','same-target','power','exit','supply','profile']){
+ side=source
+ const base=plan[side],key='ymcc.menu.brightness.restore.v1:'+side,label=source+'/'+fault
+ const put=localStorage.setItem,get=localStorage.getItem,start=writes.length
+ let calls=0,verify=false
+ localStorage.setItem=(k,v)=>{
+  if(k!==key)return put(k,v)
+  if(++calls===1||fault==='persistent'){
+   if(fault==='readback'){put(k,v);verify=true;return}
+   throw Error('journal unavailable before override')
+  }
+  put(k,v)
+ }
+ localStorage.getItem=k=>{
+  if(verify&&k===key){verify=false;throw Error('journal confirmation unavailable')}
+  return get(k)
+ }
+ try{
+  await select(game)
+  assert.equal(writes.length,start,label)
+  assert.equal(timers.size,1,label)
+  const [recover]=timers
+  if(fault==='peer')journal.set(key,'66')
+  if(fault==='external'||fault==='same-target')plan[side]=fault==='external'?72:82
+  if(fault==='power')generation++
+  if(fault==='exit')await select(null)
+  if(fault==='supply')flip()
+  if(fault==='profile')bad=64
+  recover();await settle()
+  const success=fault==='once'||fault==='readback'
+  assert.deepEqual(writes.slice(start),success?[82]:[],label)
+  assert.equal(journal.get(key),success?String(base):fault==='peer'?'66':undefined,label)
+  assert.equal(timers.size,0,label)
+ }finally{localStorage.setItem=put;localStorage.getItem=get;side=source;bad=undefined}
+ if(fault==='peer')journal.delete(key)
+ if(fault==='external'||fault==='same-target')plan[side]=base
+ await select(null)
+ assert.equal(plan[side],base,label)
+ assert.equal(journal.size,0,label)
+}
+side='ac'
+console.log('PASS bounded AC/DC journal creation recovery with fresh plan and profile checks')
 // A boot brightness operation can hold the same serialization queue after
 // the retry timer fires. Never rebind an old retry to another target.
 for(const source of ['ac','dc'])for(const phase of ['entry','exit'])for(const fault of ['read','write'])

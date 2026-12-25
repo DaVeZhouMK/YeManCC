@@ -187,6 +187,7 @@ inline Json exportEvidence(const Json& progress,const Json& state,const Json& jo
                 {"UPDATE_RECOVERY_","recovery-record"},{"MODULE_MAINTENANCE_BUSY","module-busy"},
                 {"Failed to write update helper script","helper-write"},{"Failed to launch update helper","helper-launch"},
                 {"No update package downloaded","missing-package"},{"Update package checksum mismatch","checksum"},
+                {"UPDATE_ARCHIVE_READER_UNAVAILABLE","archive-reader"},
                 {"Update package archive entries are unsafe","unsafe-archive"},{"Failed to extract update package","extract"},
                 {"new YeManCC process did not complete startup handshake","startup-handshake"}})
                 if(detail.starts_with(prefix)){out["errorKind"]=kind;break;}

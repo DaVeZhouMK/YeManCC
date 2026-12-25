@@ -54,7 +54,7 @@ ASCII_BYTE_RUN = re.compile(rb'[\x20-\x7e\t]{8,}')
 JSONL = {
     'input-capture.jsonl', 'model-adaptation.log', 'virtual-adaptation.log', 'virtual-adaptation-session.jsonl', 'model-adaptation-session.jsonl', 'model-adaptation-signals-session.jsonl', 'native-lifecycle.log', 'native-detail.log', 'monitor-detail.log',
     'tdp.log', 'tdp-detail.log', 'frontend-errors.log', 'frontend-trace.log', 'frontend-trace-detail.log',
-    'webview-failures.log', 'fan-api.log', 'fan-lifecycle.log', 'gyro-motion.log', 'gyro-motion-samples.log', 'virtual-gamepad.log', 'virtual-gamepad-samples.log',
+    'webview-failures.log', 'fan-api.log', 'fan-lifecycle.log', 'gyro-motion.log', 'gyro-motion-samples.log', 'virtual-gamepad.log', 'virtual-gamepad-samples.log', 'virtual-gamepad-frames.log',
     'focus-trace.log', 'hardware-coordinator.log', 'input-host-fatal.log', 'input-host-rejects.log', 'decky-sidebar.log',
     'input-host-cost.log', 'input-host-signal.log', 'input-host-report-chain.log', 'input-host-xbox-sdk.log',
     'recovery-service.log', 'steam-original-recovery.jsonl', 'fan-host-fault.log', 'yeman-fan-host-runtime.log', 'sleep-facts.log',
@@ -2695,6 +2695,2302 @@ def virtual_step_producer_copies(value):
     return copies
 
 
+def monitor_file_counters(monitor):
+    # Callers bind the export operation before projecting this allowlist.
+    value = monitor['fileFailureEvidence']
+    invalid = dict(status='invalid-fields')
+    def uint(v):
+        return type(v) is int and 0 <= v < 2**64
+    if (not isinstance(value,dict) or type(value.get('schemaVersion')) is not int
+            or value['schemaVersion'] != 1 or value.get('clock') != 'native-monotonic-ms'
+            or value.get('sourcePathsIncluded') is not False or type(value.get('observed')) is not bool
+            or not uint(monitor.get('fileFailures'))):
+        return invalid
+    # Native reads counters separately from the first/last witnesses. Do not
+    # infer an intervening cause, blocking process, or durable file delivery.
+    result = dict(status='reported',fileFailures=monitor['fileFailures'],observed=value['observed'],
+                  atomicSnapshot=False,durableDeliveryProven=False)
+    # Queue drops count rejected rows; fileFailures counts file operations.
+    # One retry delay can affect multiple rows, and close can fail without a row.
+    for k in ('written','rotations','accepted','pendingRows','droppedIo','droppedGate'):
+        if k in monitor:
+            if not uint(monitor[k]):
+                return invalid
+            result[k] = monitor[k]
+    for k in ('first','last'):
+        event = value.get(k)
+        if not value['observed']:
+            if k not in value or event is not None:
+                return invalid
+            continue
+        if not isinstance(event,dict) or not isinstance(event.get('stage'),str):
+            return invalid
+        tick,code,stage = event.get('tick'),event.get('errorCode'),event['stage']
+        if ('tick' not in event or 'errorCode' not in event or not stage or
+                event.get('tickKnown') is not (tick is not None) or
+                event.get('errorCodeObserved') is not (code is not None) or
+                (tick is not None and not uint(tick)) or
+                (code is not None and (type(code) is not int or not code or not -2**31 <= code < 2**31))):
+            return invalid
+        known = ('active-rename','existing-file-over-budget','file-size','file-status','path-empty',
+                 'stream-close-flush','stream-close','stream-flush','stream-write-or-open','tail-read','tail-separator-write')
+        result[k] = dict(stage=stage if stage in known else 'other',tick=tick,errorCode=code,
+                         renameSharingViolation=stage=='active-rename' and code==32)
+    return result
+
+
+def native_disk_scope(lines):
+    scopes = [line.partition('=')[2] for line in lines if line.startswith('nativeSha256Scope=')]
+    if not scopes:
+        return 'unreported'
+    if scopes == ['export-time-disk;not-loaded-image-proof;not-atomic-with-logs']:
+        return 'export-time-disk'
+    return 'invalid-or-ambiguous'
+
+
+def neptune_axis_bytes(row):
+    # Preserve signed zero. No raw axis values are emitted by the join.
+    import struct
+    if 'dps' not in row and 'g' not in row:
+        return None
+    values = [row[group][component] for group in ('dps','g') for component in 'xyz']
+    if not all(type(v) in (int,float) and math.isfinite(v) for v in values):
+        raise ValueError('invalid Neptune axes')
+    return struct.pack('<6d',*values)
+
+
+def neptune_not_ready_axes(receipt):
+    # A selected input is not a processor output or an IMU log write.
+    if 'notReadyAxesV1' not in receipt:
+        return dict(state='unreported')
+    values=receipt['notReadyAxesV1']
+    if not isinstance(values,list) or len(values)!=6:
+        return dict(state='invalid')
+    try:
+        raw=neptune_axis_bytes(dict(dps=dict(zip('xyz',values[:3])),g=dict(zip('xyz',values[3:]))))
+    except (ValueError,TypeError,OverflowError):
+        return dict(state='invalid')
+    return dict(state='finite',axisSha256=hashlib.sha256(raw).hexdigest())
+
+
+def compare_neptune_input(sample,axes):
+    if sample['state']!='finite' or not isinstance(axes,bytes):
+        return 'not-compared'
+    return 'same' if sample['axisSha256']==hashlib.sha256(axes).hexdigest() else 'different'
+
+
+def domain_snapshot_clock(wrapper,operation):
+    # Caller has already checked wrapper and operation ownership.
+    if 'domainSnapshotTickMs' not in wrapper:
+        return dict(state='not-reported')
+    tick=wrapper['domainSnapshotTickMs']
+    if not (isinstance(tick,str) and re.fullmatch(r'0|[1-9][0-9]{0,19}',tick) and int(tick)<1<<64):
+        return dict(state='invalid')
+    if int(tick)<int(operation['startedTickMs']):
+        return dict(state='before-export-start',tickMs=tick)
+    return dict(state='reported',tickMs=tick)
+
+
+def _queue_domain_clock(queue,wrapper,op):
+    # Domain counters are read under a separate lock after the queue snapshot.
+    # Compare clock labels only: neither label timestamps an individual event.
+    view=dict(state='wrapper-unverified',atomic=False,
+              scope='Queue and domain snapshot ticks only. Same tick does not prove simultaneity. '
+                    'Not gate times, append latency or a window for subtracting counters.')
+    if not (type(wrapper.get('schemaVersion')) is int and wrapper['schemaVersion']==1
+            and wrapper.get('evidenceScope')=='current-Native-owned-buffer-slots;not-file-write-or-whole-history-proof'
+            and type(wrapper.get('counterLimit')) is int and wrapper['counterLimit']==2**53-1
+            and wrapper.get('snapshotAtomicAcrossSinks') is False and wrapper.get('fileWriteProof') is False
+            and isinstance(wrapper.get('sinks'),list) and type(wrapper.get('writerPid')) is int
+            and wrapper['writerPid']==queue['writerPid']==op['writerPid']):
+        return view
+    clock=domain_snapshot_clock(wrapper,op)
+    if clock['state']!='reported':
+        return dict(view,state=clock['state'])
+    gap=int(clock['tickMs'])-queue['snapshotTickMs']
+    if gap<0:
+        return dict(view,state='domain-before-queue')
+    return dict(view,state='later-domain-tick' if gap else 'same-tick',gapMs=gap)
+
+
+def capture_detail_gates(bound_queue, availability):
+    # Only compare validated queue data and its own export operation.
+    gates = {}
+    def flag(doc,key):
+        if key not in doc:
+            return 'unreported'
+        if type(doc[key]) is not bool:
+            return 'invalid'
+        return 'on' if doc[key] else 'off'
+    gates.update(sensor=flag(bound_queue,'sensorDetailEnabledV1'),
+                 virtual=flag(availability,'detailEnabled'),gyro=flag(availability,'gyroDetailEnabled'))
+    values = set(gates.values())
+    gates['comparison'] = ('differ' if {'on','off'} <= values else
+                           'agree' if values <= {'on','off'} else 'incomplete')
+    io=availability.get('inputCaptureLogFailureEvidence')
+    if isinstance(io,dict) and io.get('schema')=='ymcc.input-capture-log-failures/2':
+        # Native copies IO counters under the file lock, releases it,
+        # then takes the queue lock. Equal ticks do not make these atomic.
+        clock=gates['ioQueueClockV1']=dict(state='unverified',atomic=False,
+            scope='Reported writer clocks only; not flush latency, delivery or a counter subtraction window.')
+        op=availability.get('exportOperation')
+        if (isinstance(op,dict) and capture_io_identity(io,op) and io['writerLifetimeKnown']
+                and io['writerPid']==bound_queue.get('writerPid')
+                and io['writerProcessCreation100ns']==bound_queue.get('writerProcessCreation100ns')):
+            gap=bound_queue['snapshotTickMs']-io['snapshotTickMs']
+            if gap<0:
+                clock['state']='queue-before-io'
+            else:
+                clock.update(state='later-queue-tick' if gap else 'same-tick',gapMs=gap)
+    wrapper=availability.get('bufferedNativeLogEvidence')
+    if isinstance(wrapper,dict) and 'domainSnapshotTickMs' in wrapper:
+        gates['queueDomainClockV1']=_queue_domain_clock(bound_queue,wrapper,availability['exportOperation'])
+    gates['scope'] = 'Same export, separate reads. Not gate history, logging completeness or device activity.'
+    return gates
+
+
+SAMPLE_CONTEXT_SCOPE = ('Export-writer samples through export start. Prefix counts precede the first nonempty '
+                        'object per member. Refresh checks require matching same-row recipes. Reason counts '
+                        'are subsets of refreshRows, not additional samples. Revision is a shared hint. '
+                        'configRowsV1 validates configuration independently of the refresh marker. missingValidPrefix '
+                        'counts samples before the first valid configuration and overlaps absent and invalidConfig. '
+                        'Matrix-only rows retain recipe metadata, not selector history, provider binding or configuration. '
+                        'No backfill across files, setting-change or delivery inference.')
+
+
+def _full_sample_recipe(recipe):
+    # Native can leave an unbound ID or digest empty. Validate structure
+    # without equating provider family, provider ID or physical binding.
+    if not isinstance(recipe,dict) or recipe.get('admissionIndependent') is not True or 'accelSharedRecipeSchema' in recipe:
+        return False
+    for key in ('gyro','accel'):
+        axis=recipe.get(key)
+        if not isinstance(axis,dict) or type(axis.get('legacyFieldOverride')) is not bool:
+            return False
+        if any(not isinstance(axis.get(k),str) for k in ('id','provider','sourceSha256','sourceScope','validationScope')):
+            return False
+        if any(k in axis and not isinstance(axis[k],str) for k in ('sourcePath','sourceBundle')):
+            return False
+    return True
+
+
+def sample_recipe_state(row):
+    # A rotated-away delta need not erase the per-row recipe. Expand only
+    # the current matrix; never substitute an earlier/later selector.
+    if 'hcMatrixCandidate' not in row:
+        return 'matrixAbsent'
+    matrix=row['hcMatrixCandidate']
+    if (not isinstance(matrix,dict) or type(matrix.get('resolved')) is not bool or
+            matrix.get('providerBindingProven') is not False):
+        return 'invalidMatrix'
+    from input_capture_recipe import expand_recipe_receipt
+    receipt=matrix.get('recipeReceipt')
+    expanded=expand_recipe_receipt(receipt)
+    if not _full_sample_recipe(expanded):
+        return 'invalidMatrix'
+    if 'hcSelectorCandidate' not in row:
+        return 'matrixOnlyCompact' if 'accelSharedRecipeSchema' in receipt else 'matrixOnlyFull'
+    selector=row['hcSelectorCandidate']
+    full=selector.get('effectiveRecipeReceipt') if isinstance(selector,dict) else None
+    if (not _full_sample_recipe(full) or type(selector.get('resolved')) is not bool or
+            selector.get('providerBindingProven') is not False):
+        return 'invalidSelector'
+    if matrix['resolved'] is not selector['resolved']:
+        return 'matrixMismatch'
+    return 'selectorMatch' if json.dumps(full,sort_keys=True)==json.dumps(expanded,sort_keys=True) else 'recipeMismatch'
+
+
+_CONFIG_FLAGS=('enabled','motionRuntimeEnabled','virtualTargetEnabled','targetGyroEnabled','motionActionEnabled','motionEnabled')
+_CONFIG_TEXT=('virtualTargetPersona','motionMode','motionTrigger','targetStick','gyroProvider','accelProvider')
+
+
+def _valid_sample_config(config):
+    return (isinstance(config,dict) and all(type(config.get(k)) is bool for k in _CONFIG_FLAGS)
+            and all(isinstance(config.get(k),str) for k in _CONFIG_TEXT))
+
+
+class SampleConfigComparisons:
+    # One instance per member and bound export writer. Never export field values.
+    def __init__(self):
+        self.last_tick=self.last_bus=self.previous=self.config_tick=self.pending=None
+        self.drop_window=None
+        self.has_config=False
+        self.view=dict(changedPairs=0,unchangedPairs=0,changedFields=collections.Counter(),
+                       examples=[],omittedExamples=0,breaks=collections.Counter(),
+                       scope='Adjacent explicit valid testLaneConfig observations in one member only. '
+                             'Require increasing BUS ticks and unique configuration ticks within ordered runs; '
+                             'gaps do not measure loss. '
+                             'Same-writer drop notices can interrupt comparisons in file order even when drained '
+                             'after export start. No setting action, continuous coverage or transition time inferred.')
+
+    def drop_notice(self,row,line,span=None):
+        # The drain writes its notice before the detached samples. Its own
+        # clock cannot establish when a particular slot was evicted.
+        tick,dropped,slots=row.get('t'),row.get('dropped'),row.get('contextSlotsDroppedV1')
+        known=(row.get('reason')=='diagnostic-writer-backlog' and type(tick) is int and 0<=tick<2**64
+               and type(dropped) is int and 0<dropped<2**64
+               and type(slots) is int and 0<=slots<=min(dropped,2**53-1))
+        if known and not slots:
+            return
+        reason='contextDropReported' if known else 'contextDropUnknown'
+        self.finish()
+        self.previous=None
+        self.view['breaks'][reason]+=1
+        refs=self.view.setdefault('firstBreakV1',{})
+        if reason not in refs:
+            refs[reason]=self._location(line,span)
+        coverage=self.view.setdefault('afterDropV1',dict(notices=0,withLaterConfig=0,withoutConfigRows=0,
+            withLaterRefresh=0,withoutRefreshRows=0,refreshReasonsV1=collections.Counter(),
+            windowStatesV1=collections.Counter(),
+            examples=[],omittedExamples=0,
+            scope='Same-member file order, export-writer samples through export start. Track first valid '
+                  'testLaneConfig and first validated Deck refresh separately until another possible context '
+                  'drop, unreadable range, invalid sample tick or member end. First and last four windows. Refresh reasons are first matching guards, '
+                  'not causes of a drop. Window states partition notices, not samples. No eligible sample '
+                  'means no retained opportunity to observe a refresh, not a failed refresh.'))
+        coverage['notices']+=1
+        if self.drop_window is not None:
+            if self.drop_window['end']=='member-end':
+                self.drop_window['end']='next-notice'
+            self.drop_window['refreshEnd']='next-notice'
+            self._close_drop_window()
+        self.drop_window=dict(reason=reason,withoutConfigRows=0,end='member-end',
+                              withoutRefreshRows=0,refreshEnd='member-end')
+        if len(coverage['examples'])==8:
+            del coverage['examples'][4]
+            coverage['omittedExamples']+=1
+        self.drop_window['notice']=self._location(line,span)
+        coverage['examples'].append(self.drop_window)
+
+    def read_gap(self,line,span,*,invalid_tick=False):
+        # Unknown rows can hide a configuration or a new drop notice. Do not
+        # charge them to a writer or pair readable endpoints across the gap.
+        self.finish()
+        self.previous=self.last_tick=self.config_tick=self.last_bus=None
+        reason='invalidSampleTick' if invalid_tick else 'unreadableRange'
+        end='invalid-sample-tick' if invalid_tick else 'unreadable-range'
+        self.view['breaks'][reason]+=1
+        refs=self.view.setdefault('firstBreakV1',{})
+        if reason not in refs:
+            refs[reason]=self._location(line,span)
+        if self.drop_window is not None:
+            if self.drop_window['end']=='member-end':
+                self.drop_window['end']=end
+            self.drop_window['refreshEnd']=end
+            self._close_drop_window()
+
+    def _close_drop_window(self):
+        window=self.drop_window
+        if window is None:
+            return
+        state=('incompleteRead' if window['refreshEnd'] in ('unreadable-range','invalid-sample-tick') else
+               'validatedRefresh' if window['refreshEnd']=='valid-refresh' else
+               'configWithoutRefresh' if window['end']=='valid-config' else
+               'samplesWithoutConfig' if window['withoutConfigRows'] else 'noEligibleSample')
+        self.view['afterDropV1']['windowStatesV1'][state]+=1
+        window['state']=state
+        self.drop_window=None
+
+    def observe(self,row,state,line,span=None,*,refresh=None):
+        tick=row['t']
+        window=self.drop_window
+        if window is not None:
+            coverage=self.view['afterDropV1']
+            if window['end']=='member-end':
+                if state in ('absent','invalidConfig'):
+                    window['withoutConfigRows']+=1
+                    coverage['withoutConfigRows']+=1
+                else:
+                    coverage['withLaterConfig']+=1
+                    window['end']='valid-config'
+                    window.update(config=self._location(line,span),configState=state)
+            if refresh=='refreshRows' and state=='withSelectorMatch':
+                coverage['withLaterRefresh']+=1
+                # Only validated refresh rows reach this branch. Do not infer
+                # a revision signal just because a drop precedes the refresh.
+                reason=row.get('deckRefreshReasonV1','unreported')
+                coverage['refreshReasonsV1'][reason]+=1
+                location=window['config'] if window['config']['line']==line else self._location(line,span)
+                window.update(refreshEnd='valid-refresh',refresh=location,refreshReason=reason)
+                self._close_drop_window()
+            else:
+                window['withoutRefreshRows']+=1
+                coverage['withoutRefreshRows']+=1
+        # A second explicit block at this tick makes the previous endpoint
+        # ambiguous too. Do not publish its pair until the tick is closed.
+        if tick!=self.last_tick:
+            self.finish()
+            self.config_tick=None
+        same_tick=self.config_tick==tick
+        if state!='absent':
+            self.has_config=True
+            self.config_tick=tick
+            if same_tick:
+                self.pending=None
+                self.previous=None
+                self.view['breaks']['sameTick']+=1
+        if self.last_tick is not None and tick<self.last_tick:
+            self.previous=None
+            self.view['breaks']['tickRegression']+=1
+        self.last_tick=tick
+        bus=row.get('busTick')
+        if type(bus) is not int or not 0<=bus<2**64:
+            self.pending=self.previous=self.last_bus=None
+            self.view['breaks']['invalidBusTick']+=1
+            return
+        prior_bus=self.last_bus
+        self.last_bus=bus
+        if prior_bus is not None and bus<=prior_bus:
+            self.pending=self.previous=None
+            self.view['breaks']['nonAdvancingBus']+=1
+            return
+        if state=='absent' or same_tick:
+            return
+        if state=='invalidConfig':
+            self.previous=None
+            self.view['breaks']['invalidConfig']+=1
+            return
+        ref=self._ref(line,tick,bus,span) if len(self.view['examples'])<8 else None
+        self.pending=row['testLaneConfig'],ref
+
+    def end_member(self,output,name):
+        self.finish()
+        self._close_drop_window()
+        if self.has_config or 'afterDropV1' in self.view or 'invalidSampleTick' in self.view['breaks']:
+            output[name]=self.view
+
+    def finish(self):
+        if self.pending is None:
+            return
+        current,current_ref=self.pending
+        self.pending=None
+        if self.previous is not None:
+            before,ref=self.previous
+            fields=[k for k in _CONFIG_FLAGS+_CONFIG_TEXT if current[k]!=before[k]]
+            if not fields:
+                self.view['unchangedPairs']+=1
+            else:
+                self.view['changedPairs']+=1
+                self.view['changedFields'].update(fields)
+                if len(self.view['examples'])<8:
+                    self.view['examples'].append(dict(fields=fields,before=ref,after=current_ref))
+                else:
+                    self.view['omittedExamples']+=1
+        self.previous=current,current_ref
+
+    @classmethod
+    def _ref(cls,line,tick,bus,span):
+        return dict(cls._location(line,span),sampleTick=tick,busTick=bus)
+
+    @staticmethod
+    def _location(line,span):
+        ref=dict(line=line)
+        if span is not None:
+            start,raw=span
+            ref.update(byteOffset=start,byteLength=len(raw),
+                       rawLineSha256=hashlib.sha256(raw).hexdigest())
+        return ref
+
+
+def sample_config_state(counts,row,recipe):
+    # A config delta can be useful even without the matching selector. Never
+    # treat it as a full context refresh or assign it to earlier samples.
+    if 'testLaneConfig' not in row:
+        state='absent'
+    elif not _valid_sample_config(row['testLaneConfig']):
+        state='invalidConfig'
+    elif recipe=='selectorMatch':
+        state='withSelectorMatch'
+    elif 'hcSelectorCandidate' not in row:
+        state='configOnly'
+    else:
+        state='withoutSelectorMatch'
+    counts[state]+=1
+    if not (counts['withSelectorMatch'] or counts['configOnly'] or counts['withoutSelectorMatch']):
+        counts['missingValidPrefix']+=1
+    return state
+
+
+_DECK_REFRESH_REASONS={'cadence':'refreshCadence','revision':'refreshRevision',
+                       'clock-regression':'refreshClockRegression','gap':'refreshGap'}
+
+
+def observe_sample_context(counts,row,recipe_state=None):
+    counts['samples']+=1
+    for field in ('testLaneConfig','hcSelectorCandidate'):
+        if isinstance(row.get(field),dict) and row[field]:
+            counts[field]+=1
+        elif not counts[field]:
+            counts[field+'MissingPrefix']+=1
+    if 'deckContextRefreshV1' not in row and 'deckRefreshReasonV1' not in row:
+        return None
+    config=row.get('testLaneConfig')
+    reason=row.get('deckRefreshReasonV1')
+    if row.get('deckContextRefreshV1') is not True:
+        state='invalidMarker'
+    elif 'deckRefreshReasonV1' in row and (not isinstance(reason,str) or reason not in _DECK_REFRESH_REASONS):
+        state='invalidRefreshReason'
+    elif not _valid_sample_config(config):
+        state='invalidConfig'
+    else:
+        recipe=recipe_state or sample_recipe_state(row)
+        if recipe=='selectorMatch':
+            state='refreshRows'
+        elif recipe in ('matrixOnlyFull','matrixOnlyCompact'):
+            state='invalidSelector'
+        elif recipe in ('matrixAbsent','invalidMatrix'):
+            matrix=row.get('hcMatrixCandidate')
+            state=('matrixMismatch' if not isinstance(matrix,dict) or type(matrix.get('resolved')) is not bool
+                   or matrix.get('providerBindingProven') is not False else 'recipeMismatch')
+            selector=row.get('hcSelectorCandidate')
+            if not isinstance(selector,dict) or not _full_sample_recipe(selector.get('effectiveRecipeReceipt')):
+                state='invalidSelector'
+        else:
+            state=recipe
+    counts[state]+=1
+    if state!='refreshRows':
+        counts['invalidRefreshRows']+=1
+    elif reason is not None:
+        counts[_DECK_REFRESH_REASONS[reason]]+=1
+    return state
+
+
+class NeptuneAxisClocks:
+    # Feed only writer-qualified, through-start rows with validated axes.
+    # One report can be reused across BUS ticks; IMU t is the log clock.
+    def __init__(self,limit):
+        self.limit=limit
+        self.refs={}
+        self.capped=False
+
+    def observe(self,key,age,log_tick,ref=None):
+        if self.capped:
+            return
+        lookup=key,key[-3]+age
+        if lookup not in self.refs and len(self.refs)>=self.limit:
+            self.refs.clear()
+            self.capped=True
+            return
+        if lookup not in self.refs or log_tick<self.refs[lookup][0]:
+            self.refs[lookup]=log_tick,ref
+
+    def classify(self,key,tick):
+        if self.capped:
+            return 'indexUnavailable'
+        match=self.refs.get((key,tick))
+        if match is None:
+            return 'otherReadTickOnly'
+        return 'sameReadLogLater' if match[0]>tick else 'sameReadAndLogTick'
+
+    @staticmethod
+    def summary(counts):
+        return dict(rows=dict(counts),scope='Exact sequence with consistent axes only. Compare controller sample t '
+                    'to capturedAt + sampleAgeMs. IMU t is the log tick. Same millisecond does not prove '
+                    'the same BUS iteration or Host delivery.')
+
+
+class NeptuneClockCandidates:
+    # Writer and export cutoff are qualified by the caller. A retained report
+    # can be read at several BUS ticks, and one tick can contain many reports.
+    def __init__(self, limit):
+        self.limit=limit
+        self.by_capture={}
+        self.by_clock={}
+        self.capped=False
+
+    def observe(self,key,age):
+        if self.capped:
+            return
+        power,raw,captured,revision,seq=key
+        prefix=power,raw,captured,revision
+        clock=prefix,captured+age
+        if clock not in self.by_clock and len(self.by_clock)>=self.limit:
+            self.by_capture.clear()
+            self.by_clock.clear()
+            self.capped=True
+            return
+        for table,k in ((self.by_capture,prefix),(self.by_clock,clock)):
+            if table.setdefault(k,seq)!=seq:
+                table[k]=None
+
+    def summary(self,projections,*,unavailable=False):
+        if self.capped or unavailable:
+            return dict(state='index-limit',exactSequenceProven=False)
+        if not self.by_capture or not projections:
+            return None
+        rows={}
+        for (prefix,tick),n in projections.items():
+            clock=prefix,tick
+            state=('noCaptureKey' if prefix not in self.by_capture else
+                   'noClockCandidate' if clock not in self.by_clock else
+                   'severalAtClock' if self.by_clock[clock] is None else
+                   'oneOfSeveralAtClock' if self.by_capture[prefix] is None else 'singleAtClock')
+            rows[state]=rows.get(state,0)+n
+        return dict(state='counted',rows=rows,exactSequenceProven=False,
+                    scope='Legacy qualified controller samples only. Compare sample t with capturedAt + '
+                          'sampleAgeMs, not IMU log t. Distinct retained sequences, not axis validation, '
+                          'exact report identity, motion admission or delivery.')
+
+
+def controller_motion_key(row):
+    # Older controllerMotion rows have no sequence. Never guess it from time.
+    m = row.get('controllerMotion')
+    if not isinstance(m,dict) or m.get('calibrationOwner')!='neptune-session':
+        return None
+    flags=_neptune_sample_flags(m)
+    if flags=='conflict':
+        return 'conflictingFlags'
+    if flags=='invalid-flags':
+        return 'invalid'
+    if m.get('sampleObserved') is False:
+        return 'unobserved'
+    key = tuple(m.get(k) for k in ('powerGeneration','rawGeneration','capturedAt','captureEpoch'))
+    if (m.get('sampleObserved') is not True or m.get('physicalIdentity')!='neptune-hid'
+            or not all(type(n) is int and 0 <= n < 2**64 for n in key)
+            or not key[3] or key[2]>row['t']
+            or any(type(m.get(k)) is not bool for k in ('processed','sourcePairProven','orientationFinite'))):
+        return 'invalid'
+    if not (m['processed'] and m['sourcePairProven'] and m['orientationFinite']):
+        return 'notQualified'
+    if 'seqV1' in m:
+        seq=m['seqV1']
+        if type(seq) is not int or not 0<=seq<2**32:
+            return 'invalidSequence'
+        return (*key,seq)
+    return key
+
+
+def neptune_sequence_context(key, exact, prefix_counts):
+    # Keys are already unique, writer-qualified and cut at export start.
+    # A different sequence is never substituted for the requested one.
+    count = prefix_counts.get(key[:-1],0)
+    if exact:
+        return 'exactAndOther' if count>1 else 'exactOnly'
+    return 'otherOnly' if count else 'noSamePrefix'
+
+
+NEPTUNE_SEQUENCE_SCOPE = ('Through export start, same writer, power, raw generation, capture tick and revision. '
+                          'Other sequences are context only, never matches. Counts are rows, not packets or admission.')
+
+
+def neptune_frame_read_key(row):
+    # Read-side candidate only. Caller verifies the Domain writer and lane.
+    source=row.get('source')
+    if not isinstance(source,dict):
+        return None
+    values=source.get('neptuneReadV1')
+    if not isinstance(values,list) or len(values)!=4:
+        return None
+    power=source.get('powerGeneration')
+    tick=row.get('observedTick')
+    raw,captured,revision,sequence=values
+    if (row.get('event')!='input-host-frame-evidence' or row.get('diagnosticOnly') is not True
+            or type(row.get('formatVersion')) is not int or row['formatVersion']!=2
+            or source.get('snapshotKnown') is not True or source.get('readContextStable') is not True
+            or source.get('inputSource')!='neptune-hid' or source.get('live') is not True
+            or type(source.get('admittedMask')) is not int or source['admittedMask']!=0
+            or type(row.get('powerGeneration')) is not int or row['powerGeneration']!=power
+            or not all(type(v) is int and 0<v<2**64 for v in (power,captured,revision,tick,
+                        source.get('readAttemptSequence'),source.get('topologyGeneration')))
+            or captured>tick or type(raw) is not int or not 0<=raw<2**64
+            or type(sequence) is not int or not 0<=sequence<2**32):
+        return None
+    return power,raw,captured,revision,sequence
+
+
+def neptune_read_clock(row):
+    # Native copies bit 1 omits an equal completion tick. Do not guess
+    # equality from the Deck family, nor treat missing legacy clocks as zero.
+    source=row.get('source')
+    if not isinstance(source,dict):
+        return 'unreported'
+    copies=common_frame_copies_projection(row)
+    if copies and copies['state']!='restorable':
+        return 'invalidCopies'
+    restored=(copies or {}).get('restoredFields',{}).get('source',{})
+    if not restored and not any(k in source for k in ('readStartedTick','readCompletedTick','readCompletionAgeMs')):
+        return 'unreported'
+    start=source.get('readStartedTick')
+    end=restored.get('readCompletedTick',source.get('readCompletedTick'))
+    tick=row.get('observedTick')
+    if not all(type(v) is int and 0<v<2**64 for v in (start,end,tick)):
+        return 'invalidTicks'
+    if not start<=end<=tick:
+        return 'outOfOrder'
+    if 'readCompletionAgeMs' not in source:
+        return 'ageUnreported'
+    age=source['readCompletionAgeMs']
+    if type(age) is not int or age!=tick-end:
+        return 'ageMismatch'
+    return 'restored' if restored else 'inline'
+
+
+def neptune_status_read_clock(row,clock,status_tick):
+    # Only after matching the selected BUS identity. The status observes an
+    # existing snapshot; its later frame can be logged after the status.
+    # Keep standalone frame clocks independent of status availability.
+    if clock not in ('inline','restored','ageUnreported'):
+        return clock
+    source=row['source']
+    # neptune_read_clock validated either an inline end or the equal-tick copy.
+    end=source.get('readCompletedTick',source['readStartedTick'])
+    return 'completedAfterStatus' if end>status_tick else clock
+
+
+def neptune_source_relation(marked, observed, selected):
+    # The BUS identity is checked separately. Only two complete IMU keys
+    # can contradict each other; invalid markers are not counterevidence.
+    if not marked:
+        return 'unreported'
+    if observed is None or selected is None:
+        return 'invalid'
+    return 'same' if observed == selected else 'different'
+
+
+def selected_frame_read(receipt):
+    if 'frameReadV1' not in receipt:
+        return dict(state='unreported')
+    key=receipt['frameReadV1']
+    if not isinstance(key,dict) or not all(type(key.get(k)) is int and 0<key[k]<2**64 for k in ('attempt','topology')):
+        return dict(state='invalid')
+    return dict(state='reported',attempt=key['attempt'],topology=key['topology'])
+
+
+def motion_trigger_gate(row):
+    if 'motionTriggerGateV1' not in row:
+        return 'unreported'
+    gate=row['motionTriggerGateV1']
+    if gate not in ('steam-controlled','action-disabled','unresolved','inverse','hold','toggle'):
+        return 'invalid'
+    active,resolved,pressed=(row.get(k) for k in ('motionTriggered','triggerResolved','triggerPressed'))
+    if type(active) is not bool:
+        return 'unqualified'
+    if gate in ('steam-controlled','action-disabled'):
+        return 'conflict' if active else gate
+    if type(resolved) is not bool:
+        return 'unqualified'
+    if gate=='unresolved':
+        return 'conflict' if active or resolved else gate
+    mode=row.get('mode')
+    if not isinstance(mode,str) or type(pressed) is not bool:
+        return 'unqualified'
+    expected='inverse' if mode=='on' else 'toggle' if mode=='toggle' else 'hold'
+    if not resolved or gate!=expected or (gate!='toggle' and active!=(pressed if gate=='hold' else not pressed)):
+        return 'conflict'
+    return gate
+
+
+def motion_trigger_observation(row):
+    gate=motion_trigger_gate(row)
+    if gate in ('invalid','unqualified','conflict'):
+        return 'gate-'+gate
+    if gate in ('steam-controlled','action-disabled','unresolved'):
+        return gate
+    # Mirror inputCaptureMotionTriggered, without replaying toggle edges.
+    # Steam control or an action gate can still suppress a permitted input.
+    mode,button=row.get('mode'),row.get('trigger')
+    resolved,pressed,active=(row.get(k) for k in ('triggerResolved','triggerPressed','motionTriggered'))
+    if resolved is False and active is True:
+        return 'unresolved-active-conflict'
+    if not all(type(v) is bool for v in (resolved,pressed,active)):
+        return 'unknown'
+    if not resolved:
+        return 'unresolved'
+    if mode=='off' and not pressed:
+        if active:
+            return 'hold-unpressed-conflict'
+        lt=isinstance(button,str) and button.strip(' \t\r\n\v\f').lower() in ('lt','l2')
+        return 'lt-not-held' if lt else 'other-not-held'
+    if mode=='on' and pressed:
+        return 'inverse-pressed-conflict' if active else 'inverse-pressed'
+    return 'triggered' if active else 'not-triggered'
+
+
+def gyro_host_binding(row):
+    # Only local binding evidence; no OS process check or transport ACK.
+    if 'gyroHostBindingV1' not in row:
+        return 'unreported'
+    value=row['gyroHostBindingV1']
+    if value not in ('no-handle','empty-run','handle-and-run'):
+        return 'invalid'
+    if (type(row.get('writerEnvelopeSchema')) is not int or row['writerEnvelopeSchema']!=1 or
+            _reported_writer_bucket(row.get('writerPid'),row.get('writerProcessCreation100ns'),None)=='writer-unresolved'):
+        return 'unqualified'
+    if row.get('hostAlive') is not (value=='handle-and-run'):
+        return 'conflict'
+    return value
+
+
+def neptune_status_shape(row):
+    # Qualify the same row before interpreting its optional branch labels.
+    # Legacy rows without a receipt do not identify an IMU sample.
+    current=row.get('neptuneSampleCurrent')
+    receipt=row.get('neptuneReceiptV1')
+    label=row.get('neptuneSelectionV1')
+    tick=row.get('sampleTickMs')
+    if ('sequenceScopeV1' in row and
+            row['sequenceScopeV1']!='windows-counters-only;neptuneReceiptV1-for-selected-sample'):
+        return 'invalid-scope'
+    if type(current) is not bool:
+        return 'unreported' if 'neptuneSampleCurrent' not in row and receipt is None else 'invalid-selection'
+    if not current:
+        if receipt is not None or ('neptuneSelectionV1' in row and label not in
+                ('frame-unavailable','frame-ineligible','context-unstable','revision-unavailable',
+                 'provider-mismatch','motion-unobserved','submission-check-rejected')):
+            return 'invalid-selection'
+        return 'no-current-sample'
+    if 'neptuneSelectionV1' in row and label!='current':
+        return 'invalid-selection'
+    if 'neptuneReceiptV1' not in row:
+        return 'current-without-receipt'
+    if (not isinstance(receipt,dict) or type(tick) is not int or not 0<=tick<1<<64 or
+            any(type(receipt.get(k)) is not int or not 0<=receipt[k]<1<<bits for k,bits in
+                (('sequence',32),('revision',64),('powerGeneration',64),('rawGeneration',64),('capturedTickMs',64)))
+            or receipt['revision']==0):
+        return 'invalid-receipt'
+    age=tick-receipt['capturedTickMs']
+    if age<0 and 'ageMs' in receipt and receipt['ageMs'] is None:
+        return 'clock-regressed'
+    if type(receipt.get('ageMs')) is not int or age<0 or receipt['ageMs']!=age:
+        return 'invalid-receipt'
+    return 'current-with-receipt'
+
+
+def neptune_pair_gate(row):
+    if 'neptunePairGateV1' not in row:
+        return 'unreported'
+    gate=row['neptunePairGateV1']
+    if gate not in ('no-snapshot','no-processor-result','nonfinite-output','admitted','not-admitted'):
+        return 'invalid'
+    tick=row.get('sampleTickMs')
+    if (type(row.get('writerEnvelopeSchema')) is not int or row['writerEnvelopeSchema']!=1 or
+            _reported_writer_bucket(row.get('writerPid'),row.get('writerProcessCreation100ns'),None)=='writer-unresolved' or
+            type(tick) is not int or not 0<=tick<1<<64 or
+            neptune_status_shape(row) not in ('current-with-receipt','no-current-sample')):
+        return 'unqualified'
+    selected=gate!='no-snapshot'
+    processed=gate not in ('no-snapshot','no-processor-result')
+    if (row.get('sourceFamily')!='neptune-hid' or row.get('neptuneSampleCurrent') is not selected or
+            row.get('processorReady') is not processed or
+            (selected and row.get('neptuneSelectionV1')!='current') or
+            (not selected and row.get('neptuneSelectionV1') not in ('frame-unavailable','frame-ineligible',
+                'context-unstable','revision-unavailable','provider-mismatch','motion-unobserved',
+                'submission-check-rejected'))):
+        return 'conflict'
+    return gate
+
+
+def neptune_processor_path(row):
+    if 'neptuneProcessorPathV1' not in row:
+        return 'unreported'
+    path=row['neptuneProcessorPathV1']
+    gate=neptune_pair_gate(row)
+    if gate=='unqualified':
+        return 'unqualified'
+    if path in ('processed','reused'):
+        valid=gate in ('admitted','not-admitted','nonfinite-output')
+    elif path=='session-reset':
+        valid=gate in ('no-snapshot','no-processor-result')
+    elif path=='no-snapshot':
+        valid=gate=='no-snapshot'
+    elif path=='no-revision':
+        # A selected, verified report has a positive revision. The defensive
+        # no-revision return cannot describe that same report.
+        return 'conflict'
+    elif path in ('submission-check-rejected','replay-expired','session-select-failed',
+                  'calibration-mode-failed','empty-result'):
+        valid=gate=='no-processor-result'
+    else:
+        return 'invalid'
+    return path if valid else 'conflict'
+
+
+def output_neutral_plan(row):
+    if 'outputNeutralPlanV1' not in row:
+        return 'unreported'
+    plan=row['outputNeutralPlanV1']
+    if plan in ('none','deck-ui','cleanup','deck-ui+cleanup','other-neutral'):
+        return plan
+    return 'unsupported'
+
+
+def frame_explicit_failure(row):
+    return row.get('ok') is False or row.get('success') is False
+
+
+def frame_snapshot_kind(row):
+    # Local diagnostic selection only. Never infer input frequency, device
+    # topology changes or Host recovery from a snapshot marker.
+    if row.get('event') != 'input-host-frame-evidence' or row.get('diagnosticOnly') is not True:
+        return 'unverified'
+    if frame_explicit_failure(row):
+        return 'explicit-failure'
+    if 'snapshotReason' not in row:
+        return 'unreported'
+    reoffer = row.get('diagnosticRecoveryReoffer')
+    if type(row.get('formatVersion')) is not int or row['formatVersion'] != 2 or type(reoffer) is not bool:
+        return 'unverified'
+    if row['snapshotReason'] == 'periodic':
+        marker = row.get('frameScopeSchema')
+        return ('periodic' if type(marker) is int and marker == 1 and not reoffer and
+                'frameTopologyOnlyV1' not in row else 'unverified')
+    if row['snapshotReason'] != 'state-change' or 'frameScopeSchema' in row:
+        return 'unverified'
+    if 'frameTopologyOnlyV1' in row:
+        return 'topology-only' if row['frameTopologyOnlyV1'] is True and not reoffer else 'unverified'
+    return 'recovery-reoffer' if reoffer else 'state-change'
+
+
+# Native addRotated exports four exact root spellings. Keep .1 and
+# active first for stable bounded examples; this is not time order.
+_FRAME_SUFFIXES = ('.1','','.prev','.previous')
+VIRTUAL_FRAME_FILES = tuple('virtual-gamepad-frames.log'+s for s in _FRAME_SUFFIXES)
+VIRTUAL_EVENT_FILES = tuple('virtual-gamepad.log'+s for s in _FRAME_SUFFIXES)
+VIRTUAL_SAMPLE_FILES = tuple('virtual-gamepad-samples.log'+s for s in _FRAME_SUFFIXES)
+_VIRTUAL_CADENCE_FILES = frozenset(VIRTUAL_EVENT_FILES+VIRTUAL_FRAME_FILES+VIRTUAL_SAMPLE_FILES)
+# Native addRotated exports these literal root names. canonical_name also
+# strips virtual container prefixes; that is not proof of a root carrier.
+NEPTUNE_CAPTURE_FILES = ('input-capture.jsonl.prev','input-capture.jsonl',
+                         'input-capture.jsonl.1','input-capture.jsonl.previous')
+
+
+def dedicated_periodic_frame(row):
+    return frame_snapshot_kind(row) == 'periodic'
+
+
+def valid_context_evictions(value):
+    return (isinstance(value,dict) and set(value)=={'pendingSlots','drainedSlots'}
+            and all(type(n) is int and 0<=n<2**53 for n in value.values()))
+
+
+def capture_rotation_evidence(value, limit):
+    def _control_uint(value,bits=64):
+        return type(value) is int and 0<=value<(1<<bits)
+    bad = dict(state='unqualified')
+    keys = ('replaced','closeFailures','replaceFailures')
+    if (not isinstance(value,dict) or set(value) != {*keys,'lastAttemptFailed','lastFailure'} or
+            type(value['lastAttemptFailed']) is not bool or
+            any(type(value[k]) is not int or not 0 <= value[k] <= limit for k in keys)):
+        return bad
+    last, failed = value['lastFailure'], value['lastAttemptFailed']
+    if value['closeFailures'] or value['replaceFailures']:
+        if (not isinstance(last,dict) or set(last) != {'stage','tickMs','win32Error'} or
+                not _control_uint(last['tickMs']) or last['stage'] not in ('close','replace') or
+                not value[last['stage']+'Failures'] or (not failed and not value['replaced'])):
+            return bad
+        error = last['win32Error']
+        if error is not None and (last['stage'] != 'replace' or not _control_uint(error,32) or not error):
+            return bad
+        state = 'last-attempt-failed' if failed else 'replacement-after-failure'
+    elif last is not None or failed:
+        return bad
+    else:
+        state = 'replacement-observed' if value['replaced'] else 'no-attempt-observed'
+    return dict(state=state, reported=value, saturatedFields=[k for k in keys if value[k]==limit],
+                scope='rotation attempts only; separate from stream failures; no file retention or durability inferred')
+
+
+def capture_rotation_retry(value,rotation,limit):
+    bad=dict(state='unqualified')
+    if (not isinstance(value,dict) or set(value)!={'firstFailureTickMs','failedAttempts','sharingFailures','successStartTickMs'}
+            or rotation.get('state') not in ('replacement-after-failure','last-attempt-failed')):
+        return bad
+    r=rotation['reported']
+    first,end=value['firstFailureTickMs'],value['successStartTickMs']
+    failed,sharing=value['failedAttempts'],value['sharingFailures']
+    last=r['lastFailure']
+    tick=last['tickMs']
+    if (type(first) is not int or not 0<=first<=tick or type(failed) is not int or type(sharing) is not int
+            or not 0<=sharing<=failed<=limit or not failed or sharing>r['replaceFailures']
+            or failed>r['closeFailures']+r['replaceFailures']
+            or tick-first<1000*(failed-1) or (failed==1 and first!=tick)
+            or (last['win32Error']==32 and not sharing)
+            or (last['win32Error']!=32 and sharing==failed<limit)
+            or (last['stage']=='replace' and last['win32Error']!=32 and sharing==r['replaceFailures']<limit)
+            or (not r['replaced'] and failed!=min(limit,r['closeFailures']+r['replaceFailures']))):
+        return bad
+    if r['lastAttemptFailed']:
+        if end is not None:
+            return bad
+    elif type(end) is not int or not tick+1000<=end<2**64:
+        return bad
+    return dict(state='awaiting-success' if end is None else 'subsequent-success',
+                reported=value,saturatedFields=[k for k in ('failedAttempts','sharingFailures') if value[k]==limit],
+                lastFailureToSuccessStartMs=None if end is None else end-tick,
+                scope='Latest failed rotation sequence. Time to next successful attempt start, not lock duration, '
+                      'handle ownership or proof of same file.')
+
+
+def capture_rotation_summary(view):
+    # The error identifies the last failed attempt, never the owner of
+    # another open handle or the outcome of all earlier attempts.
+    if view['state']=='unqualified':
+        return dict(state='unqualified')
+    r=view['reported']
+    result=dict(state=view['state'],saturatedFields=view['saturatedFields'],
+                **{k:r[k] for k in ('replaced','closeFailures','replaceFailures','lastAttemptFailed')})
+    if r['lastFailure'] is not None:
+        code=r['lastFailure']['win32Error']
+        result['lastFailure']=dict(r['lastFailure'],sharingViolation=None if code is None else code==32,
+                                   handleOwnerProven=False)
+    return result
+
+
+def capture_io_identity(io,operation):
+    # v1 never supplied a trusted lifetime, even if an extra key resembles
+    # a creation time. Do not backfill an absent birth from another carrier.
+    if io.get('schema')=='ymcc.input-capture-log-failures/1':
+        return {} if io.get('writerLifetimeKnown') is False else None
+    if io.get('schema')!='ymcc.input-capture-log-failures/2':
+        return None
+    birth=io.get('writerProcessCreation100ns')
+    tick=io.get('snapshotTickMs')
+    if ('writerProcessCreation100ns' not in io or io.get('writerLifetimeKnown') is not (birth is not None)
+            or type(tick) is not int or not 0<=tick<2**64):
+        return None
+    pid=io.get('writerPid')
+    if type(pid) is not int or not 0<pid<2**32:
+        return None
+    if birth is not None and _reported_writer_bucket(pid,birth,None)!='export-writer-unresolved':
+        return None
+    if operation is not None:
+        start=operation.get('startedTickMs') if isinstance(operation,dict) else None
+        if (not isinstance(start,str) or not re.fullmatch(r'0|[1-9][0-9]{0,19}',start)
+                or type(operation.get('writerPid')) is not int or pid!=operation.get('writerPid')
+                or (birth is not None and birth!=operation.get('writerProcessCreation100ns'))
+                or tick<int(start)):
+            return None
+    # No observation copied under this lock can be newer than the tick
+    # taken before releasing it. Never compare to a later file copy.
+    for group,keys in ((io,('first','last')),(io.get('rotationV1'),('lastFailure',)),
+                       (io.get('maintenanceV1'),('lastReset','lastResetFailure','lastClear'))):
+        if isinstance(group,dict):
+            for key in keys:
+                witness=group.get(key)
+                if isinstance(witness,dict) and type(witness.get('tickMs')) is int and witness['tickMs']>tick:
+                    return None
+    retry=io.get('rotationRetryV1')
+    if isinstance(retry,dict) and any(type(retry.get(k)) is int and retry[k]>tick
+                                     for k in ('firstFailureTickMs','successStartTickMs')):
+        return None
+    return dict(writerLifetimeKnown=birth is not None,writerProcessCreation100ns=birth,snapshotTickMs=tick)
+
+
+def capture_rotation_timing(io_view,started):
+    # Legacy receipts are PID-only. Compare reported boot ticks with the
+    # operation start, not ownership of a file handle or an export failure.
+    last=io_view.get('rotation',{}).get('lastFailure')
+    if not last or type(started) is not int or not 0<=started<2**64:
+        return
+    tick=last['tickMs']
+    timing=dict(lastFailureFromStartMs=tick-started,
+                scope='Reported boot ticks relative to export start. No file ownership or causal link.')
+    retry=io_view.get('rotationRetryV1',{})
+    if retry.get('state') in ('awaiting-success','subsequent-success'):
+        fields=retry['reported']
+        timing['firstFailureFromStartMs']=fields['firstFailureTickMs']-started
+        end=fields['successStartTickMs']
+        timing['successStartFromStartMs']=None if end is None else end-started
+    io_view['rotationTimingV1']=timing
+
+
+def capture_rotation_boundary(io_view,left,right):
+    # Row timestamps need not be write timestamps. Even a pair spanning
+    # the successful retry cannot identify which replacement moved a file.
+    failure=io_view.get('rotation',{}).get('lastFailure')
+    if not failure or failure['stage']!='replace' or not left or not right:
+        return None
+    before,previous=left
+    after,active=right
+    if before is None or after is None or before>after:
+        return None
+    at=failure['tickMs']
+    result=dict(previousLastMsFromFailure=before-at,activeFirstMsFromFailure=after-at,
+                referenceRetryMs=1000,spansRetryThreshold=before<at+1000<=after,
+                sameRotationProven=False,previousLastRef=previous,activeFirstRef=active)
+    retry=io_view.get('rotationRetryV1',{})
+    if retry.get('state')=='subsequent-success':
+        success=retry['reported']['successStartTickMs']
+        result.update(previousLastMsFromSuccessStart=before-success,
+                      activeFirstMsFromSuccessStart=after-success,spansSuccessStart=before<success<=after)
+    return result
+
+
+def gyro_cross_queue_conflict(snapshot,status_sha,index):
+    # Caller supplies a qualified same-writer index and bound queue cut.
+    # Higher ordinals may have been stamped before the counter was read.
+    sha,tick,due=snapshot
+    if (sha==status_sha or type(tick) is not int or not 0<=tick<1<<64 or
+            type(due) is not int or not 0<due<(1<<53)-1):
+        return None
+    n=min((n for n,ref in index.items() if n<=due and ref[1]>tick),default=None)
+    if n is None:
+        return None
+    return dict(snapshot=dict(archiveSha256=sha,member='log-export-availability.json',
+                              gyroStatusDueV1=due,snapshotTickMs=tick),
+                status=dict(GyroAdmissionWindow._locator(n,index[n]),archiveSha256=status_sha))
+
+
+def gyro_queue_regression(left,right):
+    # Callers bind both availability objects to the same writer first.
+    # Native reads the lifetime counter and stamps each snapshot under
+    # the queue mutex. Only strictly different ticks order the two reads.
+    if left[0]==right[0]:
+        return None
+    cuts=[]
+    for sha,tick,due in (left,right):
+        if (type(tick) is not int or not 0<=tick<1<<64 or
+                type(due) is not int or not 0<=due<(1<<53)-1):
+            return None
+        cuts.append(dict(archiveSha256=sha,member='log-export-availability.json',
+                         snapshotTickMs=tick,gyroStatusDueV1=due))
+    cuts.sort(key=lambda r:r['snapshotTickMs'])
+    early,late=cuts
+    if (early['snapshotTickMs']<late['snapshotTickMs'] and
+            early['gyroStatusDueV1']>late['gyroStatusDueV1']):
+        return dict(state='queue-counter-regression',queueSnapshotsV1=cuts)
+    return None
+
+
+class GyroAdmissionWindow:
+    """Only status admissions of this writer, not sensor or drain sequence numbers."""
+    limit = 65536
+
+    def __init__(self):
+        self.counts = collections.Counter()
+        self.index = {}
+        self.copy_conflict = None
+        self.clock_conflict = None
+        # One digest is already stored in index. Only allocate extra entries
+        # for conflicting content, never for ordinary repeated copies.
+        self.extra_digests=set()
+
+    @staticmethod
+    def _locator(n,entry):
+        digest,tick,name,line,offset,size=entry
+        return dict(ordinal=n,sampleTickMs=tick,member=name,line=line,byteOffset=offset,
+                    byteLength=size,rawLineSha256=digest.hex())
+
+    @staticmethod
+    def note_alias(row, gaps):
+        # Same precedence as event_name. Only canonical Native events may
+        # enter the ordinal index, but aliases can hide an interior row.
+        if isinstance(row.get('event'),str):
+            return
+        label=next((row[k] for k in ('eventName','kind','type') if isinstance(row.get(k),str)),None)
+        if label=='gyro-status-second':
+            gaps['aliasStatusRows']+=1
+            if 'gyroStatusAdmissionV1' in row:
+                gaps['markedAliasRows']+=1
+
+    def has_marker(self,gaps):
+        return bool(self.counts['marked'] or gaps['markedAliasRows'])
+
+    def queue_boundary(self,summary,queue,end):
+        # Native stamps each row BEFORE incrementing the admission counter;
+        # export reads that counter BEFORE stamping the queue snapshot.
+        # A higher ordinal may therefore carry an earlier tick, not vice versa.
+        if (not queue or queue.get('status')!='writer-bound' or
+                'gyroStatusDueV1' not in queue or not summary):
+            return None
+        due,tick=queue['gyroStatusDueV1'],queue.get('snapshotTickMs')
+        if (type(due) is not int or not 0<=due<1<<53 or
+                type(tick) is not int or not end<=tick<1<<64):
+            return dict(state='unqualified-snapshot')
+        if due==(1<<53)-1 or self.counts['saturated']:
+            return dict(state='saturated')
+        if (summary.get('state') not in ('observed','no-qualified-row-through-start') or
+                self.counts['unqualified'] or self.counts['legacy'] or not self.index):
+            return dict(state='unqualified-admissions')
+        groups={}
+        for n in sorted(self.index):
+            entry=self.index[n]
+            stamp=entry[1]
+            observed=n<=due
+            label=('counted-after-tick-conflict' if stamp>tick else
+                   'counted-tied' if stamp==tick else 'counted-before') if observed else (
+                   'higher-before' if stamp<tick else 'higher-tied' if stamp==tick else 'higher-after')
+            if label not in groups:
+                groups[label]=dict(ordinals=0,first=self._locator(n,entry))
+            groups[label]['ordinals']+=1
+        return dict(state='clock-conflict' if 'counted-after-tick-conflict' in groups else 'compared',
+                    snapshotTickMs=tick,gyroStatusDueV1=due,byRelation=groups,
+                    scope='Distinct retained writer ordinals including after export start. Row tick precedes '
+                          'increment; queue tick follows counter observation. Higher ordinals with earlier '
+                          'ticks may overlap. Not a write cutoff, device loss, or delivery proof.')
+
+    def conflict_evidence(self,state):
+        # Auxiliary replay only. Do not change the persisted summary schema.
+        if state=='conflicting-copies' and self.copy_conflict:
+            n,entries=self.copy_conflict
+            refs=[self._locator(n,entries[d]) for d in sorted(entries)]
+        elif state in ('tick-order-conflict','cadence-conflict') and self.clock_conflict:
+            refs=[self._locator(n,self.index[n]) for n in self.clock_conflict]
+        else:
+            return None
+        return dict(state=state,rows=refs,scope='Two retained admission observations, not device loss. '
+                    'Ordinal order or digest order, not write order.')
+
+    def observe(self, row, raw, name, line, offset):
+        if 'gyroStatusAdmissionV1' not in row:
+            self.counts['legacy'] += 1
+            return
+        self.counts['marked'] += 1
+        ordinal, tick = row['gyroStatusAdmissionV1'], row.get('sampleTickMs')
+        if (not raw.endswith(b'\n') or type(row.get('writerEnvelopeSchema')) is not int or
+                row['writerEnvelopeSchema'] != 1 or type(ordinal) is not int or not 1 <= ordinal < 2**53
+                or type(tick) is not int or not 0 <= tick < 2**64):
+            self.counts['unqualified'] += 1
+            return
+        if ordinal == 2**53-1:
+            self.counts['saturated'] += 1
+            return
+        if self.counts['overBudget']:
+            self.counts['overBudget']+=1
+            return
+        digest = hashlib.sha256(raw).digest()
+        entry=(digest,tick,name,line,offset,len(raw))
+        previous = self.index.get(ordinal)
+        extra=previous is not None and previous[0]!=digest
+        new_variant=extra and (ordinal,digest) not in self.extra_digests
+        if (previous is None or new_variant) and len(self.index)+len(self.extra_digests)>=self.limit:
+            # Once uniqueness is unknown, no order-dependent partial totals.
+            # Account for all qualified rows beyond the digest budget,
+            # including previously counted repeats, not distinct ordinals.
+            self.counts['overBudget']=1+self.counts.pop('identicalCopies',0)
+            self.counts.pop('conflictingCopies',None)
+            self.copy_conflict=None
+            return
+        if previous:
+            # Retain at most two distinct digests for the lowest conflicting
+            # ordinal. Canonical member/line wins even in reverse ZIP order.
+            if previous[0]!=digest and (self.copy_conflict is None or ordinal<self.copy_conflict[0]):
+                self.copy_conflict=ordinal,{previous[0]:previous}
+            if self.copy_conflict and ordinal==self.copy_conflict[0]:
+                entries=self.copy_conflict[1]
+                entries[digest]=min(entry,entries.get(digest,entry))
+                if len(entries)>2:
+                    del entries[max(entries)]
+            if new_variant:
+                self.extra_digests.add((ordinal,digest))
+                self.counts['conflictingCopies'] += 1
+                return
+            self.counts['identicalCopies'] += 1
+            if extra:
+                return
+            # ZIP order and SD rotation traversal can differ. Use a stable
+            # byte locator for an identical record, not whichever was read first.
+            if (name,line) >= (previous[2],previous[3]):
+                return
+        self.index[ordinal] = entry
+
+    def summary(self, end):
+        if not self.counts['marked']:
+            return {}
+        result = dict(rows=dict(self.counts), ordinalLimit=self.limit,
+                      scope='Retained same-writer gyro status admissions through export start only. '
+                            'Compare physical copies before counting. Missing ordinals do not prove '
+                            'device sample loss or writing failure. No inferred leading or trailing gap.')
+        if self.counts['overBudget'] or self.counts['conflictingCopies']:
+            return dict(result,state='index-limit' if self.counts['overBudget'] else 'conflicting-copies')
+        ordered = sorted(self.index)
+        self.clock_conflict=next(((a,b) for a,b in zip(ordered,ordered[1:])
+                                  if self.index[a][1]>=self.index[b][1]),None)
+        if self.clock_conflict:
+            return dict(result,state='tick-order-conflict')
+        # The producer takes one admission per >=1000ms; tick zero is its
+        # initialization sentinel, so the first interval can be shorter.
+        self.clock_conflict=next(((a,b) for a,b in zip(ordered,ordered[1:])
+            if self.index[a][1] and self.index[b][1]-self.index[a][1]<1000*(b-a)),None)
+        if self.clock_conflict:
+            return dict(result,state='cadence-conflict')
+        retained = [n for n in ordered if self.index[n][1] <= end]
+        result.update(uniqueThroughStart=len(retained), uniqueAfterStart=len(ordered)-len(retained))
+        if not retained:
+            return dict(result,state='no-qualified-row-through-start')
+        def ref(n):
+            return self._locator(n,self.index[n])
+        result.update(first=ref(retained[0]),last=ref(retained[-1]))
+        if self.counts['unqualified'] or self.counts['legacy'] or self.counts['unqualifiedWriterRows']:
+            return dict(result,state='partial-markers')
+        gaps = [(a,b) for a,b in zip(retained,retained[1:]) if b>a+1]
+        return dict(result,state='observed',interiorMissing=retained[-1]-retained[0]+1-len(retained),
+                    gapCount=len(gaps),examples=[dict(before=ref(a),after=ref(b)) for a,b in gaps[:3]])
+
+
+def valid_capture_notice(row):
+    tick,dropped=row.get('t'),row.get('dropped')
+    return (type(tick) is int and 0<=tick<2**64 and type(dropped) is int
+            and 0<dropped<2**64 and row.get('reason')=='diagnostic-writer-backlog')
+
+
+class CaptureNoticeWindow:
+    # Drain.start counts slots under the queue lock before the writer
+    # timestamps the notice. A notice can be retained after the snapshot.
+    def __init__(self,snapshot,end):
+        self.snapshot=snapshot if snapshot and snapshot.get('status')=='writer-bound' else {}
+        self.tick=self.snapshot.get('snapshotTickMs')
+        self.end=end
+        self.rows=collections.Counter()
+        self.slots=collections.Counter()
+        self.refs={}
+        self.batches={}
+        self.batch_rows=collections.Counter()
+        self.batch_refs={}
+        self.variants={}
+        self.disputed=set()
+        self.ordinal_refs={}
+        self.subsets={}
+
+    def _batch(self,row,period,name,number,offset,raw):
+        ordinal=row.get('evictionBatchV1')
+        limit=2**53-1
+        ceiling=self.snapshot.get('evictionBatchesV1',{}).get('affected')
+        if 'evictionBatchV1' not in row:
+            state='unreported'
+        elif period=='invalid' or type(ordinal) is not int or not 0<ordinal<=limit:
+            state='invalid'
+        elif ordinal==limit:
+            state='saturated'
+        elif self.batch_rows['indexLimit']:
+            state='indexLimit'
+        else:
+            # Compare notice content, not CRLF/BOM. Identical ticks and slot
+            # counts alone cannot identify a detached batch.
+            digest=hashlib.sha256(json.dumps(row,sort_keys=True,separators=(',',':')).encode()).digest()
+            key=ordinal,digest
+            existing=self.variants.get(key)
+            if existing is None and len(self.variants)>=1024:
+                state='indexLimit'
+            elif existing is not None:
+                state='repeated'
+            elif ordinal in self.batches:
+                state='conflict'
+                self.disputed.add(ordinal)
+            else:
+                if ceiling is None:
+                    state='noSnapshotOrdinal'
+                elif ordinal>ceiling:
+                    state='clockConflict' if row['t']<self.tick else 'detachedAfterSnapshot'
+                elif row['dropped']>self.snapshot['evictionBatchesV1']['peakSlots'] and self.snapshot['evictionBatchesV1']['peakSlots']<limit:
+                    state='peakConflict'
+                else:
+                    state='noticeLater' if row['t']>self.tick else 'throughSnapshot'
+                self.batches[ordinal]=(digest,state,row['dropped'])
+                if state in ('throughSnapshot','noticeLater'):
+                    # Only a first, indexed drain contributes. Never count a
+                    # repeated volume, pending slots or a later detach.
+                    for field,factor in (('neptuneExtraCopiesDroppedV1',15),('contextSlotsDroppedV1',1),
+                                         ('neptuneSlotsDroppedV1',1)):
+                        if field not in row:
+                            continue
+                        counts=self.subsets.setdefault(field,collections.Counter())
+                        n=row[field]
+                        if type(n) is not int or not 0<=n<=min(limit,factor*row['dropped']):
+                            counts['invalid']+=1
+                        else:
+                            counts['batches']+=1
+                            counts['slots']+=row['dropped']
+                            counts['value']+=n
+                            if field=='neptuneSlotsDroppedV1':
+                                extra=row.get('neptuneExtraCopiesDroppedV1')
+                                if type(extra) is int and 0<=extra<=min(limit,15*row['dropped']):
+                                    counts['pairedMinimum']+=(extra+14)//15
+                                    if extra>15*n:
+                                        counts['foldConflicts']+=1
+                                elif 'neptuneExtraCopiesDroppedV1' not in row:
+                                    counts['unpairedDeck']+=n
+                                    counts['unpairedOther']+=row['dropped']-n
+                            if field=='neptuneExtraCopiesDroppedV1':
+                                counts['minimumSlots']+=(n+14)//15
+                            if n==limit:
+                                counts['saturated']+=1
+            if state!='indexLimit' and (existing is None or (name,number,offset)<
+                    (existing['member'],existing['line'],existing['byteOffset'])):
+                self.variants[key]=dict(member=name,line=number,byteOffset=offset,byteLength=len(raw),
+                    rawLineSha256=hashlib.sha256(raw).hexdigest(),dropped=row['dropped'],tick=row['t'])
+        self.batch_rows[state]+=1
+        if state not in self.batch_refs or (state in ('throughSnapshot','noticeLater') and ordinal not in self.ordinal_refs):
+            ref=dict(member=name,line=number,byteOffset=offset,byteLength=len(raw),
+                     rawLineSha256=hashlib.sha256(raw).hexdigest())
+            if state in ('throughSnapshot','noticeLater'):
+                self.ordinal_refs[ordinal]=ref
+            self.batch_refs.setdefault(state,ref)
+
+    def _ordinal_gaps(self,affected):
+        # Never iterate the counter range: a single retained batch can be
+        # billions of ordinals away from the lifetime origin.
+        totals=collections.Counter()
+        first={}
+        ranges=0
+        left=0
+        for right in [*sorted(self.ordinal_refs),affected+1]:
+            if right>left+1:
+                kind=('noneObserved' if not left and right>affected else 'prefix' if not left
+                      else 'suffix' if right>affected else 'interior')
+                totals[kind]+=right-left-1
+                ranges+=1
+                if kind not in first:
+                    gap=first[kind]=dict(firstOrdinal=left+1,lastOrdinal=right-1)
+                    if left:
+                        gap['left']=self.ordinal_refs[left]
+                    if right<=affected:
+                        gap['right']=self.ordinal_refs[right]
+            left=right
+        return dict(unobservedOrdinals=sum(totals.values()),byPosition=totals,ranges=ranges,
+                    firstRangeByPosition=first,
+                    scope='Positions among affected drains through the queue snapshot, not file order. '
+                          'Unobserved may include rotation, queued writes or clears. Not proof of lost notices.')
+
+    def _subset_check(self,field,group,key,factor):
+        counts=self.subsets.get(field,collections.Counter())
+        total=self.snapshot.get(group,{}).get(key)
+        result=dict(reportedBatches=counts['batches'],invalidBatches=counts['invalid'],
+                    coveredSlots=counts['slots'],reportedValue=counts['value'] if counts['batches'] else None,
+                    drainedLifetimeValue=total)
+        if counts['invalid']:
+            return dict(result,state='invalidNotice')
+        if total is None:
+            return dict(result,state='unreportedSnapshot')
+        if self.snapshot['drainCounterSaturated'] or counts['saturated'] or total==2**53-1:
+            return dict(result,state='saturated')
+        # Missing ordinals and missing optional fields both leave unknown
+        # slots. Check feasibility but never assign a value to a missing row.
+        unknown=self.snapshot['evictionsTakenByDrains']-counts['slots']
+        if not 0<=total-counts['value']<=factor*unknown:
+            return dict(result,state='inconsistent')
+        if field=='neptuneExtraCopiesDroppedV1' and counts['batches']:
+            # One physical slot cannot carry folds across detached batches.
+            # Pool only the unobserved remainder for a conservative bound.
+            minimum=counts['minimumSlots']+(total-counts['value']+14)//15
+            result['minimumDrainedNeptuneSlotsV1']=minimum
+            evicted=self.snapshot.get('neptuneSlotsEvictedV1')
+            if evicted is not None and evicted<2**53-1:
+                folds=self.snapshot[group]
+                other=sum((n+14)//15 for n in (folds['cleared'],folds['startupReset'],
+                                               self.snapshot['neptuneExtraCopiesDroppedV1']))
+                if minimum+other>evicted:
+                    return dict(result,state='inconsistent',conflictV1='insufficient-neptune-slots')
+        return dict(result,state='partial' if unknown else 'matched' if counts['batches'] else 'noAffectedBatches',
+                    uncoveredSlots=unknown)
+
+    def _neptune_slot_summary(self):
+        c=self.subsets.get('neptuneSlotsDroppedV1',{})
+        if not c:
+            return dict(state='unreported')
+        if c.get('invalid'):
+            return dict(state='invalidNotice',invalidBatches=c['invalid'])
+        if self.snapshot['drainCounterSaturated'] or c.get('saturated'):
+            return dict(state='saturated')
+        result=dict(reportedBatches=c['batches'],neptuneSlots=c['value'],
+                    otherSlots=c['slots']-c['value'],foldConflicts=c.get('foldConflicts',0))
+        if result['foldConflicts']:
+            return dict(result,state='inconsistent')
+        lifetime=self.snapshot.get('neptuneSlotsEvictedV1')
+        if lifetime is not None and lifetime<2**53-1:
+            # Process total also covers pending, cleared and reset evictions.
+            all_slots=(self.snapshot['evictionsTakenByDrains']+self.snapshot['evictionsSinceLastDrainOrReset']
+                       +self.snapshot['queueClearV1']['queuedEvictionsRemoved']
+                       +self.snapshot['queueStartupResetV1']['queuedEvictionsRemoved'])
+            if c['value']>lifetime or result['otherSlots']>all_slots-lifetime:
+                return dict(result,state='inconsistent')
+        folds=self.snapshot.get('neptuneEvictedFoldsV1')
+        extra=self.subsets.get('neptuneExtraCopiesDroppedV1',collections.Counter())
+        if (folds and folds['drained']<2**53-1 and not extra['invalid'] and not extra['saturated']):
+            # Only slots without reported folds can host the residual. A
+            # known non-Deck slot cannot absorb missing folds, and a known
+            # Deck slot must not be counted twice when both fields exist.
+            residual=folds['drained']-extra['value']
+            room=self.snapshot['evictionsTakenByDrains']-extra['slots']-c['unpairedOther']
+            if not 0<=residual<=15*room:
+                return dict(result,state='inconsistent',conflictV1='unplaceable-drained-folds')
+            minimum=(c['value']+extra['minimumSlots']-c['pairedMinimum']
+                     +max(0,(residual+14)//15-c['unpairedDeck']))
+            result['minimumDrainedNeptuneSlotsV1']=minimum
+            if lifetime is not None and lifetime<2**53-1:
+                reserved=sum((n+14)//15 for n in (folds['cleared'],folds['startupReset'],
+                                                  self.snapshot['neptuneExtraCopiesDroppedV1']))
+                if minimum+reserved>lifetime:
+                    return dict(result,state='inconsistent',conflictV1='insufficient-neptune-slots')
+        return dict(result,state='covered' if c['slots']==self.snapshot['evictionsTakenByDrains'] else 'partial')
+
+    def _outcome_coverage(self,affected,observed):
+        # Only compare the same writer's settled counters with numbered
+        # notices. A failed flush can leave a perfectly readable record.
+        failures=self.snapshot.get('evictionNoticeFailuresV1')
+        if failures is None:
+            return dict(state='unreported')
+        if self.snapshot['activeDrainBatches']:
+            return dict(state='active-batches-unsettled')
+        skipped=self.snapshot['queueClearV1']['takenDropNoticesSkipped']
+        before_write=sum(failures[k] for k in ('no-path','stream-open-or-tail','stream-not-ready'))
+        uncertain=sum(failures.values())-before_write
+        returned=affected-skipped-before_write-uncertain
+        if observed>returned+uncertain:
+            return dict(state='more-notices-than-possible-writes')
+        low=max(0,observed-uncertain)
+        high=min(observed,returned)
+        return dict(state='bounded',skippedByClear=skipped,failedBeforeWrite=before_write,
+                    failuresWithUnknownRetention=uncertain,returnedWithoutError=returned,
+                    observedWithoutError=dict(minimum=low,maximum=high),
+                    unobservedWithoutError=dict(minimum=returned-high,maximum=returned-low),
+                    scope='Distinct ordinals in eligible records only. Write, flush or exception outcomes '
+                          'may overlap observed records. Bounds do not identify individual failures or '
+                          'establish why a notice is absent, durable delivery or device loss.')
+
+    def _batch_summary(self):
+        counts=self.batch_rows
+        result=dict(rows=counts,firstByState=self.batch_refs,
+                    scope='Writer-local affected drain ordinals, not ticks. Repeated rows compare parsed JSON. '
+                          'Distinct totals include notices written later for batches already detached at snapshot. '
+                          'Unreported or saturated ordinals are never inferred. No delivery or device loss inferred.')
+        if counts['indexLimit']:
+            # Which copies preceded overflow depends on rotation traversal.
+            # Keep only classifications independent of the bounded index.
+            fixed=('unreported','invalid','saturated')
+            rows={k:counts[k] for k in fixed if counts[k]}
+            rows['indexLimit']=sum(counts.values())-sum(rows.values())
+            return dict(state='indexLimit',rows=rows,
+                        firstByState={k:self.batch_refs[k] for k in fixed if counts[k]},
+                        scope='Index exceeded 1024 ordinal/content pairs. indexLimit counts all eligible '
+                              'physical notices, including those before overflow. No partial repeat, '
+                              'conflict, batch or snapshot-match counts inferred.')
+        if self.disputed:
+            ordinal=min(self.disputed)
+            variants=sorted((digest,ref) for (n,digest),ref in self.variants.items() if n==ordinal)
+            result['conflictEvidenceV1']=dict(ordinal=ordinal,rows=[ref for _,ref in variants[:2]],
+                scope='Lowest disputed ordinal; two normalized contents in digest order, not chronology. '
+                      'Conflict counts distinct alternatives; repeated counts copies of any variant.')
+            # A disputed ordinal must not look like a valid snapshot match
+            # merely because that version appeared first in the directory.
+            counts=counts.copy()
+            refs=self.batch_refs.copy()
+            for n in self.disputed:
+                counts[self.batches[n][1]]-=1
+            counts['disputed']=len(self.disputed)
+            for state in {self.batches[n][1] for n in self.disputed}:
+                refs.pop(state,None)
+                if not counts[state]:
+                    del counts[state]
+                    continue
+                for n,(digest,label,_) in self.batches.items():
+                    if label==state and n not in self.disputed:
+                        ref=self.variants[n,digest]
+                        refs[state]={k:v for k,v in ref.items() if k not in ('dropped','tick')}
+                        break
+            result.update(rows=counts,firstByState=refs)
+        if any(counts[k] for k in ('invalid','conflict','clockConflict','peakConflict')):
+            return dict(result,state='inconsistent')
+        shape=self.snapshot.get('evictionBatchesV1')
+        if not shape:
+            return dict(result,state='unverifiedSnapshot')
+        # A detached batch stamped after snapshot tick must still have
+        # been active at the preceding acquire load under the queue lock.
+        # Count distinct indexed ordinals only, independently of optional
+        # notice failure counters or older rows without an ordinal.
+        active=self.snapshot.get('activeDrainBatches')
+        if active is not None and counts['noticeLater']>active:
+            result['noticeCoverageV1']=dict(state='settled-clock-conflict' if not active else
+                'late-notices-exceed-active',activeDrainBatches=active,distinctLate=counts['noticeLater'])
+            return dict(result,state='inconsistent')
+        slots=[n for _,state,n in self.batches.values() if state in ('throughSnapshot','noticeLater')]
+        if not self.snapshot['drainCounterSaturated']:
+            remaining=shape['affected']-len(slots)
+            balance=self.snapshot['evictionsTakenByDrains']-sum(slots)
+            peak=shape['peakSlots']
+            if (not remaining<=balance<=remaining*peak or
+                    (peak and peak not in slots and (not remaining or balance<peak+remaining-1))):
+                return dict(result,state='inconsistent')
+            if not counts['unreported'] and not counts['saturated']:
+                result['ordinalGapsV1']=self._ordinal_gaps(shape['affected'])
+                coverage=self._outcome_coverage(shape['affected'],len(slots))
+                result['noticeCoverageV1']=coverage
+                if coverage['state']=='more-notices-than-possible-writes':
+                    return dict(result,state='inconsistent')
+        if 'neptuneSlotsDroppedV1' in self.subsets:
+            result['neptuneSlotNoticesV1']=self._neptune_slot_summary()
+        result['drainedSubsetsV1']=dict(
+            extraCopies=self._subset_check('neptuneExtraCopiesDroppedV1','neptuneEvictedFoldsV1','drained',15),
+            contextSlots=self._subset_check('contextSlotsDroppedV1','contextEvictionsV1','drainedSlots',1),
+            scope='Unique known affected batches at snapshot. Context slots are included in physical slots. '
+                  'Extra copies count folded offers only. Coverage and consistency are separate for each field.')
+        return dict(result,state='partial' if counts['unreported'] or counts['saturated'] or
+                    self.snapshot['drainCounterSaturated'] or len(slots)<shape['affected'] else 'allOrdinalsObserved',
+                    distinctThroughSnapshot=len(slots),slotsThroughSnapshot=sum(slots))
+
+    def add(self,row,name,number,offset,raw):
+        tick,dropped=row.get('t'),row.get('dropped')
+        if not valid_capture_notice(row):
+            period='invalid'
+        elif tick<self.end:
+            period='beforeStart'
+        elif tick==self.end:
+            period='atStartAndSnapshot' if tick==self.tick else 'atStart'
+        elif self.tick is None:
+            period='afterStartNoSnapshot'
+        else:
+            period='beforeSnapshot' if tick<self.tick else 'atSnapshot' if tick==self.tick else 'afterSnapshot'
+        self._batch(row,period,name,number,offset,raw)
+        self.rows[period]+=1
+        if period!='invalid':
+            self.slots[period]+=dropped
+        if period not in self.refs:
+            self.refs[period]=dict(member=name,line=number,byteOffset=offset,byteLength=len(raw),
+                                   rawLineSha256=hashlib.sha256(raw).hexdigest())
+
+    def summary(self):
+        drained=self.snapshot.get('evictionsTakenByDrains')
+        through=sum(self.slots[k] for k in ('beforeStart','atStart','beforeSnapshot','atSnapshot','atStartAndSnapshot'))
+        if drained is None:
+            state='unverifiedSnapshot'
+        elif self.snapshot['drainCounterSaturated']:
+            state='saturated'
+        elif self.rows['invalid']:
+            state='invalidNotice'
+        else:
+            state='below' if through<drained else 'above' if through>drained else 'equal'
+        return dict(rows=self.rows,slotsAcrossRows=self.slots,firstByPeriod=self.refs,
+                    evictionBatchV1=self._batch_summary(),
+                    throughSnapshotSlots=through if drained is not None else None,
+                    drainedLifetimeSlots=drained,retainedVsDrained=state,
+                    scope='Same writer. Notice tick, not eviction time. beforeSnapshot starts strictly after '
+                          'export start. Equal ticks do not establish order. Physical rows may overlap across '
+                          'rotations. Compare only; never add or infer missing records or device loss.')
+
+
+def valid_queue_startup_reset(value):
+    return (isinstance(value,dict) and set(value)=={'resets','queuedRowsRemoved','queuedEvictionsRemoved','contextSlotsRemoved'}
+            and all(type(n) is int and 0<=n<=2**53-1 for n in value.values()))
+
+
+def valid_evicted_folds(value):
+    return (isinstance(value,dict) and set(value)=={'drained','cleared','startupReset'}
+            and all(type(n) is int and 0<=n<=2**53-1 for n in value.values()))
+
+
+def valid_eviction_batches(value):
+    return (isinstance(value,dict) and set(value)=={'affected','peakSlots'}
+            and all(type(n) is int and 0<=n<=2**53-1 for n in value.values()))
+
+
+def valid_notice_failures(value):
+    return (isinstance(value,dict) and set(value)=={'no-path','stream-open-or-tail','stream-not-ready',
+            'stream-write','stream-flush','append-threw'}
+            and all(type(n) is int and 0<=n<=2**53-1 for n in value.values()))
+
+
+def capture_outcome_problems(fields, *, require_failures=True):
+    # Called after structural checks. Some older SD inputs only report clear
+    # totals. They cannot establish append outcomes without the failure group.
+    problems=[]
+    clear=fields.get('queueClearV1')
+    failures=fields.get('drainFailuresV1')
+    rows,starts=fields['rowsTakenByDrains'],fields['drainBatchesStarted']
+    limit=fields['drainCounterLimit']
+    if clear is not None:
+        clears,skipped=clear['clears'],clear['takenRowsSkipped']
+        notices=clear['takenDropNoticesSkipped']
+        affected=fields.get('evictionBatchesV1',{}).get('affected',starts)
+        if ((not clears and any(clear.values())) or clear['queuedRowsRemoved']>clears*fields['capacityRows']
+                or skipped>rows or notices>min(affected,starts,fields['evictionsTakenByDrains'])
+                or (require_failures and failures is None)
+                or (failures is not None and not fields['activeDrainBatches'] and skipped>failures['not-attempted'])):
+            problems.append('queue-clear-transfer-conflict')
+    if 'evictionNoticeFailuresV1' in fields:
+        notice_failures=fields['evictionNoticeFailuresV1']
+        if clear is None or 'evictionBatchesV1' not in fields or not valid_notice_failures(notice_failures):
+            problems.append('invalid-eviction-notice-failures')
+        elif affected<limit and sum(notice_failures.values())+notices>affected:
+            problems.append('notice-outcomes-exceed-affected-batches')
+    if failures is not None:
+        if ((rows<limit and sum(failures.values())>rows) or failures['append-threw']>starts
+                or (starts<limit and failures['not-attempted']>starts*fields['capacityRows'])):
+            problems.append('drain-failures-exceed-transfers')
+    return problems
+
+
+def capture_drain_problems(fields):
+    # Numeric types and the fixed counter limit are checked by both readers.
+    limit = fields['drainCounterLimit']
+    active, started = fields['activeDrainBatches'], fields['drainBatchesStarted']
+    rows, evicted = fields['rowsTakenByDrains'], fields['evictionsTakenByDrains']
+    problems = []
+    if 'queueStartupResetV1' in fields:
+        reset=fields['queueStartupResetV1']
+        if not valid_queue_startup_reset(reset):
+            problems.append('invalid-startup-queue-reset')
+        else:
+            extra=fields.get('neptuneEvictedFoldsV1')
+            removed=reset['queuedEvictionsRemoved']
+            if ((not reset['resets'] and removed) or reset['queuedRowsRemoved']>reset['resets']*fields['capacityRows']
+                    or reset['contextSlotsRemoved']>removed
+                    or (valid_evicted_folds(extra) and extra['startupReset']>15*removed)):
+                problems.append('inconsistent-startup-queue-reset')
+    if 'neptuneEvictedFoldsV1' in fields:
+        folds=fields['neptuneEvictedFoldsV1']
+        packing=fields.get('neptunePackingV1')
+        clear=fields.get('queueClearV1')
+        pending=fields.get('neptuneExtraCopiesDroppedV1')
+        tail=fields.get('neptuneTailCopiesV1')
+        if (not valid_evicted_folds(folds) or not isinstance(packing,dict) or not isinstance(clear,dict)
+                or any(type(n) is not int or not 0<=n<=limit for n in
+                       (pending,tail,packing.get('foldedOffers'),packing.get('queuedSlots'),clear.get('queuedEvictionsRemoved')))):
+            problems.append('invalid-evicted-folds')
+        elif (folds['drained']>15*evicted or folds['cleared']>15*clear['queuedEvictionsRemoved']
+              or min(limit,sum(folds.values())+pending+max(0,tail-1))>packing['foldedOffers']
+              # Each disjoint group needs its own slots, at most 15 folds per slot.
+              or min(limit,sum((n+14)//15 for n in (*folds.values(),pending))+int(bool(tail)))>packing['queuedSlots']):
+            problems.append('inconsistent-evicted-folds')
+    if 'neptuneSlotsEvictedV1' in fields:
+        slots=fields['neptuneSlotsEvictedV1']
+        if (type(slots) is not int or not 0<=slots<=limit or problems
+                or 'queueStartupResetV1' not in fields or 'neptuneEvictedFoldsV1' not in fields):
+            problems.append('invalid-neptune-evicted-slots')
+        else:
+            all_slots=(evicted+fields['evictionsSinceLastDrainOrReset']
+                       +fields['queueClearV1']['queuedEvictionsRemoved']
+                       +fields['queueStartupResetV1']['queuedEvictionsRemoved'])
+            groups=(*fields['neptuneEvictedFoldsV1'].values(),fields['neptuneExtraCopiesDroppedV1'])
+            minimum=sum((n+14)//15 for n in groups)
+            tail=fields['neptuneTailCopiesV1']
+            resident=int(bool(tail))
+            admitted=fields['neptunePackingV1']['queuedSlots']
+            # Slots not evicted must fit in resident, drained or removed
+            # rows. Their folds cannot use room in already evicted slots.
+            removed_rows=fields['queueClearV1'].get('queuedRowsRemoved')
+            if type(removed_rows) is not int or not 0<=removed_rows<=limit:
+                problems.append('invalid-neptune-removed-rows')
+                removed_rows=0
+            remaining_rows=(fields['queuedRows']+rows+removed_rows
+                            +fields['queueStartupResetV1']['queuedRowsRemoved'])
+            remaining_capacity=15*(admitted-slots-resident)+max(0,tail-1)
+            if (slots>all_slots or slots<min(limit,minimum)
+                    or min(limit,slots+resident)>admitted
+                    or (slots<limit and admitted-slots>remaining_rows)
+                    or (admitted<limit and fields['neptunePackingV1']['foldedOffers']>sum(groups)+remaining_capacity)):
+                problems.append('inconsistent-neptune-evicted-slots')
+    if 'evictionBatchesV1' in fields:
+        batch=fields['evictionBatchesV1']
+        if not valid_eviction_batches(batch):
+            problems.append('invalid-eviction-batches')
+        else:
+            affected,peak=batch['affected'],batch['peakSlots']
+            # Every affected drain takes at least one slot. One reaches
+            # the peak. Totals may saturate; a peak is not a queue depth.
+            if (affected>started or bool(affected)!=bool(peak)
+                    or min(limit,peak+max(0,affected-1))>evicted or evicted>affected*peak):
+                problems.append('inconsistent-eviction-batches')
+    if 'contextEvictionsClearedV1' in fields:
+        removed=fields['contextEvictionsClearedV1']
+        clear=fields.get('queueClearV1')
+        total=clear.get('queuedEvictionsRemoved') if isinstance(clear,dict) else None
+        if (type(removed) is not int or type(total) is not int or not 0<=removed<=total<=limit
+                or 'contextEvictionsV1' not in fields):
+            problems.append('invalid-cleared-context-evictions')
+    if 'contextEvictionsV1' in fields:
+        context=fields['contextEvictionsV1']
+        if not valid_context_evictions(context):
+            problems.append('invalid-context-evictions')
+        elif (context['pendingSlots']>fields['evictionsSinceLastDrainOrReset'] or
+              context['drainedSlots']>evicted):
+            problems.append('context-evictions-exceed-slot-count')
+    if fields['drainCounterSaturated'] != (max(started,rows,evicted) == limit):
+        problems.append('drain-saturation-conflict')
+    if started < limit and (active > started or rows > started * fields['capacityRows'] or
+                            (not started and evicted)):
+        problems.append('drain-counts-exceed-starts')
+    if started > rows + evicted:
+        problems.append('drain-start-without-transfer')
+    return problems
+
+
+def valid_neptune_tail(fields):
+    # Only called after validating the process counters. The pending tail
+    # and already evicted extra copies are disjoint parts of foldedOffers.
+    tail = fields['neptuneTailCopiesV1']
+    packing = fields.get('neptunePackingV1')
+    if type(tail) is not int or not 0 <= tail <= 16 or not packing:
+        return False
+    if not tail:
+        return True
+    slots, folds = packing['queuedSlots'],packing['foldedOffers']
+    minimum = fields.get('neptuneExtraCopiesDroppedV1',0) + tail - 1
+    return (fields['queuedRows'] > 0 and slots > 0 and
+            min(minimum,2**53-1) <= folds <= 15*(slots-1) + tail-1)
+
+
+def _neptune_tail_context(snapshot):
+    # Captured under the queue lock. A detached batch finishing is not a
+    # queue reset, so exclude active batches and asynchronous failure counts.
+    context = {key:snapshot[key] for key in ('queuedRows','drainBatchesStarted',
+        'rowsTakenByDrains','evictionsTakenByDrains','evictionsSinceLastDrainOrReset',
+        'neptuneExtraCopiesDroppedV1') if key in snapshot}
+    if 'queueClearV1' in snapshot:
+        context['clears'] = snapshot['queueClearV1']['clears']
+    if 'queueStartupResetV1' in snapshot:
+        context['resets'] = snapshot['queueStartupResetV1']['resets']
+    return context
+
+
+def neptune_fold_origins(previous, snapshot, delta):
+    prior, current = previous[3],snapshot.get('neptuneTailCopiesV1')
+    slots, folds = delta['queuedSlots'],delta['foldedOffers']
+    # Only the previous tail can accept offers before the first push.
+    # A missing tail count cannot exceed the unused process-wide capacity.
+    if prior is None:
+        baseline = previous[2]
+        room = min(15, 15*baseline['queuedSlots'] - baseline['foldedOffers'])
+    else:
+        room = 16-prior if prior else 0
+    new_min, new_max = 0, 15*slots
+    if current and slots:
+        # The ending tail is the last new slot; its folds are known exactly.
+        new_min = current-1
+        new_max = 15*(slots-1) + new_min
+    elif current:
+        # No push can have occurred while this tail survived in place.
+        before, after = previous[4], _neptune_tail_context(snapshot)
+        if any(before[k] != after[k] for k in before.keys() & after.keys()):
+            return None
+        if not (folds < current if prior is None else prior > 0 and prior + folds == current):
+            return None
+    low, high = max(0, folds-new_max), min(room, folds-new_min)
+    if low > high:
+        return None
+    return dict(priorTailMin=low,priorTailMax=high,
+                newSlotsMin=folds-high,newSlotsMax=folds-low)
+
+
+def capture_queue_snapshot_fields(fields):
+    # Only project an already verified writer/operation snapshot. Older writers
+    # omit entire groups: a missing counter is not an observed zero.
+    keys=('snapshotTickMs','queuedRows','capacityRows','pendingSignal','activeDrainBatches',
+          'evictionsSinceLastDrainOrReset','neptuneExtraCopiesDroppedV1','drainBatchesStarted',
+          'neptuneTailCopiesV1','sensorDetailEnabledV1','gyroStatusDueV1','contextEvictionsV1','contextEvictionsClearedV1',
+          'rowsTakenByDrains','evictionsTakenByDrains','drainCounterLimit','drainCounterSaturated',
+          'queueClearV1','drainFailuresV1','neptunePackingV1','evictionBatchesV1','neptuneEvictedFoldsV1','queueStartupResetV1','neptuneSlotsEvictedV1','evictionNoticeFailuresV1')
+    return {k:fields[k] for k in keys if k in fields}
+
+
+def _eviction_batch_interval(before,current):
+    old_started,old_affected,old_evicted,old_peak=before
+    started,affected,evicted,peak=current
+    if any(a>b for a,b in zip(before,current)):
+        return dict(comparison='counter-regression',delta=None)
+    drains=started-old_started
+    batches=affected-old_affected
+    slots=evicted-old_evicted
+    # The historical maximum is not additive. Only a new high proves that
+    # a batch of that size occurred between the two queue snapshots.
+    if (batches>drains or slots<batches or slots>batches*peak
+            or (peak>old_peak and (not batches or slots<peak+batches-1))):
+        return dict(comparison='inconsistent-batch-bound',delta=None)
+    bounds=None
+    if batches:
+        low=peak if peak>old_peak else (slots+batches-1)//batches
+        high=min(peak,slots-batches+1)
+        bounds=dict(minimum=low,maximum=high)
+    return dict(comparison='later',delta=dict(drainBatchesStarted=drains,affected=batches,
+                evictionsTakenByDrains=slots),intervalPeakSlots=bounds,newLifetimePeak=peak>old_peak)
+
+
+def _evicted_fold_progress(snapshot,key,ordinal,tick,seen,update,progress):
+    group='neptuneEvictedFoldsV1'
+    group_key=(*key,group)
+    previous=seen.get(group_key)
+    window=progress[group]=dict(comparison='initial',delta=None,
+        scope='Extra folded offers only. Transfers can include earlier pending evictions. '
+              'Newly evicted counts include pending change once, not notice totals or device loss.')
+    current=dict(snapshot[group],pending=snapshot['neptuneExtraCopiesDroppedV1'],
+                 drainedSlots=snapshot['evictionsTakenByDrains'],
+                 clearedSlots=snapshot['queueClearV1']['queuedEvictionsRemoved'],
+                 clears=snapshot['queueClearV1']['clears'],starts=snapshot['drainBatchesStarted'],
+                 folded=snapshot['neptunePackingV1']['foldedOffers'],queued=snapshot['queuedRows'])
+    if 'queueStartupResetV1' in snapshot:
+        reset=snapshot['queueStartupResetV1']
+        current.update(resets=reset['resets'],resetSlots=reset['queuedEvictionsRemoved'])
+    for parent in ('queueClearV1','neptunePackingV1','queueStartupResetV1'):
+        if parent not in snapshot:
+            continue
+        state=progress[parent]['comparison']
+        if state not in ('initial','later','saturated'):
+            window['comparison']=state
+            return
+    if (progress['comparison']=='saturated' or any(n>=2**53-1 for n in current.values())
+            or (previous is not None and previous[2] is None)):
+        window['comparison']='saturated'
+        update[group_key]=(ordinal,tick,None)
+        return
+    if previous is not None:
+        prior,at,old=previous
+        diff={k:v-old[k] for k,v in current.items() if k in old and k not in ('pending','queued')}
+        if min(diff.values())<0:
+            window['comparison']='counter-regression'
+            return
+        moved={k:diff[k] for k in ('drained','cleared','startupReset')}
+        # The old pending counter is transferred whole at the first drain,
+        # clear or reset. It cannot split between two destinations.
+        newly=sum(moved.values())+current['pending']-old['pending']
+        if (newly<0 or diff['drained']>15*diff['drainedSlots']
+                or diff['cleared']>15*diff['clearedSlots']
+                or (diff['drainedSlots'] and not diff['starts'])
+                or (diff['clearedSlots'] and not diff['clears'])
+                or ('resetSlots' in diff and (diff['startupReset']>15*diff['resetSlots']
+                    or (diff['resetSlots'] and not diff['resets'])))
+                or ((any(moved.values()) or diff['starts'] or diff['clears'] or diff.get('resets'))
+                    and max(moved.values())<old['pending'])
+                or newly>diff['folded']+15*old['queued']):
+            window['comparison']='inconsistent-fold-transfer'
+            return
+        window.update(comparison='later',previousOrdinal=prior,elapsedMs=tick-at,delta=moved,
+                      pendingBefore=old['pending'],pendingAfter=current['pending'],newlyEvictedFolds=newly)
+    update[group_key]=(ordinal,tick,current)
+
+
+def _capture_slot_balance(snapshot,key,ordinal,tick,seen,update,progress):
+    # A successful queue push is either still resident, taken by a drain,
+    # removed by clear/startup, or evicted. Only the eviction counters move
+    # between pending and transferred. Never count a skipped append again.
+    parents=('queueClearV1','queueStartupResetV1','neptunePackingV1')
+    if not all(group in snapshot for group in parents):
+        return
+    window=progress['slotBalanceV1']=dict(comparison='initial',delta=None,
+        scope='Derived from reported queue counters, assuming no pending counter wrap. '
+              'Neptune slots are a subset of physical pushes. Folds are additional offers, '
+              'not pushes. Other slots may include Deck diagnostics. Not device or write counts.')
+    for group in parents:
+        state=progress[group]['comparison']
+        if state not in ('initial','later'):
+            window['comparison']=state
+            return
+    clear,reset,packing=(snapshot[k] for k in parents)
+    current=dict(queued=snapshot['queuedRows'],pending=snapshot['evictionsSinceLastDrainOrReset'],
+                 drained=snapshot['rowsTakenByDrains'],cleared=clear['queuedRowsRemoved'],
+                 reset=reset['queuedRowsRemoved'],drainEvictions=snapshot['evictionsTakenByDrains'],
+                 clearEvictions=clear['queuedEvictionsRemoved'],resetEvictions=reset['queuedEvictionsRemoved'],
+                 neptuneSlots=packing['queuedSlots'],foldedOffers=packing['foldedOffers'])
+    evicted=sum(current[k] for k in ('pending','drainEvictions','clearEvictions','resetEvictions'))
+    pushes=evicted+sum(current[k] for k in ('queued','drained','cleared','reset'))
+    if progress['comparison']=='saturated' or pushes>=2**53-1:
+        window['comparison']='saturated'
+        return
+    if pushes<current['neptuneSlots']:
+        window['comparison']='inconsistent-slot-balance'
+        return
+    totals=dict(physicalPushes=pushes,evictedSlots=evicted,neptuneSlots=current['neptuneSlots'],
+                otherSlots=pushes-current['neptuneSlots'],foldedOffers=current['foldedOffers'])
+    group_key=(*key,'slotBalanceV1')
+    previous=seen.get(group_key)
+    if previous is not None:
+        start,at,old=previous
+        delta={k:v-old[k] for k,v in totals.items()}
+        if min(delta.values())<0:
+            window['comparison']='inconsistent-slot-balance'
+            return
+        window.update(comparison='later',previousOrdinal=start,elapsedMs=tick-at,delta=delta)
+    window['totals']=totals
+    update[group_key]=(ordinal,tick,totals.copy())
+    if 'neptuneSlotsEvictedV1' not in snapshot:
+        return
+    # Attribute only over two snapshots that both report the discriminator.
+    # A folded offer can have been accepted well before its slot is evicted.
+    extra=snapshot['neptuneExtraCopiesDroppedV1']+sum(snapshot['neptuneEvictedFoldsV1'].values())
+    deck=snapshot['neptuneSlotsEvictedV1']
+    split=window['evictionSourcesV1']=dict(comparison='initial',delta=None,
+        scope='Physical slots by presence of neptuneRevSeqV1. Other slots may include Deck configuration. '
+              'Extra folded offers are separate, not additional physical slots or device reports.')
+    if extra>=2**53-1:
+        split['comparison']='saturated'
+        return
+    parts=dict(neptuneSlots=deck,otherSlots=evicted-deck,neptuneExtraOffers=extra)
+    source_key=(*group_key,'evictionSourcesV1')
+    prior=seen.get(source_key)
+    if prior:
+        start,at,baseline=prior
+        delta={k:v-baseline[k] for k,v in parts.items()}
+        if min(delta.values())<0 or delta['neptuneExtraOffers']>15*delta['neptuneSlots']:
+            split['comparison']='inconsistent-eviction-sources'
+            return
+        split.update(comparison='later',previousOrdinal=start,elapsedMs=tick-at,delta=delta)
+    split['totals']=parts
+    update[source_key]=(ordinal,tick,parts.copy())
+
+
+def _settled_notice_progress(snapshot,key,ordinal,tick,seen,update,progress):
+    group_key=(*key,'noticeOutcomeV1')
+    window=progress['noticeOutcomeV1']=dict(
+        scope='Cumulative affected drains. Compare settled snapshots only. Notice calls are not '
+              'queued rows or evicted slots. No retention inferred. Never add to stream failures.')
+    batch=snapshot['evictionBatchesV1']
+    clear=snapshot['queueClearV1']
+    failures=snapshot['evictionNoticeFailuresV1']
+    affected=batch['affected']
+    skipped=clear['takenDropNoticesSkipped']
+    failed=sum(failures.values())
+    if snapshot['activeDrainBatches']:
+        window['state']='active-batches-unsettled'
+        return
+    if affected==2**53-1:
+        window['state']='saturated'
+        return
+    totals=dict(affected=affected,failed=failed,skippedByClear=skipped,
+                returnedWithoutError=affected-skipped-failed)
+    window.update(state='settled',**totals)
+    interval=window['intervalV1']=dict(comparison='initial',delta=None)
+    for parent in ('evictionBatchesV1','queueClearV1'):
+        state=progress[parent]['comparison']
+        if state not in ('initial','later'):
+            interval['comparison']=state
+            return
+    previous=seen.get(group_key)
+    if previous:
+        prior,at,old,old_failures,old_clears=previous
+        delta={k:v-old[k] for k,v in totals.items()}
+        categories={k:v-old_failures[k] for k,v in failures.items()}
+        if min(categories.values())<0 or delta['skippedByClear']<0 or delta['affected']<0:
+            interval['comparison']='counter-regression'
+            return
+        # A skipped notice requires a clear after detachment. No batch
+        # from before the prior settled snapshot could still be pending.
+        if delta['returnedWithoutError']<0 or (delta['skippedByClear'] and clear['clears']<=old_clears):
+            interval['comparison']='inconsistent-notice-outcomes'
+            return
+        interval.update(comparison='later',previousOrdinal=prior,elapsedMs=tick-at,
+                        delta=delta,failuresByStage=categories)
+    update[group_key]=(ordinal,tick,totals,failures.copy(),clear['clears'])
+
+
+def _settled_drain_progress(snapshot,key,ordinal,tick,seen,update,progress):
+    # A detached batch can finish after a snapshot without any new starts.
+    # Keep a separate baseline at which all detached batches had retired.
+    group_key=(*key,'drainOutcomeV1')
+    window=progress['drainOutcomeV1']=dict(comparison='initial',delta=None,
+        scope='Queue rows only. Compare settled snapshots, excluding active batches. Not-attempted '
+              'already includes rows skipped by clear. An append returning without error is not proof '
+              'of durable writing, retention in this ZIP or input delivery.')
+    failure_state=progress['drainFailuresV1']['comparison']
+    if progress['comparison']=='saturated' or failure_state=='saturated':
+        window['comparison']='saturated'
+        return
+    if failure_state=='counter-regression':
+        window['comparison']=failure_state
+        return
+    if snapshot['activeDrainBatches']:
+        window['comparison']='active-batches-unsettled'
+        return
+    failures=snapshot['drainFailuresV1']
+    rows=snapshot['rowsTakenByDrains']
+    starts=snapshot['drainBatchesStarted']
+    skipped=failures['not-attempted']
+    failed=sum(failures.values())-skipped
+    totals=dict(rowsTakenByDrains=rows,notAttempted=skipped,appendFailures=failed,
+                appendReturnedWithoutError=rows-skipped-failed)
+    previous=seen.get(group_key)
+    if previous:
+        prior,at,old,old_starts,old_throws=previous
+        delta={k:v-old[k] for k,v in totals.items()}
+        batches=starts-old_starts
+        if (min(delta.values())<0 or failures['append-threw']-old_throws>batches
+                or delta['rowsTakenByDrains']>batches*snapshot['capacityRows']):
+            window['comparison']='inconsistent-drain-outcomes'
+            # A bad settled endpoint must not poison the independent raw
+            # failure watermark or yield a plausible per-category delta.
+            update.pop((*key,'drainFailuresV1'),None)
+            progress['drainFailuresV1']=dict(comparison=window['comparison'],delta=None)
+            return
+        window.update(comparison='later',previousOrdinal=prior,elapsedMs=tick-at,delta=delta)
+    window['totals']=totals
+    update[group_key]=(ordinal,tick,totals.copy(),starts,failures['append-threw'])
+
+
+def _rotation_progress(snapshot,ordinal,writer,seen):
+    # Rotation counters are separate from stream failures. The last error
+    # survives a successful replacement and cannot identify every failure.
+    r=snapshot['rotation']
+    key=(*writer,'capture-rotation')
+    tick=snapshot['snapshotTickMs']
+    if r.get('state') not in ('no-attempt-observed','replacement-observed',
+                              'last-attempt-failed','replacement-after-failure'):
+        return dict(comparison='unverified',delta=None),{}
+    totals={k:r[k] for k in ('closeFailures','replaceFailures','replaced')}
+    failed=r['lastAttemptFailed']
+    last=r.get('lastFailure')
+    witness=(last['tickMs'],last['stage'],last['win32Error']) if last else None
+    old=seen.get(key)
+    if r.get('saturatedFields') or (old and old[2] is None):
+        return dict(comparison='saturated',delta=None),{key:(ordinal,tick,None,None,None)}
+    update={key:(ordinal,tick,totals,failed,witness)}
+    if not old:
+        return dict(comparison='initial',delta=None),update
+    prior,at,before,was_failed,previous=old
+    delta={k:v-before[k] for k,v in totals.items()}
+    if min(delta.values())<0:
+        return dict(comparison='counter-regression',delta=None),{}
+    failures=delta['closeFailures']+delta['replaceFailures']
+    replacements=delta['replaced']
+    if failures:
+        # A new last failure must come from a stage whose count advanced.
+        conflict=(not witness or witness[0]<at or not delta[witness[1]+'Failures']
+                  or (not failed and not replacements))
+        state='new-failure-pending' if failed else 'new-failure-then-success'
+    else:
+        conflict=(witness!=previous or failed!=(was_failed and not replacements))
+        state=('prior-failure-then-success' if was_failed and replacements else
+               'prior-failure-still-pending' if failed else
+               'historical-failure-only' if previous else 'no-failure')
+    if conflict:
+        return dict(comparison='witness-conflict',delta=None),{}
+    return dict(comparison='later',previousOrdinal=prior,elapsedMs=tick-at,delta=delta,
+                additionalFailures=failures,transition=state,
+                scope='Rotation attempts only. Latest error is not a cause for all failures. '
+                      'Success does not prove file retention or device recovery.'),update
+
+
+def capture_io_progress(snapshot,ordinal,writer,seen):
+    # Only admitted v2 views. Older PID-only receipts never establish a
+    # baseline; the caller commits the returned update after successful replay.
+    if (not snapshot or snapshot.get('writerLifetimeKnown') is not True
+            or snapshot.get('writerProcessCreation100ns')!=writer[1]):
+        return None,{}
+    key=(*writer,'capture-io')
+    tick=snapshot['snapshotTickMs']
+    counts=snapshot['countsByStage']
+    witnesses=snapshot['failureWitnessesV1']
+    view=dict(ordinal=ordinal,comparison='initial',delta=None,
+              scope='Same writer, separate IO snapshots. Stage observations, not lost rows, '
+                    'unique incidents, queue failures or rotation errors.')
+    if witnesses['state'] not in ('reported','no-recorded-failures'):
+        return dict(view,comparison='witness-unavailable'),{}
+    def endpoint(which):
+        value=witnesses.get(which)
+        return (value['tickMs'],value['stage']) if value else None
+    first,last=endpoint('first'),endpoint('last')
+    old=seen.get(key)
+    if old:
+        prior,at,before,original,latest=old
+        if ordinal<=prior:
+            return dict(view,comparison='repeat-or-older'),{}
+        if tick<=at:
+            return dict(view,comparison='clock-not-advancing'),{}
+        if before is None:
+            return dict(view,comparison='saturated'),{}
+        if any(counts[k]<v for k,v in before.items()):
+            return dict(view,comparison='counter-regression'),{}
+    if snapshot['counterSaturated']:
+        return dict(view,comparison='saturated'),{key:(ordinal,tick,None,None,None)}
+    if old:
+        delta={k:v-before[k] for k,v in counts.items()}
+        added=sum(delta.values())
+        # Witnesses are taken under the IO lock. Equal ticks may represent
+        # distinct failures; only counters can establish multiplicity.
+        if ((original and first!=original) or (not added and latest!=last)
+                or (added and (not last or last[0]<at or not delta[last[1]]))
+                or (added and not original and first[0]<at)):
+            return dict(view,comparison='witness-conflict'),{}
+        view.update(comparison='later',previousOrdinal=prior,elapsedMs=tick-at,
+                    additionalObservations=added,delta=delta)
+    update={key:(ordinal,tick,dict(counts),first,last)}
+    if 'rotation' in snapshot:
+        view['rotationProgressV1'],rotation_update=_rotation_progress(snapshot,ordinal,writer,seen)
+        update.update(rotation_update)
+    return view,update
+
+
+def capture_queue_progress(snapshot, ordinal, writer, seen):
+    # Inputs have passed the caller's writer, operation, tick and counter checks.
+    # Shared drain transfers are neither Neptune offers nor delivered rows.
+    key = (*writer, 'capture-queue')
+    tick = snapshot['snapshotTickMs']
+    totals = {k:snapshot[k] for k in ('drainBatchesStarted','rowsTakenByDrains','evictionsTakenByDrains')}
+    progress = dict(comparison='initial', ordinal=ordinal, delta=None)
+    old = seen.get(key)
+    # Saturating native totals never reset within a writer lifetime. An
+    # out-of-order packet must not poison the newest accepted watermark.
+    if old is not None and ordinal <= old[0]:
+        progress['comparison'] = 'repeat-or-older'
+    elif old is not None and tick <= old[1]:
+        progress['comparison'] = 'clock-not-advancing'
+    elif snapshot['drainCounterSaturated'] or (old is not None and old[2] is None):
+        progress['comparison'] = 'saturated'
+    elif old is not None:
+        prior, at, before = old
+        if any(totals[k] < before[k] for k in totals):
+            progress['comparison'] = 'counter-regression'
+        else:
+            progress.update(comparison='later', previousOrdinal=prior, elapsedMs=tick-at,
+                            delta={k:v-before[k] for k,v in totals.items()})
+    update = {}
+    if progress['comparison'] in ('initial','later','saturated'):
+        update[key] = (ordinal,tick,None if progress['comparison']=='saturated' else totals)
+    # Optional group counters have independent saturation and can lag drain
+    # start (a detached batch may finish after the next export). Never merge
+    # their deltas with device input, eviction counts or stream failures.
+    if update:
+        for group in ('queueClearV1','queueStartupResetV1','drainFailuresV1','neptunePackingV1','gyroStatusDueV1'):
+            if group not in snapshot:
+                continue
+            values = dict(admissions=snapshot[group]) if group=='gyroStatusDueV1' else snapshot[group]
+            group_key = (*key,group)
+            previous = seen.get(group_key)
+            window = dict(comparison='initial',delta=None)
+            progress[group] = window
+            if group=='queueStartupResetV1':
+                window['scope']=('Startup queue boundary only. Previously evicted slots are separate from '
+                                 'queued rows; context slots are a subset. Not file reset or device loss.')
+            if group=='gyroStatusDueV1':
+                window['scope']=('Sensor-detail and one-second cadence admissions before gyro append. '
+                                 'Queue times are not domain writer times. No rate, delivery or loss inferred.')
+            if (any(value == 2**53-1 for value in values.values()) or
+                    (previous is not None and previous[2] is None)):
+                window['comparison'] = 'saturated'
+                update[group_key] = (ordinal,tick,None)
+            elif previous is not None:
+                start, start_tick, baseline = previous[:3]
+                if any(value < baseline[k] for k,value in values.items()):
+                    window['comparison'] = 'counter-regression'
+                else:
+                    delta = {k:value-baseline[k] for k,value in values.items()}
+                    if group=='queueStartupResetV1':
+                        if (delta['queuedRowsRemoved']>delta['resets']*snapshot['capacityRows']
+                                or delta['contextSlotsRemoved']>delta['queuedEvictionsRemoved']
+                                or (delta['queuedEvictionsRemoved'] and not delta['resets'])):
+                            window['comparison']='inconsistent-startup-bound'
+                            continue
+                    if group=='queueClearV1':
+                        # Only a completed clear removes queued rows or pending
+                        # evictions. Detached skips may still arrive independently.
+                        if (delta['queuedRowsRemoved']>delta['clears']*snapshot['capacityRows'] or
+                                (delta['queuedEvictionsRemoved'] and not delta['clears'])):
+                            window['comparison']='inconsistent-clear-bound'
+                            continue
+                    # Only the pending tail can accept more copies across the snapshot.
+                    # Its first offer may predate this interval, even with zero new slots.
+                    if group == 'neptunePackingV1':
+                        origins = neptune_fold_origins(previous,snapshot,delta)
+                        if origins is None:
+                            window['comparison'] = 'inconsistent-tail-bound'
+                            continue
+                        window['foldOriginsV1'] = origins
+                    window.update(comparison='later',previousOrdinal=start,elapsedMs=tick-start_tick,
+                                  delta=delta)
+            if window['comparison'] in ('initial','later'):
+                update[group_key] = (ordinal,tick,values.copy())
+                if group == 'neptunePackingV1':
+                    tail = snapshot.get('neptuneTailCopiesV1') if snapshot['queuedRows'] and values['queuedSlots'] else 0
+                    update[group_key] += (tail,_neptune_tail_context(snapshot))
+    # The optional subset and its parent must span the same two snapshots.
+    # Missing fields and rejected intervals do not advance the subset baseline.
+    def subset(group,slots,total,operations,slot_name,total_name,bound,scope,parent_state=None):
+        group_key=(*key,group)
+        prev=seen.get(group_key)
+        window=progress[group]=dict(comparison='initial',delta=None,scope=scope)
+        if total==2**53-1 or parent_state=='saturated' or (prev is not None and prev[2] is None):
+            window['comparison']='saturated'
+            update[group_key]=(ordinal,tick,None)
+        elif parent_state not in (None,'initial','later'):
+            window['comparison']=parent_state
+        elif prev is not None:
+            prior,at,(old_slots,old_total,old_operations)=prev
+            change,all_change=slots-old_slots,total-old_total
+            if change<0 or all_change<0 or operations<old_operations:
+                window['comparison']='counter-regression'
+            elif change>all_change or (all_change and operations==old_operations<2**53-1):
+                window['comparison']=bound
+            else:
+                window.update(comparison='later',previousOrdinal=prior,elapsedMs=tick-at,
+                              delta={slot_name:change,total_name:all_change})
+        if window['comparison'] in ('initial','later'):
+            update[group_key]=(ordinal,tick,(slots,total,operations))
+
+    if update and 'drainFailuresV1' in snapshot:
+        _settled_drain_progress(snapshot,key,ordinal,tick,seen,update,progress)
+    if update:
+        _capture_slot_balance(snapshot,key,ordinal,tick,seen,update,progress)
+    if update and 'neptuneEvictedFoldsV1' in snapshot:
+        _evicted_fold_progress(snapshot,key,ordinal,tick,seen,update,progress)
+    if update and 'evictionBatchesV1' in snapshot:
+        group_key=(*key,'evictionBatchesV1')
+        previous=seen.get(group_key)
+        batch=snapshot['evictionBatchesV1']
+        current=(totals['drainBatchesStarted'],batch['affected'],totals['evictionsTakenByDrains'],batch['peakSlots'])
+        window=dict(comparison='initial',delta=None)
+        if progress['comparison']=='saturated' or (previous is not None and previous[2] is None):
+            window['comparison']='saturated'
+            update[group_key]=(ordinal,tick,None)
+        elif previous is not None:
+            start,start_tick,baseline=previous
+            window=_eviction_batch_interval(baseline,current)
+            if window['comparison']=='later':
+                window.update(previousOrdinal=start,elapsedMs=tick-start_tick)
+        if window['comparison'] in ('initial','later'):
+            update[group_key]=(ordinal,tick,current)
+        window['scope']=('Same writer, two queue snapshots. Affected drains are a subset of starts, '
+                         'not a rate or lost inputs. Peak bounds cover affected drains only; no peak '
+                         'when none occurred. No pending or cleared-before-drain slots.')
+        progress['evictionBatchesV1']=window
+    if update and 'evictionNoticeFailuresV1' in snapshot:
+        _settled_notice_progress(snapshot,key,ordinal,tick,seen,update,progress)
+    if update and 'contextEvictionsV1' in snapshot:
+        subset('contextEvictionsV1',snapshot['contextEvictionsV1']['drainedSlots'],
+               totals['evictionsTakenByDrains'],totals['drainBatchesStarted'],
+               'drainedSlots','evictionsTakenByDrains','inconsistent-drain-bound',
+               'Cumulative context slots taken by drains, a subset of all transferred evictions. '
+               'Not pending slots, notice counts, newly lost packets or completed writes.')
+    if update and 'contextEvictionsClearedV1' in snapshot:
+        clear=snapshot['queueClearV1']
+        subset('contextEvictionsClearedV1',snapshot['contextEvictionsClearedV1'],
+               clear['queuedEvictionsRemoved'],clear['clears'],
+               'clearedSlots','queuedEvictionsRemoved','inconsistent-clear-bound',
+               'Previously evicted configuration slots removed by clear, a subset of queuedEvictionsRemoved. '
+               'Not rows still queued at clear, drain transfers or device loss.',
+               progress['queueClearV1']['comparison'])
+    return progress, update
+
+
+def monitor_file_window(evidence, ordinal, start, writer, previous):
+    # Caller supplies validated counters and a PID + process birth. Keep the
+    # last accepted baseline across duplicate, out-of-order or regressing inputs.
+    counters = {k:evidence[k] for k in ('fileFailures','written','rotations','accepted','droppedIo','droppedGate')
+                if k in evidence}
+    window = dict(comparison='initial',ordinal=ordinal,delta=None,exportOverlapProven=False)
+    # Native passes GetTickCount64 at append entry, not at operation return.
+    # Export start is neither the copy start nor the instant the handle closed.
+    ticks = {k:evidence[k]['tick'] for k in ('first','last')
+             if evidence.get(k,{}).get('stage')=='active-rename' and evidence[k]['tick'] is not None}
+    if ticks:
+        window['renameAttemptMsFromExportStart'] = {k:t-start for k,t in ticks.items()}
+    if writer in previous:
+        prior, at, old, join = previous[writer]
+        common = counters.keys() & old.keys()
+        if ordinal <= prior:
+            window['comparison'] = 'repeat-or-older'
+            return window
+        if start <= at or any(counters[k]<old[k] for k in common):
+            window['comparison'] = 'clock-or-counter-regression'
+            return window
+        window.update(comparison='later',previousOrdinal=prior,exportStartGapMs=start-at,
+                      delta={k:counters[k]-old[k] for k in sorted(common)})
+        if ticks:
+            window['renameAttemptMsFromPreviousStart'] = {k:t-at for k,t in ticks.items()}
+            phase=evidence.get('priorExportPhase')
+            if join and phase and (phase['ordinal'],phase['startTick'])==(prior,at):
+                for k,t in ticks.items():
+                    attempt=phase['attemptEntry'].get(k)
+                    if (attempt and attempt['phase']=='windowsReportAndRemainingState'
+                            and attempt['msIntoPhase']+attempt['msBeforePhaseEnd']==join['phaseMs']
+                            and t-attempt['msIntoPhase']==join['phaseBeginTick']
+                            and join['beginTick']<t<join['endTick']):
+                        window.setdefault('priorReportJoin',{})[k]=dict(
+                            msIntoJoin=t-join['beginTick'],msBeforeReturn=join['endTick']-t)
+                        capture = join.get('captureCall')
+                        if capture and capture['beginTick'] < t < capture['endTick']:
+                            window.setdefault('priorCaptureCall', {})[k] = dict(
+                                msIntoCall=t-capture['beginTick'], msBeforeReturn=capture['endTick']-t,
+                                childHandleProven=False)
+    previous[writer] = ordinal,start,counters,evidence.get('reportJoinWindow')
+    return window
+
+
 def export_operation_record(carrier):
     """Validate this carrier only; a token never authenticates or pairs exports."""
     carrier = carrier if isinstance(carrier, dict) else {}
@@ -2733,11 +5029,19 @@ def export_operation_record(carrier):
 EXPORT_MANIFEST_NAME = 'YeManCC-export-manifest.txt'
 
 
+def unique_export_member(entries,name):
+    # ZipInfo.filename may be normalized or truncated. Neither a spelling
+    # alias nor a collision on Windows can establish the export identity.
+    folded=name.casefold()
+    matches=[i for i in entries if i.filename.casefold()==folded]
+    return len(matches)==1 and matches[0].orig_filename==name and matches[0].filename==name
+
+
 def _reader_manifest_export_operation(archive, manifest_index_entry, *, require_index_entry):
     manifests = [info for info in archive.infolist() if info.filename == EXPORT_MANIFEST_NAME]
     if not manifests:
         return 'manifest-missing', None
-    if len(manifests) != 1:
+    if not unique_export_member(archive.infolist(),EXPORT_MANIFEST_NAME):
         return 'manifest-member-ambiguous', None
     if manifests[0].file_size > 8 * 1024 * 1024:
         return 'manifest-byte-budget-exceeded', None
@@ -2752,6 +5056,14 @@ def _reader_manifest_export_operation(archive, manifest_index_entry, *, require_
             len(raw) != manifest_index_entry['bytes'] or
             hashlib.sha256(raw).hexdigest() != manifest_index_entry['sha256']):
         return 'manifest-index-mismatch', None
+    return manifest_operation_from_bytes(raw)
+
+
+def manifest_operation_from_bytes(raw):
+    # The caller has selected a unique member, checked its byte length and
+    # CRC, and verified any independent index entry. Parse that same buffer.
+    if len(raw)>8*1024*1024:
+        return 'manifest-byte-budget-exceeded', None
     try:
         pairs = re.findall(r'^([\w.-]+)=(.*)$', raw.decode('utf-8-sig'), re.M)
         operations = [value.strip() for key, value in pairs if key == 'exportOperation']
@@ -3666,6 +5978,147 @@ def is_resident_key_feedback_output_failure(row):
                       'device-invalidated', 'worker-wait') and type(code) is int and (1 << 31) <= code < (1 << 32))
 
 
+_CAPTURE_VOLUME_KINDS=frozenset((
+    'sample','controller-family-imu','sample-queue-drop','start','stop','sensor-suspend','sensor-resume',
+    'controller-wake','controller-sleep','device-wake','device-sleep','controller-motion-calibration-mode',
+    'controller-motion-owner-retired','controller-motion-owner','controller-unselected-bank-owner',
+    'hc-motion-selector-receipt','hc-motion-runtime-admission','sample-pair-unproven'))
+
+
+def _neptune_sample_flags(motion):
+    # Physical row classification only. The default orientation is finite
+    # even if no motion report exists; it is not processing evidence.
+    fields=('sampleObserved','processed','sourcePairProven','orientationFinite')
+    if any(k in motion and type(motion[k]) is not bool for k in fields):
+        return 'invalid-flags'
+    observed,processed,pair,finite=(motion.get(k) for k in fields)
+    # Native attaches the report identity only inside if (controllerMotion).
+    # A finite default orientation or a selected side alone is not an identity.
+    if ((observed is False and (processed or pair or any(k in motion for k in
+            ('seqV1','capturedAt','captureEpoch','physicalIdentity','powerGeneration','rawGeneration')))) or
+            (processed is False and pair is True)):
+        return 'conflict'
+    if None in (observed,processed,pair,finite):
+        return 'incomplete'
+    if not observed:
+        return 'no-snapshot'
+    if not processed:
+        return 'no-processor-result'
+    if not pair:
+        return 'processed-pair-unproven'
+    return 'pair-finite-orientation' if finite else 'pair-nonfinite-orientation'
+
+
+def _motion_switches(row):
+    # Keep the three simultaneous flags, not a presumed cause of a change.
+    fields=('motionActionEnabled','targetGyroEnabled','motionEnabled')
+    if any(k in row and type(row[k]) is not bool for k in fields):
+        return 'invalid'
+    if not all(k in row for k in fields):
+        return 'incomplete' if any(k in row for k in fields) else 'unreported'
+    return '/'.join('on' if row[k] else 'off' for k in fields)
+
+
+def _capture_imu_identity(row):
+    # Shape only: no axes, status join, or offer count inferred here.
+    if row.get('family')!='neptune-hid':
+        return 'other-or-unknown-family'
+    power,raw,captured,tick,age=(row.get(k) for k in
+        ('powerGeneration','rawGeneration','capturedAt','t','sampleAgeMs'))
+    if (not all(type(v) is int and 0<=v<1<<64 for v in (power,raw,captured,tick,age))
+            or captured>tick or age>tick-captured):
+        return 'invalid-clock-or-generation'
+    packed='neptuneCopiesV1' in row
+    if packed:
+        n=row['neptuneCopiesV1']
+        if type(n) is not int or not 2<=n<=16 or 'neptuneRevSeqV1' not in row:
+            return 'invalid-copies'
+    if 'neptuneRevSeqV1' not in row:
+        return 'legacy-no-key'
+    pair=row['neptuneRevSeqV1']
+    if (not isinstance(pair,list) or len(pair)!=2 or type(pair[0]) is not int or not 0<pair[0]<1<<64
+            or type(pair[1]) is not int or not 0<=pair[1]<1<<32):
+        return 'invalid-report-key'
+    return 'keyed-packed' if packed else 'keyed'
+
+
+def capture_volume_key(row,owner,end):
+    kind=row.get('kind')
+    if not isinstance(kind,str) or kind not in _CAPTURE_VOLUME_KINDS:
+        kind='other'
+    tick=row.get('t')
+    relation=('unbound' if owner!='export-writer' or end is None else
+              'invalid-or-missing' if type(tick) is not int or not 0<=tick<1<<64 else
+              'before' if tick<end else 'after' if tick>end else 'tied')
+    if kind=='controller-family-imu':
+        return kind,owner,relation,_capture_imu_identity(row)
+    if kind=='sample':
+        motion=row.get('controllerMotion')
+        if isinstance(motion,dict) and motion.get('calibrationOwner')=='neptune-session':
+            return kind,owner,relation,_neptune_sample_flags(motion)
+    if kind=='hc-motion-runtime-admission':
+        route=row.get('motionAdmissionRouteV1')
+        if 'motionAdmissionRouteV1' not in row:
+            route='unreported'
+        elif route not in ('windows','neptune-snapshot','neptune-no-snapshot',
+                            'legion-snapshot','legion-no-snapshot'):
+            route='unrecognized'
+        pair=row.get('pairProven')
+        if route=='windows':
+            state='proven' if pair is True else 'unproven' if pair is False else 'unknown'
+        elif route in ('unreported','unrecognized'):
+            state='unknown'
+        else:
+            state='conflict' if pair is True else 'not-applicable'
+        trigger=row.get('triggerOwner','unreported')
+        if 'triggerOwner' in row and trigger not in ('steam','ymcc'):
+            trigger='invalid'
+        return kind,owner,relation,route,state,_motion_switches(row),trigger
+    return kind,owner,relation
+
+
+def capture_volume_add(groups,key,name,number,offset,raw):
+    if key not in groups:
+        groups[key]=dict(kind=key[0],reportedWriter=key[1],tickVsExportStart=key[2],
+                         rows=0,bytes=0,first=dict(member=name,line=number,byteOffset=offset,
+                         byteLength=len(raw),rawLineSha256=hashlib.sha256(raw).hexdigest(),lfTerminated=True))
+        if key[0]=='hc-motion-runtime-admission':
+            groups[key].update(motionAdmissionRouteV1=key[3],windowsPairState=key[4],
+                               motionSwitchesV1=key[5],triggerOwner=key[6])
+    cell=groups[key]
+    cell['rows']+=1
+    cell['bytes']+=len(raw)
+
+
+def capture_physical_volume(groups,size,tail):
+    outside=size-tail-sum(g['bytes'] for g in groups.values())
+    if outside<0:
+        raise ValueError('overlapping capture spans')
+    # Keep the original sample totals and first locator. Disjoint subgroups
+    # are combined only after selecting any cross-archive prefix boundary.
+    totals={}
+    for key,cell in groups.items():
+        if key[0] not in ('sample','controller-family-imu'):
+            totals[key]=cell
+            continue
+        base=totals.setdefault(key[:3],dict(cell,rows=0,bytes=0))
+        base['rows']+=cell['rows']
+        base['bytes']+=cell['bytes']
+        if cell['first']['byteOffset']<base['first']['byteOffset']:
+            base['first']=cell['first']
+        if len(key)==4:
+            detail='neptuneFlagsV1' if key[0]=='sample' else 'imuIdentityV1'
+            base.setdefault(detail,{})[key[3]]={k:cell[k] for k in ('rows','bytes','first')}
+    return dict(groups=[totals[k] for k in sorted(totals)],unterminatedTailBytes=tail,
+                unclassifiedCompleteBytes=outside,
+                scope='LF-complete parsed objects including BOM and delimiters. Row tick vs own export '
+                      'start only, not write time. imuIdentityV1 checks Neptune key shape, not matching or axes. '
+                      'Packed copies are not extra rows. Blank, invalid and '
+                      'non-object lines are unclassified. No device rate or delivery inferred. '
+                      'motionSwitchesV1: motionActionEnabled/targetGyroEnabled/motionEnabled, not output. '
+                      'triggerOwner is configured control, not trigger activation. Do not sum overlapping rotations.')
+
+
 def _reported_writer_bucket(pid_value, birth, writer):
     if (type(pid_value) is not int or not 0 < pid_value < 1 << 32 or not isinstance(birth, str) or
             not 0 < len(birth) <= 20 or not birth.isascii() or not birth.isdecimal() or
@@ -4042,6 +6495,7 @@ def payload_records(name, data, file_id, fmt, *, steam_export_context=None, incl
     native_projection_stream = NATIVE_FILE_PROJECTION_MEMBER.fullmatch(name) is not None
     virtual_gamepad_stream = TARGET_RETURN_MIRROR_MEMBER.fullmatch(name) is not None
     target_return_stream = native_projection_stream or virtual_gamepad_stream
+    dedicated_frame_stream = name in VIRTUAL_FRAME_FILES
     virtual_periodic_stream = virtual_gamepad_stream or VIRTUAL_GAMEPAD_SAMPLES_MEMBER.fullmatch(name) is not None
     gyro_storage_stream = native_projection_stream or GYRO_FILE_PROJECTION_MEMBER.fullmatch(name) is not None
     virtual_journal_stream = name == 'virtual-adaptation.log'
@@ -4163,10 +6617,15 @@ def payload_records(name, data, file_id, fmt, *, steam_export_context=None, incl
                         projection = target_return_record_scope_projection(row['value'])
                         if projection is not None:
                             row['targetReturnRecordScope'] = projection
-                    if native_projection_stream:
+                    # Native and its virtual event mirror share the compact
+                    # frame payload. The separate file admits only periodic rows.
+                    if (native_projection_stream or virtual_gamepad_stream or
+                            (dedicated_frame_stream and isinstance(row['value'],dict) and
+                             dedicated_periodic_frame(row['value']))):
                         projection = common_frame_copies_projection(row['value'])
                         if projection is not None:
                             row['commonFrameCopies'] = projection
+                    if native_projection_stream:
                         projection = steam_light_lease_receipt_projection(row['value'])
                         if projection is not None:
                             row['steamLightLeaseReceipt'] = projection
@@ -4357,8 +6816,43 @@ _MOTION_CADENCE_V1 = {
     'gyro-motion-samples.log': 'periodic-status',
     'monitor-detail.log': 'gated-monitor-snapshots',
     'gyro-motion.log': 'events-or-legacy-mixed',
+    'virtual-gamepad.log': 'virtual-events-or-legacy-mixed',
+    'virtual-gamepad-samples.log': 'virtual-performance-samples',
+    'virtual-gamepad-frames.log': 'virtual-periodic-frames',
     'controller-motion-evidence.json': 'export-snapshot',
 }
+
+
+def virtual_switch_wait_repeat(row):
+    if not isinstance(row, dict) or row.get('switchWaitSample') is not True:
+        return False
+    if any(k in row for k in ('ok','success','terminal','outcome','error','errorCode','result')):
+        return False
+    def counter(key):
+        return type(row.get(key)) is int and 0 <= row[key] < 2**64
+    event = row.get('event')
+    if event == 'input-host-switch-settle':
+        return counter('deferMs') and counter('settleMs')
+    if event == 'input-host-player-start-work':
+        return row.get('action') == 'consuming'
+    return event == 'input-host-switch-audit' and (row.get('beat') in ('enqueue','throttled') or
+        (row.get('beat') == 'dequeue' and counter('waitedMs') and counter('deferCount')))
+
+
+def quarantine_repeat_sample(row):
+    return (isinstance(row, dict) and row.get('event') in (
+                'input-host-quarantine-endpoint-probe', 'input-host-quarantine-restore-held')
+            and row.get('quarantineRepeatSample') is True
+            and row.get('ok', True) is True and row.get('success', True) is True)
+
+
+def virtual_repeat_kind(row):
+    # Derived labels, never accept a raw event spelling as a repeat marker.
+    if quarantine_repeat_sample(row):
+        return 'quarantine-repeat'
+    if virtual_switch_wait_repeat(row):
+        return 'switch-wait-repeat'
+    return None
 
 
 def _cadence_row_class(role, row):
@@ -4371,6 +6865,14 @@ def _cadence_row_class(role, row):
     event = row.get('event')
     if not isinstance(event,str) or not event.strip():
         return 'unclassified'
+    if role in ('virtual-events-or-legacy-mixed','virtual-performance-samples','virtual-periodic-frames'):
+        if repeat := virtual_repeat_kind(row):
+            return repeat
+        if event=='input-host-frame-evidence':
+            return 'frame-'+frame_snapshot_kind(row)
+        if event in ('input-idle-window','input-capture-tick-cost','input-capture-ui-cost','system-xinput-heartbeat'):
+            return event
+        return 'other'
     if role in ('periodic-status','events-or-legacy-mixed'):
         return 'gyro-status-second' if event == 'gyro-status-second' else 'other'
     if role == 'gated-monitor-snapshots' and event == 'monitor-data-snapshot':
@@ -4393,6 +6895,7 @@ def _index_cadence(begin, indexed, validation):
     role = _MOTION_CADENCE_V1.get(stream)
     if (not role or indexed['cadenceV1'] != role or indexed.get('stream',stream) != stream
             or (role == 'export-snapshot' and name != stream)
+            or (role.startswith('virtual-') and name not in _VIRTUAL_CADENCE_FILES)
             or indexed.get('sourceScope','YMCC-export-evidence') != 'YMCC-export-evidence'
             or begin['formatDiffersFromIndex']):
         begin['indexCadenceIssueV1'] = 'role-or-stream-conflict'
@@ -4774,7 +7277,8 @@ def iter_ai_records(path, *, index_only=False, retain_index_mismatches=False, bi
             operation = steam_export_context[1]
             cadence_names = collections.Counter(i.filename.casefold() for i in archive.infolist()
                                                 if not i.is_dir()) if not index_only and any(
-                'cadenceV1' in entry for entry in expected.values()) else {}
+                'cadenceV1' in entry or entry.get('entry') in _VIRTUAL_CADENCE_FILES
+                for entry in expected.values()) else {}
             cadence_writer = ((str(operation['writerPid']), operation['writerProcessCreation100ns'])
                               if operation and cadence_names.get(EXPORT_MANIFEST_NAME.casefold()) == 1 else None)
             host_fatal_birth = operation['writerProcessCreation100ns'] if operation else None
@@ -4946,6 +7450,16 @@ def iter_ai_records(path, *, index_only=False, retain_index_mismatches=False, bi
                     begin.update(indexSchemaKnown=False, indexSchema=None)
                 # Count decoded physical objects, not sensor packets, packed offers or events.
                 cadence_role = begin.get('indexDeclaredCadenceV1')
+                # Older indexes identify the exact stream but do not declare
+                # its cadence. Classify decoded objects only, never the lane.
+                if (not index_only and name in _VIRTUAL_CADENCE_FILES and 'container' not in begin
+                        and cadence_names.get(name.casefold())==1 and begin['indexMatched']
+                        and index_validation.get('schemaKnown') and 'cadenceV1' not in indexed
+                        and indexed.get('format')==fmt=='json-lines'
+                        and indexed.get('sourceScope')=='YMCC-export-evidence'
+                        and indexed.get('stream')==canonical_name(name)):
+                    cadence_role = _MOTION_CADENCE_V1[canonical_name(name)]
+                cadence_refs = {}
                 cadence_rows = (collections.defaultdict(collections.Counter)
                                 if not index_only and fmt == 'json-lines' and cadence_role else None)
                 member_writer = cadence_writer if cadence_rows is not None and cadence_names.get(name.casefold()) == 1 else None
@@ -5002,7 +7516,18 @@ def iter_ai_records(path, *, index_only=False, retain_index_mismatches=False, bi
                             value = row['value']
                             relation = _reported_writer_bucket(value.get('writerPid'),
                                 value.get('writerProcessCreation100ns'),member_writer)
-                            cadence_rows[relation][_cadence_row_class(cadence_role,value)] += 1
+                            # Domain rows need the same versioned envelope as
+                            # the joint frame verifier. Never promote raw legacy
+                            # PID/birth fields or a boolean schema to a witness.
+                            if name in _VIRTUAL_CADENCE_FILES and (
+                                    type(value.get('writerEnvelopeSchema')) is not int or value['writerEnvelopeSchema']!=1):
+                                relation='writer-unresolved'
+                            row_class = _cadence_row_class(cadence_role,value)
+                            cadence_rows[relation][row_class] += 1
+                            if (relation=='export-writer' and name in _VIRTUAL_CADENCE_FILES
+                                    and row_class not in cadence_refs):
+                                cadence_refs[row_class] = _switch_input_locator(
+                                    row,data,name,metadata['archiveEntryOccurrence'],digest)
                         if read_host_fatal and row['line'] != last_host_fatal_line:
                             last_host_fatal_line = row['line']
                             line_kind = _key_feedback_line_kind(row)
@@ -5951,6 +8476,10 @@ def iter_ai_records(path, *, index_only=False, retain_index_mismatches=False, bi
                         byRelation=totals, classesByRelation={key:dict(group) for key,group in cadence_rows.items()},
                         scope='Retained parsed object rows by reported PID and birth; '
                         'not represented offers, current activity, rate or session completeness.')
+                    if name in _VIRTUAL_CADENCE_FILES:
+                        end['cadenceWriterRowsV1'].update(firstByExportClassV1=cadence_refs,
+                            basis='index-declared' if 'indexDeclaredCadenceV1' in begin else
+                                  'matched-virtual-member-without-cadence')
                 if omit_slog:
                     end.update(endsWithNewline=None, payloadOmissionReason='opaque-uu-slog', runtimeEvent=False)
                 if role:

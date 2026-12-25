@@ -32,7 +32,7 @@ const initialPower={phase:'ready',generation:1,known:true,hardwareWritesAllowed:
 let power={...initialPower};
 let holdState=false,stateReads=0;const heldState:((value:any)=>void)[]=[];
 const heldCache:{result(value:unknown):void;error(text:string):void}[]=[];
-let holdManifest=false;const heldManifest:((value:unknown)=>void)[]=[];
+let manifestDenial='';let holdManifest=false;const heldManifest:((value:unknown)=>void)[]=[];
 let holdTargetSave=false;const heldTargetSaves:((value:boolean)=>void)[]=[];
 const policy={enabled:true,bootId:'fixture-boot',lastNotifiedBoot:'',failureCount:0,nextCheckAt:0};
 const win=new EventTarget() as any;
@@ -71,7 +71,9 @@ win.chrome={webview:{addEventListener(_name:string,fn:typeof receive){receive=fn
   policy.failureCount=req.args.failureCount;policy.nextCheckAt=req.args.nextCheckAt;result(true);
  }
  else if(req.cmd==='app.updateState'){++stateReads;if(initializationResumeOnly&&stateReads===1&&!holdState)error('fixture state read failed');else if(holdState||powerAdoptedResumeOnly&&stateReads===2)heldState.push(result);else result({...native});}
- else if(req.cmd==='app.checkUpdate'){assert.ok(gate&&game.known&&!game.game,'game must admit manifest IO');if(holdManifest)heldManifest.push(result);else result(manifest);}
+ else if(req.cmd==='app.checkUpdate'){if(req.args.background!==false)assert.ok(gate&&game.known&&!game.game,'game must admit manifest IO');
+  if(manifestDenial){error(manifestDenial);return;}
+  if(holdManifest)heldManifest.push(result);else result(manifest);}
  else if(req.cmd==='app.updatePredownloadTarget'&&powerManifestResumeOnly){
   if(holdTargetSave)heldTargetSaves.push(result);else result(true);
  }
@@ -91,7 +93,84 @@ try{
  const {startUpdatePredownload}=await import('../src/bridge/updatePredownloadService');
  const {updatePredownloadState}=await import('../src/bridge/updatePredownload');
  const idleTimersOnly=process.argv.includes('--idle-timers');
- if(retiredToggleOnly){
+ if(process.argv.includes('--manual-priority')){
+  const m=await import('../src/bridge/updateManager');
+  const {updateGameNotice}=await import('../src/bridge/updateActivityNotice');
+  const checksSent=()=>calls.filter(c=>c.cmd==='app.checkUpdate');
+  const schedules=()=>calls.filter(c=>c.cmd==='app.updatePredownloadSchedule');
+  policy.failureCount=4;policy.nextCheckAt=now+3600000;
+  const service=startUpdatePredownload();await flush();await advance(15000);
+  manifest={version:APP_VERSION,sha256:sha};
+  assert.equal(await m.checkFromUpdatePage(APP_VERSION),true);
+  check('unknown game is not a game notice and cannot block a manual request',()=>{
+   assert.equal(updateGameNotice('check'),'');assert.equal(checksSent().at(-1)?.args.background,false);
+   assert.equal(m.updateSnapshot.phase,'latest');assert.equal((game as any).refreshes,undefined);
+  });
+  observe(true,true);await flush();await advance(1000);
+  assert.equal(await m.checkFromUpdatePage(APP_VERSION),true);
+  check('a real target names the game without confirmation or automatic manifest IO',()=>{
+   assert.match(updateGameNotice('check'),/游戏正在运行.*77.*手动检查将继续/);
+   assert.match(updateGameNotice('install'),/YMCC 会重启/);
+   assert.match(updatePredownloadState.message,/游戏正在运行/);assert.equal(checksSent().length,2);
+   assert.equal(checksSent().at(-1)?.args.background,false);assert.equal((game as any).refreshes,undefined);
+  });
+  manifestDenial='UPDATE_BACKGROUND_PAUSED:observation';
+  observe(true,false);await flush();await advance(1000);
+  check('old failure deadline yields, expired idle evidence does not add an hour or contaminate manual status',()=>{
+   assert.equal(checksSent().length,3);assert.equal(schedules().length,0);assert.equal(policy.failureCount,4);
+   assert.equal(m.updateSnapshot.phase,'latest');assert.equal(m.updateSnapshot.error,'');
+   assert.doesNotMatch(updatePredownloadState.message,/游戏正在运行|失败/);
+   assert.equal(updatePredownloadState.phase,'paused');assert.equal((game as any).refreshes,1);
+  });
+  manifestDenial='';holdManifest=true;await advance(1000);
+  assert.equal(heldManifest.length,1);assert.equal(m.backgroundChecking.value,true);
+  const old=checksSent().at(-1)!;
+  holdManifest=false;
+  assert.equal(await m.checkFromUpdatePage(APP_VERSION),true);
+  receive({data:{id:old.id,error:'Background update paused for game activity'}});await flush();
+  check('a manual click owns its own wire and the late automatic reply cannot overwrite it',()=>{
+   assert.equal(checksSent().at(-1)?.args.background,false);assert.equal(m.updateSnapshot.phase,'latest');
+   assert.equal(m.backgroundChecking.value,false);assert.equal(schedules().length,0);assert.equal(m.updateSnapshot.error,'');
+  });
+  manifestDenial='UPDATE_MANIFEST_UNAVAILABLE';await advance(31000);
+  check('real background outage has independent bounded retry and does not overwrite a manual result',()=>{
+   assert.equal(schedules().length,1);assert.equal(policy.failureCount,5);assert(policy.nextCheckAt<=now+900000);
+   assert.equal(m.updateSnapshot.phase,'latest');assert.match(updatePredownloadState.message,/更新服务器/);
+  });
+  manifestDenial='';manifest={version:v(1),sha256:sha};
+  await advance(900000);assert(pending);
+  const transfer=pending.args.operationId;
+  assert.equal(await m.checkFromUpdatePage(APP_VERSION),true);
+  check('manual read during predownload retains the single cache owner',()=>{
+   assert.equal(checksSent().at(-1)?.args.background,false);assert.equal(m.updateSnapshot.operationId,transfer);
+   assert.equal(m.updateSnapshot.phase,'downloading');assert.match(m.transferCheck.message,/服务器最新版本/);
+   assert.equal(calls.filter(c=>c.cmd==='app.downloadUpdate').length,1);
+  });
+  // The same manual read may discover a new release. Native then fences
+  // the obsolete background transfer even if JS has not probed a successor.
+  manifest={version:v(2),sha256:'B'.repeat(64)};
+  const priorJob=pending!;
+  assert.equal(await m.checkFromUpdatePage(APP_VERSION),true);
+  check('a newer manual manifest is only queued while the old writer is live',()=>{
+   assert.equal(m.updateSnapshot.operationId,transfer);
+   assert.equal(calls.filter(c=>c.cmd==='app.downloadUpdate').length,1);
+   assert.equal(pending,priorJob);
+  });
+  pending=null;
+  receive({data:{id:priorJob.id,error:'Background download paused'}});await flush();
+  check('native retirement after a newer manual manifest releases a single successor, not stale A',()=>{
+   assert.equal(m.updateInfo.value?.version,v(2));
+   assert.equal(m.updateSnapshot.version,v(2));
+   assert.notEqual(m.updateSnapshot.operationId,transfer);
+   assert.equal(calls.filter(c=>c.cmd==='app.downloadUpdate').length,2);
+   assert.equal(calls.filter(c=>c.cmd==='app.downloadUpdate').at(-1)?.args.version,v(2));
+  });
+  receive({data:{event:'update.progress',data:{operationId:transfer,phase:'downloaded',version:v(1),percent:100}}});
+  check('retired ready event cannot republish the previous package',()=>{
+   assert.equal(m.updateSnapshot.phase,'downloading');assert.equal(m.updateSnapshot.version,v(2));
+  });
+  service.stop();await flush();
+ }else if(retiredToggleOnly){
   const {setUpdatePredownloadEnabled}=await import('../src/bridge/updatePredownload');
   const {captureSharedPowerPublicationPermit}=await import('../src/bridge/powerLifecycleState');
   observe(true,false);

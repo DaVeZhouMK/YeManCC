@@ -21,8 +21,15 @@ def main():
  if not a.candidate_adapter:
   marker='static void inputHostDisplayIdleAuditTick() {';s=text.index(marker);op=text.index('{',s);idle=text[s:matching_brace(text,op)+1]
   assert idle.count('inputNativeProcessCostSnapshot(true)')==1
-  assert idle.index('if(!enabled)inputNativeProcessCostSnapshot(false);')<idle.index('if(!enabled || (lastAudit && now-lastAudit<1000))return;')
-  assert idle.index('if(!enabled || (lastAudit && now-lastAudit<1000))return;')<idle.index('inputNativeProcessCostSnapshot(true)')<idle.index('appendDomainLog("virtual","input-idle-window",row);')
+  off=idle.index('if(changed && !enabled){')
+  retire=idle[off:matching_brace(idle,idle.index('{',off))+1]
+  for name in ('inputNativeProcessCostSnapshot','deckyWallpaperProcessCostSnapshot'):
+   assert retire.count(name+'(false);')==idle.count(name+'(false);')==1
+   assert text.count(name+'(true)')==idle.count(name+'(true)')==1
+  assert text.count('g_inputIdleActivity.enable(')==1
+  assert idle.index('const bool changed=enabled!=g_inputIdleActivity.enabled();')<off<idle.index('g_inputIdleActivity.enable(enabled,now)')
+  assert idle.index('if(!enabled)keyboardSelfSendFlushEvidence(false,now);')<idle.index('if(!enabled || (lastAudit && now-lastAudit<1000))return;')
+  assert idle.index('if(!enabled || (lastAudit && now-lastAudit<1000))return;')<idle.index('inputNativeProcessCostSnapshot(true)')<idle.index('appendDomainLogRecord("virtual","input-idle-window",row);')
   binding['productionAdapterInOriginal1HzGate']=True
  results=[];vc=Path('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat')
  for profile,opts in [('release',['/O2','/DNDEBUG','/MT']),('checked',['/Od','/RTC1','/D_DEBUG','/D_ITERATOR_DEBUG_LEVEL=2','/MTd'])]:

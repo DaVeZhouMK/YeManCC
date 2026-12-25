@@ -526,6 +526,7 @@ struct ModeTransportObservation {
     TransportHolderSample holderAtBusy;
     unsigned sleepInspectExtraSlices = 0;
     TimeoutStage timeoutStage = TimeoutStage::None;
+    ULONGLONG waitStartedTick = 0, waitEndedTick = 0;
 };
 inline void appendModeTransportHolder(Json& detail, const ModeTransportObservation& observation) {
     if(observation.wait!=ModeTransportObservation::Wait::Busy)return;
@@ -656,7 +657,10 @@ inline Json run(const std::wstring& steam, const Json& request, const std::funct
                     }
                     if (modeFacts) {
                         using Wait = ModeTransportObservation::Wait;
-                        modeFacts->waitMs = static_cast<DWORD>((std::min)(GetTickCount64() - started, ULONGLONG{60000}));
+                        const auto waitEnded = GetTickCount64();
+                        modeFacts->waitStartedTick = started;
+                        modeFacts->waitEndedTick = waitEnded;
+                        modeFacts->waitMs = static_cast<DWORD>((std::min)(waitEnded - started, ULONGLONG{60000}));
                         modeFacts->wait = revoked ? Wait::Cancelled : serial.owns_lock() ? Wait::Acquired : Wait::Busy;
                         modeFacts->sleepInspectExtraSlices = extraSlices;
                         if(modeFacts->wait==Wait::Busy)modeFacts->holderAtBusy=busy;

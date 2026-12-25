@@ -232,6 +232,82 @@ try{
 
  const resourceManifest=JSON.parse(fs.readFileSync(path.join(packRoot,'manifest.json'),'utf8'));
  await page.setContent('<body></body>');
+ // Every loaded Home cover now has a reflection. Preserve the stronger
+ // selection across both kinds of focus handoff, not on badges/library tiles.
+ const focusTheme='Darken Unfocused Games';
+ assert.equal(JSON.parse(read(focusTheme+'/config_USER.json')).active,true);
+ const artClass='K8IaOsBnrKc- lscFlVVPwOY-';
+ const tile=id=>`<div id="parent${id}"><div class="_8yMpZzQWXLQ- Focusable" id="tile${id}" tabindex="0" style="position:relative;width:180px;height:270px"><img class="${artClass}"><img class="K8IaOsBnrKc-"><img class="badge"></div></div>`;
+ await page.setContent(`<body class="BasicUI"><div class="UkS643S252c-">${tile(1)}${tile(2)}</div>${tile(3)}</body>`);
+ await page.addStyleTag({content:['Round/shared.css','Round/intensity/10px.css','Round/round-outline.css'].map(read).join('\n')});
+ const effect=await page.addStyleTag({content:read(focusTheme+'/shared.css')});
+ const inspectTile=()=>page.evaluate(()=>Array.from(document.images,el=>getComputedStyle(el).webkitBoxReflect));
+ const resting=(await inspectTile())[0];
+ assert.notEqual(resting,'none');assert.match(resting,/0\.46\)/);
+ const expectSelection=async index=>{
+   const values=await inspectTile();
+   for(const [i,value] of values.entries()){
+     if(i===index){assert.notEqual(value,resting);assert.match(value,/(?:transparent|rgba\(0, 0, 0, 0\)) 66%.*0\.26\).*0\.64\)/);}
+     else assert.equal(value,i===0||i===3?resting:'none');
+   }
+ };
+ await expectSelection(-1);
+ for(const state of ['gpfocuswithin','gpfocus-within','gpfocus']){
+   const holder=page.locator('#parent1');
+   await holder.evaluate((el,k)=>el.className=k,state);
+   await expectSelection(0);
+   await holder.evaluate(el=>el.className='');
+   await expectSelection(-1);
+ }
+ await page.locator('#tile2').focus();await expectSelection(3);
+ await page.locator('#tile3').focus();await expectSelection(-1);
+ await page.locator('#tile1').evaluate(el=>el.classList.add('gpfocus'));await expectSelection(0);
+ await effect.evaluate(el=>el.remove());assert((await inspectTile()).every(v=>v==='none'));
+ assert.deepEqual(await page.locator('#tile1').evaluate(el=>{
+   const ring=getComputedStyle(el,'::before');
+   return [ring.borderWidth,ring.borderRadius,ring.pointerEvents,el.offsetWidth,el.offsetHeight];
+ }),['3px','10px','none',180,270]);
+ cases.push('Home: visible covers reflect; only the selection strengthens. Round alone retains the static focus ring');
+ // Use the live SP class families, including the native zero-width flex label.
+ // Do not reuse a quirks-mode stylesheet cache for mixed-case Steam classes.
+ const labels=await browser.newPage({viewport:{width:1280,height:720}});
+ for(const legacy of [false,true]){
+   const page=labels;
+   const [media,box,wrapper,label,caption,title,sub]=legacy?
+     ['basicgamecarousel_BasicGameCarouselItemMediaContainer_1HIFN','appportrait_LibraryItemBox_WYgDg','basicgamecarousel_CarouselGameLabelWrapper_ZkD6W','basicgamecarousel_CarouselGameLabel_3CKji','appportrait_PortraitMessage_3gwMk','appportrait_Message_3CRLA','appportrait_SubMessage_3DR9f']:
+     ['UkS643S252c-','_8yMpZzQWXLQ-','bxuznikjijI-','t6zEpkXPr10-','UezQQmp7WEg-','_7binBMtXv2E-','ZZkmNwpwp2o-'];
+   const message=`<div class="${caption}"><span class="${title}">空战奇兵8 (ACE COMBAT 8)</span><span class="${sub}">5.6 h</span></div>`;
+   await page.setContent(`<!doctype html><body class="BasicUI"><main class="gpfocuswithin"><div class="${media}"><div id="card" tabindex="0" class="${box} Focusable gpfocus"></div></div><div class="${wrapper}"><div class="${label}">${message}</div></div></main><div id="outside" tabindex="0" class="${box} Focusable gpfocus">${message}</div></body>`);
+   await page.addStyleTag({content:`main{position:absolute;top:180px;left:440px;width:240px;transform-origin:top left;transform:scale(var(--scale-value))}.${media}{top:0;width:100%}#card{height:256px}.BasicUI .${box}.Focusable:focus{outline:2px solid white}.${wrapper}{display:flex;height:52px;padding-top:14px}.${label}{display:flex;flex-grow:1;overflow:hidden}.${caption}{display:flex;flex-direction:column;box-sizing:border-box;white-space:nowrap}.BasicUI .${caption} .${sub}{color:#ffffffb3}`});
+   await page.addStyleTag({content:selectedCss(packRoot)});
+   await page.locator('#card').focus();
+   for(const size of [.5,.7,.9]){
+     const check=await page.evaluate(({size,caption})=>{
+       document.documentElement.style.setProperty('--scale-value',String(size));
+       const el=document.querySelector('main .'+caption),s=getComputedStyle(el),r=el.getBoundingClientRect();
+       const card=document.getElementById('card'),c=card.getBoundingClientRect();
+       return {base:s.backgroundColor,radius:s.borderRadius,border:s.borderWidth,ink:getComputedStyle(el.firstChild).color,
+         time:getComputedStyle(el.lastChild).color,ring:getComputedStyle(card,'::before').borderWidth,edge:getComputedStyle(card).outlineStyle,
+         outside:getComputedStyle(document.querySelector('#outside .'+caption)).backgroundColor,
+         outsideEdge:getComputedStyle(document.getElementById('outside')).outlineWidth,
+         centered:Math.abs(r.left+r.width/2-c.left-c.width/2)<1,above:r.bottom<c.top,height:r.height,hit:s.pointerEvents,filter:s.backdropFilter};
+     },{size,caption});
+     assert.equal(check.base,'rgba(7, 25, 40, 0.46)');
+     assert.equal(check.radius,'9px');assert.equal(check.border,'0px');assert.equal(check.ring,'0px');assert.equal(check.edge,'none');
+     assert.equal(check.ink,'rgb(255, 255, 255)');assert.equal(check.time,'rgb(158, 230, 255)');
+     assert.equal(check.hit,'none');assert.equal(check.filter,'none');assert(check.centered&&check.above&&Math.abs(check.height-54)<1,JSON.stringify(check));
+     assert.equal(check.outside,'rgba(0, 0, 0, 0)');assert.equal(check.outsideEdge,'2px');
+   }
+   await page.locator('main span').first().evaluate(el=>el.textContent='长标题'.repeat(100));
+   assert(await page.locator('main span').first().evaluate(el=>el.scrollWidth>el.clientWidth&&
+     getComputedStyle(el).textOverflow==='ellipsis'&&el.parentElement.getBoundingClientRect().width<=601));
+   await page.emulateMedia({contrast:'more'});
+   assert.equal(await page.locator('#card').evaluate(el=>getComputedStyle(el,'::before').borderWidth),'3px');
+   await page.emulateMedia({contrast:'no-preference'});
+   cases.push('Home '+(legacy?'legacy':'current')+': borderless ice caption and cover, 46% base, three scales, library focus unchanged');
+ }
+ await page.setContent('<body></body>');
+ await labels.close();
  const sourceCss=resourceManifest.files.filter(file=>file.path.endsWith('.css'));
  await page.addStyleTag({content:sourceCss.map(file=>read(file.path)).join('\n')});
  const extraEffects=await page.evaluate(()=>{
@@ -246,7 +322,7 @@ try{
   return violations;
  });
  assert.deepEqual(extraEffects,[],'Every option stylesheet must stay free of added filters, masks, shadows, gradients and named animation');
- cases.push(sourceCss.length+' CSS assets: every keyboard color/light-dark palette and legacy gradient option remains free of added render effects');
+ cases.push(sourceCss.length+' CSS assets: every keyboard color/light-dark palette and legacy gradient option remains free of image filters, background gradients and animations');
  fs.writeFileSync(path.join(out,'layout-reference.json'),JSON.stringify({reference:reference||null,compared:geometryComparisons,scope:'Thirty isolated source-CSS layout comparisons across two aspect ratios, five carousel scales and three hero sizes; no real Steam control'},null,2));
 
  const content=Object.fromEntries(resourceManifest.files.map(file=>[file.path,crypto.createHash('sha256').update(read(file.path)).digest('hex')]));fs.writeFileSync(path.join(out,'result.json'),JSON.stringify({ok:true,passed:cases.length,cases,source:content,scope:'Actual bundled CSS in Edge, controlled focus and Art Hero identity-filter pixel/geometry checks; does not certify physical Steam/GPU presentation'},null,2));console.log(JSON.stringify({ok:true,passed:cases.length,cases},null,2));

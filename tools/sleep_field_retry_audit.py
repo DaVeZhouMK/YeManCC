@@ -1212,6 +1212,111 @@ def s3_completion_review(history, journal, conflicts, birth, other_writer, unseq
             "recent": recent[::-1]}
 
 
+def display_sensor_windows(lifecycle, pid, birth, broadcasts, conflicts):
+    """The current Native roll only. Ordered samples, NOT an atomic power-state snapshot."""
+    recent, counts = deque(maxlen=32), Counter()
+    for number, line in enumerate(lifecycle.splitlines(), 1):
+        if b'display-idle-state' not in line:
+            continue
+        try:
+            row = load_json(line.decode("utf-8-sig"))
+        except (ValueError, RecursionError):
+            counts["malformed"] += 1
+            continue
+        if (not isinstance(row, dict) or row.get("event") != "display-idle-state" or
+                row.get("source") != "GUID_SESSION_DISPLAY_STATUS"):
+            continue
+        if (not pid or not birth or u64(row.get("pid")) != pid or
+                u64(row.get("writerProcessCreation100ns"), string=True) != birth):
+            counts["otherOrUnknownWriter"] += 1
+            continue
+        if "displaySensorWindowV1" not in row:
+            counts["noTiming"] += 1
+            continue
+        window = row["displaySensorWindowV1"]
+        state = u64(row.get("state"))
+        if (not isinstance(window, dict) or window.get("clock") != "precise-utc" or state not in (0, 1, 2) or
+                row.get("meaning") != ("off", "on", "dim")[state] or
+                row.get("actionScope") != "sensors-only"):
+            counts["invalid"] += 1
+            continue
+        previous = window.get("previousState")
+        start = u64(window.get("startFileTime100ns"), string=True)
+        end = u64(window.get("returnFileTime100ns"), string=True)
+        g0, g1 = (u64(window.get(k)) for k in ("generationBefore", "generationAfter"))
+        b0, b1 = (u64(window.get(k)) for k in ("boundaryBefore", "boundaryAfter"))
+        if (type(previous) is not int or previous not in (-1, 0, 1, 2) or previous == state or
+                not start or not end or not birth <= start <= end or not g0 or not g1 or
+                g0 > g1 or g1 != u64(row.get("powerGeneration")) or
+                b0 is None or b1 is None or b0 > b1 or b1 == MAX_U64):
+            counts["invalid"] += 1
+            continue
+        # A changed watermark is not necessarily PBT_APMSUSPEND: a suspend query
+        # can advance it too. Never pick a nearby receipt by time alone.
+        # Receipt timestamps may be coarser: numeric order is not causal order.
+        item = dict(line=number, previousState=previous, state=state, generationBefore=g0, generationAfter=g1,
+                    clock="precise-utc",
+                    startFileTime100ns=str(start), returnFileTime100ns=str(end), wall100ns=str(end - start),
+                    boundaryBefore=b0, boundaryAfter=b1)
+        if previous == -1:
+            counts["initialPublication"] += 1
+        if g0 != g1:
+            counts["generationChanged"] += 1
+        if b0 != b1:
+            candidates = broadcasts.get(b1, {})
+            counts["boundaryAdvanced"] += 1
+            if len(candidates) == 1 and not conflicts.intersection(candidates):
+                seq, (detail, _, writer_gen) = next(iter(candidates.items()))
+                code, source = u64(detail.get("code")), detail.get("receiptSource")
+                at = u64(detail.get("receiptFileTime100ns"))
+                if (code in (0, 4) and source in ("callback", "window") and at and birth <= at and
+                        writer_gen and writer_gen == u64(detail.get("generation")) and
+                        g0 <= writer_gen <= g1 + 1):
+                    item["lastBoundaryReceipt"] = dict(
+                        writerSequence=seq, writerGeneration=writer_gen, code=code, source=source,
+                        fileTime100ns=str(at), relativeToStart100ns=str(at - start),
+                        timestampPosition="before" if at < start else "after" if at > end else "within-or-equal")
+            if "lastBoundaryReceipt" not in item:
+                counts["unresolvedBoundary"] += 1
+        counts[row["meaning"]] += 1
+        recent.append(item)
+    return {"scope": "current-native-roll-same-writer-sensor-branch-wall-time-not-intent-or-hardware-completion",
+            "counts": dict(counts), "recent": list(recent)}
+
+def s0_ingress_timing(rows, conflicts, birth):
+    """Wall-clock observations only. Readback is not live subscription latency."""
+    recent = deque(maxlen=32)
+    counts = Counter()
+    for seq, (event, generation, detail) in sorted(rows.items()):
+        if event != "kernel-power" or u64(detail.get("eventId")) not in (506, 507):
+            continue
+        if seq in conflicts:
+            counts["conflictingSequence"] += 1
+            continue
+        if not any(key in detail for key in ("consumerEnteredFileTime100ns", "parsedFileTime100ns", "consumerSource")):
+            counts["noIngressFields"] += 1
+            continue
+        source = detail.get("consumerSource")
+        original = u64(detail.get("originalFileTime100ns"), string=True)
+        entered = u64(detail.get("consumerEnteredFileTime100ns"), string=True)
+        parsed = u64(detail.get("parsedFileTime100ns"), string=True)
+        reason = u64(detail.get("reason"))
+        if (source not in ("live-subscription", "original-readback") or
+                reason is None or reason > 0x7fffffff or not birth or
+                not original or not entered or not parsed or not birth <= original <= entered <= parsed):
+            counts["invalidOrUnordered"] += 1
+            continue
+        if u64(detail.get("callbackGeneration")) != generation:
+            counts["generationMismatch"] += 1
+            continue
+        counts[source] += 1
+        recent.append(dict(writerSequence=seq, generation=generation, eventId=detail["eventId"],
+                           reason=reason, consumerSource=source, originalFileTime100ns=str(original),
+                           eventToConsumer100ns=str(entered - original), consumerToParsed100ns=str(parsed - entered)))
+    return {"scope": "same-writer-sequenced-506-507-wall-clock-not-power-authority",
+            "counts": dict(counts), "recent": list(recent)}
+
+
 def post_s4_no_sleep_pairs(rows, conflicts):
     """Same-writer evidence only. No inference of Fan delivery or hardware state."""
     groups = defaultdict(list)
@@ -3221,6 +3326,8 @@ def audit(path, *, candidate_path=None, candidate_receipt_path=None, final_readb
                 kernel_history, s3_completion_rows, sequence_conflicts, birth,
                 s3_completion_other_writer, s3_completion_unsequenced),
             "sameWriterS4ReadyReview": s4_ready_review(kernel_history, s4_ready_rows, sequence_conflicts, birth),
+            "sameWriterS0IngressTiming": s0_ingress_timing(post_s4_rows, sequence_conflicts, birth),
+            "sameWriterDisplaySensorTiming": display_sensor_windows(lifecycle, pid, birth, broadcasts, sequence_conflicts),
             "postS4NoSleepPairs": post_s4_no_sleep_pairs(post_s4_rows, sequence_conflicts),
             "longScreenOffWindowsCorrelation": screen_off_windows_correlation(kernel_history, long_session_rows, birth),
             "status": ("CANDIDATE_CONFLICT" if findings else

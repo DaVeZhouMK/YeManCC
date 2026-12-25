@@ -15,6 +15,7 @@ function section(begin, end) {
 }
 const declarations = section('let steamAccountDiscovery =', 'let steamRuntimeLastCheck =');
 const production = [
+  section('const libraryEnglish =', 'const pending = new Map();'),
   declarations,
   section('let steamRuntimeState =', '// Cached userdata'),
   section('let steamRuntimeLastCheck =', 'let selectedGameDirectories ='),

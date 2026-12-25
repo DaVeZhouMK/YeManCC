@@ -23,6 +23,8 @@ import './styles/tokens.css';
 import './styles/gamepad.css';
 import '../CustomSteamLibrary/workspace-ui/controller-keys.css';
 import './styles/integratedConsole.css';
+import './styles/consoleSkins.css';
+import './styles/blueBlack.css';
 
 import { applyAppearance } from './locale/render';
 applyAppearance();

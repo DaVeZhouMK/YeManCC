@@ -1,0 +1,3053 @@
+{
+  "schemaVersion": 1,
+  "kind": "ymcc-host-component-source-bundle",
+  "componentId": "candidate-op3-hold-20261223",
+  "selectionStatus": "prepared-not-promoted",
+  "runtimeDeployment": false,
+  "sourceInputs": [
+    {
+      "path": "capabilities/AsusFanCapabilitySession.cs",
+      "archivePath": "source/capabilities/AsusFanCapabilitySession.cs",
+      "sha256": "305b947ba9d2f24748459e2ceba48ab6e762b50f766fac02a457ef267f8bc549",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "capabilities/FanCapabilityCatalog.cs",
+      "archivePath": "source/capabilities/FanCapabilityCatalog.cs",
+      "sha256": "1f8bd21a7ffd4237adacc4610a844eed61d0778bfdd800a0062c80f016c0bc9b",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "capabilities/HcDeviceCapabilityCatalog.cs",
+      "archivePath": "source/capabilities/HcDeviceCapabilityCatalog.cs",
+      "sha256": "eeae40ef0a3b2c8065f79d74479086a01ea0a54806eda6528426c627896e40b8",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "capabilities/HcDeviceCapabilityCatalog.generated.cs",
+      "archivePath": "source/capabilities/HcDeviceCapabilityCatalog.generated.cs",
+      "sha256": "718d9b0340bec0ff81d4ebff8e1d96e3724d2a362b8169ca72788bf92002b674",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "capabilities/HcLightingCapabilityCatalog.cs",
+      "archivePath": "source/capabilities/HcLightingCapabilityCatalog.cs",
+      "sha256": "34f8e1acc945d90633d663dfa979851ca846001e145e2bb86d7457d2dc85d978",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "capabilities/HcLightingCapabilityCatalog.generated.cs",
+      "archivePath": "source/capabilities/HcLightingCapabilityCatalog.generated.cs",
+      "sha256": "491000f112fa249819fff1529c5de7a84854819396548fd6dbe56d5e2eb01ca7",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "capabilities/PinnedFanSourceCatalog.cs",
+      "archivePath": "source/capabilities/PinnedFanSourceCatalog.cs",
+      "sha256": "1e5de0d28cc482c21126e0dfc14c187c917e75bf17393880f442ab4fdc314e26",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "FanLab/DeviceCoreSharedDependencies.cs",
+      "archivePath": "source/FanLab/DeviceCoreSharedDependencies.cs",
+      "sha256": "6bc3ea2958aad1238caa399a82249404717987f50fd6bfcbf91a56954df62c66",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "FanLab/fan-backend/Asus/AsusFanBackendController.cs",
+      "archivePath": "source/FanLab/fan-backend/Asus/AsusFanBackendController.cs",
+      "sha256": "bd520d0384389604f7be48efc799b32fc64ea4218783437b5a773c54158f2801",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "FanLab/fan-backend/Asus/AsusFanBackendReceipts.cs",
+      "archivePath": "source/FanLab/fan-backend/Asus/AsusFanBackendReceipts.cs",
+      "sha256": "2f00a3f2178d5713b73696595533bbb5df89bce41e2f7693bb1b12454af5afe2",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "FanLab/fan-backend/Asus/AsusFanBackendTransport.cs",
+      "archivePath": "source/FanLab/fan-backend/Asus/AsusFanBackendTransport.cs",
+      "sha256": "cbf4100fbbc5fe412874366540d81bd07106eea8b65342d2c04146d136d851de",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "FanLab/fan-backend/Asus/AsusFanCurveWriter.cs",
+      "archivePath": "source/FanLab/fan-backend/Asus/AsusFanCurveWriter.cs",
+      "sha256": "3bbfd4884706b89e4dbeac428ec1fc782b70623df54083d3c234caa76b43b8a0",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "FanLab/fan-backend/PinnedSourceFanCurve.cs",
+      "archivePath": "source/FanLab/fan-backend/PinnedSourceFanCurve.cs",
+      "sha256": "50ebf78e95e993c26e525832e3a097d89f524faabafa65310e2c49c8dc95ba27",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "FanLab/fan-backend/PinnedSourceFanSession.cs",
+      "archivePath": "source/FanLab/fan-backend/PinnedSourceFanSession.cs",
+      "sha256": "d273f03bb90985bba27f6c6f24cf3c18b8e379c60038dc5455bbb2d460affc56",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "FanLab/fan-backend/YeManFanBackend.csproj",
+      "archivePath": "source/FanLab/fan-backend/YeManFanBackend.csproj",
+      "sha256": "e473c22939eef91700ee556bacbae0c1b2fbfaf54006b48ef1da6403baa87f30",
+      "roles": [
+        "project"
+      ]
+    },
+    {
+      "path": "FanLab/real-host/DeferredHostSuccessor.cs",
+      "archivePath": "source/FanLab/real-host/DeferredHostSuccessor.cs",
+      "sha256": "70caf39e6c44d6c557c8d26d58638760b3a139fe3887855908d861a4dcd7a29f",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "FanLab/real-host/FanCapabilityPolicy.cs",
+      "archivePath": "source/FanLab/real-host/FanCapabilityPolicy.cs",
+      "sha256": "9a97242787f0e9234b0e86d37e282e464655288d3729b8f57680b51299a1416b",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "FanLab/real-host/FanProcessResources.cs",
+      "archivePath": "source/FanLab/real-host/FanProcessResources.cs",
+      "sha256": "5ee7b2deae00a7ed8503dbbed6903b6e49b8263715e6de7ee473ecd43e7218e6",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "FanLab/real-host/FanProfileReturnState.cs",
+      "archivePath": "source/FanLab/real-host/FanProfileReturnState.cs",
+      "sha256": "906d0f2e641b90a5936840959787a54e9da82205cc160bd16588142a57c46145",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "FanLab/real-host/FanRemoteControlPower.cs",
+      "archivePath": "source/FanLab/real-host/FanRemoteControlPower.cs",
+      "sha256": "98ac64eb4f3da7b30021bb28fb7a17c57e243382d5e30d89dbc4cdbc790a6232",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "FanLab/real-host/FanRemotePowerContext.cs",
+      "archivePath": "source/FanLab/real-host/FanRemotePowerContext.cs",
+      "sha256": "816ba24ebe252a7dea4b5189d2c0f94ae3a1822422d0fbe20418ad15cde211b5",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "FanLab/real-host/FanRemotePowerIntake.cs",
+      "archivePath": "source/FanLab/real-host/FanRemotePowerIntake.cs",
+      "sha256": "852aea1eeb69e6a070bed4752eb22b110f6815f21c493cddfe53635cd37a27d4",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "FanLab/real-host/FanRemotePowerScope.cs",
+      "archivePath": "source/FanLab/real-host/FanRemotePowerScope.cs",
+      "sha256": "3380155a24b05fca80faf10b5743eda1a19d0e3afb541fe0fe0301ff83dca887",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "FanLab/real-host/FanRemotePowerSettlement.cs",
+      "archivePath": "source/FanLab/real-host/FanRemotePowerSettlement.cs",
+      "sha256": "7c010443816f632850bf3505740614cf333af79aef91cbd0586885ae30bfc401",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "FanLab/real-host/G1FanContractAdapter.cs",
+      "archivePath": "source/FanLab/real-host/G1FanContractAdapter.cs",
+      "sha256": "8bfca4361e8f45fc2f3dac6f9265af93a91a7e8641115073d819582b0fe73b59",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "FanLab/real-host/HostProcessLifetime.cs",
+      "archivePath": "source/FanLab/real-host/HostProcessLifetime.cs",
+      "sha256": "bbbb1b224508b32b394c384a87c3c8472ea5a8d0d51386f8677fcab896831040",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "FanLab/real-host/MiniAmdFanContractAdapter.cs",
+      "archivePath": "source/FanLab/real-host/MiniAmdFanContractAdapter.cs",
+      "sha256": "b36988fe0201f628be43d63585abeaef5dfe210ecda5e233ecf77d968d861eca",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "FanLab/real-host/MsiFamilyFanCurve.cs",
+      "archivePath": "source/FanLab/real-host/MsiFamilyFanCurve.cs",
+      "sha256": "b5021e27129957de14798cd934205c208a58d9c791ed996601cc845ad1c27d83",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "FanLab/real-host/MsiFamilyFanCurveSelfTest.cs",
+      "archivePath": "source/FanLab/real-host/MsiFamilyFanCurveSelfTest.cs",
+      "sha256": "f697aa7385ae763b03938e69b03021c34d448627c337d5b6f334a79258fc7392",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "FanLab/real-host/MsiFanDeviceLifecycle.cs",
+      "archivePath": "source/FanLab/real-host/MsiFanDeviceLifecycle.cs",
+      "sha256": "c6a21a708269b31284b0cb9f867d53bc4dd16efa85cf448b41b7239f3bedca13",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "FanLab/real-host/MsiWmiClassRegistration.cs",
+      "archivePath": "source/FanLab/real-host/MsiWmiClassRegistration.cs",
+      "sha256": "a0eebef2e4df02a723e142bcb4a0707e6e013d4606ec20907c43b47d17e6c605",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "FanLab/real-host/MsiWmiPayloadResource.cs",
+      "archivePath": "source/FanLab/real-host/MsiWmiPayloadResource.cs",
+      "sha256": "39f025987159eb5ac4a236d343d13f56e844e13fc0e320af5a0f9d87f035f883",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "FanLab/real-host/OneXFanDeviceLifecycle.cs",
+      "archivePath": "source/FanLab/real-host/OneXFanDeviceLifecycle.cs",
+      "sha256": "5d02b50ab9b704f53eb4c299aaa92bea4b10a3ea4c417ca0f3f4a573bb7cabd0",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "FanLab/real-host/PinnedSourceFanConsumer.cs",
+      "archivePath": "source/FanLab/real-host/PinnedSourceFanConsumer.cs",
+      "sha256": "ff10430ccc7eb3cb5586e4d386382c6b4d0de149adaf06da45eebbad39ac8851",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "FanLab/real-host/PinnedSourceFanEngine.cs",
+      "archivePath": "source/FanLab/real-host/PinnedSourceFanEngine.cs",
+      "sha256": "3b6ea8228dd96969dc14ff284944869e79f370850b16c1329842ec87f3fd106b",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "FanLab/real-host/PinnedSourceFanSelection.cs",
+      "archivePath": "source/FanLab/real-host/PinnedSourceFanSelection.cs",
+      "sha256": "628b0cf4d338cb2ec3b41d4b628c583a7d068aa5a23abc589e6cef7ab1680b8a",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "FanLab/real-host/PinnedSourceFanTransports.cs",
+      "archivePath": "source/FanLab/real-host/PinnedSourceFanTransports.cs",
+      "sha256": "119c09c24493edb32f9f10ff1b672e8f1588a118dce77cd1af9bb460604b5c7a",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "FanLab/real-host/PinnedUmaEcFanTransport.cs",
+      "archivePath": "source/FanLab/real-host/PinnedUmaEcFanTransport.cs",
+      "sha256": "1f2f32091472402ccd97afffcb9541f3b05d9eefcd51e5c39e9494aff7bc81ba",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "FanLab/real-host/Program.cs",
+      "archivePath": "source/FanLab/real-host/Program.cs",
+      "sha256": "c47d158546f30b485b40c5f50e377f2b3330a3b4fc8df6a403225f9662973124",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "FanLab/real-host/Section18CandidateFakes.cs",
+      "archivePath": "source/FanLab/real-host/Section18CandidateFakes.cs",
+      "sha256": "ef35d49c85f1ff17a3be2452e7227fa5c4a13096d0afc2ff7463d313647bd7c6",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "FanLab/real-host/Section18CandidateLifecycle.cs",
+      "archivePath": "source/FanLab/real-host/Section18CandidateLifecycle.cs",
+      "sha256": "10d8841234bebe348d5b3d4c7d98a50ea2c869b51828077d9cc287fad7a556ca",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "FanLab/real-host/Section19CandidateLifecycle.cs",
+      "archivePath": "source/FanLab/real-host/Section19CandidateLifecycle.cs",
+      "sha256": "4715f9d7722d8b73c9f95cd7a5ee46c136e5d3265e5e4ba5d05efab99e453272",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "FanLab/real-host/Section20CandidateLifecycle.cs",
+      "archivePath": "source/FanLab/real-host/Section20CandidateLifecycle.cs",
+      "sha256": "0f58e93da6e3fa2ef14916219cf0fe71b7defa0e18bf5727fe52369f80a404fa",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "FanLab/real-host/Section21CandidateLifecycle.cs",
+      "archivePath": "source/FanLab/real-host/Section21CandidateLifecycle.cs",
+      "sha256": "5ba1da1fddcbb07b70ae57229c27561c7af8cb2f26249a12d72f5b50bc28b278",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "FanLab/real-host/Section22CandidateLifecycle.cs",
+      "archivePath": "source/FanLab/real-host/Section22CandidateLifecycle.cs",
+      "sha256": "3ee412a754824439899c95da855ff66980416534cb29c6023257097891032dca",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "FanLab/real-host/Section23CandidateLifecycle.cs",
+      "archivePath": "source/FanLab/real-host/Section23CandidateLifecycle.cs",
+      "sha256": "5e0b4ffa33aeece951d79e07d1339786ca1233991caf99e5773f164a97ac3891",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "FanLab/real-host/YeManFanHost.csproj",
+      "archivePath": "source/FanLab/real-host/YeManFanHost.csproj",
+      "sha256": "6a06a6a2820f6de8fd0d5ca192ae11b07f19dc913b70e1ed1ebc233995d0c5e3",
+      "roles": [
+        "project"
+      ]
+    },
+    {
+      "path": "FanLab/RuntimeDependencyContract.cs",
+      "archivePath": "source/FanLab/RuntimeDependencyContract.cs",
+      "sha256": "2b4c7769abb6ba97c3ffe2baae474aea27aa92a3b019ee291a98ba14b97af16b",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "native/ProcessEfficiency.cs",
+      "archivePath": "source/native/ProcessEfficiency.cs",
+      "sha256": "4d59a116497f00a161e61790eba9c48ceb6e196c512f5e97e8f7ec255187d60c",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "native/SharedSleepPower/RemoteNativePowerClient.cs",
+      "archivePath": "source/native/SharedSleepPower/RemoteNativePowerClient.cs",
+      "sha256": "98292e1473efe5a595a1e79742f20730e7bc851cea4667771c6ff58d16690a39",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "native/SharedSleepPower/RemotePowerContracts.cs",
+      "archivePath": "source/native/SharedSleepPower/RemotePowerContracts.cs",
+      "sha256": "d4b9e2242a3b7a36a70233abae34eff0156bb3fa5c33977bb1752d410095c41c",
+      "roles": [
+        "Compile"
+      ]
+    },
+    {
+      "path": "FanLab/real-host/YeManFanHost.json",
+      "archivePath": "source/FanLab/real-host/YeManFanHost.json",
+      "sha256": "b2316017b344c11ed08556a0f6932a2ae6ac6f5e04bbe188d9a89f7596be362e",
+      "roles": [
+        "Content"
+      ]
+    },
+    {
+      "path": "capabilities/upstream/xmax-6d728795/SuperXFan.source-facts.json",
+      "archivePath": "source/capabilities/upstream/xmax-6d728795/SuperXFan.source-facts.json",
+      "sha256": "2d1a55bafb6a1cd906758d92cb1a05877a38a70143ee9fdb7c6e2b89b091c027",
+      "roles": [
+        "Content"
+      ]
+    }
+  ],
+  "modules": [
+    {
+      "name": "YeManFanHost",
+      "dllPath": "artifacts/YeManFanHost.dll",
+      "dllSha256": "54a77b642bb068512409b8ff7463b4972275e28b61eb38b38e360cade041543f",
+      "pdbPath": "artifacts/YeManFanHost.pdb",
+      "pdbSha256": "2fb1156df2d19d17f515894996a9355d11b0a63496f83bf5a6caa7edf60eb696",
+      "codeViewGuid": "e321681f-6f45-4a89-82d1-246a46bd7601",
+      "stamp": 3114668289,
+      "mvid": "17dbedda-e60a-4acf-88bf-152b6a2745fe",
+      "compilationOptions": {
+        "version": "2",
+        "compiler-version": "5.9.0-1.26379.115+14fbf8d5271c98133561eb55185fdb05b286f578",
+        "language": "C#",
+        "source-file-count": "62",
+        "output-kind": "ConsoleApplication",
+        "optimization": "release",
+        "platform": "X64",
+        "runtime-version": "10.0.11-servicing.26373.116+e2f47b0110ed922f21a1522da67279133ce28f32",
+        "language-version": "14.0",
+        "nullable": "Enable",
+        "define": "TRACE,RELEASE,NET,NET10_0,NETCOREAPP,WINDOWS,WINDOWS10_0_19041_0,NET5_0_OR_GREATER,NET6_0_OR_GREATER,NET7_0_OR_GREATER,NET8_0_OR_GREATER,NET9_0_OR_GREATER,NET10_0_OR_GREATER,NETCOREAPP1_0_OR_GREATER,NETCOREAPP1_1_OR_GREATER,NETCOREAPP2_0_OR_GREATER,NETCOREAPP2_1_OR_GREATER,NETCOREAPP2_2_OR_GREATER,NETCOREAPP3_0_OR_GREATER,NETCOREAPP3_1_OR_GREATER,WINDOWS10_0_19041_0_OR_GREATER,WINDOWS10_0_18362_0_OR_GREATER,WINDOWS10_0_17763_0_OR_GREATER,WINDOWS8_0_OR_GREATER,WINDOWS7_0_OR_GREATER"
+      },
+      "documents": [
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\FanLab\\real-host\\DeferredHostSuccessor.cs",
+          "archivePath": "source/FanLab/real-host/DeferredHostSuccessor.cs",
+          "sourceRelative": "FanLab/real-host/DeferredHostSuccessor.cs",
+          "generated": false,
+          "sha256": "70caf39e6c44d6c557c8d26d58638760b3a139fe3887855908d861a4dcd7a29f",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "70caf39e6c44d6c557c8d26d58638760b3a139fe3887855908d861a4dcd7a29f"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\FanLab\\real-host\\FanCapabilityPolicy.cs",
+          "archivePath": "source/FanLab/real-host/FanCapabilityPolicy.cs",
+          "sourceRelative": "FanLab/real-host/FanCapabilityPolicy.cs",
+          "generated": false,
+          "sha256": "9a97242787f0e9234b0e86d37e282e464655288d3729b8f57680b51299a1416b",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "9a97242787f0e9234b0e86d37e282e464655288d3729b8f57680b51299a1416b"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\FanLab\\real-host\\FanProcessResources.cs",
+          "archivePath": "source/FanLab/real-host/FanProcessResources.cs",
+          "sourceRelative": "FanLab/real-host/FanProcessResources.cs",
+          "generated": false,
+          "sha256": "5ee7b2deae00a7ed8503dbbed6903b6e49b8263715e6de7ee473ecd43e7218e6",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "5ee7b2deae00a7ed8503dbbed6903b6e49b8263715e6de7ee473ecd43e7218e6"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\FanLab\\real-host\\FanProfileReturnState.cs",
+          "archivePath": "source/FanLab/real-host/FanProfileReturnState.cs",
+          "sourceRelative": "FanLab/real-host/FanProfileReturnState.cs",
+          "generated": false,
+          "sha256": "906d0f2e641b90a5936840959787a54e9da82205cc160bd16588142a57c46145",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "906d0f2e641b90a5936840959787a54e9da82205cc160bd16588142a57c46145"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\FanLab\\real-host\\FanRemoteControlPower.cs",
+          "archivePath": "source/FanLab/real-host/FanRemoteControlPower.cs",
+          "sourceRelative": "FanLab/real-host/FanRemoteControlPower.cs",
+          "generated": false,
+          "sha256": "98ac64eb4f3da7b30021bb28fb7a17c57e243382d5e30d89dbc4cdbc790a6232",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "98ac64eb4f3da7b30021bb28fb7a17c57e243382d5e30d89dbc4cdbc790a6232"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\FanLab\\real-host\\FanRemotePowerContext.cs",
+          "archivePath": "source/FanLab/real-host/FanRemotePowerContext.cs",
+          "sourceRelative": "FanLab/real-host/FanRemotePowerContext.cs",
+          "generated": false,
+          "sha256": "816ba24ebe252a7dea4b5189d2c0f94ae3a1822422d0fbe20418ad15cde211b5",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "816ba24ebe252a7dea4b5189d2c0f94ae3a1822422d0fbe20418ad15cde211b5"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\FanLab\\real-host\\FanRemotePowerIntake.cs",
+          "archivePath": "source/FanLab/real-host/FanRemotePowerIntake.cs",
+          "sourceRelative": "FanLab/real-host/FanRemotePowerIntake.cs",
+          "generated": false,
+          "sha256": "852aea1eeb69e6a070bed4752eb22b110f6815f21c493cddfe53635cd37a27d4",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "852aea1eeb69e6a070bed4752eb22b110f6815f21c493cddfe53635cd37a27d4"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\FanLab\\real-host\\FanRemotePowerScope.cs",
+          "archivePath": "source/FanLab/real-host/FanRemotePowerScope.cs",
+          "sourceRelative": "FanLab/real-host/FanRemotePowerScope.cs",
+          "generated": false,
+          "sha256": "3380155a24b05fca80faf10b5743eda1a19d0e3afb541fe0fe0301ff83dca887",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "3380155a24b05fca80faf10b5743eda1a19d0e3afb541fe0fe0301ff83dca887"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\FanLab\\real-host\\FanRemotePowerSettlement.cs",
+          "archivePath": "source/FanLab/real-host/FanRemotePowerSettlement.cs",
+          "sourceRelative": "FanLab/real-host/FanRemotePowerSettlement.cs",
+          "generated": false,
+          "sha256": "7c010443816f632850bf3505740614cf333af79aef91cbd0586885ae30bfc401",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "7c010443816f632850bf3505740614cf333af79aef91cbd0586885ae30bfc401"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\FanLab\\real-host\\G1FanContractAdapter.cs",
+          "archivePath": "source/FanLab/real-host/G1FanContractAdapter.cs",
+          "sourceRelative": "FanLab/real-host/G1FanContractAdapter.cs",
+          "generated": false,
+          "sha256": "8bfca4361e8f45fc2f3dac6f9265af93a91a7e8641115073d819582b0fe73b59",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "8bfca4361e8f45fc2f3dac6f9265af93a91a7e8641115073d819582b0fe73b59"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\FanLab\\real-host\\HostProcessLifetime.cs",
+          "archivePath": "source/FanLab/real-host/HostProcessLifetime.cs",
+          "sourceRelative": "FanLab/real-host/HostProcessLifetime.cs",
+          "generated": false,
+          "sha256": "bbbb1b224508b32b394c384a87c3c8472ea5a8d0d51386f8677fcab896831040",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "bbbb1b224508b32b394c384a87c3c8472ea5a8d0d51386f8677fcab896831040"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\FanLab\\real-host\\MiniAmdFanContractAdapter.cs",
+          "archivePath": "source/FanLab/real-host/MiniAmdFanContractAdapter.cs",
+          "sourceRelative": "FanLab/real-host/MiniAmdFanContractAdapter.cs",
+          "generated": false,
+          "sha256": "b36988fe0201f628be43d63585abeaef5dfe210ecda5e233ecf77d968d861eca",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "b36988fe0201f628be43d63585abeaef5dfe210ecda5e233ecf77d968d861eca"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\FanLab\\real-host\\MsiFamilyFanCurve.cs",
+          "archivePath": "source/FanLab/real-host/MsiFamilyFanCurve.cs",
+          "sourceRelative": "FanLab/real-host/MsiFamilyFanCurve.cs",
+          "generated": false,
+          "sha256": "b5021e27129957de14798cd934205c208a58d9c791ed996601cc845ad1c27d83",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "b5021e27129957de14798cd934205c208a58d9c791ed996601cc845ad1c27d83"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\FanLab\\real-host\\MsiFamilyFanCurveSelfTest.cs",
+          "archivePath": "source/FanLab/real-host/MsiFamilyFanCurveSelfTest.cs",
+          "sourceRelative": "FanLab/real-host/MsiFamilyFanCurveSelfTest.cs",
+          "generated": false,
+          "sha256": "f697aa7385ae763b03938e69b03021c34d448627c337d5b6f334a79258fc7392",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "f697aa7385ae763b03938e69b03021c34d448627c337d5b6f334a79258fc7392"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\FanLab\\real-host\\MsiFanDeviceLifecycle.cs",
+          "archivePath": "source/FanLab/real-host/MsiFanDeviceLifecycle.cs",
+          "sourceRelative": "FanLab/real-host/MsiFanDeviceLifecycle.cs",
+          "generated": false,
+          "sha256": "c6a21a708269b31284b0cb9f867d53bc4dd16efa85cf448b41b7239f3bedca13",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "c6a21a708269b31284b0cb9f867d53bc4dd16efa85cf448b41b7239f3bedca13"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\FanLab\\real-host\\MsiWmiClassRegistration.cs",
+          "archivePath": "source/FanLab/real-host/MsiWmiClassRegistration.cs",
+          "sourceRelative": "FanLab/real-host/MsiWmiClassRegistration.cs",
+          "generated": false,
+          "sha256": "a0eebef2e4df02a723e142bcb4a0707e6e013d4606ec20907c43b47d17e6c605",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "a0eebef2e4df02a723e142bcb4a0707e6e013d4606ec20907c43b47d17e6c605"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\FanLab\\real-host\\MsiWmiPayloadResource.cs",
+          "archivePath": "source/FanLab/real-host/MsiWmiPayloadResource.cs",
+          "sourceRelative": "FanLab/real-host/MsiWmiPayloadResource.cs",
+          "generated": false,
+          "sha256": "39f025987159eb5ac4a236d343d13f56e844e13fc0e320af5a0f9d87f035f883",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "39f025987159eb5ac4a236d343d13f56e844e13fc0e320af5a0f9d87f035f883"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\FanLab\\real-host\\OneXFanDeviceLifecycle.cs",
+          "archivePath": "source/FanLab/real-host/OneXFanDeviceLifecycle.cs",
+          "sourceRelative": "FanLab/real-host/OneXFanDeviceLifecycle.cs",
+          "generated": false,
+          "sha256": "5d02b50ab9b704f53eb4c299aaa92bea4b10a3ea4c417ca0f3f4a573bb7cabd0",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "5d02b50ab9b704f53eb4c299aaa92bea4b10a3ea4c417ca0f3f4a573bb7cabd0"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\FanLab\\real-host\\PinnedSourceFanConsumer.cs",
+          "archivePath": "source/FanLab/real-host/PinnedSourceFanConsumer.cs",
+          "sourceRelative": "FanLab/real-host/PinnedSourceFanConsumer.cs",
+          "generated": false,
+          "sha256": "ff10430ccc7eb3cb5586e4d386382c6b4d0de149adaf06da45eebbad39ac8851",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "ff10430ccc7eb3cb5586e4d386382c6b4d0de149adaf06da45eebbad39ac8851"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\FanLab\\real-host\\PinnedSourceFanEngine.cs",
+          "archivePath": "source/FanLab/real-host/PinnedSourceFanEngine.cs",
+          "sourceRelative": "FanLab/real-host/PinnedSourceFanEngine.cs",
+          "generated": false,
+          "sha256": "3b6ea8228dd96969dc14ff284944869e79f370850b16c1329842ec87f3fd106b",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "3b6ea8228dd96969dc14ff284944869e79f370850b16c1329842ec87f3fd106b"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\FanLab\\real-host\\PinnedSourceFanSelection.cs",
+          "archivePath": "source/FanLab/real-host/PinnedSourceFanSelection.cs",
+          "sourceRelative": "FanLab/real-host/PinnedSourceFanSelection.cs",
+          "generated": false,
+          "sha256": "628b0cf4d338cb2ec3b41d4b628c583a7d068aa5a23abc589e6cef7ab1680b8a",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "628b0cf4d338cb2ec3b41d4b628c583a7d068aa5a23abc589e6cef7ab1680b8a"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\FanLab\\real-host\\PinnedSourceFanTransports.cs",
+          "archivePath": "source/FanLab/real-host/PinnedSourceFanTransports.cs",
+          "sourceRelative": "FanLab/real-host/PinnedSourceFanTransports.cs",
+          "generated": false,
+          "sha256": "119c09c24493edb32f9f10ff1b672e8f1588a118dce77cd1af9bb460604b5c7a",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "119c09c24493edb32f9f10ff1b672e8f1588a118dce77cd1af9bb460604b5c7a"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\FanLab\\real-host\\PinnedUmaEcFanTransport.cs",
+          "archivePath": "source/FanLab/real-host/PinnedUmaEcFanTransport.cs",
+          "sourceRelative": "FanLab/real-host/PinnedUmaEcFanTransport.cs",
+          "generated": false,
+          "sha256": "1f2f32091472402ccd97afffcb9541f3b05d9eefcd51e5c39e9494aff7bc81ba",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "1f2f32091472402ccd97afffcb9541f3b05d9eefcd51e5c39e9494aff7bc81ba"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\FanLab\\real-host\\Program.cs",
+          "archivePath": "source/FanLab/real-host/Program.cs",
+          "sourceRelative": "FanLab/real-host/Program.cs",
+          "generated": false,
+          "sha256": "c47d158546f30b485b40c5f50e377f2b3330a3b4fc8df6a403225f9662973124",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "c47d158546f30b485b40c5f50e377f2b3330a3b4fc8df6a403225f9662973124"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\FanLab\\real-host\\Section18CandidateFakes.cs",
+          "archivePath": "source/FanLab/real-host/Section18CandidateFakes.cs",
+          "sourceRelative": "FanLab/real-host/Section18CandidateFakes.cs",
+          "generated": false,
+          "sha256": "ef35d49c85f1ff17a3be2452e7227fa5c4a13096d0afc2ff7463d313647bd7c6",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "ef35d49c85f1ff17a3be2452e7227fa5c4a13096d0afc2ff7463d313647bd7c6"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\FanLab\\real-host\\Section18CandidateLifecycle.cs",
+          "archivePath": "source/FanLab/real-host/Section18CandidateLifecycle.cs",
+          "sourceRelative": "FanLab/real-host/Section18CandidateLifecycle.cs",
+          "generated": false,
+          "sha256": "10d8841234bebe348d5b3d4c7d98a50ea2c869b51828077d9cc287fad7a556ca",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "10d8841234bebe348d5b3d4c7d98a50ea2c869b51828077d9cc287fad7a556ca"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\FanLab\\real-host\\Section19CandidateLifecycle.cs",
+          "archivePath": "source/FanLab/real-host/Section19CandidateLifecycle.cs",
+          "sourceRelative": "FanLab/real-host/Section19CandidateLifecycle.cs",
+          "generated": false,
+          "sha256": "4715f9d7722d8b73c9f95cd7a5ee46c136e5d3265e5e4ba5d05efab99e453272",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "4715f9d7722d8b73c9f95cd7a5ee46c136e5d3265e5e4ba5d05efab99e453272"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\FanLab\\real-host\\Section20CandidateLifecycle.cs",
+          "archivePath": "source/FanLab/real-host/Section20CandidateLifecycle.cs",
+          "sourceRelative": "FanLab/real-host/Section20CandidateLifecycle.cs",
+          "generated": false,
+          "sha256": "0f58e93da6e3fa2ef14916219cf0fe71b7defa0e18bf5727fe52369f80a404fa",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "0f58e93da6e3fa2ef14916219cf0fe71b7defa0e18bf5727fe52369f80a404fa"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\FanLab\\real-host\\Section21CandidateLifecycle.cs",
+          "archivePath": "source/FanLab/real-host/Section21CandidateLifecycle.cs",
+          "sourceRelative": "FanLab/real-host/Section21CandidateLifecycle.cs",
+          "generated": false,
+          "sha256": "5ba1da1fddcbb07b70ae57229c27561c7af8cb2f26249a12d72f5b50bc28b278",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "5ba1da1fddcbb07b70ae57229c27561c7af8cb2f26249a12d72f5b50bc28b278"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\FanLab\\real-host\\Section22CandidateLifecycle.cs",
+          "archivePath": "source/FanLab/real-host/Section22CandidateLifecycle.cs",
+          "sourceRelative": "FanLab/real-host/Section22CandidateLifecycle.cs",
+          "generated": false,
+          "sha256": "3ee412a754824439899c95da855ff66980416534cb29c6023257097891032dca",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "3ee412a754824439899c95da855ff66980416534cb29c6023257097891032dca"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\FanLab\\real-host\\Section23CandidateLifecycle.cs",
+          "archivePath": "source/FanLab/real-host/Section23CandidateLifecycle.cs",
+          "sourceRelative": "FanLab/real-host/Section23CandidateLifecycle.cs",
+          "generated": false,
+          "sha256": "5e0b4ffa33aeece951d79e07d1339786ca1233991caf99e5773f164a97ac3891",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "5e0b4ffa33aeece951d79e07d1339786ca1233991caf99e5773f164a97ac3891"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\native\\ProcessEfficiency.cs",
+          "archivePath": "source/native/ProcessEfficiency.cs",
+          "sourceRelative": "native/ProcessEfficiency.cs",
+          "generated": false,
+          "sha256": "4d59a116497f00a161e61790eba9c48ceb6e196c512f5e97e8f7ec255187d60c",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "4d59a116497f00a161e61790eba9c48ceb6e196c512f5e97e8f7ec255187d60c"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\native\\SharedSleepPower\\RemotePowerContracts.cs",
+          "archivePath": "source/native/SharedSleepPower/RemotePowerContracts.cs",
+          "sourceRelative": "native/SharedSleepPower/RemotePowerContracts.cs",
+          "generated": false,
+          "sha256": "d4b9e2242a3b7a36a70233abae34eff0156bb3fa5c33977bb1752d410095c41c",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "d4b9e2242a3b7a36a70233abae34eff0156bb3fa5c33977bb1752d410095c41c"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\native\\SharedSleepPower\\RemoteNativePowerClient.cs",
+          "archivePath": "source/native/SharedSleepPower/RemoteNativePowerClient.cs",
+          "sourceRelative": "native/SharedSleepPower/RemoteNativePowerClient.cs",
+          "generated": false,
+          "sha256": "98292e1473efe5a595a1e79742f20730e7bc851cea4667771c6ff58d16690a39",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "98292e1473efe5a595a1e79742f20730e7bc851cea4667771c6ff58d16690a39"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\FanLab\\DeviceCoreSharedDependencies.cs",
+          "archivePath": "source/FanLab/DeviceCoreSharedDependencies.cs",
+          "sourceRelative": "FanLab/DeviceCoreSharedDependencies.cs",
+          "generated": false,
+          "sha256": "6bc3ea2958aad1238caa399a82249404717987f50fd6bfcbf91a56954df62c66",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "6bc3ea2958aad1238caa399a82249404717987f50fd6bfcbf91a56954df62c66"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\FanLab\\RuntimeDependencyContract.cs",
+          "archivePath": "source/FanLab/RuntimeDependencyContract.cs",
+          "sourceRelative": "FanLab/RuntimeDependencyContract.cs",
+          "generated": false,
+          "sha256": "2b4c7769abb6ba97c3ffe2baae474aea27aa92a3b019ee291a98ba14b97af16b",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "2b4c7769abb6ba97c3ffe2baae474aea27aa92a3b019ee291a98ba14b97af16b"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\FanLegion-20261223\\build\\obj\\YeManFanHost\\release_win-x64\\YeManFanHost.GlobalUsings.g.cs",
+          "archivePath": "generated/YeManFanHost/YeManFanHost.GlobalUsings.g.cs",
+          "sourceRelative": null,
+          "generated": true,
+          "sha256": "fe45ea572aadfd1a9b54cf7251405cfa11b748ca88b034f06a724d49758ced2d",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "fe45ea572aadfd1a9b54cf7251405cfa11b748ca88b034f06a724d49758ced2d"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\FanLegion-20261223\\build\\obj\\YeManFanHost\\release_win-x64\\.NETCoreApp,Version=v10.0.AssemblyAttributes.cs",
+          "archivePath": "generated/YeManFanHost/.NETCoreApp,Version=v10.0.AssemblyAttributes.cs",
+          "sourceRelative": null,
+          "generated": true,
+          "sha256": "93d67476196ebfc80d1d7d8844b91146cfd678d105f5ce635eb900ca40610c9b",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "93d67476196ebfc80d1d7d8844b91146cfd678d105f5ce635eb900ca40610c9b"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\FanLegion-20261223\\build\\obj\\YeManFanHost\\release_win-x64\\YeManFanHost.AssemblyInfo.cs",
+          "archivePath": "generated/YeManFanHost/YeManFanHost.AssemblyInfo.cs",
+          "sourceRelative": null,
+          "generated": true,
+          "sha256": "6fcfcd7b00d640196dfbdae5842e3b691ffc46d4f2364a4bc59109c2a25710aa",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "6fcfcd7b00d640196dfbdae5842e3b691ffc46d4f2364a4bc59109c2a25710aa"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\FanLegion-20261223\\build\\obj\\YeManFanHost\\release_win-x64\\generated\\System.Text.Json.SourceGeneration\\System.Text.Json.SourceGeneration.JsonSourceGenerator\\FanSampleJson.Boolean.g.cs",
+          "archivePath": "generated/YeManFanHost/FanSampleJson.Boolean.g.cs",
+          "sourceRelative": null,
+          "generated": true,
+          "sha256": "8e1a751ed437666a36b8f76e5e8fc20330ac43e014f3a5945d38d1187eddbbcd",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "8e1a751ed437666a36b8f76e5e8fc20330ac43e014f3a5945d38d1187eddbbcd"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\FanLegion-20261223\\build\\obj\\YeManFanHost\\release_win-x64\\generated\\System.Text.Json.SourceGeneration\\System.Text.Json.SourceGeneration.JsonSourceGenerator\\FanSampleJson.Double.g.cs",
+          "archivePath": "generated/YeManFanHost/FanSampleJson.Double.g.cs",
+          "sourceRelative": null,
+          "generated": true,
+          "sha256": "ddd65a4f41ddc82f9bec0770fe3c71ad13e34658bd07815e25ed7d6e363d330a",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "ddd65a4f41ddc82f9bec0770fe3c71ad13e34658bd07815e25ed7d6e363d330a"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\FanLegion-20261223\\build\\obj\\YeManFanHost\\release_win-x64\\generated\\System.Text.Json.SourceGeneration\\System.Text.Json.SourceGeneration.JsonSourceGenerator\\FanSampleJson.DateTimeOffset.g.cs",
+          "archivePath": "generated/YeManFanHost/FanSampleJson.DateTimeOffset.g.cs",
+          "sourceRelative": null,
+          "generated": true,
+          "sha256": "25d4ca5906c75c0b8f1a43d71ddcf89b224b674a74bb244fd288db3bf7ed3b3e",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "25d4ca5906c75c0b8f1a43d71ddcf89b224b674a74bb244fd288db3bf7ed3b3e"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\FanLegion-20261223\\build\\obj\\YeManFanHost\\release_win-x64\\generated\\System.Text.Json.SourceGeneration\\System.Text.Json.SourceGeneration.JsonSourceGenerator\\FanSampleJson.NullableDateTimeOffset.g.cs",
+          "archivePath": "generated/YeManFanHost/FanSampleJson.NullableDateTimeOffset.g.cs",
+          "sourceRelative": null,
+          "generated": true,
+          "sha256": "6d9293c6dd32bf6e485bb6f32798bd935ad4373d4d0f36e456d47f03f44d71eb",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "6d9293c6dd32bf6e485bb6f32798bd935ad4373d4d0f36e456d47f03f44d71eb"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\FanLegion-20261223\\build\\obj\\YeManFanHost\\release_win-x64\\generated\\System.Text.Json.SourceGeneration\\System.Text.Json.SourceGeneration.JsonSourceGenerator\\FanSampleJson.AddedThreadSample.g.cs",
+          "archivePath": "generated/YeManFanHost/FanSampleJson.AddedThreadSample.g.cs",
+          "sourceRelative": null,
+          "generated": true,
+          "sha256": "1567ee4539711f2da4fc8d66299a598ddb3b2f22b79d92ffc2ca3c20fbb44f9e",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "1567ee4539711f2da4fc8d66299a598ddb3b2f22b79d92ffc2ca3c20fbb44f9e"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\FanLegion-20261223\\build\\obj\\YeManFanHost\\release_win-x64\\generated\\System.Text.Json.SourceGeneration\\System.Text.Json.SourceGeneration.JsonSourceGenerator\\FanSampleJson.AddedThreadSampleArray.g.cs",
+          "archivePath": "generated/YeManFanHost/FanSampleJson.AddedThreadSampleArray.g.cs",
+          "sourceRelative": null,
+          "generated": true,
+          "sha256": "927d874a68585b578a9a23eef3ce594b5b5187dcc681f98c2416673ee0baff2f",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "927d874a68585b578a9a23eef3ce594b5b5187dcc681f98c2416673ee0baff2f"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\FanLegion-20261223\\build\\obj\\YeManFanHost\\release_win-x64\\generated\\System.Text.Json.SourceGeneration\\System.Text.Json.SourceGeneration.JsonSourceGenerator\\FanSampleJson.HotThreadSample.g.cs",
+          "archivePath": "generated/YeManFanHost/FanSampleJson.HotThreadSample.g.cs",
+          "sourceRelative": null,
+          "generated": true,
+          "sha256": "b5b0cf01ac03c7547a74885249dd2473941312829ce64a428b4442bb7dce255b",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "b5b0cf01ac03c7547a74885249dd2473941312829ce64a428b4442bb7dce255b"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\FanLegion-20261223\\build\\obj\\YeManFanHost\\release_win-x64\\generated\\System.Text.Json.SourceGeneration\\System.Text.Json.SourceGeneration.JsonSourceGenerator\\FanSampleJson.HotThreadSampleArray.g.cs",
+          "archivePath": "generated/YeManFanHost/FanSampleJson.HotThreadSampleArray.g.cs",
+          "sourceRelative": null,
+          "generated": true,
+          "sha256": "a0c4ffd78111b2022a75347da337a443eb8adb492eadadb2c9862ac81b52f74c",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "a0c4ffd78111b2022a75347da337a443eb8adb492eadadb2c9862ac81b52f74c"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\FanLegion-20261223\\build\\obj\\YeManFanHost\\release_win-x64\\generated\\System.Text.Json.SourceGeneration\\System.Text.Json.SourceGeneration.JsonSourceGenerator\\FanSampleJson.StaCpuSample.g.cs",
+          "archivePath": "generated/YeManFanHost/FanSampleJson.StaCpuSample.g.cs",
+          "sourceRelative": null,
+          "generated": true,
+          "sha256": "39f80e68c37fcb88b1f742d4b5069c83e129069968066c639b01221b930c2769",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "39f80e68c37fcb88b1f742d4b5069c83e129069968066c639b01221b930c2769"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\FanLegion-20261223\\build\\obj\\YeManFanHost\\release_win-x64\\generated\\System.Text.Json.SourceGeneration\\System.Text.Json.SourceGeneration.JsonSourceGenerator\\FanSampleJson.MonitorSample.g.cs",
+          "archivePath": "generated/YeManFanHost/FanSampleJson.MonitorSample.g.cs",
+          "sourceRelative": null,
+          "generated": true,
+          "sha256": "3303c16ec036d8677932def31fb3b47d5c8f49a461ab7bfff997d0de29423dda",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "3303c16ec036d8677932def31fb3b47d5c8f49a461ab7bfff997d0de29423dda"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\FanLegion-20261223\\build\\obj\\YeManFanHost\\release_win-x64\\generated\\System.Text.Json.SourceGeneration\\System.Text.Json.SourceGeneration.JsonSourceGenerator\\FanSampleJson.HcStaThreadIdentity.g.cs",
+          "archivePath": "generated/YeManFanHost/FanSampleJson.HcStaThreadIdentity.g.cs",
+          "sourceRelative": null,
+          "generated": true,
+          "sha256": "1c61252e901b4340321dd85a5d96fd42b86d0e2e72594fd55c221d7331ac14b3",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "1c61252e901b4340321dd85a5d96fd42b86d0e2e72594fd55c221d7331ac14b3"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\FanLegion-20261223\\build\\obj\\YeManFanHost\\release_win-x64\\generated\\System.Text.Json.SourceGeneration\\System.Text.Json.SourceGeneration.JsonSourceGenerator\\FanSampleJson.LoopMaintenanceSample.g.cs",
+          "archivePath": "generated/YeManFanHost/FanSampleJson.LoopMaintenanceSample.g.cs",
+          "sourceRelative": null,
+          "generated": true,
+          "sha256": "30f24ea88461f7f601b94c63d598ecd513c8c05c1ff5ac166a68570a59250f0a",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "30f24ea88461f7f601b94c63d598ecd513c8c05c1ff5ac166a68570a59250f0a"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\FanLegion-20261223\\build\\obj\\YeManFanHost\\release_win-x64\\generated\\System.Text.Json.SourceGeneration\\System.Text.Json.SourceGeneration.JsonSourceGenerator\\FanSampleJson.ProfileWatchdogSample.g.cs",
+          "archivePath": "generated/YeManFanHost/FanSampleJson.ProfileWatchdogSample.g.cs",
+          "sourceRelative": null,
+          "generated": true,
+          "sha256": "d9682416133b86ae7ce2e5d9ef487fe93e740da58178e05344d7e68f515a4769",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "d9682416133b86ae7ce2e5d9ef487fe93e740da58178e05344d7e68f515a4769"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\FanLegion-20261223\\build\\obj\\YeManFanHost\\release_win-x64\\generated\\System.Text.Json.SourceGeneration\\System.Text.Json.SourceGeneration.JsonSourceGenerator\\FanSampleJson.ReadyWaitSample.g.cs",
+          "archivePath": "generated/YeManFanHost/FanSampleJson.ReadyWaitSample.g.cs",
+          "sourceRelative": null,
+          "generated": true,
+          "sha256": "94c0ccd70216849af78d8a02ac67e286b3ab21e07f41d194f7308116799b8f5d",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "94c0ccd70216849af78d8a02ac67e286b3ab21e07f41d194f7308116799b8f5d"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\FanLegion-20261223\\build\\obj\\YeManFanHost\\release_win-x64\\generated\\System.Text.Json.SourceGeneration\\System.Text.Json.SourceGeneration.JsonSourceGenerator\\FanSampleJson.Int32.g.cs",
+          "archivePath": "generated/YeManFanHost/FanSampleJson.Int32.g.cs",
+          "sourceRelative": null,
+          "generated": true,
+          "sha256": "43a66b0c87d0d14a4d7e6a0be58b85b258827f277fe8d53220dc2a71afcd2463",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "43a66b0c87d0d14a4d7e6a0be58b85b258827f277fe8d53220dc2a71afcd2463"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\FanLegion-20261223\\build\\obj\\YeManFanHost\\release_win-x64\\generated\\System.Text.Json.SourceGeneration\\System.Text.Json.SourceGeneration.JsonSourceGenerator\\FanSampleJson.Int64.g.cs",
+          "archivePath": "generated/YeManFanHost/FanSampleJson.Int64.g.cs",
+          "sourceRelative": null,
+          "generated": true,
+          "sha256": "0c57017db312f12180eceba1c62ad2bca9c939e3efee2f5d8d66875bf30380c7",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "0c57017db312f12180eceba1c62ad2bca9c939e3efee2f5d8d66875bf30380c7"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\FanLegion-20261223\\build\\obj\\YeManFanHost\\release_win-x64\\generated\\System.Text.Json.SourceGeneration\\System.Text.Json.SourceGeneration.JsonSourceGenerator\\FanSampleJson.String.g.cs",
+          "archivePath": "generated/YeManFanHost/FanSampleJson.String.g.cs",
+          "sourceRelative": null,
+          "generated": true,
+          "sha256": "f6998a66d567c827678d5e1831fcea65d6257c33d0c9f5335929436fb6331f39",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "f6998a66d567c827678d5e1831fcea65d6257c33d0c9f5335929436fb6331f39"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\FanLegion-20261223\\build\\obj\\YeManFanHost\\release_win-x64\\generated\\System.Text.Json.SourceGeneration\\System.Text.Json.SourceGeneration.JsonSourceGenerator\\FanSampleJson.StringArray.g.cs",
+          "archivePath": "generated/YeManFanHost/FanSampleJson.StringArray.g.cs",
+          "sourceRelative": null,
+          "generated": true,
+          "sha256": "ef8ab972717c1f64b3e6de93512cd06a703c7efbfc9015b8077fe45cb7946176",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "ef8ab972717c1f64b3e6de93512cd06a703c7efbfc9015b8077fe45cb7946176"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\FanLegion-20261223\\build\\obj\\YeManFanHost\\release_win-x64\\generated\\System.Text.Json.SourceGeneration\\System.Text.Json.SourceGeneration.JsonSourceGenerator\\FanSampleJson.UInt32.g.cs",
+          "archivePath": "generated/YeManFanHost/FanSampleJson.UInt32.g.cs",
+          "sourceRelative": null,
+          "generated": true,
+          "sha256": "1319a63899e2973bd434ddf7129f0349bbc73bbe3f93d36b3600406135cbc796",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "1319a63899e2973bd434ddf7129f0349bbc73bbe3f93d36b3600406135cbc796"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\FanLegion-20261223\\build\\obj\\YeManFanHost\\release_win-x64\\generated\\System.Text.Json.SourceGeneration\\System.Text.Json.SourceGeneration.JsonSourceGenerator\\FanSampleJson.UInt64.g.cs",
+          "archivePath": "generated/YeManFanHost/FanSampleJson.UInt64.g.cs",
+          "sourceRelative": null,
+          "generated": true,
+          "sha256": "aee38e3d1a31f4cf858061fa5992ce7bbf8baa4f84fc492aecce9491beab3e00",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "aee38e3d1a31f4cf858061fa5992ce7bbf8baa4f84fc492aecce9491beab3e00"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\FanLegion-20261223\\build\\obj\\YeManFanHost\\release_win-x64\\generated\\System.Text.Json.SourceGeneration\\System.Text.Json.SourceGeneration.JsonSourceGenerator\\FanSampleJson.g.cs",
+          "archivePath": "generated/YeManFanHost/FanSampleJson.g.cs",
+          "sourceRelative": null,
+          "generated": true,
+          "sha256": "35aa86d06fb41ede28ed790b0701743d73ff108e84019fe7e5482f296365aff1",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "35aa86d06fb41ede28ed790b0701743d73ff108e84019fe7e5482f296365aff1"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\FanLegion-20261223\\build\\obj\\YeManFanHost\\release_win-x64\\generated\\System.Text.Json.SourceGeneration\\System.Text.Json.SourceGeneration.JsonSourceGenerator\\FanSampleJson.GetJsonTypeInfo.g.cs",
+          "archivePath": "generated/YeManFanHost/FanSampleJson.GetJsonTypeInfo.g.cs",
+          "sourceRelative": null,
+          "generated": true,
+          "sha256": "0326daa6203f09e005fc41abf3a6e331740916c70275feefe33e038fe10bc412",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "0326daa6203f09e005fc41abf3a6e331740916c70275feefe33e038fe10bc412"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\FanLegion-20261223\\build\\obj\\YeManFanHost\\release_win-x64\\generated\\System.Text.Json.SourceGeneration\\System.Text.Json.SourceGeneration.JsonSourceGenerator\\FanSampleJson.PropertyNames.g.cs",
+          "archivePath": "generated/YeManFanHost/FanSampleJson.PropertyNames.g.cs",
+          "sourceRelative": null,
+          "generated": true,
+          "sha256": "5c1c725e359edcac633155aab1ac2f784459147b8e479636dcaf272f51e068b6",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "5c1c725e359edcac633155aab1ac2f784459147b8e479636dcaf272f51e068b6"
+        }
+      ],
+      "customDebugRecords": [
+        {
+          "parentToken": 1,
+          "kind": "cc110556-a091-4d38-9fec-25ab9a351a6a",
+          "valueBase64": "eyJkb2N1bWVudHMiOnsiRzpcXFllTWFuQ0MtV29ya1xcTWFpbmxpbmVcXFllTWFuQ0Mtc291cmNlXFxZZU1hbkNDXFwqIjoiaHR0cHM6Ly9yYXcuZ2l0aHVidXNlcmNvbnRlbnQuY29tL0RhVmVaaG91TUsvWWVNYW5DQy8yYTU5ZmE4NGQ0YzBhYmZiNmFhNTFhNDgxOGJkYzVlMGRhZWFhZDA5LyoifX0="
+        },
+        {
+          "parentToken": 1,
+          "kind": "b5feec05-8cd0-4a83-96da-466284bb4bd8",
+          "valueBase64": "dmVyc2lvbgAyAGNvbXBpbGVyLXZlcnNpb24ANS45LjAtMS4yNjM3OS4xMTUrMTRmYmY4ZDUyNzFjOTgxMzM1NjFlYjU1MTg1ZmRiMDViMjg2ZjU3OABsYW5ndWFnZQBDIwBzb3VyY2UtZmlsZS1jb3VudAA2MgBvdXRwdXQta2luZABDb25zb2xlQXBwbGljYXRpb24Ab3B0aW1pemF0aW9uAHJlbGVhc2UAcGxhdGZvcm0AWDY0AHJ1bnRpbWUtdmVyc2lvbgAxMC4wLjExLXNlcnZpY2luZy4yNjM3My4xMTYrZTJmNDdiMDExMGVkOTIyZjIxYTE1MjJkYTY3Mjc5MTMzY2UyOGYzMgBsYW5ndWFnZS12ZXJzaW9uADE0LjAAbnVsbGFibGUARW5hYmxlAGRlZmluZQBUUkFDRSxSRUxFQVNFLE5FVCxORVQxMF8wLE5FVENPUkVBUFAsV0lORE9XUyxXSU5ET1dTMTBfMF8xOTA0MV8wLE5FVDVfMF9PUl9HUkVBVEVSLE5FVDZfMF9PUl9HUkVBVEVSLE5FVDdfMF9PUl9HUkVBVEVSLE5FVDhfMF9PUl9HUkVBVEVSLE5FVDlfMF9PUl9HUkVBVEVSLE5FVDEwXzBfT1JfR1JFQVRFUixORVRDT1JFQVBQMV8wX09SX0dSRUFURVIsTkVUQ09SRUFQUDFfMV9PUl9HUkVBVEVSLE5FVENPUkVBUFAyXzBfT1JfR1JFQVRFUixORVRDT1JFQVBQMl8xX09SX0dSRUFURVIsTkVUQ09SRUFQUDJfMl9PUl9HUkVBVEVSLE5FVENPUkVBUFAzXzBfT1JfR1JFQVRFUixORVRDT1JFQVBQM18xX09SX0dSRUFURVIsV0lORE9XUzEwXzBfMTkwNDFfMF9PUl9HUkVBVEVSLFdJTkRPV1MxMF8wXzE4MzYyXzBfT1JfR1JFQVRFUixXSU5ET1dTMTBfMF8xNzc2M18wX09SX0dSRUFURVIsV0lORE9XUzhfMF9PUl9HUkVBVEVSLFdJTkRPV1M3XzBfT1JfR1JFQVRFUgA="
+        },
+        {
+          "parentToken": 1,
+          "kind": "7e4d4708-096e-4c5c-aeda-cb10ba6a740d",
+          "valueBase64": "QWNjZXNzaWJpbGl0eS5kbGwAAAFbkmNqAIAAADTxMPe5xzJPiXRhQRwrQoFNaWNyb3NvZnQuQ1NoYXJwLmRsbAAAAUcl8/oAgAAAIhbIk2NWAkKvp+ZKu97DYE1pY3Jvc29mdC5WaXN1YWxCYXNpYy5Db3JlLmRsbAAAAfT7nrEAIAEAJi6SCeaaz0uXH9Ly4rZV9E1pY3Jvc29mdC5WaXN1YWxCYXNpYy5kbGwAAAHDMQSTAIAAANHmK2tEqeNDkA021EnhlBdNaWNyb3NvZnQuV2luMzIuUHJpbWl0aXZlcy5kbGwAAAF/sHu6AIAAAL6BGaCzwchDjEJGFW20oaBNaWNyb3NvZnQuV2luMzIuUmVnaXN0cnkuQWNjZXNzQ29udHJvbC5kbGwAAAGhGaPjAIAAAOk9e8JIJcVGv2CpBvgHb1tNaWNyb3NvZnQuV2luMzIuUmVnaXN0cnkuZGxsAAABuOFQ/wCgAADwKpnUaoLITbgzkTeckVVbTWljcm9zb2Z0LldpbjMyLlN5c3RlbUV2ZW50cy5kbGwAAAHRW52pAIAAAMz46bbWPv1LrZqyLcCg6k1NaWNyb3NvZnQuV2luZG93cy5TREsuTkVULmRsbAAAAVKymbAA4HsBf75Udnfq10KiOj2jDKIwB21zY29ybGliLmRsbAAAAUOu6OYAIAEA4f6c658XI0K66s+Bgy/Lwm5ldHN0YW5kYXJkLmRsbAAAAYKcQ4kAwAEAaysVm+khuEmBfqUduRthMlByZXNlbnRhdGlvbkNvcmUuZGxsAAAB6QPsuwCgCABh3fy9Z4VVS52NkqXpr250UHJlc2VudGF0aW9uRnJhbWV3b3JrLkFlcm8uZGxsAAABPVqjzgDAAADSSne7BSakTbU3JltTQrE0UHJlc2VudGF0aW9uRnJhbWV3b3JrLkFlcm8yLmRsbAAAAQ9kNKAAwAAAnwfpUZiOL06Fv08BTe0/dVByZXNlbnRhdGlvbkZyYW1ld29yay5BZXJvTGl0ZS5kbGwAAAFQfav8AMAAACsy9Vi6dnFBumnLbZfK0pZQcmVzZW50YXRpb25GcmFtZXdvcmsuQ2xhc3NpYy5kbGwAAAGrucvfAMAAAABd9kOXtq9Kpeu/LpQmsMxQcmVzZW50YXRpb25GcmFtZXdvcmsuZGxsAAABjRRuygBgCACDQkAe6RsZQqJh5QuDSWWFUHJlc2VudGF0aW9uRnJhbWV3b3JrLkx1bmEuZGxsAAABO5IF/ADAAACeS7UC2fmgQqwHtJczDwMoUHJlc2VudGF0aW9uRnJhbWV3b3JrLlJveWFsZS5kbGwAAAGJavvyAMAAAJOxf+muoplDiYZZZ3WaTMhQcmVzZW50YXRpb25VSS5kbGwAAAH+7fqVAMAAAN0psDWNfbZOqluXoQ2u9+lSZWFjaEZyYW1ld29yay5kbGwAAAFsVNfBAAABANLpH6YqGv9GkR/rHTaObrpTeXN0ZW0uQXBwQ29udGV4dC5kbGwAAAF7lsDOAIAAAC0er2cdxExHuqs0j4N67ftTeXN0ZW0uQnVmZmVycy5kbGwAAAHNvl6wAIAAANBmjCqF2GVKtmtyAJBiakZTeXN0ZW0uQ29kZURvbS5kbGwAAAGONyK4AEABAJPh2dbn0eVKmVZk0b9eRfVTeXN0ZW0uQ29sbGVjdGlvbnMuQ29uY3VycmVudC5kbGwAAAG336yZAKAAAEhwiMmplhVHpZaUwOGl1atTeXN0ZW0uQ29sbGVjdGlvbnMuZGxsAAABlD184wAgAQDFfPbma+x6QK5U5GhekjOUU3lzdGVtLkNvbGxlY3Rpb25zLkltbXV0YWJsZS5kbGwAAAFvTpaJAGABANPN+OHDcMxMp3q2BjyB7/pTeXN0ZW0uQ29sbGVjdGlvbnMuTm9uR2VuZXJpYy5kbGwAAAHu3ob4AKAAAIWDyN4Xz8NLiHP+UylpnlJTeXN0ZW0uQ29sbGVjdGlvbnMuU3BlY2lhbGl6ZWQuZGxsAAABsepV5gCgAADII/FRWfK/Q4iRMATvMwThU3lzdGVtLkNvbXBvbmVudE1vZGVsLkFubm90YXRpb25zLmRsbAAAAWcYTusAwAAABNeQ3IZdh0i7U+l/rPw+D1N5c3RlbS5Db21wb25lbnRNb2RlbC5EYXRhQW5ub3RhdGlvbnMuZGxsAAABs5FmowCAAAAJeCRn1lX7SbFWVuOb/kw9U3lzdGVtLkNvbXBvbmVudE1vZGVsLmRsbAAAAb/IkvMAgAAAD1IJhGLYGUC2fhnIhKXOk1N5c3RlbS5Db21wb25lbnRNb2RlbC5FdmVudEJhc2VkQXN5bmMuZGxsAAABg2v0pgCAAACOBxYrhMH5QooAjSpc7jT5U3lzdGVtLkNvbXBvbmVudE1vZGVsLlByaW1pdGl2ZXMuZGxsAAABG/Kz+QCgAAAhdI/spbRBSYOL73lnQgbEU3lzdGVtLkNvbXBvbmVudE1vZGVsLlR5cGVDb252ZXJ0ZXIuZGxsAAABASrH0wDgAQBUJMS1hYZ1TK1f+pK+LiySU3lzdGVtLkNvbmZpZ3VyYXRpb24uQ29uZmlndXJhdGlvbk1hbmFnZXIuZGxsAAABP5ZI9wCgAQDTdqA8T5ZVSKi9IcKcDHN9U3lzdGVtLkNvbmZpZ3VyYXRpb24uZGxsAAABSREI4QCAAAAcKHZ4e+daSZ8cGk+18uf5U3lzdGVtLkNvbnNvbGUuZGxsAAABgnhbzwCgAACra90j+ZXETZ38yHk1BOBSU3lzdGVtLkNvcmUuZGxsAAABlnE+hACgAADpiv53Udx8RbYwjdUSaWxjU3lzdGVtLkRhdGEuQ29tbW9uLmRsbAAAAYODVoQAoAIAAMWrzHovPkqdkbLaz0mvH1N5c3RlbS5EYXRhLkRhdGFTZXRFeHRlbnNpb25zLmRsbAAAAbcfiLYAgAAAwJy/88Jvx0WD53573f7WIVN5c3RlbS5EYXRhLmRsbAAAAeotc+sAoAAARob41xGT40S5cTSr140gvVN5c3RlbS5EaWFnbm9zdGljcy5Db250cmFjdHMuZGxsAAABNvVUxQCAAAAG/4JxGLEdR6W1Ta7sMvykU3lzdGVtLkRpYWdub3N0aWNzLkRlYnVnLmRsbAAAAaxpBeIAgAAA/j53v8GSsEiDkgNgY648clN5c3RlbS5EaWFnbm9zdGljcy5EaWFnbm9zdGljU291cmNlLmRsbAAAARGMfbEA4AAA5lPjQ0CxX0CnSbeNn+hlE1N5c3RlbS5EaWFnbm9zdGljcy5FdmVudExvZy5kbGwAAAFEwpe2AMAAAHvp3pplfrVIhYBHtqW/4dxTeXN0ZW0uRGlhZ25vc3RpY3MuRmlsZVZlcnNpb25JbmZvLmRsbAAAAd3RNf8AgAAAIOenzXfnvESzGV4INFkIMVN5c3RlbS5EaWFnbm9zdGljcy5QZXJmb3JtYW5jZUNvdW50ZXIuZGxsAAABYAqWtQCgAACpxyzVnVb6Q6nnCeVrkFPhU3lzdGVtLkRpYWdub3N0aWNzLlByb2Nlc3MuZGxsAAABoZyv+ADAAAAA8RkL24zHQJatBrse0ujzU3lzdGVtLkRpYWdub3N0aWNzLlN0YWNrVHJhY2UuZGxsAAABorh06ACgAACo1SXoFn5DRKBWgwW/uhuOU3lzdGVtLkRpYWdub3N0aWNzLlRleHRXcml0ZXJUcmFjZUxpc3RlbmVyLmRsbAAAARjl4NEAgAAANiQeSWkpO0So+qXl6y+Y/1N5c3RlbS5EaWFnbm9zdGljcy5Ub29scy5kbGwAAAH9BkK1AIAAAO2yzeeW/ZRAo1gRF9jiY/xTeXN0ZW0uRGlhZ25vc3RpY3MuVHJhY2VTb3VyY2UuZGxsAAABMl0swACgAACJvFpAuYg0Q7vuhwevhEFqU3lzdGVtLkRpYWdub3N0aWNzLlRyYWNpbmcuZGxsAAABSMLvlQCgAADz0DzrfeaMQ7/wF7H/Kn41U3lzdGVtLkRpcmVjdG9yeVNlcnZpY2VzLmRsbAAAAcGni9sAgAEAPRvbgNAKX0GBVYaoq7gcJ1N5c3RlbS5kbGwAAAH0S5DKAAABADTb7v9UfdJKpajy6/ZtsgdTeXN0ZW0uRHJhd2luZy5Db21tb24uZGxsAAABFwTR5gAgAwD/SxlEN/IfRoBeCojm0qP9U3lzdGVtLkRyYXdpbmcuZGxsAAABZsmelACAAAB8w0r4GZ1wRKEhouNpMp/JU3lzdGVtLkRyYXdpbmcuUHJpbWl0aXZlcy5kbGwAAAF/QOWSAMAAAAL4miM/6kJJqEJHICt893RTeXN0ZW0uRHluYW1pYy5SdW50aW1lLmRsbAAAAQ6vFYEAgAAA4NnfW5NNZ0Ku0HbsnkVhS1N5c3RlbS5Gb3JtYXRzLkFzbjEuZGxsAAABZ3/VoACgAAA4vyEge9/MRYY/l0z/e2t+U3lzdGVtLkZvcm1hdHMuTnJiZi5kbGwAAAGEtf3dAIAAAG6pVRbiYjhOoNCaphSq5gNTeXN0ZW0uRm9ybWF0cy5UYXIuZGxsAAABj0ZTxACAAACNfgA+sBL8T6tzgZEcLjHPU3lzdGVtLkdsb2JhbGl6YXRpb24uQ2FsZW5kYXJzLmRsbAAAAenHRNIAgAAAlj3CT+RmWUSJEHsttGbIOFN5c3RlbS5HbG9iYWxpemF0aW9uLmRsbAAAAUbo2aUAgAAAvWQsRafIokOYflzyySo9T1N5c3RlbS5HbG9iYWxpemF0aW9uLkV4dGVuc2lvbnMuZGxsAAABwxrn/wCAAAAuw+oY0ccESYKi//PrYR+vU3lzdGVtLklPLkNvbXByZXNzaW9uLkJyb3RsaS5kbGwAAAHI0lXZAIAAAJB1lZPuXD9JljoFx0Ch75tTeXN0ZW0uSU8uQ29tcHJlc3Npb24uZGxsAAABpwXzvgCgAABUBjgjGIxySp7i34JB/ZzfU3lzdGVtLklPLkNvbXByZXNzaW9uLkZpbGVTeXN0ZW0uZGxsAAABoU0A9wCAAAAi0vYej18/SL05d+FKXvDNU3lzdGVtLklPLkNvbXByZXNzaW9uLlppcEZpbGUuZGxsAAABzoWb2wCAAAAyF0ThV59+R7p0ZdIT17arU3lzdGVtLklPLmRsbAAAAYxfeeoAgAAA/ivZHAjUuky3Q3S1d26PllN5c3RlbS5JTy5GaWxlU3lzdGVtLkFjY2Vzc0NvbnRyb2wuZGxsAAABUNl44QCAAADpyGp+Sr/eTLSCJrQryu8MU3lzdGVtLklPLkZpbGVTeXN0ZW0uZGxsAAAB+siWlwCAAADNT9OXPiCKS6z/C4zF3mEAU3lzdGVtLklPLkZpbGVTeXN0ZW0uRHJpdmVJbmZvLmRsbAAAAV03/tUAgAAAnhntlX30lEajmweC7NaJflN5c3RlbS5JTy5GaWxlU3lzdGVtLlByaW1pdGl2ZXMuZGxsAAABiT/n2ACAAABnjod4ntJQTZVptIOW79LfU3lzdGVtLklPLkZpbGVTeXN0ZW0uV2F0Y2hlci5kbGwAAAHxR23JAIAAAN4Rb6yiMghJnK2qO85WPUxTeXN0ZW0uSU8uSXNvbGF0ZWRTdG9yYWdlLmRsbAAAAdL0wYwAoAAAOmOPJZWbokSExvBkg1KRpVN5c3RlbS5JTy5NZW1vcnlNYXBwZWRGaWxlcy5kbGwAAAEG/rvTAIAAAI4NI1M3MKFGm41M04QjvPNTeXN0ZW0uSU8uUGFja2FnaW5nLmRsbAAAAQ1nrd4AoAAAruvZgIUwO0Ku2dWBivX9JlN5c3RlbS5JTy5QaXBlbGluZXMuZGxsAAABeqvT1QCAAADc2rQd+kX2Roq8v3jypmaHU3lzdGVtLklPLlBpcGVzLkFjY2Vzc0NvbnRyb2wuZGxsAAABqeQ7kwCAAADBmExGI/1JQ73rDg941Rt7U3lzdGVtLklPLlBpcGVzLmRsbAAAAbxvU+IAoAAAsWAj5RWgp0e49nYdfY/szVN5c3RlbS5JTy5Vbm1hbmFnZWRNZW1vcnlTdHJlYW0uZGxsAAAByv95/QCAAADPp1aJW9m3SLPZVrVdNoqyU3lzdGVtLkxpbnEuQXN5bmNFbnVtZXJhYmxlLmRsbAAAAXR4+ZcAwAAAvJslPx0bmkWaQWPUKgBhllN5c3RlbS5MaW5xLmRsbAAAATR5JOEAwAAA8avMDnnL2E+D9snuOLumzlN5c3RlbS5MaW5xLkV4cHJlc3Npb25zLmRsbAAAAT/ZYrYAQAEAZW75kPRwA0CK2LYWAV0ihFN5c3RlbS5MaW5xLlBhcmFsbGVsLmRsbAAAAUQp49cAwAAAgMFtqQCeFkKYqRGHjp80KVN5c3RlbS5MaW5xLlF1ZXJ5YWJsZS5kbGwAAAH5PeX8AMAAADywdqsOwGBAhK+uJGZ+blJTeXN0ZW0uTWVtb3J5LmRsbAAAAYpAXLsAIAEAce0HTDl8vU6Lca6+vgQhUFN5c3RlbS5OZXQuZGxsAAABFJmd7wCAAADYrD+sPOyBSoMUY5DLXhC5U3lzdGVtLk5ldC5IdHRwLmRsbAAAAa9Wdu8AIAEAoyOlVrNoOES7kJgU4S0am1N5c3RlbS5OZXQuSHR0cC5Kc29uLmRsbAAAAf2N+egAoAAAJfDV0YzXt0mQVXwnI78LB1N5c3RlbS5OZXQuSHR0cExpc3RlbmVyLmRsbAAAAQ4OadcAoAAALjBBPhmRMkudmi38MUr/pVN5c3RlbS5OZXQuTWFpbC5kbGwAAAHMB7uEAMAAAL/1V7dUuxpFuYfRuW56VHFTeXN0ZW0uTmV0Lk5hbWVSZXNvbHV0aW9uLmRsbAAAAf//7fQAgAAAbFtpz1bwZEKpkOY+FXa61FN5c3RlbS5OZXQuTmV0d29ya0luZm9ybWF0aW9uLmRsbAAAAX6eAO8AwAAAGYGg/cU0vEWJ/H5qDDZ0clN5c3RlbS5OZXQuUGluZy5kbGwAAAEB1MfUAIAAAHAMMnrax0hFl73yRUx9EdVTeXN0ZW0uTmV0LlByaW1pdGl2ZXMuZGxsAAABGACF0ADAAAAxlgyFmtnrR494gKuxoELRU3lzdGVtLk5ldC5RdWljLmRsbAAAAauc9MEAoAAA8fVvmRkxk0Ggxq5iqrwRdFN5c3RlbS5OZXQuUmVxdWVzdHMuZGxsAAABQqfn/gDgAAAYz8M2IBxJR4EUu66l4J7nU3lzdGVtLk5ldC5TZWN1cml0eS5kbGwAAAG0JefoAAABAHD1Fvis0aBNkVwxWXj3b0pTeXN0ZW0uTmV0LlNlcnZlclNlbnRFdmVudHMuZGxsAAABbDkTtgCAAACr6WWpE4GOSIDgDMT9v6teU3lzdGVtLk5ldC5TZXJ2aWNlUG9pbnQuZGxsAAABCGCn8QCAAACCGHXVB4rhT73aRTRnu2o/U3lzdGVtLk5ldC5Tb2NrZXRzLmRsbAAAAU9mxPgAAAEA+pwY4c3hI0ed+SM1K/1HpFN5c3RlbS5OZXQuV2ViQ2xpZW50LmRsbAAAAQIt3cMAoAAAx6UdaTA3CkKlmujgckV/e1N5c3RlbS5OZXQuV2ViSGVhZGVyQ29sbGVjdGlvbi5kbGwAAAFicLLTAIAAAP8/tsohCnlIlxgp1+/fcltTeXN0ZW0uTmV0LldlYlByb3h5LmRsbAAAAUpHfbMAgAAAW1ftjrkaWU22qPD8JiNOwFN5c3RlbS5OZXQuV2ViU29ja2V0cy5DbGllbnQuZGxsAAABmnfZjwCAAAByKr53UjKnSYMSh7azjcmgU3lzdGVtLk5ldC5XZWJTb2NrZXRzLmRsbAAAAfnAyagAoAAAAQnlqeBQuk+TYlqii29zkFN5c3RlbS5OdW1lcmljcy5kbGwAAAGlgxXoAIAAALsD7u95ECRJmUIBSAkdjilTeXN0ZW0uTnVtZXJpY3MuVmVjdG9ycy5kbGwAAAECDpWpACABAD4A/UzZHf5Lj9IneraK2zJTeXN0ZW0uT2JqZWN0TW9kZWwuZGxsAAABRUOazACgAACDDG2nyv3fS4e1uf0bdT0EU3lzdGVtLlByaW50aW5nLmRsbAAAAbwHbeYAIAEA7CYBIzUqw0W8IGaDQi+L0FN5c3RlbS5Qcml2YXRlLldpbmRvd3MuQ29yZS5kbGwAAAEPIkvPAOAOABYAu1atFldFiOG/tsUgvWxTeXN0ZW0uUHJpdmF0ZS5XaW5kb3dzLkdkaVBsdXMuZGxsAAABTb5U3QCAAgDx/4/qJMVcTZ+FFfXvC44cU3lzdGVtLlJlZmxlY3Rpb24uRGlzcGF0Y2hQcm94eS5kbGwAAAG4g1OWAIAAAMkBAooTZIFClzSAN4/SxgpTeXN0ZW0uUmVmbGVjdGlvbi5kbGwAAAHcmxH1AIAAAGjiAHfhzr5Oqob90M1xcrpTeXN0ZW0uUmVmbGVjdGlvbi5FbWl0LmRsbAAAAcDScPYA4AAAtxhQ8eA8XEGi30hrFUYURFN5c3RlbS5SZWZsZWN0aW9uLkVtaXQuSUxHZW5lcmF0aW9uLmRsbAAAAVnRXbMAgAAAH0dI8zpTPUWmwveFBzrfeFN5c3RlbS5SZWZsZWN0aW9uLkVtaXQuTGlnaHR3ZWlnaHQuZGxsAAABDY+u1gCAAAA9SIlUU+J4QabOWwBHAeQKU3lzdGVtLlJlZmxlY3Rpb24uRXh0ZW5zaW9ucy5kbGwAAAEs806sAIAAALg5nJTl/UJFgE0QkFNBTZpTeXN0ZW0uUmVmbGVjdGlvbi5NZXRhZGF0YS5kbGwAAAFqayy7ACACAOKadbxByyNBhMaS3BNcDRRTeXN0ZW0uUmVmbGVjdGlvbi5QcmltaXRpdmVzLmRsbAAAAaPPxI4AoAAAnmXrvGNL8kCGq3Spdg5ClFN5c3RlbS5SZWZsZWN0aW9uLlR5cGVFeHRlbnNpb25zLmRsbAAAAS9TbrgAgAAAwyQwo4/vHEafpNz4zPukdVN5c3RlbS5SZXNvdXJjZXMuRXh0ZW5zaW9ucy5kbGwAAAH/Hk+AAIAAABiZGJJi8X9PrUmm0uXs4G9TeXN0ZW0uUmVzb3VyY2VzLlJlYWRlci5kbGwAAAFdq6nOAIAAAM8ICwUvCi9NjKER25LLIS9TeXN0ZW0uUmVzb3VyY2VzLlJlc291cmNlTWFuYWdlci5kbGwAAAGiEZHRAIAAAMgwMvHGv0dNu1gbLPBCtWhTeXN0ZW0uUmVzb3VyY2VzLldyaXRlci5kbGwAAAGof5ijAIAAALduTui6sXRDg1JudIg5sAlTeXN0ZW0uUnVudGltZS5Db21waWxlclNlcnZpY2VzLlVuc2FmZS5kbGwAAAHfLwvYAIAAABmp6x/pzqFPm1eBXR2ulL1TeXN0ZW0uUnVudGltZS5Db21waWxlclNlcnZpY2VzLlZpc3VhbEMuZGxsAAABUCAhgACAAADgaZvk5buBSawds/VkeoK1U3lzdGVtLlJ1bnRpbWUuZGxsAAABeGrmngBgDQAVwH4yTalrQbbG2OQJAqhUU3lzdGVtLlJ1bnRpbWUuRXh0ZW5zaW9ucy5kbGwAAAG9FYj6AIAAAF1B21ybeZROpF+Srw6nnVJTeXN0ZW0uUnVudGltZS5IYW5kbGVzLmRsbAAAATd14r4AgAAAWnRpM0PS20OB8ty6JUL0oFN5c3RlbS5SdW50aW1lLkludGVyb3BTZXJ2aWNlcy5kbGwAAAEGuc7EAMABAOFLdI3N8ndHh+ewM3Y+zrZTeXN0ZW0uUnVudGltZS5JbnRlcm9wU2VydmljZXMuSmF2YVNjcmlwdC5kbGwAAAGLho3uAKAAADTFYanqKNtImm8oSnaDSJZTeXN0ZW0uUnVudGltZS5JbnRlcm9wU2VydmljZXMuUnVudGltZUluZm9ybWF0aW9uLmRsbAAAAek93dcAgAAAWVVFxLncV0GHh7F79TYO7VN5c3RlbS5SdW50aW1lLkludHJpbnNpY3MuZGxsAAABOCtTsgBgBwB5ZPDamitNRY32zLISQVpxU3lzdGVtLlJ1bnRpbWUuTG9hZGVyLmRsbAAAAQy017YAgAAAb7qJa4+nV0yDjW2WLEKyxFN5c3RlbS5SdW50aW1lLk51bWVyaWNzLmRsbAAAAZtj4MMAwAAAVK+szflpZEqMMmVxBH3FOVN5c3RlbS5SdW50aW1lLlNlcmlhbGl6YXRpb24uZGxsAAABypxbrACAAAAq2MvOKSnJQ4wF/qijxIxwU3lzdGVtLlJ1bnRpbWUuU2VyaWFsaXphdGlvbi5Gb3JtYXR0ZXJzLmRsbAAAAWEoL8YAoAAAZoNa9RmhlEK+DUedZ0OU0FN5c3RlbS5SdW50aW1lLlNlcmlhbGl6YXRpb24uSnNvbi5kbGwAAAFm6r2PAIAAAA+noegB/p1DqFxk53IVG3NTeXN0ZW0uUnVudGltZS5TZXJpYWxpemF0aW9uLlByaW1pdGl2ZXMuZGxsAAAB1D87rACAAABF34gmpT+2SqCs24MgbBalU3lzdGVtLlJ1bnRpbWUuU2VyaWFsaXphdGlvbi5YbWwuZGxsAAABkOfvmwDgAADKYquqNMaXQKdyMiLcalzoU3lzdGVtLlNlY3VyaXR5LkFjY2Vzc0NvbnRyb2wuZGxsAAABjv6jsQDAAAAPW6R+bAX+SYSV4Jk9uOnzU3lzdGVtLlNlY3VyaXR5LkNsYWltcy5kbGwAAAH0SI7zAMAAACedCteBlLZBkECN6cZ+IkVTeXN0ZW0uU2VjdXJpdHkuQ3J5cHRvZ3JhcGh5LkFsZ29yaXRobXMuZGxsAAABQLe1pQCAAADGwHtxuT62SrbAydwvb+ICU3lzdGVtLlNlY3VyaXR5LkNyeXB0b2dyYXBoeS5DbmcuZGxsAAABd72Y3ACAAAB3xUIRtQxUT7R/JYFgIgZpU3lzdGVtLlNlY3VyaXR5LkNyeXB0b2dyYXBoeS5Dc3AuZGxsAAABKdnRggCAAAAiOQnhG2riQImPSEoBAzjFU3lzdGVtLlNlY3VyaXR5LkNyeXB0b2dyYXBoeS5kbGwAAAHAKuSbAMACAFHF+d30FLdIg9ApbZC6RgVTeXN0ZW0uU2VjdXJpdHkuQ3J5cHRvZ3JhcGh5LkVuY29kaW5nLmRsbAAAASu+KeUAgAAAZWY7WjysU0me9xue7tEmNFN5c3RlbS5TZWN1cml0eS5DcnlwdG9ncmFwaHkuT3BlblNzbC5kbGwAAAGLC7C8AIAAAM5Je+V2bh5Lo6Z8153/1ahTeXN0ZW0uU2VjdXJpdHkuQ3J5cHRvZ3JhcGh5LlBrY3MuZGxsAAABbsGdsgDAAABdib97o3pjQaHDGP0EG9uDU3lzdGVtLlNlY3VyaXR5LkNyeXB0b2dyYXBoeS5QcmltaXRpdmVzLmRsbAAAAUnBqKgAgAAAKqdRViNlMUa9TV2ik04JM1N5c3RlbS5TZWN1cml0eS5DcnlwdG9ncmFwaHkuUHJvdGVjdGVkRGF0YS5kbGwAAAEh2gXqAIAAACWhB9ysGIRJjbTbehoLnBxTeXN0ZW0uU2VjdXJpdHkuQ3J5cHRvZ3JhcGh5Llg1MDlDZXJ0aWZpY2F0ZXMuZGxsAAAB/6YgiACAAABM0hCcGBzyQqwps55VDUt9U3lzdGVtLlNlY3VyaXR5LkNyeXB0b2dyYXBoeS5YbWwuZGxsAAABnp4gmQDgAABz8uATWXA0R7DRmA0p0saYU3lzdGVtLlNlY3VyaXR5LmRsbAAAAf/nxroAgAAAWW6PU3kK9kO11MxAkGlE1lN5c3RlbS5TZWN1cml0eS5QZXJtaXNzaW9ucy5kbGwAAAFbcdb+AGABAN5Fu3FAm4BPm0woJoXbjoZTeXN0ZW0uU2VjdXJpdHkuUHJpbmNpcGFsLmRsbAAAARm8hL4AgAAAx6nJD8oYZ0SyfG2sOnRwZlN5c3RlbS5TZWN1cml0eS5QcmluY2lwYWwuV2luZG93cy5kbGwAAAGZXHyFAKAAALnHAaCMTMxOjGtBHM2AoCJTeXN0ZW0uU2VjdXJpdHkuU2VjdXJlU3RyaW5nLmRsbAAAARYt0tAAgAAA92LrLKH1ZUKyuIWGy+Wh1lN5c3RlbS5TZXJ2aWNlTW9kZWwuV2ViLmRsbAAAAbt1GsMAgAAAUpkrLhuQ+kmudfZhpHr2rFN5c3RlbS5TZXJ2aWNlUHJvY2Vzcy5kbGwAAAFIx/fnAIAAAKTiKUCeVzdEoKIU4gU1pYFTeXN0ZW0uVGV4dC5FbmNvZGluZy5Db2RlUGFnZXMuZGxsAAABDzDU3ACAAACNp4h4c82zTLHicya189e4U3lzdGVtLlRleHQuRW5jb2RpbmcuZGxsAAABJWzy0ACAAACdhb9gMlgsTJq5z14kBk62U3lzdGVtLlRleHQuRW5jb2RpbmcuRXh0ZW5zaW9ucy5kbGwAAAFYUsTjAIAAAOGF4Sr8I39Nhb5xjb1HZNlTeXN0ZW0uVGV4dC5FbmNvZGluZ3MuV2ViLmRsbAAAAQNtYuoAoAAAiCsRwFCqZEiedjxQjJJB9lN5c3RlbS5UZXh0Lkpzb24uZGxsAAABNF8JpwCAAQC8ola8WjC/QqqYPbxJSNguU3lzdGVtLlRleHQuUmVndWxhckV4cHJlc3Npb25zLmRsbAAAAQ2oFbMAwAAAvziGKzfEhE6chsyuA5zbfVN5c3RlbS5UaHJlYWRpbmcuQWNjZXNzQ29udHJvbC5kbGwAAAFvf1XgAIAAAAN+IUBBUzlOs/UxwUIpmhpTeXN0ZW0uVGhyZWFkaW5nLkNoYW5uZWxzLmRsbAAAAcW1k9wAgAAAngDiHAyxZEaqneenHZUMM1N5c3RlbS5UaHJlYWRpbmcuZGxsAAABhtCtowDAAABHOZ+Ey3G9T4Dc8mOvFT2AU3lzdGVtLlRocmVhZGluZy5PdmVybGFwcGVkLmRsbAAAAZHlkMEAgAAAXS7wbCPrsUq5RfNNnN18kVN5c3RlbS5UaHJlYWRpbmcuVGFza3MuRGF0YWZsb3cuZGxsAAABcA5qmQDAAAATwMJgkRo7RL0bQwkmjq2KU3lzdGVtLlRocmVhZGluZy5UYXNrcy5kbGwAAAGPF66lAIAAALk3g7DjUQRLsis3CywmiC9TeXN0ZW0uVGhyZWFkaW5nLlRhc2tzLkV4dGVuc2lvbnMuZGxsAAABPM2yswCAAAADAFfcuvTGRqREtHgmDXhNU3lzdGVtLlRocmVhZGluZy5UYXNrcy5QYXJhbGxlbC5kbGwAAAEU8YT0AIAAAGPvrnnUNztCov4cEGqiLQJTeXN0ZW0uVGhyZWFkaW5nLlRocmVhZC5kbGwAAAFNUan/AKAAAIf6qOOjqmBIo1hnv7reDUBTeXN0ZW0uVGhyZWFkaW5nLlRocmVhZFBvb2wuZGxsAAABZjJokACAAAAcyXqpKIXAQrZgTt3gOOu5U3lzdGVtLlRocmVhZGluZy5UaW1lci5kbGwAAAHnfBTsAIAAABxKP+3doW1Ih36aBOzOLbVTeXN0ZW0uVHJhbnNhY3Rpb25zLmRsbAAAAbO6Nb0AgAAAHQlxKlVWUkS92tVp7+L/cVN5c3RlbS5UcmFuc2FjdGlvbnMuTG9jYWwuZGxsAAABarV3nACgAAAWf9uUJ3kqRbNZVWm+3U47U3lzdGVtLlZhbHVlVHVwbGUuZGxsAAABlBG+4ACAAAAB+6TdChLPRKSUYhV1gG5/U3lzdGVtLldlYi5kbGwAAAGWL5aiAIAAALeKs4edPpVIpK4CAXr8v6FTeXN0ZW0uV2ViLkh0dHBVdGlsaXR5LmRsbAAAAVStu5sAgAAAaMNxCsQ2HU+oX4Aqbfixu1N5c3RlbS5XaW5kb3dzLkNvbnRyb2xzLlJpYmJvbi5kbGwAAAE/lS33AAACABz37dGfWKdDsD0zk1ISZntTeXN0ZW0uV2luZG93cy5kbGwAAAHhIRKoAIAAAEZyIc8C6D5KmRNvdAGC8cNTeXN0ZW0uV2luZG93cy5FeHRlbnNpb25zLmRsbAAAAXn/H48AgAAADH+ZW0pmPUGoA+8STT+XsVN5c3RlbS5XaW5kb3dzLklucHV0Lk1hbmlwdWxhdGlvbnMuZGxsAAABp+6Y/wCgAACOVtt6vNMcS5whJWCKKklxU3lzdGVtLldpbmRvd3MuUHJlc2VudGF0aW9uLmRsbAAAAUeRDOsAwAAAKU5TDwzbm0S18UkXA4Bb81N5c3RlbS5XaW5kb3dzLlByaW1pdGl2ZXMuZGxsAAABDAelygDAAAClkFfrh92VR7j1Kf/PlM6sU3lzdGVtLlhhbWwuZGxsAAABCadisQBAAQASboHheOO6TZJc9ckOu1UmU3lzdGVtLlhtbC5kbGwAAAHOurbiAKAAAMOWQGigTqRMrwfQOF7qtJpTeXN0ZW0uWG1sLkxpbnEuZGxsAAAB8n/u8QCAAAAZo8WS40FoTqnTdP/uFdV8U3lzdGVtLlhtbC5SZWFkZXJXcml0ZXIuZGxsAAABzRBUtAAAAgBoQD4sZaRiTb9xWKCKcxHFU3lzdGVtLlhtbC5TZXJpYWxpemF0aW9uLmRsbAAAAbrVQ5YAgAAAJp8u6D1/NEyd3yLsL4pXDVN5c3RlbS5YbWwuWERvY3VtZW50LmRsbAAAAaFiPP8AwAAA/6Iu+OHFfUOdfrgBIIy5PVN5c3RlbS5YbWwuWG1sRG9jdW1lbnQuZGxsAAABHQqT8QCAAAC4Ok/OI44GQr8JEwbSpzgJU3lzdGVtLlhtbC5YbWxTZXJpYWxpemVyLmRsbAAAATpP3K8AAAEAD1DQv133g0KXmANDKUV1aFN5c3RlbS5YbWwuWFBhdGguZGxsAAAB9g60sACAAAC7JS3VR8fUTrUYQJjdm5gUU3lzdGVtLlhtbC5YUGF0aC5YRG9jdW1lbnQuZGxsAAAB2wGo3wCAAAC4FYS5lc/XR5dvf+9WP+vHVUlBdXRvbWF0aW9uQ2xpZW50LmRsbAAAASKmu9kAwAAAg5lim3BBxk6+YgEtZcLcHFVJQXV0b21hdGlvbkNsaWVudFNpZGVQcm92aWRlcnMuZGxsAAABu2te0QCAAAAKx6iMSDvqQKL4z7sH2zR4VUlBdXRvbWF0aW9uUHJvdmlkZXIuZGxsAAABk47DyACgAAAVdcBgu7dyTYubipzbxf/2VUlBdXRvbWF0aW9uVHlwZXMuZGxsAAABlmPwngDAAAAjhbdiFzQwSqlrdICHGC+fV2luZG93c0Jhc2UuZGxsAAABBgG+gwDgAQABSDsEpyixR6rOOnq6xsmaV2luUlQuUnVudGltZS5kbGwAAAG7mFm9AEAIADdiA+fMEI5AqsDyxv6woAxZZU1hbkZhbkJhY2tlbmQuZGxsAAABGEqf2wAAAQDrH6g1Tj4cTbLraPFUr2mf"
+        },
+        {
+          "parentToken": 855638022,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "TmFtZQBTaGEyNTYA"
+        },
+        {
+          "parentToken": 855638024,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "TmFtZQBTaGEyNTYA"
+        },
+        {
+          "parentToken": 805306405,
+          "kind": "0e8a571b-6926-466e-b4ad-8ab04611f5fe",
+          "valueBase64": "AAAAAC8vIDxhdXRvLWdlbmVyYXRlZC8+DQpnbG9iYWwgdXNpbmcgU3lzdGVtOw0KZ2xvYmFsIHVzaW5nIFN5c3RlbS5Db2xsZWN0aW9ucy5HZW5lcmljOw0KZ2xvYmFsIHVzaW5nIFN5c3RlbS5MaW5xOw0KZ2xvYmFsIHVzaW5nIFN5c3RlbS5UaHJlYWRpbmc7DQpnbG9iYWwgdXNpbmcgU3lzdGVtLlRocmVhZGluZy5UYXNrczsNCg=="
+        },
+        {
+          "parentToken": 805306406,
+          "kind": "0e8a571b-6926-466e-b4ad-8ab04611f5fe",
+          "valueBase64": "yAAAAFXLuwrCQBBA0T6QfxhSKYRNbKMRgo8yhQYbsZjouCzuI+zOKvl7IahgeeHcooAVRnaSLHlkukGxTpMYlJVwHAOTWf6nONBd05WVs8s0OWMIZHo9ViC161FX1ZdFy8qQOJEPylllpejQS+K9R0Mv5x8Ns1d9ZJplot11G+epGYb8M9TPRSnKLIef36owaBxbNAQ1TA9MZn5Jkzc="
+        },
+        {
+          "parentToken": 805306407,
+          "kind": "0e8a571b-6926-466e-b4ad-8ab04611f5fe",
+          "valueBase64": "pQQAAK2TT2sbMRDF74F8h8GnlpL9U+xiN6GQGJzmEGpsE1NKD7PS7HpAKxlpVLPfPsg1xqEN2NjSSaM3vzc8mDy/uei5vspzuMMo7qYhSx6F9LdtMZ3FigMopwk2GGAvgKoDBHHOZEm6l49XaBsKIA4kddZsCFrsQGEMBGyV856UQEUr/MPOA1oNGzYGKgLjggDXe5qs6K83B/C0N99awl3+n5kvHc31VQxsG5h3Qai9ffvMZlQbUsLO3ibpLwyB2sp0X/8VZPe7v7Fr12i7exHPVRT60PtJz2gnaL+7IL2Pv4/m2Jqb6DFVD2gzMoSBjgdN2NAL+fAWU2ZFusdjnmztfLudBs07vE+fcTCqcdjXfVVgVVdfEAcl9oflsNJqQIVGQtTF6HjbqXc6Kjk7zgWLobMpJ+cYrXBL2a6PbZMt0DckU4OS8jwgLdlqtwll4pWjol+eQp3H9dp5If1jfgJ6u2ePhzufNvJ5/hDZaFh6Fho7TROPTUtWQBkMIUt9rw=="
+        },
+        {
+          "parentToken": 805306408,
+          "kind": "0e8a571b-6926-466e-b4ad-8ab04611f5fe",
+          "valueBase64": "RwYAAKxUzW7TQBC+W/I7DOolkVobOCBUmlQiqEClEqmukBBCaOxM3IX17mp2HAgoT8aBR+IV0CZxumnSC2QOHnt3fr755pP//Pqd53CGrdiTmgwxCk3yYZqkyZFptcZSE5BZOjTGCoqyxse3E+WX/huyUab2ITfPoWidY/J+cw5Y2lbg47j0VpPQJ2ioKYmh9VgTKAMbAFDZCWVpcuQY6wa7EptWo+LxsydPj1f+eWhosCHvsCL4QFdoLtC8sV7S5GeaAAAoI8QGNThkUaih0ug9XKApsHGaLr01q8h1QjDHaoZCUGtboj49LeZeqMlu6LtkISEriBVq9WPJSXZFghMUXN7dzB29NVN7Vlqrh+fw+aW1mtC8uCt/95aHFfi2aZDnw+3jVzRVhjzILYG3LVcUsXRZjN+Bj0FAZY0wVgLNGg1MLQNCrWZkQOYu0LrVN99tvLvbaPWQ53CF/DXsI6BybB2xzJfFAT10ySe21GqmbOujlq4ttaoOQCmsCd2Hep9eu6hov8FqEhgMN+uB8/MB9P4fXX/sln2z1yTdTS8QZKe9ENDvR0JY7NPE4cQHIyYU6kZ8eLrw6KoSrycAu/L9BylUU+g9uuF5NOqF5evWiGpo1HqxzciaGbEQrxD11jWPIfwQDjDhl+ioHyHdgzZYHA6DfwLQfRTEM1WRz1Ykv0fdRsDuBj1Ij/UGN2zGInpQSPcHzsasamVQlKmvyVs9I4YByK3y98oxSctmK3lXtYs0WaTJXwAAAP//AwA="
+        },
+        {
+          "parentToken": 805306409,
+          "kind": "0e8a571b-6926-466e-b4ad-8ab04611f5fe",
+          "valueBase64": "UgYAAKxUzW7TQBC+W/I7DOolkVobOCBUmuSQqkClEqmukBBCaOxM3IX17mp2NpCiPhkHHolXQLbj1GmTC8oePOvd+fnmm0/79/efNIUzDGJPSjLEKDRPx3EUR0cmaI25JiDTGDTGCoqyxvdv58o39geyUab0dWyaQhacY/J+cw6Y2yDweZZ7q0noC1RU5cQQPJYEysAGABR2TkkcHTnGssIuxabUNHv+6sXL49a+rgsarMg7LAg+0RWaCzTvrJc4+hVHAADKCLFBDQ5ZFGooNHoPF2gyrJymS29N67kOqJdjtUQhKLXNUZ+eZisvVCU39FOSOiDJiBVqdddwklyR4BwFm7ublaP3ZmHP5jbkmsYT+Hre7N485H/YpfUMfKgq5NV4+/icFsqQB7kl8DZwQT2aLrPZB/B9FFBYI4yFQLWGAwvLgFCqJRmQlat53aqbPi38dLi92UOawhXy93ogNSrH1hHLqkkO6KELPrG5Vktlg++VdCHXqjgIp9Ayugv2LsV2Xr0J16skgdG4Gw9MJiMYHALdcOaawslbku5uUFNkF4PWZTjsieF+ly4OqUCYMqHQus/9LdafLi3xugmwrR3upVEtYPDshle9bi8sXwcjqqJp8GKrqTVLYiHuIA3WWY+hfhgO0uS33uGwh3YH4nr13WH0XxC6n4x4qQryScvzR9RhC9pDswep0o5xQ2lfSnvl9LjjZMaqVAZFmfKavNVLYhiB3Cr/KB2TBDZbwU+1ex9H93H0DwAA//8DAA=="
+        },
+        {
+          "parentToken": 805306410,
+          "kind": "0e8a571b-6926-466e-b4ad-8ab04611f5fe",
+          "valueBase64": "MgcAALxUzW7TQBC+W/I7DOolkVobOCBUmvSQKkClEqmOkBBCaOyM3YX17mp2NhBQnowDj8QrIOevzk8BIcoePN7dmflmvvnsH9++pymcYRB7UpEhRqFJ2o+jODoyQWvMNQGZhUFjrKAoa3z7dqL8wn5CNspUvolNU8iCc0zeb84BcxsE3o5ybzUJvYOa6pwYgseKQBnYFACFnVASR0eOsapxnWIDNcgePnn0+HhpnzaABmvyDguCN3SFZojmhfUSR1/jCABAGSE2qMEhi0INhUbvYYgmw9ppuvTWLD1XAc1yrKYoBJW2OerT02zmhepkTJ8laQKSjFihVl8WnCRXJDhBwcXdeObopSnt2U7wBQqNVU2jsvQk/XN4v33y7Bb+9i1tRuRDXSPP+tvHF1QqQx7khsDbwAW1WLzMRq/At4uEwhphLATqVbVQWgaESk3JgMxcQ/sWbroPvD/7ljQgTeEK+WMzr6Yqx9YRy2yRHNDDOvjE5lpNlQ2+BelCrlVxn5TD9j4+0NUhva+9WvpoVkUCvf7uFOH8vAede2yiO3KLupLnJOuQTkOwLTu/jOx2WwqbHxLbf1A9DJhQaIe0u/lqHmtU4lXrYJe2e+dsVAmdB2OetTgaWr4ORlRNg+DF1gNrpsRC/JuKOyuwY2h+YfdJzYeWb7fV24H+mtV2h95fVbbeZMRTVZBPltN5jTr8ScWdDTX/BHw7+2Y+bdneKd1dQpIRq0oZFGWqa/JWT4mhB3Kj/E46JglstoL3v5N5HM3j6CcAAAD//wMA"
+        },
+        {
+          "parentToken": 805306411,
+          "kind": "0e8a571b-6926-466e-b4ad-8ab04611f5fe",
+          "valueBase64": "3AcAALxUUW/TMBB+j5T/cGgvrbQlwANCY20fOg2YtFVaKiSEELqkl8zg2JZ9LhTUX8YDP4m/gJw1Xdq1MCGGH3KO7fN99913/vn9R5rCCXrWRxUpssg0S4dxFEcHykuJuSQg1RhUSjOy0Mp1d2fCNfYzWiVU5YJvmkLmjbHk3HodMNee4d0kd1oS03uoqc7JgndYEQgFawBQ6BklcXRgLFY1tlesQ42zx8+ePD28sc9DQIU1OYMFwVu6QHWG6pV2HEff4ggAQCgmq1CCQcsCJRQSnYMzVBnWRtK50+rm5MohDGPFHJmgkjpHeXycLRxTnUzpCyfBIcnICpTia8NJckGMM2Rs9qYLQ69VqU+2nE+RaSpqmpSlIx4NR/DhckXk5taLWxy3szTUyvm6RrsYbi6fUikUOeBrAqe9LahD53k2uQTXRQuFVmyxYKhXsKHUFhAqMScFvDCB/4246d3Ad0XQ0QikKVyg/RQKF1AZqw1ZXjSXAzponY90LsVcaO86IY3PpSgelHvYzfyu9HZ1QHuqo5gwKmIYDPeVFUajAfQeMqv+xDQAk5fErU8vUK7L3u9d+/2O6Ja79Pc/OgLGlpBpD3/7qQufNjzZFQmgb2x/b7lECb1HU7vosHWm7ZVXLGoae8e6Hms1J8tk/wS9t4p2COGhe1CSPnYO9zvZ7ciwEeX9sISldbbhiVjNBn+VTPuTkZ2LghpFtlW9J6drSrvSbEeXg38FcdyI7w1Kf6863FZ8TdY20p2NtA0/mVhRCYUsVHVFTst5wzpfC7d1nSX2Vm043+3aZRwt4+gXAAAA//8DAA=="
+        },
+        {
+          "parentToken": 805306412,
+          "kind": "0e8a571b-6926-466e-b4ad-8ab04611f5fe",
+          "valueBase64": "kQ8AAMRX0W7bNhR9N+B/uENfZMCV2j4MRdskCLJmTYHEQZ2tGIoguJauZbYUKZCXytwiX7aHfdJ+YaBkOYwlp5hTLHoIFYo8PPfcw0v6n7/+ThJ4g47105wUGWTKkv3hYDh4opyUOJMEpOoGldKMLLSy4ddM2Lq9RqOEyq2fmyQwdWVpyNp1P+BMO4ZPk5nVkpguoaBiRgacxZxAKFgTgFRnFA8HT0qDeYEtxHqpo+mzn5+/GDftS7+gwoJsiSnBH3SK6hjVO215OPg2HAAACMVkFEoo0bBACalEa+EY1RSLUtJ7q1UzcjXBP6URFTJBLvUM5atX06VlKuIL+pNjPyGekhEoxddak/iUGDNkrL9dLEs6UXP9pp0c0opX7VuVC0XxYZZRdrEwhFnDZv8Arjqdr2+J3b4lPnnWFQWa5f7d7l9oLhRZ4AWB1c6kFOj7fjo5AxvSh1QrNpgyFKs4YK4NIOSiIgW8LH1C7qybdBfuuiIwDSQJnKL54jPpWZVGl2R4WYMDWmgnP9UzKSqhnQ2WLN1MivQRkgGdrr54+/ZIOyrwlH9yYtjb70kxHBzsQfT/RzialDXj+FfiFinySdHzaBfA0Sgw602fbx9va8GRIWTqir9dd/+n5UNmpRXoph1tTbOYQ/TThVkGoh5r88EpFgUdOcu6ONKqIsNkdoslWnEYgy+sj6Dl5wBiFCjRo4Z/KjSgZ58pZT8B9kDR9U60J2uQ31E6srvR7xL81u3yT7NcbRxtPG0n5fi+oR8FL87RYEFMRnyl7Egry8alrM0tjPWFIgU0ufX1IBTjv8QRRULxyKN8enY5hsiyESpvOp5vdry4HG1hfr6qxq3QJ0rwyvL3hxzEto75ISCHzEbMHNO50ZXIyByj717eD7DeoO9QZbJerqPU5pgeqJugcrVPtyf0PeztZOH2nymZSqRk46Yu3Tr7wSVhjRRW474I4jPn72G1KP5sbnTemNRbxjtIEyNyoZCFyj+Q1bKqE8ELYTfgDLEz6s7ku2dGeNeAE8WkfFwo5RKUZsB29xTEC53BjFJ0luCaIK2FBISMJOX+lTUIjuFEVbq+fLQfbP1FWUaVBod6kqxQLQgLKAtt2V9P5ti0lTDs/B0SpbQxTEMiFhRR5nFzDbww2uULT3bh5nNJwAunvsTdc7DSIvu+X7cfUb/x/KV/+WgEk4HruhnvVE4OoPI19f5zrR7i1fFO+X7hb/jENbszJ2VdtaM+Xza+2O69rv9C7Cmj4WYL1ejbRzaWj3zRO8OCrlhkY4h2u+00esUsss2ImsoLV1f1kCvr6VF2yLD3wLXWSK+7uemu5vOkeYdcTWv+tyqtIcfdmEb3J60rBdOPkIHDH0Y9EnBj0x8VPtOd0Jl6wt7uurcqC9y5odTNcHAzHPwLAAD//wMA"
+        },
+        {
+          "parentToken": 805306413,
+          "kind": "0e8a571b-6926-466e-b4ad-8ab04611f5fe",
+          "valueBase64": "YAwAAMRWUW/bNhB+N+D/cENfHDSVuz0MRRMnKLxmTdHEQJ1tGIJgOEsnmS11FMijPG/IL+tDf9L+wkDJSmRLXge/hA8mTR6P33338ah/vnwdj+EUvZgXGTFZFErGZ8PBcPCMvda40ATEVYfMRlCUYddeTZSr+hVaVpy5sHc8hrkvCkvOPcwDLowXuJ0tnNEkdAc55Quy4B1mBIrhAQDEJqFoOHhWWMxybFw8HDWdv/zx+x+O6/5VOJAxJ1dgTPA7XSFfIL8zToaDv4cDAADFQpZRQ4FWFGqINToHF8hzzAtN753h2nKzIbTCqhKFINNmgfr16/naCeXRDf0pUdgQzckq1OqvipPoigQTFKzWbtYFXXJqTpvNbVjRpn/LmWKK3iQJJTdLS5jUaG7vzs7hj870G2txffKI73E0Djl0Ps/Rrs+2p3+iVDE5kCWBM97G1KL5/Xx2Da4dBcSGxWIskG/CgdRYQMhUSQyyLkJets4ddw/uiqOlHRiP4Qrt55DQgKqwpiAr68o5oINm8wuz0KpUxrvWkYVfaBU/SU6gPyN9YffdmMaqpbDQMhKYnO1LN5yfT2D0FNEezYoKePQzSeNrFFJk0tFhLo+OWuK979PxU944mFpCoT152J+C8NPAIrshDUzdH+1Nu0ph9N2NXbfYvTD2o2dROU29E5NPDZdkheyhIY02KI4hFN4nIfVTy8lRi40eRkIr0YLi1MAEmFYHQZ4arSkO8+HMX1F7cofCH3YA9mAObbb4RLFUCjI2gPdaH/ebPmjlHXKiKVj3S27XsOvuvnWfupepae0UwOQgTps/c7KlislF9V2pYB4sj5Y8Q8rbxaEPenTtw9dCRUZ4OmqSdzb1VpWOp5lVmWIUxdlHckaXVRZkqdyOO0viLW9t3i5h7acQLlmIQ0So9RrYCCC4UP7j8JguTQILitE7ghVBXDEICAlpysJQDCiJ4JJLU72NzYKrVtgJckxbB9ZeHSgHqHPjJLyeKdZ9qaz48KWDWrsI5m0gDpgoCX4zA7K0xmfLAHbp01QTyNLz56hblkujkv8p1v318hdJX4XBb1YJWVhV3TEcdkPPoQwX/L/LbGUSSAqC+XYNWlWIogrftde6KiGjPnnW8tgvQejIsO17LmilflyC823D8NE1UiygYAIvT0DBaR1q9IE4k+UJqOfPvx1Lh7JOnhr+K+e36m43zi2R74bwlpPHAHYIuB8O7oeDfwEAAP//AwA="
+        },
+        {
+          "parentToken": 805306414,
+          "kind": "0e8a571b-6926-466e-b4ad-8ab04611f5fe",
+          "valueBase64": "hxAAAMRXbW/bNhD+bsD/4YZ+kQFXarthKNomQZE2SwrkBXW2YiiC4CydZbYUKZBHZe6QX7YP+0n7CwMly1Yk2V2dItOHUDmRz909fO5I//PX31EEr9CxfpySIoNMSbQ/HAwHj5STEqeSgFQ5oFKakYVWtvk1EbYcb9AooVLr10YRTFyeG7J2ZQecasfw8XxqtSSmK8gom5IBZzElEApWAUCsEwqHg0e5wTTDGmLl6nDy5Oenz8bV+Nw7VJiRzTEm+J1OUR2hOtaWh4M/hwMAAKGYjEIJORoWKCGWaC0coZpglkt6Z7WqZi4X+Cc3okAmSKWeonzxYrKwTFl4SX9w6BeEEzICpfhSchKeEmOCjOW3y0VOJ2qmX9WLm2GFy/GtSoWi8Fjz5dwQJlUs+wdw3TK9XAe1fov8xlmXZWgW+3fNb2gmFFngOYHVzsTU4Pbd5PwMbDN0iLVigzFDtswBZtoAQioKUsCL3G/GHb9R13FXEQ3BQBTBKZrPfhd9VLnRORlelOCAFurFj/VUikJoZxsuczeVIn7wjYCWoS/XvtqoZzW05J+UGPb2O5sLBwd7EDx0bqPzvIw2/IW4xgn8ZuhZ8O1wo1FDord9av2/igkODSFTm/TNfPs/dSxkliyBrsbRxs0VMwh+uDSLBp1H2rx3ikVGh86yzg61KsgwmV3yCJYRjME30Qdn8VMDYNRgoYcJ/xRoQE8/Ucx+AeyBopudgj5fgfyG0pHdJfhueD0R+6dyVgpGGx+0k3K8beoHwfMLNJgRkxFfKDnUyrJxMWuzhrG+McSAJrW+/ptU/PcsgkAoHnmMj0+uxhAk2k0lVYanbcMzb7BshEorw49tw09Xow2ZXSw7c70NJ0rwshi2U9LIfcXJfUBeMxsxdUwXRhciIXOE3rzYDrAq3WNUiSzdtZhsz+gBum10s/rpWpo1AXs7ybv+Z0KmEDHZsOpWa9Xfs1WscJr9uS/+8Mz5u1hJiT+jK45bi3obewfp3IhUKGSh0vdktSzKTeC5sC04Q+yMurP47inSvHPAiWJSPi+UcgFKM2BdWRnxXCcwpRidJbghiEsaASEhSal/ZQ2CQzhRhS4vIfUHW35RllHFjQM+ipaoFoQFlJm27K8pM6zGQhh2/h6JUtoQJs1ALCiixOOmGnhutEvnPti5m80kAc+d+hx2T8ZCi+RrWt18bP3Ks+f+5YMRTAZuymG8Q6M5gMJ32u0nXTnFM+NV8vXjoIomLGM7c1KWvTzo02Slic2662qviT1hNFwVT4m+eWYl98A3uzPM6JpFMoZgl5tPxVbIImnns81fnLs3JBlP7f3crnG+0fulZpTfwfsSp+29Omvg+rqceW39xlDymmHvXg5XOC+7muz68vrUvINGJ2X0a75WkONuRqPtYu0SwXR/Erj5k7CHAK6K83slz3QncaaepDer761KGjXZ4ul2OLgdDv4FAAD//wMA"
+        },
+        {
+          "parentToken": 805306415,
+          "kind": "0e8a571b-6926-466e-b4ad-8ab04611f5fe",
+          "valueBase64": "PgwAAMRWUW/bNhB+N+D/cENfbDSVuz0MRRMnGLxmSdHEQJ21GIKgOEsnmS11FMijMm/IL9vDftL+wkDJSmRLWQs/LHwwafJ4/O67j0f989ffkwkcoRfzIiMmi0LJ5Hg4GA6esdcal5qAuOqQ2QiKMuzaq4lyVX+LlhVnLuydTGDhi8KSc/fzgEvjBa7nS2c0Cd1ATvmSLHiHGYFiuAcAsUkoGg6eFRazHBsX90fNFi9//P6Hg7p/FQ5kzMkVGBP8RhfIp8hnxslw8OdwAACgWMgyaijQikINsUbn4BR5gXmh6a0zXFtuNoRWWFWiEGTaLFG/fr1YO6E8uqLfJQobogVZhVr9UXESXZBggoLV2tW6oHNOzVGzuQ0r2vRvOFNM0ZmRq5UlTGos1zfHJ/BpZ/Ina3F9+IDtYTQJ+XM+z9Guj7enf6ZUMTmQFYEz3sbUovjtYn4Jrh0BxIbFYiyQb0KB1FhAyFRJDLIuQk62zp10D+4Ko6UbmEzgAu2XkMyAqrCmICvryjmgg2bzC7PUqlTGu9aRhV9qFT9BPqAvG30h992UxqqlrNAyEpge9ycaTk6mMPr/4xzPiwp09AtJ42kUUmPS0T4Ox+OWZO/61Pt0dwxmllCol//HqQ8/DSSyG7rA1P340WSrFEbfXdl1i9dTY997FpXTzDsx+cxwSVbI7hfOaIPhAEKRfQI6P7dcjFtM9LARWokWFKcGpsB0uxfgmdGa4jAfzvyA2pPbD/ywA68HcWjz5WeKpVKOsQG61/qg3/ReJWfIiaZg3Se1XbOus7vWHepeoKa16YfpXnw2fxZkSxWTi+obUsHcUxgtWYZkt8tBH/Do0ocvgoqK8ETUBO9s6q0jHU9zqzLFKIqz9+SMLqsMyEq5HXeWxFve2rxdtNpPHpyzEIeIUOs1sBFAcKHUx+HRXJkElhSjdwS3BHHFHyAkpCkLQzGgJIJzLk31BjYLrlphJ8gxbR1Ye3WgHKDOjZPwSqZY96Wy4sPXDGrtIli0gThgoiT4zQzIyhqfrQLYlU9TTSArz1+ibiEujUq+SaiP18hfJX0VBh+tErJwW3UHsM/NPIEyXOv/LqyVSSAoiOXrlafGE1XoLr3WVeEY9Umzlsbj8oOOBNu+F4JW6uckON82DB9WI8UCCqbw8hAUHNWhRu+IM1kdgnr+/Oux7BDWyVHDfeX6Wt3sRrkl790A3nDyAH8n/Lvh4G44+BcAAP//AwA="
+        },
+        {
+          "parentToken": 805306416,
+          "kind": "0e8a571b-6926-466e-b4ad-8ab04611f5fe",
+          "valueBase64": "RA4AAMRWX2/bNhB/N+DvcENfbMCV2j4URdckGNymTYHEQZ2tGIqgOEknmS1FCuRRmTvkk+1hH2lfYaBkOfTfzQ2Q8sGUSd7vfnf88ch//vo7juEVOtaPC1JkkCmLj/u9fu+RclJiIglINR0qpRlZaGXD2UzYpr9Bo4QqrLeNY5i6qjJk7XIcMNGO4dMksVoS0zWUVCZkwFksCISCJQFIdUZRv/eoMliU2EEsXY2nT54/fTZq+xfeocKSbIUpwe90juoU1Tttud/7s98DABCKySiUUKFhgRJSidbCKaoplpWk91arduXCwLfKiBqZoJA6Qfny5XRumcroiv7gyBtEUzICpfjW5CQ6J8YMGZu5q3lFZyrXrzrjkFa06N+oQiiKpozjyrVEjk/gc/j/5zs6d1+x3zLryhLN/Hh1+DXlQpEFnhFY7UxKQVbfTycXYEPSkGrFBlOGcsEecm0AoRA1KeB55bdhxW+86XhTC4FUII7hHM1Xv3+eVWV0RYbnDTighc74sU6kqIV2NnBZuUSK9GG3AMJ/26Lcdh66VYF+fCuI4eh4dU/h5OQIBg8a0nBSNTyjt8QdyMBvgM4HB2INh4Emb7fJ84ecGxgbQqaVRO/Osf/pWJBZJAd02w937qbIYfDTlZkHWTzV5oNTLEoaO8u6HGtVk2EyB0cwWLgfgS+TD5u8L4H1MIh/Sw58q9GATr5Qyt4AjkDRzXcxnixBfkPpyB7MfJPbFrq+tZ4akWjjGTspR/uWfhQ8u0SDJTEZ8Y2ysVaWjUtZmzsY6wtACmgK6895mIf/GcJgkGmXSBp6jE9PrkewMvB0feDZ9XAH78tFZe0yfKYELxS+P+AgsmXE9wH5hdmIxDFdGl2LjMwp+uH5foDleXyHKpONuzBP69NbUG6DytS1zZFQ63D0XbLt/kzJ1CIlG7XF507N9zn8S5Cw0G4jH104/35q8uFv1za7a0ZbK/QG0sSIQihkoYoPZLWsm/TzTNg1OEPsjFoxXr0OwtcCnCkm5eNCKeegNAN2J6YknukMEkrRWYIbgrTJISBkJKnwn6xBcARnqtbN86GbsM2MsowqDS7oOF6gWhAWUJbasn9g5Nj2tTDs/NsPpbSRFxcviVhQRJnHLTTwzGhXzDzZmctzScAzp75Gm1dcrUW2V6W7r6BfOX/hPz4awWTgpulGh1aPE6h94dx/ZTVLfE68Pv67urdUoobYhZOyKc2DbWps1bBbcZuqC7GnjIbbM9Og717ZCn3gC9wFlvSZNaM8tyMYHPx6adMVLRDWg9rntDI6JWtbnHs5r1aRDiFhCLNJnlviezEIYfan/o3Kgi1a2+Pbfu+23/sXAAD//wMA"
+        },
+        {
+          "parentToken": 805306417,
+          "kind": "0e8a571b-6926-466e-b4ad-8ab04611f5fe",
+          "valueBase64": "OhwAAMRYbW/bNhD+HiD/4YZ+sQFXbrqt7dqmQZc2awokDup0xVAEwVk6y2wpUiBPSt2hv2wf9pP2FwZKlq03O3WiIvoQmhT58LnnjsdT/vvn3+EQnmPC+n5IigwyBcMXuzu7O/dUIiVOJAGprEGlNCMLrWz5bSBs1l6hUUKF1q0dDmGcxLEha5fjgBOdMHwcTayWxHQBEUUTMpBYDAmEgiUB8HVA3u7OvdhgGGEBsdzqcPzg0d7DQd4+cRsqjMjG6BP8RSeojlC90ZZ3d/7e3QEAEIrJKJQQo2GBEnyJ1sIRqjFGsaS3Vqt85mKBe2IjUmSCUOoJyqdPx3PLFHnn9IU9t8AbkxEoxddME++EGANkzN6dz2M6VlP9vFhcpuW9+SBOj0bnFMXO3sTQiVaCtfEWbU7qxQFcVgaerbitfg2d/2wSRWjmL6rDr2gqFFngGYHVifGpJPHb8egUbNkC8LVigz5DtDAFptoAQihSUsDz2Pmksu+wuXEzMEpxA8MhnKD57JzpWMVGx2R4noEDWigW39cTKVKhE1vaMk4mUvh35w+odNtMbjspxaxSZLknJIb9FzUPw8HBPvTuzMD+KM5Ie38QF4A95xo97d0Ct98vRe63tiC+86MGh4aQqeqN9Y5wfwpKZBaqgc7b/lqfiyn0fjo385K8R9q8SxSLiA4Tyzo61Colw2RuZU5vQWUALuXenaqfSkj9ki4t2rgnRQN68ol8dgtgHxRd3Yj9aAnyJ8qE7K2s2G3wbKHunnzXLJK0cewTKQebpn4QPDtDgxExGfGVgkOtLJvEZ21WMNalEh/QhNZljLImNzCn15toLfsO7eODiwH0LBuhwnxgbzXw8SIfelif87MbEIrz3i+uV3PRK2Q6FxGNplNLfJBP/NVNlLpAeVTtPq52n1S7v7luoJOJpAXPB42RvcbIwyrI3s+1fkY9KQ1kFJOlaXuPGvI8vuivcejZ4iYrwvBYCV6kh82RUHL5MhRuA/KS2YhJwnRmdCoCMkfohuebAZbJ7A2qQGbbVaKm/r4F5lspyRdPc6ScEWD/Roe76IzJpMIn6+W5e3Xmu0qdkwKwfH+1GeKdJq6SzbRxpU0udW1R68XXQBoZEQqFLFT4jqyWaeYLnglbgzPEiVGVxdVbtlyqwbFiUs4ulHIOSjNgkVci4pkOYEI+JpbgisDP9ASEgCSF7idrEOzBsUp1VrsVL2z2RllG5ZcKouFwgWpBWEAZacuuupti3qbCcOKqcJTSejAuE7GgiAKHG2rgmdFJOHNkZ8l0Kgl4lqjPXrNySLUINofs+tv8PU+fuB8fjGAycJU1g9sk2QNI3b2zuRLIpjiBXLBcfznmtLyM5GkiZXaz9dpCMw+N9eHXDMEy9pjRcH6YMvT1M3/XWhKqnst9pxjRJfosUhpA71bVYi6dl4PV7cvTMVxeZrMuF581+91saTO0Z01X1bZzPtN8A7+NM/YrwXK8Qc2c/mbXFffzatUMDQUnFGkzd7C2Mz3qwJukaZC4sUrFXepgSlrVN2gL/Vzgl8bgvHH+i3O9lvF36b5cLtHyCcaxUKFb3ZXmNdgNitcJdBaVNeCVYrUX1+hVTVjuglxtkf1DJkV5YjvKFivAOqvNxSkso8GlPQpe8nv2Ozs/JcxNR6e8ddenpoTddmC+8xN3WY9R8xiVdhiAu5nc/0CqMt8iUmIt5aFOFHcUKEu8OqdNJGaEkmfzs4651GG3oeTseG2MNl2LswLdho79LOKYglFKRmLcJacW5G2IuZzlBH6VmOxborOMIxvA29CK8MsPYdXA3YYUa0b5Q2i1IG/rxHeELsko8aVTF5Zhtwp4RulybpD4ZLpODO3gW6WH0mKXh7tKEDXYG1EiI3TQmRPrsNd8MRTHNktz0GHRdlaAXlOyrTbvtGBbwlbLteVwyxW83nWvVVD6AiwtWTTfdnf+BwAA//8DAA=="
+        },
+        {
+          "parentToken": 805306418,
+          "kind": "0e8a571b-6926-466e-b4ad-8ab04611f5fe",
+          "valueBase64": "1w4AAMRWX2/bNhB/N+DvcENfbMCV2z4MRdck6LJlSYHEQZyuGIqgOEtnmQ11FMijUnfIJ9vDPtK+wkDJcmRb9la3QPggiv9+/N3dj0f+89ffwyG8Ri/maUpMFoWS4WG30+08Ya81TjQBcVkhsxEUZdg1RxPlyvoOLStOXVg7HMLY57kl55b9gBPjBT6MJs5oErqBjLIJWfAOUwLFsCQAsUko6nae5BbTDGuI5VbH42c/Pn8xqOqXYUPGjFyOMcEfdI58gnxqnHQ7f3Y7AACKhSyjhhytKNQQa3QOTpDHmOWa3jrD1czFglByqwoUglSbCepXr8ZzJ5RF1/RZorAgGpNVqNWX0ifROQkmKFiOXc9zOuOpeV0vbtKKrgj1afwzxrfESXQajwWvZ5YwOUuIRcn88Ag+tnT/9EDu4W8YAuh8lqGdH652/0JTxeRAZgTOeBtTw8dvx6MLcE0TIDYsFmOBbGELTI0FhFQVxCDzPARlZd/h5sabymgIB4ZDOEd7G6IZWOXW5GRlXoIDOqgXPzUTrQplvGtsmfuJVvGjBARaOttsbjsr9ayGtkJJSeDgsDXQcHR0AL3HsLM/ykvW0W8kNVYvBMdMe/tB9vsN2d63KfgxDxocW0KhtiBs93/41JzILjwGpqr7WwOuptD74drOG649MfbKs6iMjr0Tkx0bLsgK2X3t6S1YDCAk20fx6KcGSL/hjRaPhFKgBTP5RLGEBXAATHd7ER8tQX5H7cnta0B3g2IL61CqDUsBGRuIe60Hu6a+VzK7RIsZCVn1hZJjw06sj8XYBxgXEkcMaFMX8kPTHV9nSa/nFUs/AH14djOA3rL1PLS04bRqvrjpb+F9ucjPtaPPWMlC9rsNbli2tPhbQN6IWDXxQpfWFCohe4Khe74bYHlIT5ETXW7X4qf1WS1g940cVpfNnqby4WAvEdeNMdlCxeSiKj89aPs7JIYlVjMzt9kQXfjwQivdEm7sytdri1pT+gbSyKpUMYri9Iqc0UUZDJkptwZnSbzllcWr90fzBQJnLME+w6j1HNgIYH1+MpKZSWBCMXpHcEcQl64EhIQ0peFXDCiJ4IwLUz5J6gFXjrAT5JhWNqxQHSgHqDPjJDxapljVhbLiw+sStXYRjJtEHDBREnBTAzKzxqezQHbmp1NNIDPPt9HmnVgYlfwfzW6/rN7J9GX4eW+VkIW7shrsmVKOoAi5dfcdV04JHgpq+e8LoGIUlfwuvNZl9u61abPSxnb9bWqwiT0WtFIdpBJ9+8xK9r2Q/C4wo4/G1V4YQG/fZ1DluGi0xFq3cBeDDBlTSr4fjfNVwK/hEmMu3lLyRt6x+nzuvp3M8Rri7uj8ykkjimsyuO927rudfwEAAP//AwA="
+        },
+        {
+          "parentToken": 805306419,
+          "kind": "0e8a571b-6926-466e-b4ad-8ab04611f5fe",
+          "valueBase64": "PREAAMRW3W7bNhS+N+B3OENvbMCV224riq5J0GXLkqL5QZStGIqgOJaOZTYUKZCHytwiT7aLPdJeYaBkObQte4tnILwQxb/vfOeX/PvPv4ZDeIOO9dOMFBlkSof73U6380Q5KXEkCUhVHSqlGVloZcPVVNiqv0WjhMqsPzscQuyKwpC183nAkXYMH89HVktiuoac8hEZcBYzAqFgTgASnVLU7TwpDGY5NhBzUYfxs5fPXwzq/pUXqDAnW2BC8DudojpCdawtdztfux0AAKGYjEIJBRoWKCGRaC0coYoxLyS9s1rVO2cHfCuMKJEJMqlHKF+/jqeWKY+u6A+O/IEoJiNQii+VTaJTYkyRsVq7mhZ0osb6TXM4pBVdEsrj5EdMbkil0Xuti1P0FBWqhGpG+wfwqXXhh3uC939D70Tr8hzNdH9x+icaC0UWeEJgtTMJBXZ+F5+fgQ3VgEQrNpgw5DN9YKwNIGSiJAU8LbxjFuQOVwWvRkcQPDAcwimaG+9Rz6owuiDD0woc0EJz+KkeSVEK7WwgsnAjKZJHcgq0Trfp3ZYzza4gxnzLiGFvf4274eBgD3qPo23/vKiYR78QN2g97yQ97m0L2u8HAXzXFsuPm3ZwaAiZ2p2x3g/+0/AiM7Mb6Lrvr3W9GEPvmyszDQx8pM2lUyxyOnSWdX6oVUmGyWyvU2/GYwC+AD+SXT8HMP3AIi1W8a1EA3r0mRL2B2APFN1uRf18DvIbSkd2exW6KyRbePtWi6wCSRtP3Uk52LT1g+DJBRrMicmIL5QeamXZuIS1uYexvpAkgCazvl6EBnmoLr2eUNz3SB+fXQ/gfvR8YfTCj6RWWT38dnH43eLw+8Xhy+v+Gp0vZvW+cdOJEjxLnM3GCqwyt9b/AXnLbMTIMV0YXYqUzBH66elmgHmaH6NKZSWu1cbL+1rg7oJa2LTVmTBzYG+rJGgGMZlSJGSjusrd58ZOisscLazxbVpEZ86//CrD+FdAbe+lQ62XwwrSuRGZUMhCZZdktSwrh/BE2CU4Q+yMWji8eBOFrxo48Vp6vVDKKSjNgE3+5cQTncKIEnSW4JYgqYwJCClJyvwvaxAcwYkqdfXMaRZstaIsewMuCKxRLQgLKHNt2T+Exlj3pTDs/KsVpbQRxCERC4oo9biZBp4Y7bKJJztx47Ek4IlTN9Hq7Vpqkf63uF1/6f3K41f+54MRTAZuq26wdVE6gNJX6M23ZbXFW8lHzL9fIzWnqGJ45qSs7oBeW3zW8bE+BlfjMMSOGQ3X6VShr99Zh37PF8EzzOkTMlNesB1Ab/tHVW24qMFa1m+TfJFKertDDiHeQ3hgMisjOzBDDfUQ6ZasFVqdpLuQPwfbgsEuXbEEuQWbmHWxSyqxx3sID4mW/aErkdzsgkeItzlPf1ZpkM9LBeGu27nrdv4BAAD//wMA"
+        },
+        {
+          "parentToken": 805306420,
+          "kind": "0e8a571b-6926-466e-b4ad-8ab04611f5fe",
+          "valueBase64": "+BIAAMRX3W7bNhS+N+B3OENvZMCV224rirZJ0LrLkgL5QZwuGIogOJaOZTYUKZCHSt0hT7aLPdJeYaBk2bItu41nILwwJYr8zjnf+aP//fufXg/eomP9NCFFBpni3n671W49UU5KHEoCUsWESmlGFlrZ+tdY2GK+Q6OESqw/2+vBwGWZIWtn64BD7Rg+nw2tlsR0DSmlQzLgLCYEQsFMAYh0TGG79SQzmKRYQcxE9QfPXj5/0S3nV16gwpRshhHBn3SC6hDVkbbcbv3VbgEACMVkFErI0LBACZFEa+EQ1QDTTNJHq1W5c3rAj8yIHJkgkXqI8vXrwcQypeElfeXQHwgHZARK8a3gJDwhxhgZi2+Xk4yO1Ui/rQ7X1QovCOVR9B6jW1JxeG70SEi6Qo7GsU5KjfYP4Kbxw5u5gvOnnneidWmKZrK/uPyBRkKRBR4TWO1MRDWePw7OTsHWzYBIKzYYMaRTe2CkDSAkIicFPMm8Yxbk9lYFr0ZHLXig14MTNLfeo16rzOiMDE8KcEAL1eGneihFLrSzNZGZG0oRPZJToHG5ye6mnKl21WLMj4QY9vbXuBsODvYgeBxrO2dZoXn4O3GFFngn6VGwLWinUwvg+6ZYfty0g74hZGp2xno/+J9KLzJT3kCXc2et68UIgp8uzaRG8KE2F06xSKnvLOu0r1VOhslsb1Mw1aMLvgA/Eq9fajCdGiMNrPiRowE9/EIR+wOwB4rutlL9bAbyB0pHdnsT2itKNujtRymyCCRtvOpOyu6mrVeCx+doMCUmI75R3NfKsnERazOHsb6QRIAmsb5e1Al5qC1BMNRadjzU52fXXQiE4vLtuX+zbIRKyoUXfmGJ+A/IdClSOhuNLPFBufFnv1Hq6twv/jXWbiipXPh1eeHldWcNK+fTjlA58lgJnqbWZjprvM34/D8g75iNGDqmc6NzEZM5RL882QwwKwRHqGJZiGv0wvK+Brj7WrWsxupKPbdgb6s0qV4GZHIRkQ3LOjjPnp2UnxlavQs0WRGeOn83LIjx94SS76VDje1jBenMiEQoZKGSC7Ja5oVDeCzsEpwhdkYtHF7sVfV7DxwrJuXtQiknoDQDVhmaEo91DEOK0FmCO4KoIBMQYpKU+EfWIDiEY5Xr4iJUfbDFF2UZVVS7WPR6U1QLwgLKVFv2V6URlnMuDDt/r0UpbQiDuiIWFFHscRMNPDbaJWOv7NiNRpKAx07dhqv9N9ci/rG4Xd8WP/HolX+4MoLJwF0xdbcuWweQ+xq+uZ8WWzxLPmK+32hKncJCw1MnZdElgqb4LONjfQyuxmEde8BouEynAn39zvdaS0IV+Cp4iindYMQipy4E29+6St7CEmnZuEUKfN7NZRf/nHKUJ3YX8udoyzqULQduboqdN6mOCfZ2INEDvVkNkgU5whb5+/B4GRRKz8nyaN0FGzqbw2VzX50hWR87FL/jTxzthJU64AZ2FuRuzVLVzT1Fc67q2E3Z9oNX7VlPo6CqLk3ad8Hntv9Ltsjxd/yzKTNYRLd97RTvIjFmYA/JTYmWL0V0+8GZoqPvJkflCupDdErx6+5VWgHdXEB/U3Gt0C659r7dum+3/gMAAP//AwA="
+        },
+        {
+          "parentToken": 805306421,
+          "kind": "0e8a571b-6926-466e-b4ad-8ab04611f5fe",
+          "valueBase64": "NBIAAMRXbW/bNhD+bsD/4YZ+sQFXbrutK9omweotTQokDuJswVAEwUk6y2woUiCPytwhv2wf9pP2FwZKli3LL13sodMHU0eRz3N8eHek//7zr34f3qJj/TQhRQaZ4v5hu9VuPVFOSgwlAamiQaU0IwutbP1rLGzR3qNRQiXWz+33YeSyzJC1837AUDuGj8PQaklMN5BSGpIBZzEhEArmDkCkYwrarSeZwSTFCmJONRg9e/n8Ra9sX3lChSnZDCOC3+gM1TGqE2253fqj3QIAEIrJKJSQoWGBEiKJ1sIxqhGmmaQPVqty5GyCfzIjcmSCROoQ5evXo6llSoMr+p0DPyEYkREoxedCk+CMGGNkLL5dTTM6VWP9tppcdyu4JJQn0TuM7kjF3oqn1yi49OXwCG4bXW8WTi3e+n7jrEtTNNPD5e6faCwUWeAJgdXORFTT9sNoeA627jpEWrHBiCGdrQHG2gBCInJSwNPMb8YSb3+VeDUiagED/T6cobnzu+i9yozOyPC0AAe0UE1+qkMpcqGdrVFmLpQi+uobAY2OdWtdlxvVqFos+SchhoPDlc2Fo6MD6HzttXWHWeFt8J64wun4zdDjzuPhut1aiD6si9b/K5lgYAiZmqJv1tv/VL6QmakEumy7GzdXjKHzzZWZ1uQ81ubSKRYpDZxlnQ60yskwmV3W0Zl50ANfRL+6ip9qAN2aCmuU8E+OBnT4iSL2E+AAFN3v5PRwDvIrSkd2F+dX3VvjsX9KsiJgtPFOOyl724ZeC55coMGUmIz4TPFAK8vGRazNAsb6whABmsT6/K9L8e9X0ekIxV2P8fHZTQ8W1vMl64W3Qq1laX67bH7nTalVUprfe9OyEVXHy2bHDzfdDQJczAp4tVunSvAsZ7YrV5NoLt0+ID8yGxE6pgujcxGTOUbfPd0OMM/wE1SxLOgagjdHrAF6qBW96lntqacOHOyUBZUxIpOLiGxQFrVFcuxZUeY49TK+zv/g3PkrWyGJP8pLjRuT1tb/FaShEYlQyEIll2S1zItN4ImwDThD7Ixamrx82NSvJnCqmJRfF0o5BaUZsErAlHiiYwgpQmcJ7gmiQkZAiElS4l9Zg+AATlWui7tK9cEWX5RlVFHtHtDvz1AtCAsoU23Z32bGWLa5MOz8dROltAGM6o5YUESxx0008MRol0y8sxM3HksCnjh1F6weoLkW8ZdidfPp9guPX/mXayOYDNwXTW+HenQEuS/I2w/EYohXxkfJl0+N0pug8O3cSVmU/M66mCxjYnPcrcZeHXvEaLhMngJ988gy3Du+2J1jSreZltL2oLPLFanUKyggmmvaxhm6OCE+25O2QnkMM0nMLMX7Us9htnG/01oSqgW58WD7ERcQjyJlkVI8dLwfb4XyGK0lWr4S0d1+zBVKk7k80+H2thh3O4kG2tD17F/1wV6US1hvVmvAek5fEzTvUBdGxUoWui3B9tavsLu9UDTEsXciyyjeUxZbomwRpOL5z6SYAS5EmHWsWf7muPxZxbXK2FDsod16aLf+AQAA//8DAA=="
+        },
+        {
+          "parentToken": 805306422,
+          "kind": "0e8a571b-6926-466e-b4ad-8ab04611f5fe",
+          "valueBase64": "NQYAAKxUTW/TQBC9W/J/GNRLIrU2FAmh0qSHoEIrlUh1hIQQQmNn4i6sZ63ZcWhA/WUc+En8BbTOl9umF9o9eOzdnXlv3jz57+8/aQrH2Kg7KIlJUGmaDuMojva4sRZzS0DcBmR2imoc++7p1Pg2/kBhw6UPuWkKWVPXQt5v9gFz1yh8HufeWVL6AhVVOQk0HksCw7AhAIWbUhJHe7VgWeG6xAZqlD1/9eJwfxlfB0DGinyNBcEnukA+RX7vvMbRrzgCADCsJIwWahQ1aKGw6D2cImdY1ZbOvePlzVVCWLWYOSpBaV2O9ugoW3ilKpnQtSYhIclIDFrzs9UkuSDFKSq2Z5NFTWc8c8eGdXgCX89YXx6+2dbevqVBf99UFcpieHv7Lc0Mkwe9IvCukYI6Ep1n4w/guwygcKyChUK1ogIzJ4BQmjkx6KIOmt7CTe8D3x9sZ+6QpnCB8j0MI7CqxdUkumiLA3pYJx+43Jq5cY3vQNZNbk3xeD2hVXMX5V1OXd/qTDaskhQGw9Vk4ORkAL1HE+uP6xY0eUe6PugFadysZ1j7/Y4DbnaZ4cksByMhVFp293Bj4bEuSbJiD24Z+w9qZ2bQezaRRafNUyeXDaupaNR4ddXI8ZxESVo6vVXJfQi/gMd3962z0+/w3ME1rO51GPwX/vojI5mbgnyyFPgj2mbLa9vmk0C0w9sI2TXPgwa6220yFlMaRjVcXpJ3dk4CA9Ar4++UE9JG+FbyfbfexNFNHP0DAAD//wMA"
+        },
+        {
+          "parentToken": 805306423,
+          "kind": "0e8a571b-6926-466e-b4ad-8ab04611f5fe",
+          "valueBase64": "PQYAAKxUzW7TQBC+W/I7DOolkVobEKpQadJDUKGVSqS6QkIIobEzcRfWs9bsOBBQn4wDj8QroHV+6jbJBTIHj707P99888l/fv1OUzjFRt1RSUyCSpN0GEdxdMCNtZhbAuLWIbNTVOPYd28nxrf+GwobLn3ITVPImroW8n59Dpi7RuHjOPfOktInqKjKSaDxWBIYhjUAKNyEkjg6qAXLClcl1q1G2dPjZ88PF/5laMhYka+xIPhAV8jnyG+d1zj6GUcAAIaVhNFCjaIGLRQWvYdz5Ayr2tKld7yIXCYEq8XMUAlK63K0JyfZ3CtVyQ191yQkJBmJQWt+tJwkV6Q4QcX27mZe0wVP3al1XA7P4PMF6/GLV/fF79/SsADfVBXKfPjw+DVNDZMHvSXwrpGCOhxdZuN34LsQoHCsgoVCtcQCUyeAUJoZMei8DqQ+6JtuNt7cbGfxkKZwhfI1bCOgqsXVJDpviwN6WCUfudyamXGN77Ssm9yaYg+EQkvnNszbtLqK6uw2WEkKg+FyNXB2NoDe/yPrj+u2a/KGdHXTC+S4aS8E9PsdEdxt08P+ZAcjIVRaDLh7tvBY1SRZ4ge38P2d9Jkp9J7cyLwz6LmT64bVVDRqvLpq5HhGoiQLPL1lzUMIP4I9zPelc9TvIN2CNlg3HAb/BGD1kZHMTEE+WVD8Hm3TAXY/6F56tPtbc9kV0E4RPR43GYspDaMaLq/JOzsjgQHorfGPyglpI/wgeVOxd3F0F0d/AQAA//8DAA=="
+        },
+        {
+          "parentToken": 805306424,
+          "kind": "0e8a571b-6926-466e-b4ad-8ab04611f5fe",
+          "valueBase64": "UgYAAKxUzW7TQBC+W/I7DOolkVobOCBUmuQQVKBSiVRHSAghNHYm7sJ6dzU7GwioT8aBR+IVkO04ddrkgrIHz3p3fr755tP+/f0nTeECg9izkgwxCi3ScRzF0YkJWmOuCcg0Bo2xgqKs8f3bhfKN/Y5slCl9HZumkAXnmLzfngPmNgh8muXeahL6DBVVOTEEjyWBMrAFAIVdUBJHJ46xrLBLsS01zZ6+ePb8tLUv64IGK/IOC4KPdI3mEs1b6yWOfsURAIAyQmxQg0MWhRoKjd7DJZoMK6fpylvTem4C6uVYrVAISm1z1Ofn2doLVcmcfkhSByQZsUKtfjacJNckuEDB5m6+dvTOLO2FF1amHE/gS9bsXt3nv9+l9Qx8qCrk9Xj3+DUtlSEPckvgbeCCejRdZbP34PsooLBGGAuBagMHlpYBoVQrMiBrV/O6Uzd9XPjxcHuzhzSFa+Rv9UBqVI6tI5Z1kxzQQxd8ZnOtVsoG3yvpQq5VcRROoWV0H+x9iu28ehOuV0kCo3E3HphMRjA4BrrhzDWFkzck3d2gpsguB63LcNgTw90+XRxTgTBlQqFNn4dbrD9dWuJNE2BbOzxIo1rC4Mmc171uLy3fBCOqomnwYqupNStiIe4gDTZZT6F+GI7S5Nfe4bCHdg/ievXdYfRfELqfjHilCvJJy/MH1GEH2n2zR6nSjnFLaV9KB+X0sONkxqpUBkWZ8oa81StiGIHcKv8gHZMENjvBj7V7F0d3cfQPAAD//wMA"
+        },
+        {
+          "parentToken": 805306425,
+          "kind": "0e8a571b-6926-466e-b4ad-8ab04611f5fe",
+          "valueBase64": "QAoAAKxVzW4bNxC+C9A7TJCLhDirtIciiC0bhVo3DmoLyDoJCsMoRruzKybc4YIcrqsGfrIc8kh9hYK7Xov6cYoG5kGkyPn5Zuab2X++fJ1M4Ai9mOclMVkUyifHw8Fw8JS91rjQBMTthsxGUJRhF7/myrX7DVpWXLqgO5lA6uvaknP394AL4wWu5gtnNAldQ0XVgix4hyWBYrgHAJnJKRkOntYWywp7E/euZumLn3748aDbXwaHjBW5GjOCP+gc+RT5tXEyHHweDgAAFAtZRg01WlGoIdPoHJwip1jVmt44w53knUJYtVUNCkGpzQL1q1fpyglVySX9JUlQSFKyCrX6u81Jck6COQq2b5erms64MEdOrOLy6vr4BP5M2/PP1uLqcO1mfZqEUjhfVWhXx5vXv1ChmBzIksAZbzOKsvUmnV+Ai8FAZlgsZgLVHSoojAWEUjXEIKs6pHfD72TX8W6NIwrAZALnaD+FugRUtTU1WVm1xgEd9MrPzUKrRhnvIpe1X2iVPVJqIUrsPvT7+NtLfV4fwypJYHq8USo4OZnC6HGQjud16z/5jaR/HYWEmWLUC43HETlu9/HkcYkJM0soFIf8cLThp7dO9i4aMN0+fjCtqoDRk0u7isI+NfatZ1EVzbwTU80MN2SF7BrZ6M7uAYTB8UjRfoyuxxHiPajDatCC4sLAFJhuvgvEzGhNWbgPPt+j9uTWgHZd7kER1nzxkTJpi2VsgOO1Ptgvel+h18i5piAdVXf7ddfGbcTAXfr1K84kTL8rNf2flGyjMnJJx8UWZlS3iAmhFnGD7AOTXPjwYWnDC+Opy9WW0t7O2rE0t6pUjKK4fEvO6KZNpiyV2zJnSbzlDeXNNo7HLZyxEIeIUOsVsBFAcGE2ZWFgL00OC8rQO4IbgqzNCSDkpKkMRzGgJIEzbkw7f/sH176wE+SMNhx2Vh0oB6gr4yRM6AK7vVFWfPgootYugTQG4oCJ8mC3NCBLa3y5DGCXvig0gSw9f0p2R1NjVP4tzj08Yd5J8TIcPlglZOGm3Q6g75cTaEIDfXvUtCIh1lD3/+7xzkfSerzwWrctOtrHsq7KDzMJdtgU204FrXQDNhjfFAzf55FiAQVTeHEICo66UJPfiUtZHoJ69uz/xdLlv4umNXWlrrej2mDmtoFfOV/D3Qr3dji4HQ7+BQAA//8DAA=="
+        },
+        {
+          "parentToken": 805306426,
+          "kind": "0e8a571b-6926-466e-b4ad-8ab04611f5fe",
+          "valueBase64": "QgYAAKxUzW7TQBC+W/I7DOolkVobioRQadJDUKFIJVJdkBBCaOxM3IX1rjU7GwioT8aBR+IV0MZxum3TC2QOHnt3fr755pP//Pqd53CMXuxBTYYYhWb5OE3SZM94rbHUBGRWDo2xgqKscfHtTLmV/4ZslKldyM1zKHzbMjm3OQcsrRf4OC2d1ST0CRpqSmLwDmsCZWADACo7oyxN9lrGusG+xKbVpHj87Mnhfuefh4YGG3ItVgQf6BzNKZrX1kma/EwTAABlhNighhZZFGqoNDoHp2gKbFpNb5w1XeQ6IVjLaoFCUGtboj46KpZOqMku6btkISEriBVq9WPFSXZOgjMUXN1dLls6M3N77JWR8Ql8fndm5Onhi5vqN2952IDzTYO8HN8+fklzZciBXBE467miiKQ3xfQtuBgDVNYIYyXQrMHA3DIg1GpBBmTZBlZv9c3vN76/2mjzkOdwjvw1rCOgatm2xLJcFQd00Ccf2FKrhbLeRS1bX2pV7YBR6PjcBnqbWvuoaLvBahIYjfvlwMnJCAb/j204bVdts1ck/c0g0GPngxAwHEYyuN6miN0pDyZMKLSe8OHhwqMvSrweAGznhw8SqOYweHTJy2jSU8sX3ohqaOKd2GZizYJYiDtAg3XNfQg/gx0M+CU6GkZIt6ANFofD6J8A9B8F8UJV5LKO4/eofQTsZtCd9OgWuCEzltCDMro7bzZlVSuDokx9Qc7qBTGMQK6Uu1OOSTybW8n3NXudJtdp8hcAAP//AwA="
+        },
+        {
+          "parentToken": 805306427,
+          "kind": "0e8a571b-6926-466e-b4ad-8ab04611f5fe",
+          "valueBase64": "SgYAAKxUzW7TQBC+W/I7DOolkVobEKpQadJDUKGVSqS6ICGE0NiZuAvrWWt2NhBQn4wDj8QrIDtx6rbpBWUOHnt3fr755pP//v6TpnCMQd1BSUyCSrN0HEdxtMfBWswtAXHrkNkpqnHs+7cz41v/HYUNl77JTVPIQl0Leb85B8xdUPg0zb2zpPQZKqpyEggeSwLDsAEAhZtREkd7tWBZYVdi02qSPT189nx/5V82DRkr8jUWBB/pAvkU+a3zGke/4ggAwLCSMFqoUdSghcKi93CKnGFVWzr3jleR64TGajELVILSuhzt0VG29EpVckU/NGkSkozEoDU/W06SC1KcoWJ7d7Ws6Yzn7jhYx+X4BL68P2M9fPHqtvztW9qswIeqQlmO7x6/prlh8qDXBN4FKajH0nk2fQe+DwIKxypYKFRrNDB3AgilWRCDLuuG1jt904eNH+62t3pIU7hA+dbso0FVi6tJdNkWB/TQJR+43JqFccH3WtYht6bYBaWwInQb6m167aJ6+22sJIXRuNsOnJyMYLADcMNp3fZN3pB2V4OGIDcftBHDYU8JN9tEsUP1wUQIldZDPj5f8+iqkqxHALfyw0c5NHMYPLmSZW/WUyeXgdVUNAleXTVxvCBRkjWiwbroPjS/hF2M+LV3Nuxh3YK3sX44jP4LQfeRkSxMQT5ZsfwBbegjux11J01WO9zw2ZfRo1K6P3AyFVMaRjVcXpJ3dkECI9Br4++VE9IgfCf5oW5v4ugmjv4BAAD//wMA"
+        },
+        {
+          "parentToken": 805306428,
+          "kind": "0e8a571b-6926-466e-b4ad-8ab04611f5fe",
+          "valueBase64": "tBEAALRY627bNhT+b8DvcOoCjY16crIV3ZDECTa3TjMgF9TBiiEIBlo6ljlQpEAeJfESP9l+7JH2CgN1syzJju21/GFdyHP7zncOKf/79z+9HhyziNR3PkrUjNDrnTQbzcZrGQnBxgIBZXxhUipixJU0xVmPm/j6wLTk0jdWtteDURSGGo3J3wMbq4jg9mpslEDCOwgwGKOGyDAfgUvIHQBXeeg0G69DzfyAZSpyU4PR/vuD77vJ9SdrULIATchchN/xgskhk5+UoWbjqdkAALj1hRozcXg4mhnCwBkoDz8oew1CLlA7Z5lpO/MzkebjiLDdStff4CM5vxolnZGKtIvpcq5kqwutg31n3zl45/zw47uD963OXWKTS0ItmYCQaeJMgCuYMTBkcsSCUKBVl6xMnbQj1PyeEYJG5ikpZmAs4i6U/F/4Y39GqDkT/C/UV2GcHjB/eDhhkaDsRR8kPrQ7C0MFm3Z8SJaf+1JpHCjpcSsH/dWGM6MxCvGrkrDzZYryi+bEpX8ZCdFdtnitVYiaZpcs4NK/VoK7s3X27E9xrTNgAYoBM1hQPD9a3FdBdZU0VLbwGScC3djhX7j0uPSHgvkGzqUhJl28iEm6NNVfjmQzhU6mEJ53Er+OxoK7OwpfKpnI1+LTsy3AREHA9Oxk+fXNFCGlEhwbRHA1TvqtLVixIOdAScJHavVOgBmjXB6X+gOnKbCtjNRy3qrlKcROKbZeNbgwgbNUXsXm4SxValYh8AQ+0hHMk5LaQLJdXLZZLO1y/XY6uyTOxL1q0ddBpd2gDD9NubHVYdOzCXZaEbqxwnvUmnu4ZXynkPfbau8qAFyGYTUIXE5Rc/KU26smeTkdHTiEMTPYtjtYp7Yjzr+GnS1bdpqb3LvseZWD1faWcnmslIAbPTtDupmFeC4naqj050gSD3AQGVLBQMl71IT6+MY6c4HEPEbMLj/Z0e8u2M19w76QGYznMidrfIE/C/OrN68tulEe+anle3ILfThDygDK3g6VtpbbNAtRTdoV5zrdPGUFWtrBJ9BeKH/VhxLRaiKwoxjr5hvvEpTZwwj1PXfROAONjPA3JqJVEGc86y7wKMdjh0aKtATSEZZma2ulJh4LQkk0VTphwhS11moskXy3lK9Js19SOAsRbOq72x691tatHROloc0lAYc+7B8Bh+NMyMndsreRpCPgb9++TJ3/XwBVB275XQ0Plrh96gxYpjCukw70+zFHSi6vcLvAgY+PIZNebj3WVqBkXmtduGeCe4xwYfowYVAdbQtUWsmsghcljn4rIlai3YF869QXYNu1mcebSBVqqKS3lFbLjxqxN2/gVe5VhTUvE5ymWj0snbfSgM5lbO0qTD/HPj66GMfQNqS59J2h0gGjdsuehxaE33van+8BNyAVgauCkBGPv2GT01CCPuw9Hcz3nFaBh066qbY73XjJ0rlsLcOWNwVudsrskLmk9AwmyfVl3Iolngqle0K51FbsZbWu2zKB52f4WvFs3i3om/DAjf/ZKDYBUBoY1GKff2O0ujmkOSsqfChxYi1FUvu5d9VONG825s3GfwAAAP//AwA="
+        },
+        {
+          "parentToken": 805306429,
+          "kind": "0e8a571b-6926-466e-b4ad-8ab04611f5fe",
+          "valueBase64": "ng8AALxX22rbQBB9N/gfFvKSQCr3Rihp05BLU7vEcYlcQgmhjKSxsnQ1K3ZHadWSL+tDP6m/UFaWXdlJaLyOoweN5OHMOTrHrFZ/fv3udMQbKFg/SZHQAGPSedtutVtrVCgFkUKBVBUg0gwsNdlmN5G2qt/AkKTUOmynI8Iizw1aO/1dQKQLFueDyGqFjBciwyxCIwoLKQpJYipAxDrBoN1ayw2kGUxGTKkOwqdbz55vjusrR0iQoc0hRvEZ+0BHQF1tud362W4JIYQkRkOgRA6GJSgRK7BWHAGFkOUKP1hNYlukSkegtrfD0jJmwRC/c+BaQYhGgpI/qqcP+siQAEPQc81hmWOPRvoUrVZXaMaMNbE7Os5hSZdoJCc6du5OWnkRKRkLfYXGyAQXFtDk3xXvkSc36/OTyhwFlzlu/CNvSHTHIK+iDYambA5yoE3hkltOHNdXG69naQ1yYWjabnSvXbCTm+XIHyTY4D7+bt7N5U4TPjS13UKP6925yJGoQhA7OxWDHq1HWquNBuIWVMPaA4PA+GVfa4VA6xPCuRyu/8ua6CJSuDDvYQXzp53z8xAYhzLDwWhkkRdXMwNfkardhWWd1KvpQ8trroZBXd9RKgmDvSTBZHhpEJLxIriw6BsTHlfv+cXyiveMgXKlsrualzJ5Dv+YWj0MnpuwentDhoO88PS2CX5gld0zeXI0GGKWuy1NYbCvSbI2QV09Fc+gH1jyKYLqxvsQf0VKgm4cMoyz7CVILLlc/N9wc8ZKNR9rnffBbfYIKEZPj49vm7JS3R+NHkmFZ8DxZaJTT923Tlmp7lOEpDwDyZ6K5/D+WiUtvhPoEb947k+pNKU+nFsv/TktG+nBGlawZWk93gZj4iVfAoVPuJ+WTLfwitex3jvfGuq+o2c/eupy3W79BQAA//8DAA=="
+        },
+        {
+          "parentToken": 805306430,
+          "kind": "0e8a571b-6926-466e-b4ad-8ab04611f5fe",
+          "valueBase64": "jB8AALSZ32oTQRTG7wN5h6G9UdBEvRCpf6C0FRViSpMiIiInO6ebobMzw8zZ2CB9Mi98JF9BZtNs0qQXcpaTi2yyyfftLzu735wz+fv7z3Co3kBN/mmJDiMQ6uG7fq/fO3S1tTCzqNA1G3DOE5DxLm1/qk1qtj8hOuPKlLXDoZrUIURMqd2vYOZrUt/Gs+QtEn5XFVYzjKpOUKIyTrUAqvAaB/3eYYhQVrC2aA91Mnn28vmLJ6vtq3xABxWmAAWqrzgC9x7cB5+o3/vV7ymllHGE0YFVASIZsKqwkJJ6D24CVbD4KXm3+uadID9CNAsgVCn/6EJFBO2dXarS+hnYo6PJMhFWgyne0CAbNE9nLrPrvFOdRx8+Q4U/yGj19r91g9XrRwdk9MHj1xJAiSAS6mPiYLViOThCJhihEFQR6lO0BKPEIduo5fCmnsCy8e7UQnjEZyNRsBB9gSmtUoAHuGMhBJql46urhMSj3NYLIUJBZsG6cVdKqTjxdSx4eeKzUgprDhH1CCsfl3kHa1T3TIRgLSQaQQjGlfk9B3XHQgi0megX3KzZqKXn3UsqOk29l1RIJaK39sTXjlUatGIhuDmCpfnyvAvjrseB3Hk8i9HHTidz4yB1RV6bEFCPFxgtBDbrAzaCUZTH7rSOTS/Cu9P3XYRwK7jpTrtnIlmmdcd9wEbwYrhAyIHozA3/UrjY8pCLfovn0eu6wNgpwB52kiuQ2+NMDW/q3/WQRsVovGYX8/c8hEOsifcu+dUYCEH6NJ1n+UfW4sVGLZasDkrUXRir+xZSvTkEqiN2CqldD6kWjgirQCzEtVaqstcWjzvgbesFG2DveCdvJZWaezAl4x3vJmnFsnBdxnbHQhZ0Qj50oWz0gvNK9p+a4po7raz1UrHtNauIyDqpstcU1+xqrBULDmkeju79zn0XuX6nO+2eiWCPnrituRTUrNYld5V3rRVCQwshIbO0bsWCK+RL7tL4UixaKtTjmpksK61wsHSJE6llvuLER/xy968vZ41v20B25azDalkLdtvv3fZ7/wAAAP//AwA="
+        },
+        {
+          "parentToken": 855638184,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "RXhwZWN0ZWQAQmVmb3JlAEFmdGVyAA=="
+        },
+        {
+          "parentToken": 855638185,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "RXhwZWN0ZWQAQmVmb3JlAEFmdGVyAA=="
+        },
+        {
+          "parentToken": 855638342,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "RmluZ2VycHJpbnQAQ291bnQARmlyc3RTZWVuAA=="
+        },
+        {
+          "parentToken": 33554774,
+          "kind": "932e74bc-dba9-4478-8d46-0f32a7bab3d3",
+          "valueBase64": "IQ=="
+        },
+        {
+          "parentToken": 33554775,
+          "kind": "932e74bc-dba9-4478-8d46-0f32a7bab3d3",
+          "valueBase64": "IQ=="
+        },
+        {
+          "parentToken": 33554776,
+          "kind": "932e74bc-dba9-4478-8d46-0f32a7bab3d3",
+          "valueBase64": "IQ=="
+        },
+        {
+          "parentToken": 33554777,
+          "kind": "932e74bc-dba9-4478-8d46-0f32a7bab3d3",
+          "valueBase64": "IQ=="
+        },
+        {
+          "parentToken": 33554778,
+          "kind": "932e74bc-dba9-4478-8d46-0f32a7bab3d3",
+          "valueBase64": "IQ=="
+        },
+        {
+          "parentToken": 33554779,
+          "kind": "932e74bc-dba9-4478-8d46-0f32a7bab3d3",
+          "valueBase64": "IQ=="
+        },
+        {
+          "parentToken": 33554780,
+          "kind": "932e74bc-dba9-4478-8d46-0f32a7bab3d3",
+          "valueBase64": "IQ=="
+        },
+        {
+          "parentToken": 33554781,
+          "kind": "932e74bc-dba9-4478-8d46-0f32a7bab3d3",
+          "valueBase64": "IQ=="
+        },
+        {
+          "parentToken": 33554782,
+          "kind": "932e74bc-dba9-4478-8d46-0f32a7bab3d3",
+          "valueBase64": "IQ=="
+        },
+        {
+          "parentToken": 855638367,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "dHlwZQBuYW1lAA=="
+        },
+        {
+          "parentToken": 33554785,
+          "kind": "932e74bc-dba9-4478-8d46-0f32a7bab3d3",
+          "valueBase64": "Ig=="
+        },
+        {
+          "parentToken": 33554786,
+          "kind": "932e74bc-dba9-4478-8d46-0f32a7bab3d3",
+          "valueBase64": "Ig=="
+        },
+        {
+          "parentToken": 33554787,
+          "kind": "932e74bc-dba9-4478-8d46-0f32a7bab3d3",
+          "valueBase64": "Ig=="
+        },
+        {
+          "parentToken": 33554788,
+          "kind": "932e74bc-dba9-4478-8d46-0f32a7bab3d3",
+          "valueBase64": "Ig=="
+        },
+        {
+          "parentToken": 33554799,
+          "kind": "932e74bc-dba9-4478-8d46-0f32a7bab3d3",
+          "valueBase64": "Bg=="
+        },
+        {
+          "parentToken": 33554808,
+          "kind": "932e74bc-dba9-4478-8d46-0f32a7bab3d3",
+          "valueBase64": "DQ=="
+        },
+        {
+          "parentToken": 33554825,
+          "kind": "932e74bc-dba9-4478-8d46-0f32a7bab3d3",
+          "valueBase64": "Fg=="
+        },
+        {
+          "parentToken": 33554831,
+          "kind": "932e74bc-dba9-4478-8d46-0f32a7bab3d3",
+          "valueBase64": "GA=="
+        },
+        {
+          "parentToken": 33554832,
+          "kind": "932e74bc-dba9-4478-8d46-0f32a7bab3d3",
+          "valueBase64": "GA=="
+        },
+        {
+          "parentToken": 855638424,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "UHJvZmlsZQBSZWFkAA=="
+        },
+        {
+          "parentToken": 33554843,
+          "kind": "932e74bc-dba9-4478-8d46-0f32a7bab3d3",
+          "valueBase64": "GA=="
+        },
+        {
+          "parentToken": 33554856,
+          "kind": "932e74bc-dba9-4478-8d46-0f32a7bab3d3",
+          "valueBase64": "GA=="
+        },
+        {
+          "parentToken": 33554857,
+          "kind": "932e74bc-dba9-4478-8d46-0f32a7bab3d3",
+          "valueBase64": "GA=="
+        },
+        {
+          "parentToken": 33554858,
+          "kind": "932e74bc-dba9-4478-8d46-0f32a7bab3d3",
+          "valueBase64": "GA=="
+        },
+        {
+          "parentToken": 33554859,
+          "kind": "932e74bc-dba9-4478-8d46-0f32a7bab3d3",
+          "valueBase64": "GA=="
+        },
+        {
+          "parentToken": 33554861,
+          "kind": "932e74bc-dba9-4478-8d46-0f32a7bab3d3",
+          "valueBase64": "GA=="
+        },
+        {
+          "parentToken": 33554870,
+          "kind": "932e74bc-dba9-4478-8d46-0f32a7bab3d3",
+          "valueBase64": "GQ=="
+        },
+        {
+          "parentToken": 33554871,
+          "kind": "932e74bc-dba9-4478-8d46-0f32a7bab3d3",
+          "valueBase64": "GQ=="
+        },
+        {
+          "parentToken": 855638606,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "T2sARGF0YQBFcnJvcgA="
+        },
+        {
+          "parentToken": 855638612,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "QXR0ZW1wdGVkAE9rAERldGFpbAA="
+        },
+        {
+          "parentToken": 855638835,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "bG9hZGVkQXNzZW1ibHkAZnVsbE5hbWUA"
+        },
+        {
+          "parentToken": 855638840,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "AG5hbWUATGVuZ3RoAA=="
+        },
+        {
+          "parentToken": 855638843,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "dHlwZQBuYW1lAA=="
+        },
+        {
+          "parentToken": 855638852,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "dHlwZQBuYW1lAA=="
+        },
+        {
+          "parentToken": 855638860,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "AG5hbWUA"
+        },
+        {
+          "parentToken": 855638957,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "RXZlbnQARGV0YWlscwA="
+        },
+        {
+          "parentToken": 855638960,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "RXZlbnQARGV0YWlscwA="
+        },
+        {
+          "parentToken": 855639678,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "TG93AEhpZ2gA"
+        },
+        {
+          "parentToken": 855639684,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "TG93AEhpZ2gA"
+        },
+        {
+          "parentToken": 855639690,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "TG93AEhpZ2gARW50cmllcwA="
+        },
+        {
+          "parentToken": 855639701,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "RXZpZGVuY2UAQWxsUmV0dXJuZWRWMQA="
+        },
+        {
+          "parentToken": 855639719,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "T3BlblJldHVybmVkAEV2ZW50c1JldHVybmVkAENvbnRyb2xDeWNsZQA="
+        },
+        {
+          "parentToken": 855639780,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "Q2hlY2tzAFVuY29uZmlybWVkAFdhbGxNcwBWZXJpZnlDaGVja3MAVmVyaWZ5VW5jb25maXJtZWQAVmVyaWZ5V2FsbE1zAA=="
+        },
+        {
+          "parentToken": 855639781,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "Q291bnQAV2FsbE1zAA=="
+        },
+        {
+          "parentToken": 855639806,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "U3RhdGUAVW5rbm93blN0YXRlAFBvd2VyT3BlcmF0aW9uR2VuZXJhdGlvbgBSZXN1bWVQaGFzZQA="
+        },
+        {
+          "parentToken": 855639830,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "U3RhcnRlZEF0AFN0YXRlAA=="
+        },
+        {
+          "parentToken": 855640157,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "T3duZXIAQWNjZXB0YW5jZQA="
+        },
+        {
+          "parentToken": 855640185,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "VGlja01zAFN1cHByZXNzZWQA"
+        },
+        {
+          "parentToken": 855640271,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "QmxvY2sAU291cmNlAEF4aXMAVGFibGUA"
+        },
+        {
+          "parentToken": 855640278,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "QmxvY2sAU291cmNlAEF4aXMAVGFibGUA"
+        },
+        {
+          "parentToken": 855640287,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "dHlwZQBuYW1lAGNvdW50AA=="
+        },
+        {
+          "parentToken": 855640291,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "AG5hbWUA"
+        },
+        {
+          "parentToken": 855640659,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "VGlja01zAFN0YXRlAA=="
+        },
+        {
+          "parentToken": 855640758,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "TGFiZWwAVmFsdWUA"
+        },
+        {
+          "parentToken": 855640810,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "Q2FzZQBSZWNlaXB0cwBLaW5kAEFjdGlvbgBTYWZlAA=="
+        },
+        {
+          "parentToken": 855640811,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "S2luZABBY3Rpb24AU2FmZQBEZXRhaWwA"
+        },
+        {
+          "parentToken": 855640827,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "S2luZABBY3Rpb24AU2FmZQBEZXRhaWwA"
+        },
+        {
+          "parentToken": 855640828,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "S2luZABBY3Rpb24AU2FmZQBEZXRhaWwA"
+        },
+        {
+          "parentToken": 855640829,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "S2luZABBY3Rpb24AU2FmZQBEZXRhaWwA"
+        },
+        {
+          "parentToken": 855640830,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "S2luZABBY3Rpb24AU2FmZQBEZXRhaWwA"
+        },
+        {
+          "parentToken": 855640833,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "S2luZABBY3Rpb24AU2FmZQBEZXRhaWwA"
+        },
+        {
+          "parentToken": 855640834,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "S2luZABBY3Rpb24AU2FmZQBEZXRhaWwA"
+        },
+        {
+          "parentToken": 855640836,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "S2luZABBY3Rpb24AU2FmZQBEZXRhaWwA"
+        },
+        {
+          "parentToken": 855640839,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "S2luZABBY3Rpb24AU2FmZQBEZXRhaWwA"
+        },
+        {
+          "parentToken": 855640893,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "Q29kZQBTdGF0dXMATWVzc2FnZQA="
+        },
+        {
+          "parentToken": 855640894,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "Q29kZQBTdGF0dXMATWVzc2FnZQA="
+        },
+        {
+          "parentToken": 855640895,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "Q29kZQBTdGF0dXMATWVzc2FnZQA="
+        },
+        {
+          "parentToken": 855640898,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "Q29kZQBTdGF0dXMATWVzc2FnZQA="
+        },
+        {
+          "parentToken": 855640905,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "Q29kZQBTdGF0dXMATWVzc2FnZQA="
+        },
+        {
+          "parentToken": 855640909,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "Q29kZQBTdGF0dXMATWVzc2FnZQA="
+        },
+        {
+          "parentToken": 855640913,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "Q29kZQBTdGF0dXMATWVzc2FnZQA="
+        },
+        {
+          "parentToken": 855640919,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "Q29kZQBTdGF0dXMATWVzc2FnZQA="
+        },
+        {
+          "parentToken": 855640922,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "Q29kZQBTdGF0dXMATWVzc2FnZQA="
+        },
+        {
+          "parentToken": 855640926,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "Q29kZQBTdGF0dXMATWVzc2FnZQA="
+        },
+        {
+          "parentToken": 855640949,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "S2luZABEZXRhaWwARXhwbGljaXRGYWlsdXJlAFVua25vd24ATm9uZVRyYW5zcG9ydGVkAFJlY2VpcHRzAEV4cGVjdGVkQWN0aW9uAEV4cGVjdGVkRXZpZGVuY2UARXhwZWN0ZWRTYWZlAAAA"
+        },
+        {
+          "parentToken": 855640960,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "Q2FzZQBLaW5kAFdyaXRlSGlzdG9yeQBFeHBlY3RlZFNhZmUA"
+        },
+        {
+          "parentToken": 855640967,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "S2luZABBY3Rpb24AU2FmZQBEZXRhaWwA"
+        },
+        {
+          "parentToken": 855640968,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "S2luZABBY3Rpb24AU2FmZQBEZXRhaWwA"
+        },
+        {
+          "parentToken": 855640990,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "TmFtZQBQYXlsb2FkAA=="
+        },
+        {
+          "parentToken": 855641237,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "RGV2aWNlAENvbXBsZXRlAA=="
+        },
+        {
+          "parentToken": 855641238,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "RGV2aWNlAENvbXBsZXRlAA=="
+        },
+        {
+          "parentToken": 855641246,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "RGV2aWNlAENvbXBsZXRlAA=="
+        },
+        {
+          "parentToken": 855641248,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "RGV2aWNlAENvbXBsZXRlAA=="
+        },
+        {
+          "parentToken": 100666564,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100666570,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100666603,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100666623,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 855641416,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "U3RhcnRlZEF0AFN0YXRlAA=="
+        },
+        {
+          "parentToken": 855641417,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "U3RhcnRlZEF0AFN0YXRlAA=="
+        },
+        {
+          "parentToken": 855641418,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "U3RhcnRlZEF0AFN0YXRlAA=="
+        },
+        {
+          "parentToken": 855641518,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "RWMAQ29udHJvbGxlckZpcm13YXJlAA=="
+        },
+        {
+          "parentToken": 855641519,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "RWMAQ29udHJvbGxlckZpcm13YXJlAA=="
+        },
+        {
+          "parentToken": 855641520,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "RWMAQ29udHJvbGxlckZpcm13YXJlAA=="
+        },
+        {
+          "parentToken": 855641534,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "Rm91bmQAQ3ljbGVJZABBdHRlbXB0cwBSZXBsYWNlbWVudHMAUmVtYWluaW5nTXMA"
+        },
+        {
+          "parentToken": 855641535,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "Rm91bmQAQ3ljbGVJZABBdHRlbXB0cwBSZXBsYWNlbWVudHMAUmVtYWluaW5nTXMA"
+        },
+        {
+          "parentToken": 855641540,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "Rm91bmQAQ3ljbGVJZABBdHRlbXB0cwBSZXBsYWNlbWVudHMAUmVtYWluaW5nTXMA"
+        },
+        {
+          "parentToken": 855641542,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "Rm91bmQAQ3ljbGVJZABBdHRlbXB0cwBSZXBsYWNlbWVudHMAUmVtYWluaW5nTXMA"
+        },
+        {
+          "parentToken": 855641543,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "Rm91bmQAQ3ljbGVJZABBdHRlbXB0cwBSZXBsYWNlbWVudHMAUmVtYWluaW5nTXMA"
+        },
+        {
+          "parentToken": 855641641,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "RXZlbnQARGV0YWlscwA="
+        },
+        {
+          "parentToken": 855641648,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "QWNrAEhvc3QAQ3ljbGUAUXVldWVkAFBoYXNlAFNjb3BlAEFjY2VwdGVkQXQA"
+        },
+        {
+          "parentToken": 855641649,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "QWNrAEhvc3QAQ3ljbGUAUXVldWVkAFBoYXNlAFNjb3BlAEFjY2VwdGVkQXQA"
+        },
+        {
+          "parentToken": 855641652,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "QWNrAEhvc3QAQ3ljbGUAUXVldWVkAFBoYXNlAFNjb3BlAEFjY2VwdGVkQXQA"
+        },
+        {
+          "parentToken": 855641653,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "QWNrAEhvc3QAQ3ljbGUAUXVldWVkAFBoYXNlAFNjb3BlAEFjY2VwdGVkQXQA"
+        },
+        {
+          "parentToken": 855641655,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "QWNrAEhvc3QAQ3ljbGUAUXVldWVkAFBoYXNlAFNjb3BlAEFjY2VwdGVkQXQA"
+        },
+        {
+          "parentToken": 855641657,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "QWNrAEhvc3QAQ3ljbGUAUXVldWVkAFBoYXNlAFNjb3BlAEFjY2VwdGVkQXQA"
+        },
+        {
+          "parentToken": 100667804,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100667875,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100668028,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100668067,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100668191,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100668372,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100668399,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100668415,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100668608,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100668624,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100668644,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100668676,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100668710,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100668847,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100669146,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100669173,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100669195,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100669229,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100669289,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100669311,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100669345,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100669397,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100669400,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100669416,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100669432,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100669458,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100669476,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100669492,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100669548,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100669553,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100669568,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100669620,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100669720,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100669770,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100669796,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100670316,
+          "kind": "6da9a61e-f8c7-4874-be62-68bc5630df71",
+          "valueBase64": "AAAAAAAAAAAXAAAASgAAAA=="
+        },
+        {
+          "parentToken": 100670324,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100670326,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100670363,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100670379,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100670403,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100670439,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100670467,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100670485,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100670507,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100670525,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100670548,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100670647,
+          "kind": "6da9a61e-f8c7-4874-be62-68bc5630df71",
+          "valueBase64": "AAAAAAAAAAAXAAAASgAAAA=="
+        },
+        {
+          "parentToken": 100670653,
+          "kind": "6da9a61e-f8c7-4874-be62-68bc5630df71",
+          "valueBase64": "AAAAAAAAAAAAAAAALAIAAA=="
+        },
+        {
+          "parentToken": 100670653,
+          "kind": "54fd2ac5-e925-401a-9c2a-f94f171072f8",
+          "valueBase64": "AAAAAL0BAADVAQAAnL0="
+        },
+        {
+          "parentToken": 100670678,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100670701,
+          "kind": "54fd2ac5-e925-401a-9c2a-f94f171072f8",
+          "valueBase64": "AAAAADAAAABHAAAAnO0="
+        },
+        {
+          "parentToken": 100670727,
+          "kind": "54fd2ac5-e925-401a-9c2a-f94f171072f8",
+          "valueBase64": "AAAAANcAAADvAAAAnQc="
+        },
+        {
+          "parentToken": 100670729,
+          "kind": "6da9a61e-f8c7-4874-be62-68bc5630df71",
+          "valueBase64": "sAAAAGENAAASAAAAdBEAABIAAAB0EQAAEgAAAHQRAAAAAAAAAAAAAAAAAAAAAAAAsAAAAGENAAA="
+        },
+        {
+          "parentToken": 100670729,
+          "kind": "54fd2ac5-e925-401a-9c2a-f94f171072f8",
+          "valueBase64": "AAAAAJ4CAAC5AgAAnQm9AwAA2AMAAJ0JfAcAAJcHAACdCXsIAACWCAAAnQmXDAAAsgwAAJ0JVg8AAHEPAACdCSwQAABHEAAAnQkjEQAAOxEAAJ0J"
+        },
+        {
+          "parentToken": 100670731,
+          "kind": "54fd2ac5-e925-401a-9c2a-f94f171072f8",
+          "valueBase64": "AAAAADcBAABPAQAAnQs="
+        },
+        {
+          "parentToken": 100670733,
+          "kind": "54fd2ac5-e925-401a-9c2a-f94f171072f8",
+          "valueBase64": "AAAAAHsAAACSAAAAnQ0="
+        },
+        {
+          "parentToken": 100670735,
+          "kind": "6da9a61e-f8c7-4874-be62-68bc5630df71",
+          "valueBase64": "AAAAAAAAAAAAAAAAZgEAAAAAAABmAQAA"
+        },
+        {
+          "parentToken": 100670735,
+          "kind": "54fd2ac5-e925-401a-9c2a-f94f171072f8",
+          "valueBase64": "AAAAAOYAAAD+AAAAnQ8="
+        },
+        {
+          "parentToken": 100670737,
+          "kind": "54fd2ac5-e925-401a-9c2a-f94f171072f8",
+          "valueBase64": "AAAAAEgAAABfAAAAnRE="
+        },
+        {
+          "parentToken": 100670739,
+          "kind": "54fd2ac5-e925-401a-9c2a-f94f171072f8",
+          "valueBase64": "AAAAAGMAAAB6AAAAnRM="
+        },
+        {
+          "parentToken": 100670741,
+          "kind": "54fd2ac5-e925-401a-9c2a-f94f171072f8",
+          "valueBase64": "AAAAABUEAAAwBAAAnRWgBAAAuwQAAJ0V"
+        },
+        {
+          "parentToken": 100670743,
+          "kind": "6da9a61e-f8c7-4874-be62-68bc5630df71",
+          "valueBase64": "AAAAAAAAAAAAAAAAbgEAAA=="
+        },
+        {
+          "parentToken": 100670743,
+          "kind": "54fd2ac5-e925-401a-9c2a-f94f171072f8",
+          "valueBase64": "AAAAANYAAADuAAAAnRc="
+        },
+        {
+          "parentToken": 100670745,
+          "kind": "6da9a61e-f8c7-4874-be62-68bc5630df71",
+          "valueBase64": "AAAAALMCAAA="
+        },
+        {
+          "parentToken": 100670745,
+          "kind": "54fd2ac5-e925-401a-9c2a-f94f171072f8",
+          "valueBase64": "AAAAAL8AAADaAAAAnRk="
+        },
+        {
+          "parentToken": 100670747,
+          "kind": "54fd2ac5-e925-401a-9c2a-f94f171072f8",
+          "valueBase64": "AAAAAMkAAADhAAAAnRs="
+        },
+        {
+          "parentToken": 100670749,
+          "kind": "6da9a61e-f8c7-4874-be62-68bc5630df71",
+          "valueBase64": "7QAAADEBAAAAAAAAAAAAAEkAAAB5AwAA7QAAADEBAAA="
+        },
+        {
+          "parentToken": 100670749,
+          "kind": "54fd2ac5-e925-401a-9c2a-f94f171072f8",
+          "valueBase64": "AAAAAE8BAABqAQAAnR0NAwAAKAMAAJ0dfQMAAJUDAACdHQ=="
+        },
+        {
+          "parentToken": 100670753,
+          "kind": "6da9a61e-f8c7-4874-be62-68bc5630df71",
+          "valueBase64": "AAAAAAAAAAAXAAAASgAAAA=="
+        },
+        {
+          "parentToken": 100670759,
+          "kind": "6da9a61e-f8c7-4874-be62-68bc5630df71",
+          "valueBase64": "AAAAAAAAAAAkAAAA8gIAAA=="
+        },
+        {
+          "parentToken": 100670759,
+          "kind": "54fd2ac5-e925-401a-9c2a-f94f171072f8",
+          "valueBase64": "AAAAANgAAADzAAAAnSd0AQAAjwEAAJ0nOwIAAFYCAACdJ9gCAADwAgAAnSc="
+        },
+        {
+          "parentToken": 100670761,
+          "kind": "6da9a61e-f8c7-4874-be62-68bc5630df71",
+          "valueBase64": "AAAAAAAAAAAAAAAAjAEAAA=="
+        },
+        {
+          "parentToken": 100670761,
+          "kind": "54fd2ac5-e925-401a-9c2a-f94f171072f8",
+          "valueBase64": "AAAAAKgAAADDAAAAnSk="
+        },
+        {
+          "parentToken": 100670763,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100670767,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100670909,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100670934,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100670957,
+          "kind": "6da9a61e-f8c7-4874-be62-68bc5630df71",
+          "valueBase64": "AAAAAFMHAAA="
+        },
+        {
+          "parentToken": 100670957,
+          "kind": "54fd2ac5-e925-401a-9c2a-f94f171072f8",
+          "valueBase64": "GAcAALsEAADWBAAAne0rBgAARgYAAJ3t"
+        },
+        {
+          "parentToken": 100670961,
+          "kind": "6da9a61e-f8c7-4874-be62-68bc5630df71",
+          "valueBase64": "AAAAAAAAAAAXAAAASgAAAA=="
+        },
+        {
+          "parentToken": 100671008,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100671084,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100671235,
+          "kind": "6da9a61e-f8c7-4874-be62-68bc5630df71",
+          "valueBase64": "AAAAAAAAAAAAAAAAnAQAABYAAAARAwAAaQAAAJ0CAABpAAAAnQIAAKIAAACkAAAA"
+        },
+        {
+          "parentToken": 100671235,
+          "kind": "54fd2ac5-e925-401a-9c2a-f94f171072f8",
+          "valueBase64": "AAAAANMAAADtAAAAnwNYAgAAcgIAAJ8D"
+        },
+        {
+          "parentToken": 100671237,
+          "kind": "6da9a61e-f8c7-4874-be62-68bc5630df71",
+          "valueBase64": "AAAAAAAAAAAAAAAA1AAAAA=="
+        },
+        {
+          "parentToken": 100671237,
+          "kind": "54fd2ac5-e925-401a-9c2a-f94f171072f8",
+          "valueBase64": "AAAAAEYAAABdAAAAnwU="
+        },
+        {
+          "parentToken": 100671241,
+          "kind": "6da9a61e-f8c7-4874-be62-68bc5630df71",
+          "valueBase64": "AAAAAAAAAAAAAAAAAAAAAG0AAACuAAAA"
+        },
+        {
+          "parentToken": 100671307,
+          "kind": "6da9a61e-f8c7-4874-be62-68bc5630df71",
+          "valueBase64": "AAAAAJI0AAAAAAAAkjQAADwBAAB8AgAAPAEAAHwCAAA8AQAAfAIAADwBAAB8AgAAXwEAALoAAAA="
+        },
+        {
+          "parentToken": 100671307,
+          "kind": "54fd2ac5-e925-401a-9c2a-f94f171072f8",
+          "valueBase64": "AAAAALMBAADOAQAAn0uGAgAAoQIAAJ9LHBgAADcYAACfS6UYAADAGAAAn0suGQAASRkAAJ9LtxkAANIZAACfS0AaAABbGgAAn0tZHgAAdB4AAJ9LAh8AAB0fAACfSw=="
+        },
+        {
+          "parentToken": 100671309,
+          "kind": "6da9a61e-f8c7-4874-be62-68bc5630df71",
+          "valueBase64": "AAAAAAAAAAAAAAAA/wMAAAAAAAD/AwAAAAAAAP8DAAAAAAAA/wMAAIcAAADyAgAAhwAAAPICAAA="
+        },
+        {
+          "parentToken": 100671309,
+          "kind": "54fd2ac5-e925-401a-9c2a-f94f171072f8",
+          "valueBase64": "AAAAAOoAAAAEAQAAn02DAgAAnQIAAJ9N"
+        },
+        {
+          "parentToken": 100671311,
+          "kind": "6da9a61e-f8c7-4874-be62-68bc5630df71",
+          "valueBase64": "AAAAAAAAAAALAAAA/CYAAAsAAAD8JgAAcQAAAGImAABNFQAAfQkAAHgVAAAxCQAA"
+        },
+        {
+          "parentToken": 100671311,
+          "kind": "54fd2ac5-e925-401a-9c2a-f94f171072f8",
+          "valueBase64": "AAAAACkXAABEFwAAn0++FwAA2RcAAJ9PnBgAALcYAACfT2oZAACFGQAAn0+dGgAAuBoAAJ9PMhsAAE0bAACfTzQeAABPHgAAn08="
+        },
+        {
+          "parentToken": 100671313,
+          "kind": "6da9a61e-f8c7-4874-be62-68bc5630df71",
+          "valueBase64": "AAAAAAcUAAAAAAAABxQAACAJAADkAgAASQ4AAMYCAADdAwAAvAMAAN0DAAC8AwAAUAkAAJYCAABQCQAAlgIAAA=="
+        },
+        {
+          "parentToken": 100671313,
+          "kind": "54fd2ac5-e925-401a-9c2a-f94f171072f8",
+          "valueBase64": "AAAAAGwCAACHAgAAn1GEBgAAnwYAAJ9RugkAANUJAACfUXAMAACLDAAAn1HjDgAA/g4AAJ9R"
+        },
+        {
+          "parentToken": 100671315,
+          "kind": "6da9a61e-f8c7-4874-be62-68bc5630df71",
+          "valueBase64": "DwAAAPoMAAAPAAAA+gwAAA8AAAD6DAAADwAAAPoMAAAPAAAA+gwAAA8AAAD6DAAADwAAAPoMAAAAAAAAAAAAAAAAAAAAAAAAdwEAAAIFAAB3AQAAAgUAANIHAAB1AgAAAQgAACUCAAABCAAAJQIAAJ4KAAAVAgAA"
+        },
+        {
+          "parentToken": 100671315,
+          "kind": "54fd2ac5-e925-401a-9c2a-f94f171072f8",
+          "valueBase64": "AAAAAKoBAADFAQAAn1MdAgAAOAIAAJ9ToAIAALsCAACfUzMDAABOAwAAn1OlAwAAwAMAAJ9TGAQAADMEAACfU9IEAADtBAAAn1OhBQAAvAUAAJ9TxQYAAOAGAACfU7gIAADTCAAAn1PLCQAA5gkAAJ9TCgsAACULAACfU+ALAAD7CwAAn1M="
+        },
+        {
+          "parentToken": 100671317,
+          "kind": "6da9a61e-f8c7-4874-be62-68bc5630df71",
+          "valueBase64": "AAAAAAAAAAAAAAAA3wsAAAAAAADfCwAAAAAAAN8LAAAAAAAA3wsAAAAAAADfCwAAAAAAAN8LAAAAAAAA3wsAAAAAAADfCwAAAAAAAN8LAABaAAAAYAIAAHAAAAApAgAAcAAAACkCAADTAAAApgEAAA=="
+        },
+        {
+          "parentToken": 100671317,
+          "kind": "54fd2ac5-e925-401a-9c2a-f94f171072f8",
+          "valueBase64": "AAAAABwBAAA3AQAAn1WXAQAAsgEAAJ9VfAMAAJcDAACfVQkEAAAkBAAAn1XMBAAA5wQAAJ9VAgYAAB0GAACfVXUGAACQBgAAn1WoCAAAwwgAAJ9VQwkAAF4JAACfVd4JAAD5CQAAn1VaCgAAdQoAAJ9V"
+        },
+        {
+          "parentToken": 100671319,
+          "kind": "6da9a61e-f8c7-4874-be62-68bc5630df71",
+          "valueBase64": "AAAAAGEFAAAAAAAAYQUAAAAAAABhBQAAAAAAAGEFAACFAAAAYQQAAA=="
+        },
+        {
+          "parentToken": 100671319,
+          "kind": "54fd2ac5-e925-401a-9c2a-f94f171072f8",
+          "valueBase64": "AAAAAB4BAAA5AQAAn1fhAgAA/AIAAJ9X"
+        },
+        {
+          "parentToken": 100671321,
+          "kind": "6da9a61e-f8c7-4874-be62-68bc5630df71",
+          "valueBase64": "AAAAAAAAAAAAAAAABgEAAA=="
+        },
+        {
+          "parentToken": 100671321,
+          "kind": "54fd2ac5-e925-401a-9c2a-f94f171072f8",
+          "valueBase64": "AAAAAGgAAACCAAAAn1k="
+        },
+        {
+          "parentToken": 100671323,
+          "kind": "6da9a61e-f8c7-4874-be62-68bc5630df71",
+          "valueBase64": "AAAAAAAAAAAAAAAA2QAAAA=="
+        },
+        {
+          "parentToken": 100671323,
+          "kind": "54fd2ac5-e925-401a-9c2a-f94f171072f8",
+          "valueBase64": "AAAAAFkAAABwAAAAn1s="
+        },
+        {
+          "parentToken": 100671325,
+          "kind": "6da9a61e-f8c7-4874-be62-68bc5630df71",
+          "valueBase64": "AAAAAAAAAAAKAAAAsgAAAA=="
+        },
+        {
+          "parentToken": 100671325,
+          "kind": "54fd2ac5-e925-401a-9c2a-f94f171072f8",
+          "valueBase64": "AAAAAF8AAAB5AAAAn10="
+        },
+        {
+          "parentToken": 100671378,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100671419,
+          "kind": "54fd2ac5-e925-401a-9c2a-f94f171072f8",
+          "valueBase64": "dwIAANkAAAD0AAAAn7s1AQAAUAEAAJ+7"
+        },
+        {
+          "parentToken": 100671421,
+          "kind": "54fd2ac5-e925-401a-9c2a-f94f171072f8",
+          "valueBase64": "AAAAAI4AAACmAAAAn70="
+        },
+        {
+          "parentToken": 100671423,
+          "kind": "54fd2ac5-e925-401a-9c2a-f94f171072f8",
+          "valueBase64": "AAAAAF0AAAB0AAAAn78="
+        },
+        {
+          "parentToken": 100671425,
+          "kind": "54fd2ac5-e925-401a-9c2a-f94f171072f8",
+          "valueBase64": "AAAAAD0AAABXAAAAn8E="
+        },
+        {
+          "parentToken": 100671427,
+          "kind": "54fd2ac5-e925-401a-9c2a-f94f171072f8",
+          "valueBase64": "AAAAAGYAAAB+AAAAn8M="
+        },
+        {
+          "parentToken": 100671432,
+          "kind": "54fd2ac5-e925-401a-9c2a-f94f171072f8",
+          "valueBase64": "AAAAADwAAABWAAAAn8g="
+        }
+      ]
+    },
+    {
+      "name": "YeManFanBackend",
+      "dllPath": "artifacts/YeManFanBackend.dll",
+      "dllSha256": "24e309938f9d4f99f6f3b2e842c0994893d0d8ae3cca6472381e248c6eaf1632",
+      "pdbPath": "artifacts/YeManFanBackend.pdb",
+      "pdbSha256": "a93367aa3277a241945dc9d7e8f17676007771e1876eb71840f5fe9164566111",
+      "codeViewGuid": "5eef34b0-b49b-4c9e-ab57-0047fee97945",
+      "stamp": 2391163394,
+      "mvid": "562d0f63-64b9-4b19-9525-5e63b9ef4460",
+      "compilationOptions": {
+        "version": "2",
+        "compiler-version": "5.9.0-1.26379.115+14fbf8d5271c98133561eb55185fdb05b286f578",
+        "language": "C#",
+        "source-file-count": "15",
+        "output-kind": "DynamicallyLinkedLibrary",
+        "optimization": "release",
+        "platform": "AnyCpu",
+        "runtime-version": "10.0.11-servicing.26373.116+e2f47b0110ed922f21a1522da67279133ce28f32",
+        "language-version": "14.0",
+        "nullable": "Enable",
+        "define": "TRACE,RELEASE,NET,NET10_0,NETCOREAPP,NET5_0_OR_GREATER,NET6_0_OR_GREATER,NET7_0_OR_GREATER,NET8_0_OR_GREATER,NET9_0_OR_GREATER,NET10_0_OR_GREATER,NETCOREAPP1_0_OR_GREATER,NETCOREAPP1_1_OR_GREATER,NETCOREAPP2_0_OR_GREATER,NETCOREAPP2_1_OR_GREATER,NETCOREAPP2_2_OR_GREATER,NETCOREAPP3_0_OR_GREATER,NETCOREAPP3_1_OR_GREATER"
+      },
+      "documents": [
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\FanLab\\fan-backend\\Asus\\AsusFanBackendController.cs",
+          "archivePath": "source/FanLab/fan-backend/Asus/AsusFanBackendController.cs",
+          "sourceRelative": "FanLab/fan-backend/Asus/AsusFanBackendController.cs",
+          "generated": false,
+          "sha256": "bd520d0384389604f7be48efc799b32fc64ea4218783437b5a773c54158f2801",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "bd520d0384389604f7be48efc799b32fc64ea4218783437b5a773c54158f2801"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\FanLab\\fan-backend\\Asus\\AsusFanBackendReceipts.cs",
+          "archivePath": "source/FanLab/fan-backend/Asus/AsusFanBackendReceipts.cs",
+          "sourceRelative": "FanLab/fan-backend/Asus/AsusFanBackendReceipts.cs",
+          "generated": false,
+          "sha256": "2f00a3f2178d5713b73696595533bbb5df89bce41e2f7693bb1b12454af5afe2",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "2f00a3f2178d5713b73696595533bbb5df89bce41e2f7693bb1b12454af5afe2"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\FanLab\\fan-backend\\Asus\\AsusFanBackendTransport.cs",
+          "archivePath": "source/FanLab/fan-backend/Asus/AsusFanBackendTransport.cs",
+          "sourceRelative": "FanLab/fan-backend/Asus/AsusFanBackendTransport.cs",
+          "generated": false,
+          "sha256": "cbf4100fbbc5fe412874366540d81bd07106eea8b65342d2c04146d136d851de",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "cbf4100fbbc5fe412874366540d81bd07106eea8b65342d2c04146d136d851de"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\FanLab\\fan-backend\\Asus\\AsusFanCurveWriter.cs",
+          "archivePath": "source/FanLab/fan-backend/Asus/AsusFanCurveWriter.cs",
+          "sourceRelative": "FanLab/fan-backend/Asus/AsusFanCurveWriter.cs",
+          "generated": false,
+          "sha256": "3bbfd4884706b89e4dbeac428ec1fc782b70623df54083d3c234caa76b43b8a0",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "3bbfd4884706b89e4dbeac428ec1fc782b70623df54083d3c234caa76b43b8a0"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\FanLab\\fan-backend\\PinnedSourceFanCurve.cs",
+          "archivePath": "source/FanLab/fan-backend/PinnedSourceFanCurve.cs",
+          "sourceRelative": "FanLab/fan-backend/PinnedSourceFanCurve.cs",
+          "generated": false,
+          "sha256": "50ebf78e95e993c26e525832e3a097d89f524faabafa65310e2c49c8dc95ba27",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "50ebf78e95e993c26e525832e3a097d89f524faabafa65310e2c49c8dc95ba27"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\FanLab\\fan-backend\\PinnedSourceFanSession.cs",
+          "archivePath": "source/FanLab/fan-backend/PinnedSourceFanSession.cs",
+          "sourceRelative": "FanLab/fan-backend/PinnedSourceFanSession.cs",
+          "generated": false,
+          "sha256": "d273f03bb90985bba27f6c6f24cf3c18b8e379c60038dc5455bbb2d460affc56",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "d273f03bb90985bba27f6c6f24cf3c18b8e379c60038dc5455bbb2d460affc56"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\capabilities\\PinnedFanSourceCatalog.cs",
+          "archivePath": "source/capabilities/PinnedFanSourceCatalog.cs",
+          "sourceRelative": "capabilities/PinnedFanSourceCatalog.cs",
+          "generated": false,
+          "sha256": "1e5de0d28cc482c21126e0dfc14c187c917e75bf17393880f442ab4fdc314e26",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "1e5de0d28cc482c21126e0dfc14c187c917e75bf17393880f442ab4fdc314e26"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\capabilities\\HcDeviceCapabilityCatalog.cs",
+          "archivePath": "source/capabilities/HcDeviceCapabilityCatalog.cs",
+          "sourceRelative": "capabilities/HcDeviceCapabilityCatalog.cs",
+          "generated": false,
+          "sha256": "eeae40ef0a3b2c8065f79d74479086a01ea0a54806eda6528426c627896e40b8",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "eeae40ef0a3b2c8065f79d74479086a01ea0a54806eda6528426c627896e40b8"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\capabilities\\HcDeviceCapabilityCatalog.generated.cs",
+          "archivePath": "source/capabilities/HcDeviceCapabilityCatalog.generated.cs",
+          "sourceRelative": "capabilities/HcDeviceCapabilityCatalog.generated.cs",
+          "generated": false,
+          "sha256": "718d9b0340bec0ff81d4ebff8e1d96e3724d2a362b8169ca72788bf92002b674",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "718d9b0340bec0ff81d4ebff8e1d96e3724d2a362b8169ca72788bf92002b674"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\capabilities\\FanCapabilityCatalog.cs",
+          "archivePath": "source/capabilities/FanCapabilityCatalog.cs",
+          "sourceRelative": "capabilities/FanCapabilityCatalog.cs",
+          "generated": false,
+          "sha256": "1f8bd21a7ffd4237adacc4610a844eed61d0778bfdd800a0062c80f016c0bc9b",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "1f8bd21a7ffd4237adacc4610a844eed61d0778bfdd800a0062c80f016c0bc9b"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\capabilities\\AsusFanCapabilitySession.cs",
+          "archivePath": "source/capabilities/AsusFanCapabilitySession.cs",
+          "sourceRelative": "capabilities/AsusFanCapabilitySession.cs",
+          "generated": false,
+          "sha256": "305b947ba9d2f24748459e2ceba48ab6e762b50f766fac02a457ef267f8bc549",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "305b947ba9d2f24748459e2ceba48ab6e762b50f766fac02a457ef267f8bc549"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\capabilities\\HcLightingCapabilityCatalog.cs",
+          "archivePath": "source/capabilities/HcLightingCapabilityCatalog.cs",
+          "sourceRelative": "capabilities/HcLightingCapabilityCatalog.cs",
+          "generated": false,
+          "sha256": "34f8e1acc945d90633d663dfa979851ca846001e145e2bb86d7457d2dc85d978",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "34f8e1acc945d90633d663dfa979851ca846001e145e2bb86d7457d2dc85d978"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\capabilities\\HcLightingCapabilityCatalog.generated.cs",
+          "archivePath": "source/capabilities/HcLightingCapabilityCatalog.generated.cs",
+          "sourceRelative": "capabilities/HcLightingCapabilityCatalog.generated.cs",
+          "generated": false,
+          "sha256": "491000f112fa249819fff1529c5de7a84854819396548fd6dbe56d5e2eb01ca7",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "491000f112fa249819fff1529c5de7a84854819396548fd6dbe56d5e2eb01ca7"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\FanLegion-20261223\\build\\obj\\YeManFanBackend\\release\\.NETCoreApp,Version=v10.0.AssemblyAttributes.cs",
+          "archivePath": "generated/YeManFanBackend/.NETCoreApp,Version=v10.0.AssemblyAttributes.cs",
+          "sourceRelative": null,
+          "generated": true,
+          "sha256": "93d67476196ebfc80d1d7d8844b91146cfd678d105f5ce635eb900ca40610c9b",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "93d67476196ebfc80d1d7d8844b91146cfd678d105f5ce635eb900ca40610c9b"
+        },
+        {
+          "originalPath": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\FanLegion-20261223\\build\\obj\\YeManFanBackend\\release\\YeManFanBackend.AssemblyInfo.cs",
+          "archivePath": "generated/YeManFanBackend/YeManFanBackend.AssemblyInfo.cs",
+          "sourceRelative": null,
+          "generated": true,
+          "sha256": "02ad7f3d63a2f57b5572ddb7f4585112a26cb96be2c575844aa1ad24340a9c9a",
+          "pdbHashAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+          "pdbChecksum": "02ad7f3d63a2f57b5572ddb7f4585112a26cb96be2c575844aa1ad24340a9c9a"
+        }
+      ],
+      "customDebugRecords": [
+        {
+          "parentToken": 1,
+          "kind": "cc110556-a091-4d38-9fec-25ab9a351a6a",
+          "valueBase64": "eyJkb2N1bWVudHMiOnsiRzpcXFllTWFuQ0MtV29ya1xcTWFpbmxpbmVcXFllTWFuQ0Mtc291cmNlXFxZZU1hbkNDXFwqIjoiaHR0cHM6Ly9yYXcuZ2l0aHVidXNlcmNvbnRlbnQuY29tL0RhVmVaaG91TUsvWWVNYW5DQy8yYTU5ZmE4NGQ0YzBhYmZiNmFhNTFhNDgxOGJkYzVlMGRhZWFhZDA5LyoifX0="
+        },
+        {
+          "parentToken": 1,
+          "kind": "b5feec05-8cd0-4a83-96da-466284bb4bd8",
+          "valueBase64": "dmVyc2lvbgAyAGNvbXBpbGVyLXZlcnNpb24ANS45LjAtMS4yNjM3OS4xMTUrMTRmYmY4ZDUyNzFjOTgxMzM1NjFlYjU1MTg1ZmRiMDViMjg2ZjU3OABsYW5ndWFnZQBDIwBzb3VyY2UtZmlsZS1jb3VudAAxNQBvdXRwdXQta2luZABEeW5hbWljYWxseUxpbmtlZExpYnJhcnkAb3B0aW1pemF0aW9uAHJlbGVhc2UAcGxhdGZvcm0AQW55Q3B1AHJ1bnRpbWUtdmVyc2lvbgAxMC4wLjExLXNlcnZpY2luZy4yNjM3My4xMTYrZTJmNDdiMDExMGVkOTIyZjIxYTE1MjJkYTY3Mjc5MTMzY2UyOGYzMgBsYW5ndWFnZS12ZXJzaW9uADE0LjAAbnVsbGFibGUARW5hYmxlAGRlZmluZQBUUkFDRSxSRUxFQVNFLE5FVCxORVQxMF8wLE5FVENPUkVBUFAsTkVUNV8wX09SX0dSRUFURVIsTkVUNl8wX09SX0dSRUFURVIsTkVUN18wX09SX0dSRUFURVIsTkVUOF8wX09SX0dSRUFURVIsTkVUOV8wX09SX0dSRUFURVIsTkVUMTBfMF9PUl9HUkVBVEVSLE5FVENPUkVBUFAxXzBfT1JfR1JFQVRFUixORVRDT1JFQVBQMV8xX09SX0dSRUFURVIsTkVUQ09SRUFQUDJfMF9PUl9HUkVBVEVSLE5FVENPUkVBUFAyXzFfT1JfR1JFQVRFUixORVRDT1JFQVBQMl8yX09SX0dSRUFURVIsTkVUQ09SRUFQUDNfMF9PUl9HUkVBVEVSLE5FVENPUkVBUFAzXzFfT1JfR1JFQVRFUgA="
+        },
+        {
+          "parentToken": 1,
+          "kind": "7e4d4708-096e-4c5c-aeda-cb10ba6a740d",
+          "valueBase64": "TWljcm9zb2Z0LkNTaGFycC5kbGwAAAFHJfP6AIAAACIWyJNjVgJCr6fmSrvew2BNaWNyb3NvZnQuVmlzdWFsQmFzaWMuQ29yZS5kbGwAAAH0+56xACABACYukgnmms9Llx/S8uK2VfRNaWNyb3NvZnQuVmlzdWFsQmFzaWMuZGxsAAABwzEEkwCAAADR5itrRKnjQ5ANNtRJ4ZQXTWljcm9zb2Z0LldpbjMyLlByaW1pdGl2ZXMuZGxsAAABf7B7ugCAAAC+gRmgs8HIQ4xCRhVttKGgTWljcm9zb2Z0LldpbjMyLlJlZ2lzdHJ5LmRsbAAAAbjhUP8AoAAA8CqZ1GqCyE24M5E3nJFVW21zY29ybGliLmRsbAAAAUOu6OYAIAEA4f6c658XI0K66s+Bgy/Lwm5ldHN0YW5kYXJkLmRsbAAAAYKcQ4kAwAEAaysVm+khuEmBfqUduRthMlN5c3RlbS5BcHBDb250ZXh0LmRsbAAAAXuWwM4AgAAALR6vZx3ETEe6qzSPg3rt+1N5c3RlbS5CdWZmZXJzLmRsbAAAAc2+XrAAgAAA0GaMKoXYZUq2a3IAkGJqRlN5c3RlbS5Db2xsZWN0aW9ucy5Db25jdXJyZW50LmRsbAAAAbffrJkAoAAASHCIyamWFUellpTA4aXVq1N5c3RlbS5Db2xsZWN0aW9ucy5kbGwAAAGUPXzjACABAMV89uZr7HpArlTkaF6SM5RTeXN0ZW0uQ29sbGVjdGlvbnMuSW1tdXRhYmxlLmRsbAAAAW9OlokAYAEA08344cNwzEynerYGPIHv+lN5c3RlbS5Db2xsZWN0aW9ucy5Ob25HZW5lcmljLmRsbAAAAe7ehvgAoAAAhYPI3hfPw0uIc/5TKWmeUlN5c3RlbS5Db2xsZWN0aW9ucy5TcGVjaWFsaXplZC5kbGwAAAGx6lXmAKAAAMgj8VFZ8r9DiJEwBO8zBOFTeXN0ZW0uQ29tcG9uZW50TW9kZWwuQW5ub3RhdGlvbnMuZGxsAAABZxhO6wDAAAAE15Dchl2HSLtT6X+s/D4PU3lzdGVtLkNvbXBvbmVudE1vZGVsLkRhdGFBbm5vdGF0aW9ucy5kbGwAAAGzkWajAIAAAAl4JGfWVftJsVZW45v+TD1TeXN0ZW0uQ29tcG9uZW50TW9kZWwuZGxsAAABv8iS8wCAAAAPUgmEYtgZQLZ+GciEpc6TU3lzdGVtLkNvbXBvbmVudE1vZGVsLkV2ZW50QmFzZWRBc3luYy5kbGwAAAGDa/SmAIAAAI4HFiuEwflCigCNKlzuNPlTeXN0ZW0uQ29tcG9uZW50TW9kZWwuUHJpbWl0aXZlcy5kbGwAAAEb8rP5AKAAACF0j+yltEFJg4vveWdCBsRTeXN0ZW0uQ29tcG9uZW50TW9kZWwuVHlwZUNvbnZlcnRlci5kbGwAAAEBKsfTAOABAFQkxLWFhnVMrV/6kr4uLJJTeXN0ZW0uQ29uZmlndXJhdGlvbi5kbGwAAAFJEQjhAIAAABwodnh751pJnxwaT7Xy5/lTeXN0ZW0uQ29uc29sZS5kbGwAAAGCeFvPAKAAAKtr3SP5lcRNnfzIeTUE4FJTeXN0ZW0uQ29yZS5kbGwAAAGWcT6EAKAAAOmK/ndR3HxFtjCN1RJpbGNTeXN0ZW0uRGF0YS5Db21tb24uZGxsAAABg4NWhACgAgAAxavMei8+Sp2RstrPSa8fU3lzdGVtLkRhdGEuRGF0YVNldEV4dGVuc2lvbnMuZGxsAAABtx+ItgCAAADAnL/zwm/HRYPnfnvd/tYhU3lzdGVtLkRhdGEuZGxsAAAB6i1z6wCgAABGhvjXEZPjRLlxNKvXjSC9U3lzdGVtLkRpYWdub3N0aWNzLkNvbnRyYWN0cy5kbGwAAAE29VTFAIAAAAb/gnEYsR1HpbVNruwy/KRTeXN0ZW0uRGlhZ25vc3RpY3MuRGVidWcuZGxsAAABrGkF4gCAAAD+Pne/wZKwSIOSA2BjrjxyU3lzdGVtLkRpYWdub3N0aWNzLkRpYWdub3N0aWNTb3VyY2UuZGxsAAABEYx9sQDgAADmU+NDQLFfQKdJt42f6GUTU3lzdGVtLkRpYWdub3N0aWNzLkZpbGVWZXJzaW9uSW5mby5kbGwAAAHd0TX/AIAAACDnp81357xEsxleCDRZCDFTeXN0ZW0uRGlhZ25vc3RpY3MuUHJvY2Vzcy5kbGwAAAGhnK/4AMAAAADxGQvbjMdAlq0Gux7S6PNTeXN0ZW0uRGlhZ25vc3RpY3MuU3RhY2tUcmFjZS5kbGwAAAGiuHToAKAAAKjVJegWfkNEoFaDBb+6G45TeXN0ZW0uRGlhZ25vc3RpY3MuVGV4dFdyaXRlclRyYWNlTGlzdGVuZXIuZGxsAAABGOXg0QCAAAA2JB5JaSk7RKj6peXrL5j/U3lzdGVtLkRpYWdub3N0aWNzLlRvb2xzLmRsbAAAAf0GQrUAgAAA7bLN55b9lECjWBEX2OJj/FN5c3RlbS5EaWFnbm9zdGljcy5UcmFjZVNvdXJjZS5kbGwAAAEyXSzAAKAAAIm8WkC5iDRDu+6HB6+EQWpTeXN0ZW0uRGlhZ25vc3RpY3MuVHJhY2luZy5kbGwAAAFIwu+VAKAAAPPQPOt95oxDv/AXsf8qfjVTeXN0ZW0uZGxsAAAB9EuQygAAAQA02+7/VH3SSqWo8uv2bbIHU3lzdGVtLkRyYXdpbmcuZGxsAAABZsmelACAAAB8w0r4GZ1wRKEhouNpMp/JU3lzdGVtLkRyYXdpbmcuUHJpbWl0aXZlcy5kbGwAAAF/QOWSAMAAAAL4miM/6kJJqEJHICt893RTeXN0ZW0uRHluYW1pYy5SdW50aW1lLmRsbAAAAQ6vFYEAgAAA4NnfW5NNZ0Ku0HbsnkVhS1N5c3RlbS5Gb3JtYXRzLkFzbjEuZGxsAAABZ3/VoACgAAA4vyEge9/MRYY/l0z/e2t+U3lzdGVtLkZvcm1hdHMuVGFyLmRsbAAAAY9GU8QAgAAAjX4APrAS/E+rc4GRHC4xz1N5c3RlbS5HbG9iYWxpemF0aW9uLkNhbGVuZGFycy5kbGwAAAHpx0TSAIAAAJY9wk/kZllEiRB7LbRmyDhTeXN0ZW0uR2xvYmFsaXphdGlvbi5kbGwAAAFG6NmlAIAAAL1kLEWnyKJDmH5c8skqPU9TeXN0ZW0uR2xvYmFsaXphdGlvbi5FeHRlbnNpb25zLmRsbAAAAcMa5/8AgAAALsPqGNHHBEmCov/z62Efr1N5c3RlbS5JTy5Db21wcmVzc2lvbi5Ccm90bGkuZGxsAAAByNJV2QCAAACQdZWT7lw/SZY6BcdAoe+bU3lzdGVtLklPLkNvbXByZXNzaW9uLmRsbAAAAacF874AoAAAVAY4IxiMckqe4t+CQf2c31N5c3RlbS5JTy5Db21wcmVzc2lvbi5GaWxlU3lzdGVtLmRsbAAAAaFNAPcAgAAAItL2Ho9fP0i9OXfhSl7wzVN5c3RlbS5JTy5Db21wcmVzc2lvbi5aaXBGaWxlLmRsbAAAAc6Fm9sAgAAAMhdE4Veffke6dGXSE9e2q1N5c3RlbS5JTy5kbGwAAAGMX3nqAIAAAP4r2RwI1LpMt0N0tXduj5ZTeXN0ZW0uSU8uRmlsZVN5c3RlbS5BY2Nlc3NDb250cm9sLmRsbAAAAVDZeOEAgAAA6chqfkq/3ky0gia0K8rvDFN5c3RlbS5JTy5GaWxlU3lzdGVtLmRsbAAAAfrIlpcAgAAAzU/Tlz4gikus/wuMxd5hAFN5c3RlbS5JTy5GaWxlU3lzdGVtLkRyaXZlSW5mby5kbGwAAAFdN/7VAIAAAJ4Z7ZV99JRGo5sHguzWiX5TeXN0ZW0uSU8uRmlsZVN5c3RlbS5QcmltaXRpdmVzLmRsbAAAAYk/59gAgAAAZ46HeJ7SUE2VabSDlu/S31N5c3RlbS5JTy5GaWxlU3lzdGVtLldhdGNoZXIuZGxsAAAB8UdtyQCAAADeEW+sojIISZytqjvOVj1MU3lzdGVtLklPLklzb2xhdGVkU3RvcmFnZS5kbGwAAAHS9MGMAKAAADpjjyWVm6JEhMbwZINSkaVTeXN0ZW0uSU8uTWVtb3J5TWFwcGVkRmlsZXMuZGxsAAABBv670wCAAACODSNTNzChRpuNTNOEI7zzU3lzdGVtLklPLlBpcGVsaW5lcy5kbGwAAAF6q9PVAIAAANzatB36RfZGiry/ePKmZodTeXN0ZW0uSU8uUGlwZXMuQWNjZXNzQ29udHJvbC5kbGwAAAGp5DuTAIAAAMGYTEYj/UlDvesOD3jVG3tTeXN0ZW0uSU8uUGlwZXMuZGxsAAABvG9T4gCgAACxYCPlFaCnR7j2dh19j+zNU3lzdGVtLklPLlVubWFuYWdlZE1lbW9yeVN0cmVhbS5kbGwAAAHK/3n9AIAAAM+nVolb2bdIs9lWtV02irJTeXN0ZW0uTGlucS5Bc3luY0VudW1lcmFibGUuZGxsAAABdHj5lwDAAAC8myU/HRuaRZpBY9QqAGGWU3lzdGVtLkxpbnEuZGxsAAABNHkk4QDAAADxq8wOecvYT4P2ye44u6bOU3lzdGVtLkxpbnEuRXhwcmVzc2lvbnMuZGxsAAABP9litgBAAQBlbvmQ9HADQIrYthYBXSKEU3lzdGVtLkxpbnEuUGFyYWxsZWwuZGxsAAABRCnj1wDAAACAwW2pAJ4WQpipEYeOnzQpU3lzdGVtLkxpbnEuUXVlcnlhYmxlLmRsbAAAAfk95fwAwAAAPLB2qw7AYECEr64kZn5uUlN5c3RlbS5NZW1vcnkuZGxsAAABikBcuwAgAQBx7QdMOXy9Totxrr6+BCFQU3lzdGVtLk5ldC5kbGwAAAEUmZ3vAIAAANisP6w87IFKgxRjkMteELlTeXN0ZW0uTmV0Lkh0dHAuZGxsAAABr1Z27wAgAQCjI6VWs2g4RLuQmBThLRqbU3lzdGVtLk5ldC5IdHRwLkpzb24uZGxsAAAB/Y356ACgAAAl8NXRjNe3SZBVfCcjvwsHU3lzdGVtLk5ldC5IdHRwTGlzdGVuZXIuZGxsAAABDg5p1wCgAAAuMEE+GZEyS52aLfwxSv+lU3lzdGVtLk5ldC5NYWlsLmRsbAAAAcwHu4QAwAAAv/VXt1S7GkW5h9G5bnpUcVN5c3RlbS5OZXQuTmFtZVJlc29sdXRpb24uZGxsAAAB///t9ACAAABsW2nPVvBkQqmQ5j4VdrrUU3lzdGVtLk5ldC5OZXR3b3JrSW5mb3JtYXRpb24uZGxsAAABfp4A7wDAAAAZgaD9xTS8RYn8fmoMNnRyU3lzdGVtLk5ldC5QaW5nLmRsbAAAAQHUx9QAgAAAcAwyetrHSEWXvfJFTH0R1VN5c3RlbS5OZXQuUHJpbWl0aXZlcy5kbGwAAAEYAIXQAMAAADGWDIWa2etHj3iAq7GgQtFTeXN0ZW0uTmV0LlF1aWMuZGxsAAABq5z0wQCgAADx9W+ZGTGTQaDGrmKqvBF0U3lzdGVtLk5ldC5SZXF1ZXN0cy5kbGwAAAFCp+f+AOAAABjPwzYgHElHgRS7rqXgnudTeXN0ZW0uTmV0LlNlY3VyaXR5LmRsbAAAAbQl5+gAAAEAcPUW+KzRoE2RXDFZePdvSlN5c3RlbS5OZXQuU2VydmVyU2VudEV2ZW50cy5kbGwAAAFsORO2AIAAAKvpZakTgY5IgOAMxP2/q15TeXN0ZW0uTmV0LlNlcnZpY2VQb2ludC5kbGwAAAEIYKfxAIAAAIIYddUHiuFPvdpFNGe7aj9TeXN0ZW0uTmV0LlNvY2tldHMuZGxsAAABT2bE+AAAAQD6nBjhzeEjR535IzUr/UekU3lzdGVtLk5ldC5XZWJDbGllbnQuZGxsAAABAi3dwwCgAADHpR1pMDcKQqWa6OByRX97U3lzdGVtLk5ldC5XZWJIZWFkZXJDb2xsZWN0aW9uLmRsbAAAAWJwstMAgAAA/z+2yiEKeUiXGCnX799yW1N5c3RlbS5OZXQuV2ViUHJveHkuZGxsAAABSkd9swCAAABbV+2OuRpZTbao8PwmI07AU3lzdGVtLk5ldC5XZWJTb2NrZXRzLkNsaWVudC5kbGwAAAGad9mPAIAAAHIqvndSMqdJgxKHtrONyaBTeXN0ZW0uTmV0LldlYlNvY2tldHMuZGxsAAAB+cDJqACgAAABCeWp4FC6T5NiWqKLb3OQU3lzdGVtLk51bWVyaWNzLmRsbAAAAaWDFegAgAAAuwPu73kQJEmZQgFICR2OKVN5c3RlbS5OdW1lcmljcy5WZWN0b3JzLmRsbAAAAQIOlakAIAEAPgD9TNkd/kuP0id6torbMlN5c3RlbS5PYmplY3RNb2RlbC5kbGwAAAFFQ5rMAKAAAIMMbafK/d9Lh7W5/Rt1PQRTeXN0ZW0uUmVmbGVjdGlvbi5EaXNwYXRjaFByb3h5LmRsbAAAAbiDU5YAgAAAyQECihNkgUKXNIA3j9LGClN5c3RlbS5SZWZsZWN0aW9uLmRsbAAAAdybEfUAgAAAaOIAd+HOvk6qhv3QzXFyulN5c3RlbS5SZWZsZWN0aW9uLkVtaXQuZGxsAAABwNJw9gDgAAC3GFDx4DxcQaLfSGsVRhREU3lzdGVtLlJlZmxlY3Rpb24uRW1pdC5JTEdlbmVyYXRpb24uZGxsAAABWdFdswCAAAAfR0jzOlM9RabC94UHOt94U3lzdGVtLlJlZmxlY3Rpb24uRW1pdC5MaWdodHdlaWdodC5kbGwAAAENj67WAIAAAD1IiVRT4nhBps5bAEcB5ApTeXN0ZW0uUmVmbGVjdGlvbi5FeHRlbnNpb25zLmRsbAAAASzzTqwAgAAAuDmclOX9QkWATRCQU0FNmlN5c3RlbS5SZWZsZWN0aW9uLk1ldGFkYXRhLmRsbAAAAWprLLsAIAIA4pp1vEHLI0GExpLcE1wNFFN5c3RlbS5SZWZsZWN0aW9uLlByaW1pdGl2ZXMuZGxsAAABo8/EjgCgAACeZeu8Y0vyQIardKl2DkKUU3lzdGVtLlJlZmxlY3Rpb24uVHlwZUV4dGVuc2lvbnMuZGxsAAABL1NuuACAAADDJDCjj+8cRp+k3PjM+6R1U3lzdGVtLlJlc291cmNlcy5SZWFkZXIuZGxsAAABXaupzgCAAADPCAsFLwovTYyhEduSyyEvU3lzdGVtLlJlc291cmNlcy5SZXNvdXJjZU1hbmFnZXIuZGxsAAABohGR0QCAAADIMDLxxr9HTbtYGyzwQrVoU3lzdGVtLlJlc291cmNlcy5Xcml0ZXIuZGxsAAABqH+YowCAAAC3bk7ourF0Q4NSbnSIObAJU3lzdGVtLlJ1bnRpbWUuQ29tcGlsZXJTZXJ2aWNlcy5VbnNhZmUuZGxsAAAB3y8L2ACAAAAZqesf6c6hT5tXgV0drpS9U3lzdGVtLlJ1bnRpbWUuQ29tcGlsZXJTZXJ2aWNlcy5WaXN1YWxDLmRsbAAAAVAgIYAAgAAA4Gmb5OW7gUmsHbP1ZHqCtVN5c3RlbS5SdW50aW1lLmRsbAAAAXhq5p4AYA0AFcB+Mk2pa0G2xtjkCQKoVFN5c3RlbS5SdW50aW1lLkV4dGVuc2lvbnMuZGxsAAABvRWI+gCAAABdQdtcm3mUTqRfkq8Op51SU3lzdGVtLlJ1bnRpbWUuSGFuZGxlcy5kbGwAAAE3deK+AIAAAFp0aTND0ttDgfLcuiVC9KBTeXN0ZW0uUnVudGltZS5JbnRlcm9wU2VydmljZXMuZGxsAAABBrnOxADAAQDhS3SNzfJ3R4fnsDN2Ps62U3lzdGVtLlJ1bnRpbWUuSW50ZXJvcFNlcnZpY2VzLkphdmFTY3JpcHQuZGxsAAABi4aN7gCgAAA0xWGp6ijbSJpvKEp2g0iWU3lzdGVtLlJ1bnRpbWUuSW50ZXJvcFNlcnZpY2VzLlJ1bnRpbWVJbmZvcm1hdGlvbi5kbGwAAAHpPd3XAIAAAFlVRcS53FdBh4exe/U2Du1TeXN0ZW0uUnVudGltZS5JbnRyaW5zaWNzLmRsbAAAATgrU7IAYAcAeWTw2porTUWN9syyEkFacVN5c3RlbS5SdW50aW1lLkxvYWRlci5kbGwAAAEMtNe2AIAAAG+6iWuPp1dMg41tlixCssRTeXN0ZW0uUnVudGltZS5OdW1lcmljcy5kbGwAAAGbY+DDAMAAAFSvrM35aWRKjDJlcQR9xTlTeXN0ZW0uUnVudGltZS5TZXJpYWxpemF0aW9uLmRsbAAAAcqcW6wAgAAAKtjLzikpyUOMBf6oo8SMcFN5c3RlbS5SdW50aW1lLlNlcmlhbGl6YXRpb24uRm9ybWF0dGVycy5kbGwAAAFhKC/GAKAAAGaDWvUZoZRCvg1HnWdDlNBTeXN0ZW0uUnVudGltZS5TZXJpYWxpemF0aW9uLkpzb24uZGxsAAABZuq9jwCAAAAPp6HoAf6dQ6hcZOdyFRtzU3lzdGVtLlJ1bnRpbWUuU2VyaWFsaXphdGlvbi5QcmltaXRpdmVzLmRsbAAAAdQ/O6wAgAAARd+IJqU/tkqgrNuDIGwWpVN5c3RlbS5SdW50aW1lLlNlcmlhbGl6YXRpb24uWG1sLmRsbAAAAZDn75sA4AAAymKrqjTGl0CncjIi3Gpc6FN5c3RlbS5TZWN1cml0eS5BY2Nlc3NDb250cm9sLmRsbAAAAY7+o7EAwAAAD1ukfmwF/kmEleCZPbjp81N5c3RlbS5TZWN1cml0eS5DbGFpbXMuZGxsAAAB9EiO8wDAAAAnnQrXgZS2QZBAjenGfiJFU3lzdGVtLlNlY3VyaXR5LkNyeXB0b2dyYXBoeS5BbGdvcml0aG1zLmRsbAAAAUC3taUAgAAAxsB7cbk+tkq2wMncL2/iAlN5c3RlbS5TZWN1cml0eS5DcnlwdG9ncmFwaHkuQ25nLmRsbAAAAXe9mNwAgAAAd8VCEbUMVE+0fyWBYCIGaVN5c3RlbS5TZWN1cml0eS5DcnlwdG9ncmFwaHkuQ3NwLmRsbAAAASnZ0YIAgAAAIjkJ4Rtq4kCJj0hKAQM4xVN5c3RlbS5TZWN1cml0eS5DcnlwdG9ncmFwaHkuZGxsAAABwCrkmwDAAgBRxfnd9BS3SIPQKW2QukYFU3lzdGVtLlNlY3VyaXR5LkNyeXB0b2dyYXBoeS5FbmNvZGluZy5kbGwAAAErvinlAIAAAGVmO1o8rFNJnvcbnu7RJjRTeXN0ZW0uU2VjdXJpdHkuQ3J5cHRvZ3JhcGh5Lk9wZW5Tc2wuZGxsAAABiwuwvACAAADOSXvldm4eS6OmfNed/9WoU3lzdGVtLlNlY3VyaXR5LkNyeXB0b2dyYXBoeS5QcmltaXRpdmVzLmRsbAAAAUnBqKgAgAAAKqdRViNlMUa9TV2ik04JM1N5c3RlbS5TZWN1cml0eS5DcnlwdG9ncmFwaHkuWDUwOUNlcnRpZmljYXRlcy5kbGwAAAH/piCIAIAAAEzSEJwYHPJCrCmznlUNS31TeXN0ZW0uU2VjdXJpdHkuZGxsAAAB/+fGugCAAABZbo9TeQr2Q7XUzECQaUTWU3lzdGVtLlNlY3VyaXR5LlByaW5jaXBhbC5kbGwAAAEZvIS+AIAAAMepyQ/KGGdEsnxtrDp0cGZTeXN0ZW0uU2VjdXJpdHkuUHJpbmNpcGFsLldpbmRvd3MuZGxsAAABmVx8hQCgAAC5xwGgjEzMToxrQRzNgKAiU3lzdGVtLlNlY3VyaXR5LlNlY3VyZVN0cmluZy5kbGwAAAEWLdLQAIAAAPdi6yyh9WVCsriFhsvlodZTeXN0ZW0uU2VydmljZU1vZGVsLldlYi5kbGwAAAG7dRrDAIAAAFKZKy4bkPpJrnX2YaR69qxTeXN0ZW0uU2VydmljZVByb2Nlc3MuZGxsAAABSMf35wCAAACk4ilAnlc3RKCiFOIFNaWBU3lzdGVtLlRleHQuRW5jb2RpbmcuQ29kZVBhZ2VzLmRsbAAAAQ8w1NwAgAAAjaeIeHPNs0yx4nMmtfPXuFN5c3RlbS5UZXh0LkVuY29kaW5nLmRsbAAAASVs8tAAgAAAnYW/YDJYLEyauc9eJAZOtlN5c3RlbS5UZXh0LkVuY29kaW5nLkV4dGVuc2lvbnMuZGxsAAABWFLE4wCAAADhheEq/CN/TYW+cY29R2TZU3lzdGVtLlRleHQuRW5jb2RpbmdzLldlYi5kbGwAAAEDbWLqAKAAAIgrEcBQqmRInnY8UIySQfZTeXN0ZW0uVGV4dC5Kc29uLmRsbAAAATRfCacAgAEAvKJWvFowv0KqmD28SUjYLlN5c3RlbS5UZXh0LlJlZ3VsYXJFeHByZXNzaW9ucy5kbGwAAAENqBWzAMAAAL84his3xIROnIbMrgOc231TeXN0ZW0uVGhyZWFkaW5nLkFjY2Vzc0NvbnRyb2wuZGxsAAABb39V4ACAAAADfiFAQVM5TrP1McFCKZoaU3lzdGVtLlRocmVhZGluZy5DaGFubmVscy5kbGwAAAHFtZPcAIAAAJ4A4hwMsWRGqp3npx2VDDNTeXN0ZW0uVGhyZWFkaW5nLmRsbAAAAYbQraMAwAAARzmfhMtxvU+A3PJjrxU9gFN5c3RlbS5UaHJlYWRpbmcuT3ZlcmxhcHBlZC5kbGwAAAGR5ZDBAIAAAF0u8Gwj67FKuUXzTZzdfJFTeXN0ZW0uVGhyZWFkaW5nLlRhc2tzLkRhdGFmbG93LmRsbAAAAXAOapkAwAAAE8DCYJEaO0S9G0MJJo6tilN5c3RlbS5UaHJlYWRpbmcuVGFza3MuZGxsAAABjxeupQCAAAC5N4Ow41EES7IrNwssJogvU3lzdGVtLlRocmVhZGluZy5UYXNrcy5FeHRlbnNpb25zLmRsbAAAATzNsrMAgAAAAwBX3Lr0xkakRLR4Jg14TVN5c3RlbS5UaHJlYWRpbmcuVGFza3MuUGFyYWxsZWwuZGxsAAABFPGE9ACAAABj76551Dc7QqL+HBBqoi0CU3lzdGVtLlRocmVhZGluZy5UaHJlYWQuZGxsAAABTVGp/wCgAACH+qjjo6pgSKNYZ7+63g1AU3lzdGVtLlRocmVhZGluZy5UaHJlYWRQb29sLmRsbAAAAWYyaJAAgAAAHMl6qSiFwEK2YE7d4DjruVN5c3RlbS5UaHJlYWRpbmcuVGltZXIuZGxsAAAB53wU7ACAAAAcSj/t3aFtSId+mgTszi21U3lzdGVtLlRyYW5zYWN0aW9ucy5kbGwAAAGzujW9AIAAAB0JcSpVVlJEvdrVae/i/3FTeXN0ZW0uVHJhbnNhY3Rpb25zLkxvY2FsLmRsbAAAAWq1d5wAoAAAFn/blCd5KkWzWVVpvt1OO1N5c3RlbS5WYWx1ZVR1cGxlLmRsbAAAAZQRvuAAgAAAAfuk3QoSz0SklGIVdYBuf1N5c3RlbS5XZWIuZGxsAAABli+WogCAAAC3irOHnT6VSKSuAgF6/L+hU3lzdGVtLldlYi5IdHRwVXRpbGl0eS5kbGwAAAFUrbubAIAAAGjDcQrENh1PqF+AKm34sbtTeXN0ZW0uV2luZG93cy5kbGwAAAHhIRKoAIAAAEZyIc8C6D5KmRNvdAGC8cNTeXN0ZW0uWG1sLmRsbAAAAc66tuIAoAAAw5ZAaKBOpEyvB9A4Xuq0mlN5c3RlbS5YbWwuTGlucS5kbGwAAAHyf+7xAIAAABmjxZLjQWhOqdN0/+4V1XxTeXN0ZW0uWG1sLlJlYWRlcldyaXRlci5kbGwAAAHNEFS0AAACAGhAPixlpGJNv3FYoIpzEcVTeXN0ZW0uWG1sLlNlcmlhbGl6YXRpb24uZGxsAAAButVDlgCAAAAmny7oPX80TJ3fIuwvilcNU3lzdGVtLlhtbC5YRG9jdW1lbnQuZGxsAAABoWI8/wDAAAD/oi744cV9Q51+uAEgjLk9U3lzdGVtLlhtbC5YbWxEb2N1bWVudC5kbGwAAAEdCpPxAIAAALg6T84jjgZCvwkTBtKnOAlTeXN0ZW0uWG1sLlhtbFNlcmlhbGl6ZXIuZGxsAAABOk/crwAAAQAPUNC/XfeDQpeYA0MpRXVoU3lzdGVtLlhtbC5YUGF0aC5kbGwAAAH2DrSwAIAAALslLdVHx9ROtRhAmN2bmBRTeXN0ZW0uWG1sLlhQYXRoLlhEb2N1bWVudC5kbGwAAAHbAajfAIAAALgVhLmVz9dHl29/71Y/68dXaW5kb3dzQmFzZS5kbGwAAAG/lyKDAIAAADjPLikA+RFDvxTM0jHHoUM="
+        },
+        {
+          "parentToken": 33554434,
+          "kind": "932e74bc-dba9-4478-8d46-0f32a7bab3d3",
+          "valueBase64": "BQ=="
+        },
+        {
+          "parentToken": 33554437,
+          "kind": "932e74bc-dba9-4478-8d46-0f32a7bab3d3",
+          "valueBase64": "Bg=="
+        },
+        {
+          "parentToken": 33554440,
+          "kind": "932e74bc-dba9-4478-8d46-0f32a7bab3d3",
+          "valueBase64": "Bw=="
+        },
+        {
+          "parentToken": 805306382,
+          "kind": "0e8a571b-6926-466e-b4ad-8ab04611f5fe",
+          "valueBase64": "yAAAAFXLuwrCQBBA0T6QfxhSKYRNbKMRgo8yhQYbsZjouCzuI+zOKvl7IahgeeHcooAVRnaSLHlkukGxTpMYlJVwHAOTWf6nONBd05WVs8s0OWMIZHo9ViC161FX1ZdFy8qQOJEPylllpejQS+K9R0Mv5x8Ns1d9ZJplot11G+epGYb8M9TPRSnKLIef36owaBxbNAQ1TA9MZn5Jkzc="
+        },
+        {
+          "parentToken": 805306383,
+          "kind": "0e8a571b-6926-466e-b4ad-8ab04611f5fe",
+          "valueBase64": "/QMAAK2TTUvDQBCG70L/w9CTIk1SaaW1RWgLFQ8FaYsi4mGyO0kWN7uyO7Hk30uihBY/yCGzp51953mHYTYMB51G7ywMYY4F20FKhhwyyds6WcU+Ux6ElQQH9NAIIC4Bga3VQSVt5KsMTUoe2AJXlYnSBDmWILDwBMoI6xwJhpgy/FDWARoJB6U1xATaegaVNDTO6MtbeXDUmNeWMA9/6bnr0fTOCq9MCrvSM+Wz02uwpUSTYGXNrJK+oPeUx7q8+SkIFt9vK5u/oykXzE7FBdN5/5k2aNZolijeyMj+xWtrlElUWjisskfALWlCT+1Ba6XpkZw/xQyDqDrtMfcmsS6vu0H9B+/yCsfTBCcjORIRxkl8jTge4mgynMRSjCmSSIgymra3fXBWFoK7mOhesaYuQP9Ps97fu+O/VG36ZrcslJbw5BTTykpaO0xzMgxCo/dBVfcJ"
+        },
+        {
+          "parentToken": 33554448,
+          "kind": "932e74bc-dba9-4478-8d46-0f32a7bab3d3",
+          "valueBase64": "CQ=="
+        },
+        {
+          "parentToken": 33554449,
+          "kind": "932e74bc-dba9-4478-8d46-0f32a7bab3d3",
+          "valueBase64": "CQ=="
+        },
+        {
+          "parentToken": 33554451,
+          "kind": "932e74bc-dba9-4478-8d46-0f32a7bab3d3",
+          "valueBase64": "Cw=="
+        },
+        {
+          "parentToken": 33554454,
+          "kind": "932e74bc-dba9-4478-8d46-0f32a7bab3d3",
+          "valueBase64": "DA=="
+        },
+        {
+          "parentToken": 33554456,
+          "kind": "932e74bc-dba9-4478-8d46-0f32a7bab3d3",
+          "valueBase64": "DA=="
+        },
+        {
+          "parentToken": 100663321,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 33554461,
+          "kind": "932e74bc-dba9-4478-8d46-0f32a7bab3d3",
+          "valueBase64": "Ag=="
+        },
+        {
+          "parentToken": 33554462,
+          "kind": "932e74bc-dba9-4478-8d46-0f32a7bab3d3",
+          "valueBase64": "Ag=="
+        },
+        {
+          "parentToken": 33554466,
+          "kind": "932e74bc-dba9-4478-8d46-0f32a7bab3d3",
+          "valueBase64": "Aw=="
+        },
+        {
+          "parentToken": 33554467,
+          "kind": "932e74bc-dba9-4478-8d46-0f32a7bab3d3",
+          "valueBase64": "Aw=="
+        },
+        {
+          "parentToken": 855638110,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "RGV2aWNlAENvbnN1bWVyAA=="
+        },
+        {
+          "parentToken": 855638114,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "RGV2aWNlSWQASWQAVmFsdWUA"
+        },
+        {
+          "parentToken": 855638117,
+          "kind": "ed9fdf71-8879-4747-8ed3-fe5ede3ce710",
+          "valueBase64": "RGV2aWNlSWQASWQAVmFsdWUA"
+        },
+        {
+          "parentToken": 100663419,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100663453,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100663485,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100663504,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100663552,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100663572,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100663606,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        },
+        {
+          "parentToken": 100663748,
+          "kind": "9d40ace1-c703-4d0e-bf41-7243060a8fb5",
+          "valueBase64": ""
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "artifacts/YeManFanBackend.dll",
+      "bytes": 138240,
+      "sha256": "24e309938f9d4f99f6f3b2e842c0994893d0d8ae3cca6472381e248c6eaf1632"
+    },
+    {
+      "path": "artifacts/YeManFanBackend.pdb",
+      "bytes": 31108,
+      "sha256": "a93367aa3277a241945dc9d7e8f17676007771e1876eb71840f5fe9164566111"
+    },
+    {
+      "path": "artifacts/YeManFanHost.dll",
+      "bytes": 1992704,
+      "sha256": "54a77b642bb068512409b8ff7463b4972275e28b61eb38b38e360cade041543f"
+    },
+    {
+      "path": "artifacts/YeManFanHost.pdb",
+      "bytes": 347260,
+      "sha256": "2fb1156df2d19d17f515894996a9355d11b0a63496f83bf5a6caa7edf60eb696"
+    },
+    {
+      "path": "evidence/build-provenance.json",
+      "bytes": 668,
+      "sha256": "17b170d94a9321bf2668268fd044ad62c32f76631314cc572c87529569106af9"
+    },
+    {
+      "path": "evidence/isolated-build.targets",
+      "bytes": 287,
+      "sha256": "14a709d1fc8dfa9bfb45043a860cc76bda2d5d111668c862bc024d96d0e1feb5"
+    },
+    {
+      "path": "evidence/pe-pdb-current-source.json",
+      "bytes": 160541,
+      "sha256": "b5659e9cb929f117296ca5d18ae05ef56a9373ef5f3b2d4b39a63a420a07549f"
+    },
+    {
+      "path": "generated/YeManFanBackend/.NETCoreApp,Version=v10.0.AssemblyAttributes.cs",
+      "bytes": 200,
+      "sha256": "93d67476196ebfc80d1d7d8844b91146cfd678d105f5ce635eb900ca40610c9b"
+    },
+    {
+      "path": "generated/YeManFanBackend/YeManFanBackend.AssemblyInfo.cs",
+      "bytes": 1021,
+      "sha256": "02ad7f3d63a2f57b5572ddb7f4585112a26cb96be2c575844aa1ad24340a9c9a"
+    },
+    {
+      "path": "generated/YeManFanHost/.NETCoreApp,Version=v10.0.AssemblyAttributes.cs",
+      "bytes": 200,
+      "sha256": "93d67476196ebfc80d1d7d8844b91146cfd678d105f5ce635eb900ca40610c9b"
+    },
+    {
+      "path": "generated/YeManFanHost/FanSampleJson.AddedThreadSample.g.cs",
+      "bytes": 3985,
+      "sha256": "1567ee4539711f2da4fc8d66299a598ddb3b2f22b79d92ffc2ca3c20fbb44f9e"
+    },
+    {
+      "path": "generated/YeManFanHost/FanSampleJson.AddedThreadSampleArray.g.cs",
+      "bytes": 3168,
+      "sha256": "927d874a68585b578a9a23eef3ce594b5b5187dcc681f98c2416673ee0baff2f"
+    },
+    {
+      "path": "generated/YeManFanHost/FanSampleJson.Boolean.g.cs",
+      "bytes": 1607,
+      "sha256": "8e1a751ed437666a36b8f76e5e8fc20330ac43e014f3a5945d38d1187eddbbcd"
+    },
+    {
+      "path": "generated/YeManFanHost/FanSampleJson.DateTimeOffset.g.cs",
+      "bytes": 1842,
+      "sha256": "25d4ca5906c75c0b8f1a43d71ddcf89b224b674a74bb244fd288db3bf7ed3b3e"
+    },
+    {
+      "path": "generated/YeManFanHost/FanSampleJson.Double.g.cs",
+      "bytes": 1618,
+      "sha256": "ddd65a4f41ddc82f9bec0770fe3c71ad13e34658bd07815e25ed7d6e363d330a"
+    },
+    {
+      "path": "generated/YeManFanHost/FanSampleJson.g.cs",
+      "bytes": 4532,
+      "sha256": "35aa86d06fb41ede28ed790b0701743d73ff108e84019fe7e5482f296365aff1"
+    },
+    {
+      "path": "generated/YeManFanHost/FanSampleJson.GetJsonTypeInfo.g.cs",
+      "bytes": 3998,
+      "sha256": "0326daa6203f09e005fc41abf3a6e331740916c70275feefe33e038fe10bc412"
+    },
+    {
+      "path": "generated/YeManFanHost/FanSampleJson.HcStaThreadIdentity.g.cs",
+      "bytes": 3799,
+      "sha256": "1c61252e901b4340321dd85a5d96fd42b86d0e2e72594fd55c221d7331ac14b3"
+    },
+    {
+      "path": "generated/YeManFanHost/FanSampleJson.HotThreadSample.g.cs",
+      "bytes": 4231,
+      "sha256": "b5b0cf01ac03c7547a74885249dd2473941312829ce64a428b4442bb7dce255b"
+    },
+    {
+      "path": "generated/YeManFanHost/FanSampleJson.HotThreadSampleArray.g.cs",
+      "bytes": 3134,
+      "sha256": "a0c4ffd78111b2022a75347da337a443eb8adb492eadadb2c9862ac81b52f74c"
+    },
+    {
+      "path": "generated/YeManFanHost/FanSampleJson.Int32.g.cs",
+      "bytes": 1589,
+      "sha256": "43a66b0c87d0d14a4d7e6a0be58b85b258827f277fe8d53220dc2a71afcd2463"
+    },
+    {
+      "path": "generated/YeManFanHost/FanSampleJson.Int64.g.cs",
+      "bytes": 1597,
+      "sha256": "0c57017db312f12180eceba1c62ad2bca9c939e3efee2f5d8d66875bf30380c7"
+    },
+    {
+      "path": "generated/YeManFanHost/FanSampleJson.LoopMaintenanceSample.g.cs",
+      "bytes": 4413,
+      "sha256": "30f24ea88461f7f601b94c63d598ecd513c8c05c1ff5ac166a68570a59250f0a"
+    },
+    {
+      "path": "generated/YeManFanHost/FanSampleJson.MonitorSample.g.cs",
+      "bytes": 7226,
+      "sha256": "3303c16ec036d8677932def31fb3b47d5c8f49a461ab7bfff997d0de29423dda"
+    },
+    {
+      "path": "generated/YeManFanHost/FanSampleJson.NullableDateTimeOffset.g.cs",
+      "bytes": 2012,
+      "sha256": "6d9293c6dd32bf6e485bb6f32798bd935ad4373d4d0f36e456d47f03f44d71eb"
+    },
+    {
+      "path": "generated/YeManFanHost/FanSampleJson.ProfileWatchdogSample.g.cs",
+      "bytes": 4856,
+      "sha256": "d9682416133b86ae7ce2e5d9ef487fe93e740da58178e05344d7e68f515a4769"
+    },
+    {
+      "path": "generated/YeManFanHost/FanSampleJson.PropertyNames.g.cs",
+      "bytes": 8076,
+      "sha256": "5c1c725e359edcac633155aab1ac2f784459147b8e479636dcaf272f51e068b6"
+    },
+    {
+      "path": "generated/YeManFanHost/FanSampleJson.ReadyWaitSample.g.cs",
+      "bytes": 4660,
+      "sha256": "94c0ccd70216849af78d8a02ac67e286b3ab21e07f41d194f7308116799b8f5d"
+    },
+    {
+      "path": "generated/YeManFanHost/FanSampleJson.StaCpuSample.g.cs",
+      "bytes": 3652,
+      "sha256": "39f80e68c37fcb88b1f742d4b5069c83e129069968066c639b01221b930c2769"
+    },
+    {
+      "path": "generated/YeManFanHost/FanSampleJson.String.g.cs",
+      "bytes": 1618,
+      "sha256": "f6998a66d567c827678d5e1831fcea65d6257c33d0c9f5335929436fb6331f39"
+    },
+    {
+      "path": "generated/YeManFanHost/FanSampleJson.StringArray.g.cs",
+      "bytes": 2624,
+      "sha256": "ef8ab972717c1f64b3e6de93512cd06a703c7efbfc9015b8077fe45cb7946176"
+    },
+    {
+      "path": "generated/YeManFanHost/FanSampleJson.UInt32.g.cs",
+      "bytes": 1602,
+      "sha256": "1319a63899e2973bd434ddf7129f0349bbc73bbe3f93d36b3600406135cbc796"
+    },
+    {
+      "path": "generated/YeManFanHost/FanSampleJson.UInt64.g.cs",
+      "bytes": 1610,
+      "sha256": "aee38e3d1a31f4cf858061fa5992ce7bbf8baa4f84fc492aecce9491beab3e00"
+    },
+    {
+      "path": "generated/YeManFanHost/YeManFanHost.AssemblyInfo.cs",
+      "bytes": 1189,
+      "sha256": "6fcfcd7b00d640196dfbdae5842e3b691ffc46d4f2364a4bc59109c2a25710aa"
+    },
+    {
+      "path": "generated/YeManFanHost/YeManFanHost.GlobalUsings.g.cs",
+      "bytes": 183,
+      "sha256": "fe45ea572aadfd1a9b54cf7251405cfa11b748ca88b034f06a724d49758ced2d"
+    },
+    {
+      "path": "payload-sources/install-fan-host-payload.ps1",
+      "bytes": 25497,
+      "sha256": "ac33bb2ef2d90684fb962a95be0cfa850ddfea207ad85deef1cc844c77819be2"
+    },
+    {
+      "path": "source/capabilities/AsusFanCapabilitySession.cs",
+      "bytes": 5101,
+      "sha256": "305b947ba9d2f24748459e2ceba48ab6e762b50f766fac02a457ef267f8bc549"
+    },
+    {
+      "path": "source/capabilities/FanCapabilityCatalog.cs",
+      "bytes": 8515,
+      "sha256": "1f8bd21a7ffd4237adacc4610a844eed61d0778bfdd800a0062c80f016c0bc9b"
+    },
+    {
+      "path": "source/capabilities/HcDeviceCapabilityCatalog.cs",
+      "bytes": 6191,
+      "sha256": "eeae40ef0a3b2c8065f79d74479086a01ea0a54806eda6528426c627896e40b8"
+    },
+    {
+      "path": "source/capabilities/HcDeviceCapabilityCatalog.generated.cs",
+      "bytes": 66867,
+      "sha256": "718d9b0340bec0ff81d4ebff8e1d96e3724d2a362b8169ca72788bf92002b674"
+    },
+    {
+      "path": "source/capabilities/HcLightingCapabilityCatalog.cs",
+      "bytes": 8846,
+      "sha256": "34f8e1acc945d90633d663dfa979851ca846001e145e2bb86d7457d2dc85d978"
+    },
+    {
+      "path": "source/capabilities/HcLightingCapabilityCatalog.generated.cs",
+      "bytes": 15690,
+      "sha256": "491000f112fa249819fff1529c5de7a84854819396548fd6dbe56d5e2eb01ca7"
+    },
+    {
+      "path": "source/capabilities/PinnedFanSourceCatalog.cs",
+      "bytes": 9646,
+      "sha256": "1e5de0d28cc482c21126e0dfc14c187c917e75bf17393880f442ab4fdc314e26"
+    },
+    {
+      "path": "source/capabilities/upstream/xmax-6d728795/SuperXFan.source-facts.json",
+      "bytes": 2851,
+      "sha256": "2d1a55bafb6a1cd906758d92cb1a05877a38a70143ee9fdb7c6e2b89b091c027"
+    },
+    {
+      "path": "source/FanLab/DeviceCoreSharedDependencies.cs",
+      "bytes": 6645,
+      "sha256": "6bc3ea2958aad1238caa399a82249404717987f50fd6bfcbf91a56954df62c66"
+    },
+    {
+      "path": "source/FanLab/fan-backend/Asus/AsusFanBackendController.cs",
+      "bytes": 13153,
+      "sha256": "bd520d0384389604f7be48efc799b32fc64ea4218783437b5a773c54158f2801"
+    },
+    {
+      "path": "source/FanLab/fan-backend/Asus/AsusFanBackendReceipts.cs",
+      "bytes": 13424,
+      "sha256": "2f00a3f2178d5713b73696595533bbb5df89bce41e2f7693bb1b12454af5afe2"
+    },
+    {
+      "path": "source/FanLab/fan-backend/Asus/AsusFanBackendTransport.cs",
+      "bytes": 1083,
+      "sha256": "cbf4100fbbc5fe412874366540d81bd07106eea8b65342d2c04146d136d851de"
+    },
+    {
+      "path": "source/FanLab/fan-backend/Asus/AsusFanCurveWriter.cs",
+      "bytes": 5515,
+      "sha256": "3bbfd4884706b89e4dbeac428ec1fc782b70623df54083d3c234caa76b43b8a0"
+    },
+    {
+      "path": "source/FanLab/fan-backend/PinnedSourceFanCurve.cs",
+      "bytes": 9614,
+      "sha256": "50ebf78e95e993c26e525832e3a097d89f524faabafa65310e2c49c8dc95ba27"
+    },
+    {
+      "path": "source/FanLab/fan-backend/PinnedSourceFanSession.cs",
+      "bytes": 20439,
+      "sha256": "d273f03bb90985bba27f6c6f24cf3c18b8e379c60038dc5455bbb2d460affc56"
+    },
+    {
+      "path": "source/FanLab/fan-backend/YeManFanBackend.csproj",
+      "bytes": 1911,
+      "sha256": "e473c22939eef91700ee556bacbae0c1b2fbfaf54006b48ef1da6403baa87f30"
+    },
+    {
+      "path": "source/FanLab/real-host/DeferredHostSuccessor.cs",
+      "bytes": 5962,
+      "sha256": "70caf39e6c44d6c557c8d26d58638760b3a139fe3887855908d861a4dcd7a29f"
+    },
+    {
+      "path": "source/FanLab/real-host/FanCapabilityPolicy.cs",
+      "bytes": 9237,
+      "sha256": "9a97242787f0e9234b0e86d37e282e464655288d3729b8f57680b51299a1416b"
+    },
+    {
+      "path": "source/FanLab/real-host/FanProcessResources.cs",
+      "bytes": 4650,
+      "sha256": "5ee7b2deae00a7ed8503dbbed6903b6e49b8263715e6de7ee473ecd43e7218e6"
+    },
+    {
+      "path": "source/FanLab/real-host/FanProfileReturnState.cs",
+      "bytes": 3451,
+      "sha256": "906d0f2e641b90a5936840959787a54e9da82205cc160bd16588142a57c46145"
+    },
+    {
+      "path": "source/FanLab/real-host/FanRemoteControlPower.cs",
+      "bytes": 3822,
+      "sha256": "98ac64eb4f3da7b30021bb28fb7a17c57e243382d5e30d89dbc4cdbc790a6232"
+    },
+    {
+      "path": "source/FanLab/real-host/FanRemotePowerContext.cs",
+      "bytes": 5304,
+      "sha256": "816ba24ebe252a7dea4b5189d2c0f94ae3a1822422d0fbe20418ad15cde211b5"
+    },
+    {
+      "path": "source/FanLab/real-host/FanRemotePowerIntake.cs",
+      "bytes": 42374,
+      "sha256": "852aea1eeb69e6a070bed4752eb22b110f6815f21c493cddfe53635cd37a27d4"
+    },
+    {
+      "path": "source/FanLab/real-host/FanRemotePowerScope.cs",
+      "bytes": 15462,
+      "sha256": "3380155a24b05fca80faf10b5743eda1a19d0e3afb541fe0fe0301ff83dca887"
+    },
+    {
+      "path": "source/FanLab/real-host/FanRemotePowerSettlement.cs",
+      "bytes": 9883,
+      "sha256": "7c010443816f632850bf3505740614cf333af79aef91cbd0586885ae30bfc401"
+    },
+    {
+      "path": "source/FanLab/real-host/G1FanContractAdapter.cs",
+      "bytes": 11142,
+      "sha256": "8bfca4361e8f45fc2f3dac6f9265af93a91a7e8641115073d819582b0fe73b59"
+    },
+    {
+      "path": "source/FanLab/real-host/HostProcessLifetime.cs",
+      "bytes": 5304,
+      "sha256": "bbbb1b224508b32b394c384a87c3c8472ea5a8d0d51386f8677fcab896831040"
+    },
+    {
+      "path": "source/FanLab/real-host/MiniAmdFanContractAdapter.cs",
+      "bytes": 5783,
+      "sha256": "b36988fe0201f628be43d63585abeaef5dfe210ecda5e233ecf77d968d861eca"
+    },
+    {
+      "path": "source/FanLab/real-host/MsiFamilyFanCurve.cs",
+      "bytes": 11724,
+      "sha256": "b5021e27129957de14798cd934205c208a58d9c791ed996601cc845ad1c27d83"
+    },
+    {
+      "path": "source/FanLab/real-host/MsiFamilyFanCurveSelfTest.cs",
+      "bytes": 13878,
+      "sha256": "f697aa7385ae763b03938e69b03021c34d448627c337d5b6f334a79258fc7392"
+    },
+    {
+      "path": "source/FanLab/real-host/MsiFanDeviceLifecycle.cs",
+      "bytes": 10420,
+      "sha256": "c6a21a708269b31284b0cb9f867d53bc4dd16efa85cf448b41b7239f3bedca13"
+    },
+    {
+      "path": "source/FanLab/real-host/MsiWmiClassRegistration.cs",
+      "bytes": 7944,
+      "sha256": "a0eebef2e4df02a723e142bcb4a0707e6e013d4606ec20907c43b47d17e6c605"
+    },
+    {
+      "path": "source/FanLab/real-host/MsiWmiPayloadResource.cs",
+      "bytes": 5277,
+      "sha256": "39f025987159eb5ac4a236d343d13f56e844e13fc0e320af5a0f9d87f035f883"
+    },
+    {
+      "path": "source/FanLab/real-host/OneXFanDeviceLifecycle.cs",
+      "bytes": 20711,
+      "sha256": "5d02b50ab9b704f53eb4c299aaa92bea4b10a3ea4c417ca0f3f4a573bb7cabd0"
+    },
+    {
+      "path": "source/FanLab/real-host/PinnedSourceFanConsumer.cs",
+      "bytes": 16660,
+      "sha256": "ff10430ccc7eb3cb5586e4d386382c6b4d0de149adaf06da45eebbad39ac8851"
+    },
+    {
+      "path": "source/FanLab/real-host/PinnedSourceFanEngine.cs",
+      "bytes": 9514,
+      "sha256": "3b6ea8228dd96969dc14ff284944869e79f370850b16c1329842ec87f3fd106b"
+    },
+    {
+      "path": "source/FanLab/real-host/PinnedSourceFanSelection.cs",
+      "bytes": 4074,
+      "sha256": "628b0cf4d338cb2ec3b41d4b628c583a7d068aa5a23abc589e6cef7ab1680b8a"
+    },
+    {
+      "path": "source/FanLab/real-host/PinnedSourceFanTransports.cs",
+      "bytes": 20121,
+      "sha256": "119c09c24493edb32f9f10ff1b672e8f1588a118dce77cd1af9bb460604b5c7a"
+    },
+    {
+      "path": "source/FanLab/real-host/PinnedUmaEcFanTransport.cs",
+      "bytes": 12288,
+      "sha256": "1f2f32091472402ccd97afffcb9541f3b05d9eefcd51e5c39e9494aff7bc81ba"
+    },
+    {
+      "path": "source/FanLab/real-host/Program.cs",
+      "bytes": 1646106,
+      "sha256": "c47d158546f30b485b40c5f50e377f2b3330a3b4fc8df6a403225f9662973124"
+    },
+    {
+      "path": "source/FanLab/real-host/Section18CandidateFakes.cs",
+      "bytes": 78823,
+      "sha256": "ef35d49c85f1ff17a3be2452e7227fa5c4a13096d0afc2ff7463d313647bd7c6"
+    },
+    {
+      "path": "source/FanLab/real-host/Section18CandidateLifecycle.cs",
+      "bytes": 89281,
+      "sha256": "10d8841234bebe348d5b3d4c7d98a50ea2c869b51828077d9cc287fad7a556ca"
+    },
+    {
+      "path": "source/FanLab/real-host/Section19CandidateLifecycle.cs",
+      "bytes": 76494,
+      "sha256": "4715f9d7722d8b73c9f95cd7a5ee46c136e5d3265e5e4ba5d05efab99e453272"
+    },
+    {
+      "path": "source/FanLab/real-host/Section20CandidateLifecycle.cs",
+      "bytes": 37363,
+      "sha256": "0f58e93da6e3fa2ef14916219cf0fe71b7defa0e18bf5727fe52369f80a404fa"
+    },
+    {
+      "path": "source/FanLab/real-host/Section21CandidateLifecycle.cs",
+      "bytes": 27778,
+      "sha256": "5ba1da1fddcbb07b70ae57229c27561c7af8cb2f26249a12d72f5b50bc28b278"
+    },
+    {
+      "path": "source/FanLab/real-host/Section22CandidateLifecycle.cs",
+      "bytes": 12831,
+      "sha256": "3ee412a754824439899c95da855ff66980416534cb29c6023257097891032dca"
+    },
+    {
+      "path": "source/FanLab/real-host/Section23CandidateLifecycle.cs",
+      "bytes": 33707,
+      "sha256": "5e0b4ffa33aeece951d79e07d1339786ca1233991caf99e5773f164a97ac3891"
+    },
+    {
+      "path": "source/FanLab/real-host/YeManFanHost.csproj",
+      "bytes": 3000,
+      "sha256": "6a06a6a2820f6de8fd0d5ca192ae11b07f19dc913b70e1ed1ebc233995d0c5e3"
+    },
+    {
+      "path": "source/FanLab/real-host/YeManFanHost.json",
+      "bytes": 343,
+      "sha256": "b2316017b344c11ed08556a0f6932a2ae6ac6f5e04bbe188d9a89f7596be362e"
+    },
+    {
+      "path": "source/FanLab/RuntimeDependencyContract.cs",
+      "bytes": 8715,
+      "sha256": "2b4c7769abb6ba97c3ffe2baae474aea27aa92a3b019ee291a98ba14b97af16b"
+    },
+    {
+      "path": "source/native/ProcessEfficiency.cs",
+      "bytes": 2747,
+      "sha256": "4d59a116497f00a161e61790eba9c48ceb6e196c512f5e97e8f7ec255187d60c"
+    },
+    {
+      "path": "source/native/SharedSleepPower/RemoteNativePowerClient.cs",
+      "bytes": 33926,
+      "sha256": "98292e1473efe5a595a1e79742f20730e7bc851cea4667771c6ff58d16690a39"
+    },
+    {
+      "path": "source/native/SharedSleepPower/RemotePowerContracts.cs",
+      "bytes": 3881,
+      "sha256": "d4b9e2242a3b7a36a70233abae34eff0156bb3fa5c33977bb1752d410095c41c"
+    }
+  ],
+  "historicalSourceDocumentPathsRequired": false,
+  "rebuildReproducibilityProven": false,
+  "purpose": "Current fan initialization repair candidate; not installed or published",
+  "payloadSourceInputs": [
+    {
+      "path": "payload-sources/install-fan-host-payload.ps1",
+      "sha256": "ac33bb2ef2d90684fb962a95be0cfa850ddfea207ad85deef1cc844c77819be2"
+    }
+  ]
+}

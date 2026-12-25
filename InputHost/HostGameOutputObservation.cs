@@ -19,6 +19,64 @@ internal sealed class HostGameOutputObservation
     private ulong _generation;
     private ulong _observed, _coalesced, _oversized;
     private int _pending;
+    // Only an accepted DualSense-source frame can arm this binding. This is
+    // independent of raw logging and of the classic two-motor ACK.
+    private ulong _dualSource, _dualRevision;
+    private byte _dualMask;
+    private readonly byte[] _dualEffects = new byte[22];
+
+    private void ResetDualLocked(ulong source)
+    {
+        _dualSource = source;
+        _dualRevision = 0;
+        _dualMask = 0;
+        Array.Clear(_dualEffects);
+    }
+
+    // HIDMaestro removes report ID 0x02. Enable byte 0 selects the two
+    // independent eleven-byte effects (right 10..20, left 21..31).
+    private void ObserveDualLocked(ReadOnlySpan<byte> body)
+    {
+        byte mask = (byte)(body[0] & 0x0C);
+        if (mask == 0) return;
+        if ((mask & 4) != 0) body.Slice(10, 11).CopyTo(_dualEffects);
+        if ((mask & 8) != 0) body.Slice(21, 11).CopyTo(_dualEffects.AsSpan(11));
+        _dualMask |= mask;
+        ++_dualRevision;
+    }
+
+    internal string AppendDualEffects(string response, object controller, ulong source, int maximumMessageBytes,
+        bool includeMotors = false, bool includeRaw = false)
+    {
+        lock (_gate)
+        {
+            if (_current?.Profile != HostClassicMotorProtocol.Profile.DualSenseEdgeUsb ||
+                !ReferenceEquals(_current.Controller, controller))
+                return TryAppend(response, controller, maximumMessageBytes, includeMotors, includeRaw);
+            if (_dualSource != source)
+            {
+                // Motor replies carry only a Host generation, not the Sony source.
+                // Retire the old pending command BEFORE draining either mailbox.
+                // Keep raw diagnostics and the binding's monotonic motor revision.
+                ResetDualLocked(source);
+                Volatile.Write(ref _pending, _pending & ~MotorPending);
+            }
+            // Same lock as Observe: no SDK callback can straddle the source change.
+            // Preserve the normal motor-first size limit for the current source.
+            if (includeMotors || includeRaw)
+                response = TryAppend(response, controller, maximumMessageBytes, includeMotors, includeRaw);
+            if (source == 0 || _dualMask == 0 || response.Length == 0 || response[^1] != '}') return response;
+            var fields = JsonSerializer.Serialize(new {
+                sonyDualEffects = new { binding = _current.Generation, source, revision = _dualRevision,
+                    mask = _dualMask, effects = Convert.ToHexString(_dualEffects) }
+            });
+            var candidate = AppendFields(response, fields);
+            if (Encoding.UTF8.GetByteCount(candidate) > maximumMessageBytes) return response;
+            _dualMask = 0;
+            Array.Clear(_dualEffects);
+            return candidate;
+        }
+    }
     private byte _source, _reportId;
     private uint _sdkSequence, _motorSdkSequence;
     private int _length;
@@ -81,6 +139,7 @@ internal sealed class HostGameOutputObservation
     {
         lock (_gate)
         {
+            ResetDualLocked(0);
             _current = new Binding(controller, ++_generation, profileIdentity);
             _observed = _coalesced = _oversized = _motorRevision = 0;
             _nonzeroMotorUpdates = _zeroMotorUpdates = _assembledNonzeroReplies = _assembledZeroReplies = 0;
@@ -99,6 +158,7 @@ internal sealed class HostGameOutputObservation
     {
         lock (_gate)
         {
+            ResetDualLocked(0);
             _current = null;
             Volatile.Write(ref _pending, 0);
             _length = 0;
@@ -121,6 +181,8 @@ internal sealed class HostGameOutputObservation
                 else ++_steamDeckPulseWrites;
                 _lastSteamWrite = new(source, reportId, data.Length, sdkSequence);
             }
+            if (_dualSource != 0 && binding.Profile == HostClassicMotorProtocol.Profile.DualSenseEdgeUsb &&
+                source == 0 && reportId == 0x02 && data.Length == 63) ObserveDualLocked(data.Span);
             if (data.Length > MaximumPayloadBytes) { ++_oversized; return; }
             if ((_pending & RawPending) != 0) ++_coalesced;
             data.Span.CopyTo(_payload);

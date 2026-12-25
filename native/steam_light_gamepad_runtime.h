@@ -5,7 +5,8 @@ struct SteamLightGamepadLeaseState {
     unsigned long long session = 0;
     ULONGLONG initialDeadline = 0;
     bool nativeOnly = false;
-    std::atomic<ULONGLONG> acknowledgedDeadline{0};
+    std::atomic<ULONGLONG> acknowledgedDeadline{0}, hostBusyUntil{0};
+    std::atomic<unsigned> hostBusyWindows{0};
     std::atomic<bool> fallback{false};
     std::atomic<bool> missingSession{false};
     ULONGLONG nextSessionCheck = 0; // UI owner only
@@ -19,6 +20,8 @@ struct SteamLightGamepadIntent {
     ULONGLONG deadline = 0;
     long long expiresAt = 0;
     bool enabled = false;
+    const char* releaseCause = "none"; // UI decision, not evidence of remote consumption
+    unsigned busyWindowsAtRelease = 0;
     mutable std::atomic<ULONGLONG> renewAfter{0};
     mutable std::atomic<bool> remoteReleaseConfirmed{false};
     std::shared_ptr<const FocusLightIsolationTicket> proof;
@@ -211,6 +214,7 @@ static void steamLightGamepadQueue() {
                         g_steamSettingsObserver.sessionSnapshot() == session) {
                         const auto acknowledgedDeadline = (std::min)(intent->deadline,
                             GetTickCount64() + acceptedMs);
+                        intent->lease->hostBusyUntil.store(0, std::memory_order_release);
                         intent->lease->acknowledgedDeadline.store(acknowledgedDeadline, std::memory_order_release);
                         enabled = !intent->lease->fallback.load(std::memory_order_acquire);
                         // Preserve time for a renewal and retry inside the original lease.
@@ -243,6 +247,9 @@ static void steamLightGamepadQueue() {
                     appendNativeLifecycleLog("summon-light-gamepad", {
                         {"session", intent->session}, {"serial", intent->serial}, {"requested", intent->enabled},
                         {"intentLightTicketSerial", intent->proof ? intent->proof->logSerial : 0},
+                        {"releaseCause", intent->releaseCause},
+                        {"hostBusyWindows", intent->enabled && intent->lease ?
+                            intent->lease->hostBusyWindows.load(std::memory_order_relaxed) : intent->busyWindowsAtRelease},
                         {"enabled", enabled}, {"reason", reason}, {"scope", "steam-gamepad-navigation"},
                         {"steamRequestReturned", steamRequestReturned},
                         {"acknowledged", acknowledged}, {"current", current},
@@ -290,7 +297,8 @@ static void steamLightGamepadUiChanged() {
             steamLightGamepadUiProbeCanIdle()) return;
     }
     const auto now = GetTickCount64();
-    const bool proofQualified = checkedProof && focusLightIsolationCurrent();
+    bool deferRelease = false;
+    const bool proofQualified = checkedProof && focusLightIsolationCurrent(&deferRelease);
     const bool demand = !g_exitRequested.load(std::memory_order_acquire) &&
         g_powerLifecycle.load(std::memory_order_acquire) == PowerLifecycle::Ready &&
         gamepadUiOutputIsolationEligible() && !radialHasInputOwner() && !customSteamLibraryInputSuppressed();
@@ -299,6 +307,10 @@ static void steamLightGamepadUiChanged() {
     const auto proof = g_focusLightIsolationTicket.load(std::memory_order_acquire);
     bool enabled = demand && proofQualified && proof == checkedProof;
     auto lease = g_steamLightGamepadLeaseState.load(std::memory_order_acquire);
+    if (deferRelease && demand && checkedProof == proof && previous && previous->enabled &&
+        previous->session == g_focusSessionSequence && previous->proof == proof && previous->lease == lease &&
+        lease && lease->nativeOnly && !lease->fallback.load(std::memory_order_acquire) &&
+        GetTickCount64() < lease->acknowledgedDeadline.load(std::memory_order_acquire)) return;
     if (enabled) {
         const bool nativeOnly = inputHostConfiguredPersona() == "disabled";
         if (!lease || lease->nativeOnly != nativeOnly || (lease->proof != checkedProof &&
@@ -363,6 +375,16 @@ static void steamLightGamepadUiChanged() {
     intent->serial = ++g_steamLightGamepadSerial;
     intent->session = g_focusSessionSequence;
     intent->enabled = enabled;
+    if (!enabled && previous) {
+        // Demand loss may have retired the lease already. Snapshot the original
+        // transition for the existing low-rate receipt, not every UI evaluation.
+        intent->busyWindowsAtRelease = previous->enabled && previous->lease ?
+            previous->lease->hostBusyWindows.load(std::memory_order_relaxed) : previous->busyWindowsAtRelease;
+        intent->releaseCause = !previous->enabled ? previous->releaseCause :
+            !demand ? "ui-demand-ended" : previous->session != intent->session ? "session-changed" :
+            !checkedProof ? "ticket-absent" : !proofQualified ? "ticket-revoked" :
+            checkedProof != proof ? "ticket-replaced" : "lease-fallback";
+    }
     intent->proof = enabled ? checkedProof : proof;
     intent->lease = lease;
     intent->deadline = enabled ? now + kSteamLightGamepadWireMs : g_steamLightGamepadReleaseUntil.load(std::memory_order_acquire);

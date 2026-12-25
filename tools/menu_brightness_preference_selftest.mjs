@@ -28,11 +28,20 @@ for(const side of ['ac','dc'])for(const kind of ['global','failure','activation'
  let settings={extensions:{bootModes:kind==='absent'?undefined:doc,other:5}}
  const original=JSON.parse(JSON.stringify(settings))
  let level=54,commits=0,fault='',game=null,activations=0,writes=0
- const journal=new Map()
+ const journal=new Map(),timers=new Set()
+ const clock={
+  setTimeout(cb,ms){
+   assert.equal(ms,1000)
+   const fire=()=>{timers.delete(fire);cb()}
+   timers.add(fire);return fire
+  },
+  clearTimeout(handle){timers.delete(handle)}
+ }
  const localStorage={getItem:k=>journal.get(k)??null,setItem:(k,v)=>journal.set(k,v),removeItem:k=>journal.delete(k)}
  const restore=evaluate(source('brightnessRestore'),{},{localStorage})
  const invoke=async(cmd,request)=>{
   assert.equal(cmd,'game.menuLevel')
+  if(kind==='global'&&commits>0)assert.equal(request.rememberGlobalBrightness,undefined,'automatic updates cannot own the boot preference')
   const args={...request,menuDocument:1,...('value' in request?{expiresAt:3500}:{})}
   const reply=JSON.parse(execFileSync(native,[],{input:JSON.stringify({level,settings,args,side,fault}),encoding:'utf8',timeout:5000}))
   level=reply.level
@@ -49,7 +58,7 @@ for(const side of ['ac','dc'])for(const kind of ['global','failure','activation'
   './gameCustomProfileTarget':{captureGameCustomProfileTarget:g=>g},
   './settingsRepository':{getSettingsGeneration:()=>1},
   './performanceSchedule':{loadGameCustomConfig:async()=>({entries:{'a.exe':{enabled:true,menuBrightness:75}}})}
- })
+ },clock)
  const hide=ui.showBrightness(false)
  await ui.refreshBrightness()
  assert.equal(ui.brightnessView.value.value,54)
@@ -89,6 +98,31 @@ for(const side of ['ac','dc'])for(const kind of ['global','failure','activation'
   assert.equal(commits,1)
   assert.equal(journal.size,0)
   assert.deepEqual(settings,expected)
+  // Exercise the same native handler on an automatic retry and on game exit.
+  for(const stage of ['create','verify']){
+   const prior=writes,put=localStorage.setItem,get=localStorage.getItem
+   game={exe:'a.exe',pid:2,processCreated:stage}
+   localStorage.setItem=(key,v)=>{
+    if(stage==='create')throw Error('journal create failed')
+    put(key,v)
+    localStorage.getItem=()=>{throw Error('journal readback failed')}
+   }
+   try{await ui.refreshBrightness()}finally{localStorage.setItem=put;localStorage.getItem=get}
+   assert.equal(timers.size,1);assert.equal(level,value);assert.equal(writes,prior)
+   const [fire]=timers
+   fire()
+   for(let i=0;i<20&&ui.brightnessBusy.value;i++)await new Promise(resolve=>setImmediate(resolve))
+   assert.equal(ui.brightnessBusy.value,false)
+   assert.equal(level,75);assert.equal(writes,prior+1)
+   assert.equal(journal.get('ymcc.menu.brightness.restore.v1:'+side),String(value))
+   assert.deepEqual(settings,expected)
+   game=null
+   await ui.refreshBrightness()
+   assert.equal(level,value);assert.equal(writes,prior+2)
+   assert.equal(commits,1);assert.equal(journal.size,0);assert.equal(timers.size,0)
+   assert.deepEqual(settings,expected)
+   console.log(side,stage,'retry and exit preserved boot settings')
+  }
  }else{
   assert.deepEqual(settings,original)
   assert.equal(commits,0)

@@ -21,6 +21,7 @@ export function projectWin4Replay(extract, runtime, cold, emit){
  assert.equal(ports.reduceRight((code,[original,port])=>code.replace(port,original),bound),worker.code);
  emit('win4-replay-model.inc','model',[extract(runtime,'psColdReclaimModelSupported')]);
  emit('win4-replay-methods.inc','cold',[
+  method('recordedNeptuneRoot','std::string recordedNeptuneRoot() const {'),
   method('targetAbsent','bool targetAbsent(const std::vector<std::string>& ids){'),
   method('exactPinnedTargetSeen','bool exactPinnedTargetSeen(const duty::AcceptedPsPin& pin) const {'),
   method('targetOriginMaySettle','bool targetOriginMaySettle(const duty::Obligation& group) const {'),

@@ -251,7 +251,8 @@ static void inputHostStopLocked(const char* reason) {
     // The post-hide wait already owns the selected HID and USB keys.
     const bool helloPreTargetTimeout = hadProcess && g_inputHostHello && !targetMayExist &&
         (postHideCleanupReason=="gpd-pre-hide-source-unproven" ||
-         postHideCleanupReason=="gpd-post-hide-cycle-unproven") &&
+         postHideCleanupReason=="gpd-post-hide-cycle-unproven" ||
+         postHideCleanupReason=="neptune-post-hide-source-unproven") &&
         g_inputHostSwitchRecoveryStartDeadline && inputHostStartProtectionNow()>=g_inputHostSwitchRecoveryStartDeadline;
     const auto stopIntent=g_inputHostVirtualIntentRevision.load(std::memory_order_acquire);
     g_psEndpointOwnership.captureRetirement(targetMayExist);
@@ -355,6 +356,21 @@ static void inputHostStopLocked(const char* reason) {
     bool processHandleClosePending = false;
     g_inputHostActive = false; // revoke publication before any pipe command.
     g_inputHostLifecycle = "quiescing";
+    if(ymcc::sonydual::host.load()){
+        ymcc::sonydual::feedback::close();
+        ymcc::sonydual::reader::stop();
+    }
+    neptuneDigital::releaseLocked();
+    if(!inputHostStopHoldsPhysicalVisibility(reason))neptuneVisibility::stop();
+    // The refresh can fail before PREPARE. Return only this HELLO owner's
+    // journal while the Host is still alive; SHUTDOWN cannot refresh it.
+    if(transportUsable && !targetMayExist && !helloPreTargetTimeout &&
+       postHideCleanupReason=="neptune-post-hide-source-unproven" &&
+       !g_wakeHoldPhysicalUnhide.load() && inputHostNeptuneJournalLocked() &&
+       g_hidHideVisibilityJournal.transactionId==g_inputHostRunId &&
+       g_hidHideVisibilityJournal.neptuneRefreshAcknowledged &&
+       !g_hidHideVisibilityJournal.preReleaseCycleAttempted)
+        inputHostRestoreVisibilityViaPipeLocked();
     if (transportUsable && targetMayExist) {
         // HC only advances its connected status after the backend operation
         // succeeds. Do not continue this ordered teardown after a failed

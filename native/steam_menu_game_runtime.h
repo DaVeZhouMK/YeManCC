@@ -233,7 +233,7 @@ static bool noTrackedMenuPid(const facts::TrackerSnapshot& observed,DWORD pid) n
 // Only used on a manual foreground QAM miss. A log encoding discrepancy
 // can constrain an existing, independently pinned receiver, never establish
 // a tracker binding, authorize a card repair or become a sleep target.
-static bool menuPathSpelling(const std::wstring& image,std::string_view logged){
+static bool menuPathSpelling(const std::wstring& image,std::string_view logged,bool retail,bool exactOnly=false){
     if(image.empty()||image.size()>32767||image.find(L'\0')!=image.npos||
        logged.empty()||logged.size()>4*32767||logged.find('\0')!=logged.npos)return false;
     const auto normalize=[](std::wstring path){
@@ -262,9 +262,24 @@ static bool menuPathSpelling(const std::wstring& image,std::string_view logged){
             path.data(),static_cast<int>(path.size()),TRUE)==CSTR_EQUAL;
     };
     const auto utf=decode(CP_UTF8,logged);
+    if(exactOnly)return !utf.empty()&&same(normalize(utf));
     if(!utf.empty()){
         auto path=normalize(utf);
         if(same(path))return true;
+        // Retail launchers can spell the child as D:\game\steam\..\platform\game.exe.
+        // Collapse one ordinary directory only, never resolve against the CWD,
+        // access the filesystem, or combine traversal with lossy path matching.
+        const auto parent=path.find(L"\\..\\");
+        if(parent!=path.npos){
+            if(!retail||parent<=3||path[1]!=L':'||path[2]!=L'\\'||
+               path.find_first_of(L":?*\"<>|\ufffd",2)!=path.npos||
+               path.find(L"\\\\",2)!=path.npos||path.find(L"\\.\\")!=path.npos||
+               path.find(L"\\..\\",parent+3)!=path.npos)return false;
+            const auto prev=path.rfind(L'\\',parent-1);
+            if(prev==path.npos||prev<2||parent<=prev+1||path[parent-1]==L'.'||path[parent-1]==L' ')return false;
+            path.erase(prev,parent+3-prev);
+            return same(path);
+        }
         // A loss marker may stand for ONE non-ASCII scalar in a directory.
         // Preserve every separator, all ASCII, and the entire executable name.
         if(path.find_first_of(L"?\ufffd")!=path.npos){
@@ -303,7 +318,7 @@ static bool menuPathSpelling(const std::wstring& image,std::string_view logged){
     }
     return false;
 }
-static facts::TrackerIdentity menuEncodingConstraint(const facts::TrackerSnapshot& observed,DWORD pid){
+static facts::TrackerIdentity menuPathConstraint(const facts::TrackerSnapshot& observed,DWORD pid,ULONGLONG edgeTime){
     const auto* source=observed.parsedSource.get();
     const auto& game=observed.key.observation.selectedGame;
     if(!pid||game.pid!=pid||observed.status!=facts::TrackerStatus::ParserUnknown||
@@ -316,8 +331,7 @@ static facts::TrackerIdentity menuEncodingConstraint(const facts::TrackerSnapsho
         auto found=rows.end();
         for(auto it=rows.begin();it!=rows.end();++it)if(it->pid==pid){
             if(found!=rows.end()||it->identityConflict||!it->sourceLine||!it->fullGameIdKnown||
-               !exactGameId(it->appid,it->fullGameId)||it->at<observed.earliestLocalSecond||
-               it->at>observed.latestLocalSecond)return rows.end();
+               !exactGameId(it->appid,it->fullGameId)||it->at<observed.earliestLocalSecond)return rows.end();
             found=it;
         }
         return found;
@@ -326,10 +340,39 @@ static facts::TrackerIdentity menuEncodingConstraint(const facts::TrackerSnapsho
     if(lifetime==source->processLifetime.inventory.members.end()||running==source->runningList.inventory.members.end()||
        lifetime->sourceLine!=running->sourceLine||lifetime->appid!=running->appid||
        lifetime->fullGameId!=running->fullGameId||lifetime->at!=running->at||lifetime->path!=running->path||
-       !menuPathSpelling(game.exactPath,lifetime->path))return {};
+       observed.latestLocalSecond.empty())return {};
+    const bool late=lifetime->at>observed.latestLocalSecond;
+    if(late){
+        // Steam may register the game 8-9 s after starting its script. Only
+        // this foreground QAM can use the late row, and only as a constraint
+        // on an existing exact host. Do not widen the shared tracker window.
+        if(!facts::fullShortcutIdentity(lifetime->fullGameId)||!game.birth||edgeTime<game.birth)return {};
+        constexpr ULONGLONG maxDelay=15*10000000ULL;
+        const auto through=SleepSteamRecovery::localSecond(game.birth+(std::min)(edgeTime-game.birth,maxDelay));
+        if(through.empty()||lifetime->at>through)return {};
+        // The same single script launch must remain in both inventories,
+        // preceding the child and within the original process birth window.
+        const auto anchor=[&](const facts::TrackerScopeProjection& scope){
+            unsigned line=0;
+            for(const auto& row:scope.inventory.members){
+                if(row.appid!=lifetime->appid||row.pid==pid||row.at<observed.earliestLocalSecond||
+                   row.at>observed.latestLocalSecond)continue;
+                if(line||!row.pid||row.identityConflict||!row.sourceLine||row.sourceLine>=lifetime->sourceLine||
+                   !row.fullGameIdKnown||row.fullGameId!=lifetime->fullGameId||
+                   !ymcc::sleepsteam::pathKey(row.path).ends_with("\\wscript.exe"))return 0u;
+                line=row.sourceLine;
+            }
+            return line;
+        };
+        const auto line=anchor(source->processLifetime);
+        if(!line||line!=anchor(source->runningList))return {};
+    }
+    if(!menuPathSpelling(game.exactPath,lifetime->path,lifetime->appid==lifetime->fullGameId,late))return {};
     return {lifetime->appid,lifetime->fullGameId};
 }
-// Some launchers log "..\bin\game.exe". This is only a constraint on an
+// Launchers can log "..\bin\game.exe" or just a sibling executable.
+// Reconstruct the full path from one earlier same-app launch, never
+// compare basenames alone. This is only a constraint on an
 // existing receiver, never a tracker binding or permission to publish a card.
 static DWORD relativeMenuApp(const facts::TrackerSnapshot& observed,DWORD pid){
     const auto* source=observed.parsedSource.get();
@@ -346,8 +389,16 @@ static DWORD relativeMenuApp(const facts::TrackerSnapshot& observed,DWORD pid){
         const auto child=std::find_if(rows.begin(),rows.end(),[&](const auto& row){return row.pid==pid;});
         if(child==rows.end()||child->identityConflict||!child->fullGameIdKnown||!child->appid||
            child->appid>0xffffffu||child->fullGameId!=child->appid||child->at<observed.earliestLocalSecond||
-           child->at>observed.latestLocalSecond||!child->path.starts_with("..\\")||
-           child->path.find_first_of(":/\0",3,3)!=std::string::npos||child->path.find("..",3)!=std::string::npos)return 0;
+           child->at>observed.latestLocalSecond)return 0;
+        // Ubisoft may log only this flag for the replacement PID. In that
+        // case require a prior complete image, not merely its directory.
+        const bool sameImage=child->path=="-uplay_steam_mode";
+        const bool up=child->path.starts_with("..\\");
+        const size_t skip=up?3u:child->path.starts_with(".\\")?2u:0u;
+        const auto tail=std::string_view(child->path).substr(skip);
+        if(tail.empty()||tail.find_first_of(":/\0",0,3)!=tail.npos||tail.find("..")!=tail.npos)return 0;
+        if(!up&&!sameImage&&(tail.find('\\')!=tail.npos||tail.size()<=4||
+           ymcc::sleepsteam::pathKey(std::string(tail.substr(tail.size()-4)))!=".exe"))return 0;
         unsigned matches=0;
         for(const auto& row:rows){
             if(&row==&*child)continue;
@@ -355,18 +406,23 @@ static DWORD relativeMenuApp(const facts::TrackerSnapshot& observed,DWORD pid){
             if(row.appid!=child->appid||!row.pid||row.identityConflict||!row.fullGameIdKnown||
                row.fullGameId!=child->fullGameId||!row.sourceLine||row.sourceLine>=child->sourceLine||
                row.at.empty()||row.at>child->at||row.path.size()<4||row.path.compare(1,2,":\\")!=0)continue;
+            // Several earlier PIDs may carry the same exact image. They
+            // are not possible receiver PIDs; only the foreground one is.
+            if(sameImage&&matches)continue;
             if(row.path==matchedLauncher&&child->path==matchedChild){
                 if(++matches>1)return 0;
                 continue;
             }
             const auto file=row.path.rfind('\\');
-            const auto parent=row.path.rfind('\\',file-1);
-            if(parent==std::string::npos||file<=parent+1||file+1>=row.path.size())continue;
-            const auto length=parent+1+(child->path.size()-3);
+            if(file==std::string::npos||file+1>=row.path.size())continue;
+            const auto parent=up?row.path.rfind('\\',file-1):file;
+            if(parent==std::string::npos||(up&&file<=parent+1))continue;
+            const auto length=sameImage?row.path.size():parent+1+tail.size();
             if(length>32767||length<game.exactPath.size())continue;
             std::string path;
             path.reserve(length);
-            path.append(row.path,0,parent+1).append(child->path,3);
+            if(sameImage)path=row.path;
+            else path.append(row.path,0,parent+1).append(tail);
             if(path.find('\0')!=std::string::npos)continue;
             std::wstring wide(path.size(),L'\0');
             const int count=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,path.data(),static_cast<int>(path.size()),
@@ -427,12 +483,12 @@ static json run(DWORD account,json request,const std::function<bool()>& allowed,
         if(mustKeepGame||request.value("operation",std::string())!="menu.button"||
            request.value("menu",std::string())!="quick-access")return earlyRefusal("steam-qam-origin-no-replay");
         if(!actionCurrent())return earlyRefusal("steam-menu-game-origin-changed");
-        if(origin->source==Source::SteamMain||origin->source==Source::YmccIdle){
+        if(origin->source==Source::SteamMain||origin->source==Source::YmccIdle||origin->source==Source::NeptuneIdle){
             const auto identity=g_steamSettingsObserver.identitySnapshot();
             if(!identity||identity->presence!=1||!identity->session.pid||!identity->session.created||
                identity->session.created>origin->edgeTime)return earlyRefusal("steam-qam-main-session-unavailable");
             const auto mainCurrent=[&]{return actionCurrent()&&g_steamSettingsObserver.sameIdentityEpoch(identity)&&
-                (origin->source==Source::YmccIdle||(origin->steamBirth==identity->session.created&&
+                (origin->source==Source::YmccIdle||origin->source==Source::NeptuneIdle||(origin->steamBirth==identity->session.created&&
                  origin->steamMainProcess&&nativeSteamQamMainSurface(origin->window)&&
                  WaitForSingleObject(origin->steamMainProcess.get(),0)==WAIT_TIMEOUT));};
             // Preserve the original gesture across CDP queuing and first-plugin wait.
@@ -679,7 +735,7 @@ static json run(DWORD account,json request,const std::function<bool()>& allowed,
     facts::TrackerIdentity receiverConstraint{};
     if(existingOnly&&!noTrackedMenuPid(*association.observation,game.pid)){
         if(const auto app=relativeMenuApp(*association.observation,game.pid))receiverConstraint={app,app};
-        else receiverConstraint=menuEncodingConstraint(*association.observation,game.pid);
+        else receiverConstraint=menuPathConstraint(*association.observation,game.pid,origin->edgeTime);
         if(!receiverConstraint.appid)return refused("steam-menu-game-not-tracked","menu-game-tracker-association");
     }
     if(negative&&!existingOnly)return origin?refused("steam-menu-game-not-tracked","menu-game-tracker-association"):fallback();

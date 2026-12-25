@@ -31,7 +31,7 @@ static json request(const json& a){
     const auto before=id(current);
     const auto orientation=current.dmDisplayOrientation;
     json options=json::array();
-    const auto target=a.value("target",std::string{});
+    auto target=a.value("target",std::string{});
     bool base=false,found=false;
     DEVMODEW next=current;
     for(const auto& mode:modes){
@@ -50,19 +50,36 @@ static json request(const json& a){
             (actual.dmFields&DM_DISPLAYORIENTATION)&&id(actual)==expected;
     };
     if(!unchanged(before))return nullptr;
-    if(target.empty())return {{"key",key},{"angle",orientation},{"current",before},{"options",options}};
+    // Explicit Y action only. Neither a profile nor a resolution edit may rotate.
+    const bool rotate=a.contains("rotateTo");
+    if(rotate){
+        const auto& angle=a.at("rotateTo");
+        if(!target.empty()||!angle.is_number_unsigned()||angle.get<unsigned long long>()>3||
+           a.value("expected",std::string{})!=before||a.value("key",std::string{})!=key||
+           current.dmPelsWidth==current.dmPelsHeight)return nullptr;
+        const DWORD requested=angle.get<DWORD>();
+        if(orientation==requested)return {{"ok",true},{"current",before}};
+        if((orientation^requested)&1u)std::swap(next.dmPelsWidth,next.dmPelsHeight);
+        next.dmDisplayOrientation=requested;
+        target=id(next);
+        found=true;
+    }else if(target.empty()){
+        return {{"key",key},{"angle",orientation},{"current",before},{"options",options},
+                {"canRotate",current.dmPelsWidth!=current.dmPelsHeight}};
+    }
     if(!found||a.value("expected",std::string{})!=before||a.value("key",std::string{})!=key)return nullptr;
     if(target!=before){
         const auto expires=a.value("expires",0ULL);
         const auto valid=[&]{const auto now=ymcc::desktophud::wallNow();return expires>now&&expires<=now+5000;};
         HardwareWriteLease lease("game.menuDisplay");
         next.dmFields=DM_PELSWIDTH|DM_PELSHEIGHT|DM_DISPLAYFREQUENCY;
+        if(rotate)next.dmFields|=DM_DISPLAYORIENTATION;
         if(!valid()||ChangeDisplaySettingsExW(device.c_str(),&next,nullptr,CDS_TEST,nullptr)!=DISP_CHANGE_SUCCESSFUL||
-           !unchanged(before)||!valid())return nullptr;
+           !unchanged(before)||!valid()||id(next)!=target)return nullptr;
         check();
-        // Session only: do not send rotation fields or persist to the registry.
+        // Session only. Profile changes never send orientation or persist a registry mode.
         if(ChangeDisplaySettingsExW(device.c_str(),&next,nullptr,0,nullptr)!=DISP_CHANGE_SUCCESSFUL)return nullptr;
     }
-    return {{"ok",unchanged(target)}};
+    return {{"ok",unchanged(target)},{"current",target}};
 }
 }

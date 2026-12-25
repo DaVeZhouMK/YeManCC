@@ -3,7 +3,7 @@
 #include "log_snapshot_state.h"
 #include <thread>
 static std::mutex g_nativeLifecycleLogMx;
-static std::ofstream g_nativeLifecycleLog;
+static std::ofstream g_nativeLifecycleLog, g_nativeDetailLog;
 /* ACTUAL_NATIVE_LIFECYCLE_SOURCE_BOUNDARY */
 static std::mutex g_domainLogMx;
 /* ACTUAL_DOMAIN_LOG_SOURCE_BOUNDARY */
@@ -81,6 +81,17 @@ int wmain(int argc,wchar_t** argv) {
     const ymcc::logexport::SnapshotSourceSync gamepadBoundary=/* ACTUAL_VIRTUAL_GAMEPAD_SOURCE_BOUNDARY */;
     const ymcc::logexport::SnapshotSourceSync samplesBoundary=/* ACTUAL_VIRTUAL_GAMEPAD_SAMPLES_SOURCE_BOUNDARY */;
     const ymcc::logexport::SnapshotSourceSync gyroBoundary=/* ACTUAL_GYRO_SAMPLES_SOURCE_BOUNDARY */;
+    const ymcc::logexport::SnapshotSourceSync framesBoundary=/* ACTUAL_VIRTUAL_GAMEPAD_FRAMES_SOURCE_BOUNDARY */;
+    const auto frames=root/L"virtual-gamepad-frames.log", frameHistory=root/L"virtual-gamepad-frames.log.1";
+    auto& framesStream=g_domainLogStreams[5];
+    const std::string frameRow=R"({"event":"input-host-frame-evidence","formatVersion":2,"frameScopeSchema":1,"snapshotReason":"periodic","diagnosticOnly":true,"diagnosticRecoveryReoffer":false})";
+    put(frameHistory,frameRow+'\n');
+    put(root/L"expected-frames.log.1",frameRow+'\n');
+    put(root/L"expected-frames.log",frameRow+'\n'+frameRow+'\n'+frameRow+'\n'+frameRow+'\n');
+    check("frames-pending-before-open",framesStream.append(frames.wstring(),frameRow,2000,false,512000,noRotate)&&
+          framesStream.append(frames.wstring(),frameRow,2001,false,512000,noRotate)&&
+          framesStream.append(frames.wstring(),frameRow,2002,false,512000,noRotate)&&
+          framesStream.append(frames.wstring(),frameRow,2003,false,512000,noRotate)&&framesStream.pendingRows()==3);
     const auto gyroSamples=root/L"gyro-motion-samples.log";
     auto& gyroStream=g_domainLogStreams[3];
     const std::string gyroRow=R"({"event":"gyro-status-second"})";
@@ -151,6 +162,7 @@ int wmain(int argc,wchar_t** argv) {
             }
             return flushed;
         },"virtualGamepadSamplesWriterBoundary"},
+        {frames.wstring(),framesBoundary,"virtualGamepadFramesWriterBoundary"},
         {gyroSamples.wstring(),gyroBoundary,"gyroMotionSamplesWriterBoundary"},
         {captureLog.wstring(),[&](const auto& capture){
             ++captureCalls;
@@ -196,9 +208,11 @@ int wmain(int argc,wchar_t** argv) {
     const auto boundaryZip=root/L"writer-boundary.zip";
     const auto boundaryArchive=createTarArchiveWithRetry(boundaryZip.wstring(),
         {gamepad.wstring(),previous.wstring(),samples.wstring(),sampleHistory.wstring(),monitor.wstring(),captureLog.wstring(),captureHistory.wstring(),
-         tdpLog.wstring(),tdpDetailLog.wstring(),tdpHistory.wstring(),gyroSamples.wstring()}, {}, {}, nullptr, nullptr, &writers);
+         tdpLog.wstring(),tdpDetailLog.wstring(),tdpHistory.wstring(),gyroSamples.wstring(),frames.wstring(),frameHistory.wstring()}, {}, {}, nullptr, nullptr, &writers);
     check("gyro-samples-flushed-at-open",gyroStream.pendingRows()==0);
     gyroStream.close();
+    check("frames-flushed-at-open",framesStream.pendingRows()==0);
+    framesStream.close();
     check("active-callbacks-ran-once-and-virtual-writer-unlocked-before-copy",writerUnlocked&&gamepadCalls==1&&monitorCalls==1);
     check("sample and event flushes are independent and only active source is synchronized",
           sampleStillPending&&sampleWriterUnlocked&&sampleCalls==1&&fspath::exists(sampleRotated));
@@ -375,6 +389,98 @@ int wmain(int argc,wchar_t** argv) {
         badResidentPack.ok&&badResidentPack.attempts==1&&badResidentPack.cleanupOk&&badResidentPack.snapshotWriterFlushFailures==1&&
         badResidentPack.snapshotBoundaryWarnings==0&&badResidentPack.snapshotInspectionFailures==0);
 
+    const auto nativeDetailLogPath=(root/L"native-detail.log").wstring();
+    const auto detailCopy=root/L"detail-clock-copy.log";
+    g_nativeDetailLog.open(fspath::path(nativeDetailLogPath),std::ios::binary|std::ios::app);
+    g_nativeDetailLog<<"{}\n";
+    ArchiveWriterSource actualDetail=/* ACTUAL_NATIVE_DETAIL_WRITER_SOURCE */;
+    const auto beforeSize=GetTickCount64();
+    SnapshotCopyEvidence detailObservation;
+    DWORD detailError=0;
+    const bool detailCopied=snapshotSharedLog(nativeDetailLogPath,detailCopy,detailError,0,&detailObservation,
+        &actualDetail.lockAndFlush,actualDetail.boundaryField);
+    const auto afterSize=GetTickCount64();
+    g_nativeDetailLog.close();
+    const auto clockCopy=snapshotCopyEvidence(detailObservation);
+    check("native-detail-size-clock-at-locked-open",detailCopied&&detailError==0&&detailObservation.sourceBytesAtOpen==3&&
+        beforeSize<=detailObservation.writerSizeTickMs&&detailObservation.writerSizeTickMs<=afterSize&&
+        detailObservation.writerSizeUtc100ns>0&&clockCopy.contains("writerSizeClockV1")&&
+        clockCopy.at("writerSizeClockV1").at("tickMs")==std::to_string(detailObservation.writerSizeTickMs)&&
+        clockCopy.at("writerSizeClockV1").at("utc100ns")==std::to_string(detailObservation.writerSizeUtc100ns));
+
+    // One synthetic operation, real locked source captures and ordinary packer.
+    const auto clockZip=root/L"writer-clock-intake.zip";
+    const auto clockManifest=root/L"YeManCC-export-manifest.txt";
+    const auto clockAvailability=root/L"log-export-availability.json";
+    const auto writeClockReceipts=[&](const std::string& ordinal){
+        const auto tickText=std::to_string(GetTickCount64());
+        const json clockOp={{"schema",1},{"id","37-"+tickText+"-"+ordinal},{"writerPid",37},
+            {"writerProcessCreation100ns","92"},{"ordinal",ordinal},{"startedTickMs",tickText},
+            {"scope","admitted-ordinary-log-export;diagnostic-correlation-only"}};
+        put(clockManifest,"processId=37\nexportOperation="+clockOp.dump()+"\n");
+        json buffer;
+        {
+            std::lock_guard<std::mutex> lock(g_domainLogMx);
+            buffer={{"schemaVersion",1},{"writerPid",37},{"counterLimit",9007199254740991ULL},
+                {"domainSnapshotTickMs",std::to_string(GetTickCount64())},
+                {"evidenceScope","current-Native-owned-buffer-slots;not-file-write-or-whole-history-proof"},
+                {"snapshotAtomicAcrossSinks",false},{"fileWriteProof",false},
+                {"sinks",json::array({bufferedLogEvidence("gyro-motion-samples.log",gyroStream.evidenceSnapshot()),
+                                      bufferedLogEvidence("virtual-gamepad-frames.log",framesStream.evidenceSnapshot()),
+                                  bufferedLogEvidence("virtual-gamepad.log",stream.evidenceSnapshot())})}};
+        }
+        put(clockAvailability,json({{"schemaVersion",1},{"files",json::array()},{"exportOperation",clockOp},
+            {"bufferedNativeLogEvidence",buffer},
+            {"evidenceScope","discovery-before-snapshot-not-packed-byte-proof"}}).dump());
+        return clockOp;
+    };
+    const auto beforeZip=root/L"before-rotation.zip";
+    const auto beforeOp=writeClockReceipts("1");
+    const std::vector<ArchiveWriterSource> beforeWriters{
+        {frames.wstring(),framesBoundary,"virtualGamepadFramesWriterBoundary"},
+        {gyroSamples.wstring(),gyroBoundary,"gyroMotionSamplesWriterBoundary"}};
+    const auto beforePack=createTarArchiveWithRetry(beforeZip.wstring(),
+        {gyroSamples.wstring(),frames.wstring(),clockAvailability.wstring()},
+        root.wstring(),clockManifest.filename().wstring(),nullptr,&beforeOp,&beforeWriters);
+    check("pre-rotation-gyro-packed",beforePack.ok&&beforePack.attempts==1&&beforePack.cleanupOk);
+    Sleep(32); // Fixture only: separate the two GetTickCount64 observation windows.
+    const auto clockOp=writeClockReceipts("2");
+    // Drive a real active-file rollover after availability but before the
+    // packer captures the gyro source. Other lanes must not inherit the delta.
+    const auto gyroPrior=root/L"gyro-motion-samples.log.1";
+    {
+        std::lock_guard<std::mutex> lock(g_domainLogMx);
+        check("gyro-rotated-between-availability-and-open",
+            gyroStream.append(gyroSamples.wstring(),gyroRow,GetTickCount64(),true,64,
+                ymcc::logging::rotateLogHistory) &&
+            fspath::file_size(gyroPrior)==3*(gyroRow.size()+1));
+    }
+    // Hold only this fixture file without FILE_SHARE_DELETE. Append can
+    // reopen it, but the real history replacement must fail independently.
+    framesStream.close();
+    const auto heldFrame=CreateFileW(frames.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,
+        nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+    check("frame-file-held-for-rotation",heldFrame!=INVALID_HANDLE_VALUE);
+    {
+        std::lock_guard<std::mutex> lock(g_domainLogMx);
+        check("frame-replacement-failed-but-append-accepted",
+            framesStream.append(frames.wstring(),frameRow,GetTickCount64(),true,1,ymcc::logging::rotateLogHistory) &&
+            framesStream.evidenceSnapshot().rotation.replaceErrors==1);
+    }
+    if(heldFrame!=INVALID_HANDLE_VALUE)CloseHandle(heldFrame);
+    const std::vector<ArchiveWriterSource> clockWriters{residentWriters[0],actualDetail,
+        {frames.wstring(),framesBoundary,"virtualGamepadFramesWriterBoundary"},
+        {gyroSamples.wstring(),gyroBoundary,"gyroMotionSamplesWriterBoundary"},
+        {gamepad.wstring(),gamepadBoundary,"virtualGamepadWriterBoundary"}};
+    const auto clockPack=createTarArchiveWithRetry(clockZip.wstring(),
+        {resident.wstring(),nativeDetailLogPath,gyroSamples.wstring(),gyroPrior.wstring(),
+         frames.wstring(),gamepad.wstring(),clockAvailability.wstring()},
+        root.wstring(),clockManifest.filename().wstring(),nullptr,&clockOp,&clockWriters);
+    gyroStream.close();
+    framesStream.close();
+    check("clock-operation-packed-all-three-active-files",clockPack.ok&&clockPack.attempts==1&&clockPack.cleanupOk&&
+        clockPack.snapshotWriterFlushFailures==0&&clockPack.snapshotAttemptContextEvidenceBuildFailures==0);
+
     const auto missingResident=missingDir/L"native-lifecycle.log";
     residentWriters[0].path=missingResident.wstring();
     const auto missingResidentPack=createTarArchiveWithRetry((root/L"missing-resident.zip").wstring(),
@@ -421,7 +527,7 @@ int wmain(int argc,wchar_t** argv) {
     unsigned failures=0;for(const auto& row:checks)if(!row["pass"].get<bool>())++failures;
     std::cout<<json({{"selection","rotation"},{"checks",checks},{"failures",failures},
         {"realApplicationSteamOrPowerActions",false},{"archive",W2U((root/L"rotation.zip").wstring())},
-        {"writerBoundaryArchive",W2U(boundaryZip.wstring())},{"focusBoundaryArchive",W2U(focusZip.wstring())},
+        {"beforeRotationArchive",W2U(beforeZip.wstring())},{"clockIntakeArchive",W2U(clockZip.wstring())},{"writerBoundaryArchive",W2U(boundaryZip.wstring())},{"focusBoundaryArchive",W2U(focusZip.wstring())},
         {"tdpFlushFailureArchive",W2U(failedTdpZip.wstring())},
         {"residentArchive",W2U(residentZip.wstring())},{"residentFlushFailureArchive",W2U(residentBadZip.wstring())},
         {"residentCopyFailures",residentCarried},

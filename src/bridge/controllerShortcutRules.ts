@@ -1,3 +1,5 @@
+import { NATIVE_DEFAULT_SHORTCUTS } from './controllerDefaultTable';
+export { NATIVE_DEFAULT_SHORTCUTS } from './controllerDefaultTable';
 import { parseKeyboardSequence } from './controllerKeyboardSequence';
 import { CONTROLLER_PERSONA_OPTIONS, migrateControllerPersona } from './controllerPersona';
 import { isRadialTestingEnabled } from '../radial/testingState';
@@ -143,28 +145,6 @@ export function normalizeOemKeysSnapshot(raw: unknown): OemKeysSnapshot {
 }
 export type ControllerShortcutRuleOrigin = 'native-default' | 'custom';
 
-/**
- * Actions already owned by the original YMCC shortcut route.
- * 2026-09-28 用户裁决：默认定义由此表维护，作为**隐藏模板**——
- *   · 无配置时自动生成初始规则（自动配置）；
- *   · “恢复默认快捷键”用它整体复写当前配置；
- *   · 不再作为占用预留拦截自定义规则（自定义可以改一切）。
- * 运行时执行层未变：默认动作仍由 native 既有路由承担（受原生开关门控），
- * keyboard.* 规则由规则表执行。
- */
-export const NATIVE_DEFAULT_SHORTCUTS: ReadonlyArray<{
-  defaultKey: 'enabled' | 'bDoubleMinimize' | 'tdpShortcut' | 'fpsShortcut' | 'killGame' | 'openKeyboard' | 'returnDesktop' | 'mouseToggle';
-  actionId: string;
-}> = [
-  { defaultKey: 'enabled', actionId: 'window.summon' },
-  { defaultKey: 'bDoubleMinimize', actionId: 'window.hideToTray' },
-  { defaultKey: 'tdpShortcut', actionId: 'power.tdpAdjust' },
-  { defaultKey: 'fpsShortcut', actionId: 'display.brightnessAdjust' },
-  { defaultKey: 'killGame', actionId: 'game.killCurrent' },
-  { defaultKey: 'openKeyboard', actionId: 'os.openTouchKeyboard' },
-  { defaultKey: 'returnDesktop', actionId: 'os.returnDesktop' },
-  { defaultKey: 'mouseToggle', actionId: 'mouse.toggle' },
-];
 /** A shortcut is recorded into four ordered slots; the first slot is required. */
 export const CONTROLLER_SHORTCUT_MIN_INPUTS = 1;
 export const CONTROLLER_SHORTCUT_MAX_INPUTS = 4;
@@ -220,145 +200,150 @@ export const CONTROLLER_TRIGGER_OPTIONS = [
   { value: 'press', label: '按下' }, { value: 'hold', label: '长按' }, { value: 'release', label: '松开' },
   { value: 'double', label: '双击' }, { value: 'repeat', label: '连发' },
 ];
-const amountOptions = (unit: string) => Array.from({ length: 20 }, (_, index) => ({ value: String(index + 1), label: `${index + 1}${unit}` }));
-const numberKeyboardOptions = [
-  ...Array.from({ length: 10 }, (_, index) => ({ value: `Digit${index}`, label: String(index) })),
-  ...Array.from({ length: 24 }, (_, index) => ({ value: `F${index + 1}`, label: `F${index + 1}` })),
-  ...Array.from({ length: 10 }, (_, index) => ({ value: `Numpad${index}`, label: `数字区 ${index}` })),
-  ...[{ value: 'NumLock', label: 'Num' }, { value: 'NumpadDivide', label: '数字区 /' }, { value: 'NumpadMultiply', label: '数字区 *' }, { value: 'NumpadSubtract', label: '数字区 -' }, { value: 'NumpadAdd', label: '数字区 +' }, { value: 'NumpadDecimal', label: '数字区 .' }, { value: 'NumpadEnter', label: '数字区 Enter' }],
-];
-const symbolKeyboardOptions = [
-  { value: 'Backquote', label: '~' }, { value: 'Digit1', label: '!' }, { value: 'Digit2', label: '@' },
-  { value: 'Digit3', label: '#' }, { value: 'Digit4', label: '$' }, { value: 'Digit5', label: '%' },
-  { value: 'Digit6', label: '^' }, { value: 'Digit7', label: '&' }, { value: 'Digit8', label: '*' },
-  { value: 'Digit9', label: '(' }, { value: 'Digit0', label: ')' }, { value: 'Minus', label: '_' },
-  { value: 'Equal', label: '+' },
-  { value: 'BracketLeft', label: '{' }, { value: 'BracketRight', label: '}' }, { value: 'Backslash', label: '|' }, { value: 'Semicolon', label: ':' }, { value: 'Quote', label: '"' }, { value: 'Comma', label: '<' }, { value: 'Period', label: '>' }, { value: 'Slash', label: '?' },
-];
-const letterKeyboardOptions = Array.from({ length: 26 }, (_, index) => {
-  const letter = String.fromCharCode(65 + index);
-  return { value: `Key${letter}`, label: letter };
-});
-const leftKeyboardFunctionOptions = [
-  { value: 'Tab', label: 'Tab' }, { value: 'Space', label: 'Space' },
-  { value: 'Backquote', label: '`' }, { value: 'Minus', label: '-' }, { value: 'Equal', label: '=' }, { value: 'BracketLeft', label: '[' }, { value: 'BracketRight', label: ']' }, { value: 'Backslash', label: '\\' }, { value: 'Semicolon', label: ';' }, { value: 'Quote', label: "'" }, { value: 'Comma', label: ',' }, { value: 'Period', label: '.' }, { value: 'Slash', label: '/' },
-  { value: 'ShiftLeft', label: 'Shift' }, { value: 'AltLeft', label: 'Alt' },
-  { value: 'Enter', label: 'Enter' }, { value: 'MetaLeft', label: 'Win' },
-  { value: 'CapsLock', label: 'Caps' }, { value: 'Escape', label: 'Esc' },
-  { value: 'ControlLeft', label: 'Ctrl' }, { value: 'Backspace', label: '退格' },
-];
-const rightKeyboardFunctionOptions = [
-  { value: 'ShiftRight', label: '右 Shift' }, { value: 'AltRight', label: '右 Alt' }, { value: 'ControlRight', label: '右 Ctrl' }, { value: 'MetaRight', label: '右 Win' }, { value: 'ContextMenu', label: '菜单' },
-  { value: 'ArrowUp', label: '↑' }, { value: 'ArrowDown', label: '↓' }, { value: 'ArrowLeft', label: '←' }, { value: 'ArrowRight', label: '→' },
-  { value: 'PrintScreen', label: '截图' }, { value: 'ScrollLock', label: 'Scroll' }, { value: 'Pause', label: 'Pause' },
-  { value: 'Insert', label: 'Insert' }, { value: 'Home', label: 'Home' }, { value: 'PageUp', label: 'PgUp' },
-  { value: 'Delete', label: 'Delete' }, { value: 'End', label: 'End' }, { value: 'PageDown', label: 'PgDn' },
-];
+// Only allocate editor choices in chunks using the schema. Keep this factory
+// side-effect free; availability getters must still read live testing state.
+function createShortcutActions(): ControllerShortcutAction[] {
+  const amountOptions = (unit: string) => Array.from({ length: 20 }, (_, index) => ({ value: String(index + 1), label: `${index + 1}${unit}` }));
+  const numberKeyboardOptions = [
+    ...Array.from({ length: 10 }, (_, index) => ({ value: `Digit${index}`, label: String(index) })),
+    ...Array.from({ length: 24 }, (_, index) => ({ value: `F${index + 1}`, label: `F${index + 1}` })),
+    ...Array.from({ length: 10 }, (_, index) => ({ value: `Numpad${index}`, label: `数字区 ${index}` })),
+    ...[{ value: 'NumLock', label: 'Num' }, { value: 'NumpadDivide', label: '数字区 /' }, { value: 'NumpadMultiply', label: '数字区 *' }, { value: 'NumpadSubtract', label: '数字区 -' }, { value: 'NumpadAdd', label: '数字区 +' }, { value: 'NumpadDecimal', label: '数字区 .' }, { value: 'NumpadEnter', label: '数字区 Enter' }],
+  ];
+  const symbolKeyboardOptions = [
+    { value: 'Backquote', label: '~' }, { value: 'Digit1', label: '!' }, { value: 'Digit2', label: '@' },
+    { value: 'Digit3', label: '#' }, { value: 'Digit4', label: '$' }, { value: 'Digit5', label: '%' },
+    { value: 'Digit6', label: '^' }, { value: 'Digit7', label: '&' }, { value: 'Digit8', label: '*' },
+    { value: 'Digit9', label: '(' }, { value: 'Digit0', label: ')' }, { value: 'Minus', label: '_' },
+    { value: 'Equal', label: '+' },
+    { value: 'BracketLeft', label: '{' }, { value: 'BracketRight', label: '}' }, { value: 'Backslash', label: '|' }, { value: 'Semicolon', label: ':' }, { value: 'Quote', label: '"' }, { value: 'Comma', label: '<' }, { value: 'Period', label: '>' }, { value: 'Slash', label: '?' },
+  ];
+  const letterKeyboardOptions = Array.from({ length: 26 }, (_, index) => {
+    const letter = String.fromCharCode(65 + index);
+    return { value: `Key${letter}`, label: letter };
+  });
+  const leftKeyboardFunctionOptions = [
+    { value: 'Tab', label: 'Tab' }, { value: 'Space', label: 'Space' },
+    { value: 'Backquote', label: '`' }, { value: 'Minus', label: '-' }, { value: 'Equal', label: '=' }, { value: 'BracketLeft', label: '[' }, { value: 'BracketRight', label: ']' }, { value: 'Backslash', label: '\\' }, { value: 'Semicolon', label: ';' }, { value: 'Quote', label: "'" }, { value: 'Comma', label: ',' }, { value: 'Period', label: '.' }, { value: 'Slash', label: '/' },
+    { value: 'ShiftLeft', label: 'Shift' }, { value: 'AltLeft', label: 'Alt' },
+    { value: 'Enter', label: 'Enter' }, { value: 'MetaLeft', label: 'Win' },
+    { value: 'CapsLock', label: 'Caps' }, { value: 'Escape', label: 'Esc' },
+    { value: 'ControlLeft', label: 'Ctrl' }, { value: 'Backspace', label: '退格' },
+  ];
+  const rightKeyboardFunctionOptions = [
+    { value: 'ShiftRight', label: '右 Shift' }, { value: 'AltRight', label: '右 Alt' }, { value: 'ControlRight', label: '右 Ctrl' }, { value: 'MetaRight', label: '右 Win' }, { value: 'ContextMenu', label: '菜单' },
+    { value: 'ArrowUp', label: '↑' }, { value: 'ArrowDown', label: '↓' }, { value: 'ArrowLeft', label: '←' }, { value: 'ArrowRight', label: '→' },
+    { value: 'PrintScreen', label: '截图' }, { value: 'ScrollLock', label: 'Scroll' }, { value: 'Pause', label: 'Pause' },
+    { value: 'Insert', label: 'Insert' }, { value: 'Home', label: 'Home' }, { value: 'PageUp', label: 'PgUp' },
+    { value: 'Delete', label: 'Delete' }, { value: 'End', label: 'End' }, { value: 'PageDown', label: 'PgDn' },
+  ];
 
-export const CONTROLLER_SHORTCUT_ACTIONS: ControllerShortcutAction[] = [
-  { id: 'radial.summon', label: '呼出触摸轮盘', category: '窗口', scope: 'native-global', get available() { return isRadialTestingEnabled(); } },
-  { id: 'window.summon', label: '呼出 YMCC', category: '窗口', scope: 'native-global', available: true },
-  { id: 'window.hideToTray', label: '隐藏 YMCC', category: '窗口', scope: 'native-global', available: true },
-  { id: 'os.switchProgram', label: '切换程序', category: '系统', scope: 'hybrid', available: true },
-  { id: 'monitor.toggle', label: '监控总开关', category: '系统', scope: 'hybrid', available: true,
-    parameters: [{ id: 'operation', label: '操作', type: 'select', default: 'toggle', options: [{value:'toggle',label:'开启 / 关闭切换'},{value:'show',label:'开启监控'},{value:'hide',label:'关闭监控'}] }] },
-  { id: 'display.frameRateControl', label: '锁帧控制', category: '性能', scope: 'hybrid', available: true,
-    description: '沿用当前供电侧与现有游戏专属配置的独立锁帧，不改变性能调度档位。',
-    parameters: [{ id:'operation',label:'操作',type:'select',default:'toggle',options:[{value:'toggle',label:'关闭锁帧 / 指定帧率切换'},{value:'set',label:'设置指定帧率'}]},
-      {id:'fps',label:'指定帧率',type:'select',default:'60',options:[15,20,25,30,40,45,50,60,72,90,120,144,165,200,240,300].map(fps=>({value:String(fps),label:fps+' FPS'}))}] },
-  { id: 'fan.switchPreset', label: '风扇预设切换', category: '性能', scope: 'hybrid', available: true,
-    description: '选择已有预设曲线；风扇控制关闭时只保存选择，不自动开启控制。',
-    parameters: [{id:'preset',label:'预设',type:'select',default:'next',options:[{value:'next',label:'循环切换已有预设'},{value:'soft',label:'轻柔转速'},{value:'balanced',label:'均衡转速'},{value:'aggressive',label:'暴力转速'}]}] },
-  { id: 'app.launchQuickApp', label: '启动快捷应用', category: '系统', scope: 'hybrid', available: true,
-    description: '选择当前快捷应用列表中的项目，按保存路径识别，不因列表重新排序启动其他应用。',
-    parameters: [{id:'appPath',label:'快捷应用',type:'select',default:'',options:[]}] },
-  { id: 'app.exit', label: '退出软件', category: '窗口', scope: 'native-global', available: false },
-  { id: 'os.returnDesktop', label: '返回桌面', category: '系统', scope: 'native-global', available: true },
-  { id: 'game.killCurrent', label: '结束当前游戏', category: '游戏', scope: 'native-global', available: true },
-  { id: 'os.gameRecord', label: '开始 / 停止录制', category: '系统', scope: 'native-global', available: true, description: '回到当前游戏，按一次开始录制，再按一次停止。' },
-  { id: 'os.gameScreenshot', label: '截图', category: '系统', scope: 'native-global', available: true, description: '回到当前游戏，5 秒后截图。' },
-  { id: 'os.openTouchKeyboard', label: '打开触控键盘', category: '系统', scope: 'native-global', available: true },
-  { id: 'mouse.toggle', label: '模拟鼠标开关', category: '输入', scope: 'native-global', available: true, description: '手动开启／关闭' },
-  { id: 'mouse.cycle', label: '模拟鼠标模式切换', category: '输入', scope: 'native-global', available: true, description: '关闭 → 自动 → 开启 → 关闭' },
-  {
-    id: 'input.frontendButton', label: '前端呼出按钮', category: '输入', scope: 'native-global', available: true,
-    description: 'Steam 键和三点键与触摸专用键使用同一 Steam 菜单通道，无需虚拟手柄。PS / Xbox 需对应虚拟手柄；Gamebar 发送 Win+G。不切换预设。',
-    parameters: [{ id: 'button', label: '呼出按钮', type: 'select', default: 'steam', options: [
-      { value: 'steam', label: 'Steam 键' }, { value: 'steamQuickAccess', label: 'Steam 三点键' }, { value: 'ps', label: 'PS' },
-      { value: 'xbox', label: 'Xbox' }, { value: 'gamebar', label: 'Gamebar【Win+G】' },
-    ] }],
-  },
-  {
-    id: 'input.gyroToggle', label: '陀螺仪预设切换', category: '输入', scope: 'native-global', available: true,
-    description: '已开启则关闭，已关闭则按所选预设开启。仅本次运行生效，不记忆开关或改写预设；全局与游戏专用配置都可使用。',
-    parameters: [{ id: 'preset', label: '开启预设', type: 'select', default: 'fps', options: [
-      { value: 'fps', label: 'FPS射击' }, { value: 'racing', label: '赛车' },
-      { value: 'custom', label: '自定义' }, { value: 'steam', label: 'Steam' },
-    ] }],
-  },
-  { id: 'input.gyroPower', label: '陀螺仪开关', category: '输入', scope: 'native-global', available: true, description: '关闭 ↔ 开启 · 保持当前预设' },
-  {
-    id: 'input.virtualGamepadToggle', label: '虚拟手柄开关', category: '输入', scope: 'native-global', available: true,
-    description: '已开启则关闭，已关闭则按所选预设开启。仅本次运行生效，不记忆开关或改写全局/游戏专用配置。',
-    parameters: [{ id: 'preset', label: '开启预设', type: 'select', default: 'steamdeck', options: [
-      ...CONTROLLER_PERSONA_OPTIONS.filter(option => option.value !== 'disabled'),
-    ] }],
-  },
-  {
-    id: 'keyboard.numeric', label: '数字键盘', category: '键盘', scope: 'native-global', available: true,
-    parameters: [{ id: 'key', label: '按键', type: 'select', presentation: 'key-grid', gridColumns: 11, default: 'Digit1', options: numberKeyboardOptions }],
-  },
-  {
-    id: 'keyboard.symbol', label: '符号键盘', category: '键盘', scope: 'native-global', available: true,
-    parameters: [{ id: 'key', label: '按键', type: 'select', presentation: 'key-grid', gridColumns: 7, default: 'Backquote', options: symbolKeyboardOptions }],
-  },
-  {
-    id: 'keyboard.letter', label: '字母键盘', category: '键盘', scope: 'native-global', available: true,
-    parameters: [{ id: 'key', label: '按键', type: 'select', presentation: 'key-grid', gridColumns: 13, default: 'KeyA', options: letterKeyboardOptions }],
-  },
-  {
-    id: 'keyboard.leftFunction', label: '左侧键盘功能', category: '键盘', scope: 'native-global', available: true,
-    parameters: [{ id: 'key', label: '按键', type: 'select', presentation: 'key-grid', gridColumns: 4, default: 'Enter', options: leftKeyboardFunctionOptions }],
-  },
-  {
-    id: 'keyboard.rightFunction', label: '右侧键盘功能', category: '键盘', scope: 'native-global', available: true,
-    parameters: [{ id: 'key', label: '按键', type: 'select', presentation: 'key-grid', gridColumns: 3, default: 'PrintScreen', options: rightKeyboardFunctionOptions }],
-  },
-  { id: 'performance.autoAdjust', label: '自动调节', category: '性能', scope: 'hybrid', available: false },
-  { id: 'performance.editMode', label: '编辑性能档位', category: '性能', scope: 'frontend', available: false },
-  {
-    id: 'power.tdpAdjust', label: '调节 TDP', category: '性能', scope: 'hybrid', available: true,
-    parameters: [
-      { id: 'direction', label: '增加方向', type: 'select', default: 'up', options: [{ value: 'up', label: '方向上增加' }, { value: 'down', label: '方向下增加' }] },
-      { id: 'amount', label: '每次调节', type: 'select', default: '1', options: amountOptions('W') },
-      { id: 'linearAcceleration', label: '线性加速', type: 'boolean', default: true },
-    ],
-  },
-  {
-    id: 'display.brightnessAdjust', label: '调节亮度', category: '性能', scope: 'hybrid', available: true,
-    parameters: [
-      { id: 'direction', label: '增加方向', type: 'select', default: 'right', options: [{ value: 'right', label: '方向右增加' }, { value: 'left', label: '方向左增加' }] },
-      { id: 'amount', label: '每次调节', type: 'select', default: '5', options: amountOptions('%') },
-      { id: 'linearAcceleration', label: '线性加速', type: 'boolean', default: true },
-    ],
-  },
-  {
-    id: 'audio.volumeAdjust', label: '调节音量', category: '性能', scope: 'native-global', available: true,
-    parameters: [
-      { id: 'direction', label: '调节方向', type: 'select', default: 'up', options: [{ value: 'up', label: '增大音量' }, { value: 'down', label: '减小音量' }] },
-      { id: 'amount', label: '每次调节', type: 'select', default: '1', options: amountOptions('%') },
-      { id: 'linearAcceleration', label: '线性加速', type: 'boolean', default: true },
-    ],
-  },
-  {
-    id: 'performance.switchMode', label: '切换性能档位', category: '性能', scope: 'hybrid', available: false,
-    parameters: [{ id: 'direction', label: '下一个档位方向', type: 'select', default: 'up', options: [{ value: 'up', label: '方向上' }, { value: 'down', label: '方向下' }] }],
-  },
-];
+  return [
+    { id: 'radial.summon', label: '呼出触摸轮盘', category: '窗口', scope: 'native-global', get available() { return isRadialTestingEnabled(); } },
+    { id: 'window.summon', label: '呼出 YMCC', category: '窗口', scope: 'native-global', available: true },
+    { id: 'window.hideToTray', label: '隐藏 YMCC', category: '窗口', scope: 'native-global', available: true },
+    { id: 'os.switchProgram', label: '切换程序', category: '系统', scope: 'hybrid', available: true },
+    { id: 'monitor.toggle', label: '监控总开关', category: '系统', scope: 'hybrid', available: true,
+      parameters: [{ id: 'operation', label: '操作', type: 'select', default: 'toggle', options: [{value:'toggle',label:'开启 / 关闭切换'},{value:'show',label:'开启监控'},{value:'hide',label:'关闭监控'}] }] },
+    { id: 'display.frameRateControl', label: '锁帧控制', category: '性能', scope: 'hybrid', available: true,
+      description: '沿用当前供电侧与现有游戏专属配置的独立锁帧，不改变性能调度档位。',
+      parameters: [{ id:'operation',label:'操作',type:'select',default:'toggle',options:[{value:'toggle',label:'关闭锁帧 / 指定帧率切换'},{value:'set',label:'设置指定帧率'}]},
+        {id:'fps',label:'指定帧率',type:'select',default:'60',options:[15,20,25,30,40,45,50,60,72,90,120,144,165,200,240,300].map(fps=>({value:String(fps),label:fps+' FPS'}))}] },
+    { id: 'fan.switchPreset', label: '风扇预设切换', category: '性能', scope: 'hybrid', available: true,
+      description: '选择已有预设曲线；风扇控制关闭时只保存选择，不自动开启控制。',
+      parameters: [{id:'preset',label:'预设',type:'select',default:'next',options:[{value:'next',label:'循环切换已有预设'},{value:'soft',label:'轻柔转速'},{value:'balanced',label:'均衡转速'},{value:'aggressive',label:'暴力转速'}]}] },
+    { id: 'app.launchQuickApp', label: '启动快捷应用', category: '系统', scope: 'hybrid', available: true,
+      description: '选择当前快捷应用列表中的项目，按保存路径识别，不因列表重新排序启动其他应用。',
+      parameters: [{id:'appPath',label:'快捷应用',type:'select',default:'',options:[]}] },
+    { id: 'app.exit', label: '退出软件', category: '窗口', scope: 'native-global', available: false },
+    { id: 'os.returnDesktop', label: '返回桌面', category: '系统', scope: 'native-global', available: true },
+    { id: 'game.killCurrent', label: '结束当前游戏', category: '游戏', scope: 'native-global', available: true },
+    { id: 'os.gameRecord', label: '开始 / 停止录制', category: '系统', scope: 'native-global', available: true, description: '回到当前游戏，按一次开始录制，再按一次停止。' },
+    { id: 'os.gameScreenshot', label: '截图', category: '系统', scope: 'native-global', available: true, description: '回到当前游戏，5 秒后截图。' },
+    { id: 'os.openTouchKeyboard', label: '打开触控键盘', category: '系统', scope: 'native-global', available: true },
+    { id: 'mouse.toggle', label: '模拟鼠标开关', category: '输入', scope: 'native-global', available: true, description: '手动开启／关闭' },
+    { id: 'mouse.cycle', label: '模拟鼠标模式切换', category: '输入', scope: 'native-global', available: true, description: '关闭 → 自动 → 开启 → 关闭' },
+    {
+      id: 'input.frontendButton', label: '前端呼出按钮', category: '输入', scope: 'native-global', available: true,
+      description: 'Steam 键和三点键与触摸专用键使用同一 Steam 菜单通道，无需虚拟手柄。PS / Xbox 需对应虚拟手柄；Gamebar 发送 Win+G。不切换预设。',
+      parameters: [{ id: 'button', label: '呼出按钮', type: 'select', default: 'steam', options: [
+        { value: 'steam', label: 'Steam 键' }, { value: 'steamQuickAccess', label: 'Steam 三点键' }, { value: 'ps', label: 'PS' },
+        { value: 'xbox', label: 'Xbox' }, { value: 'gamebar', label: 'Gamebar【Win+G】' },
+      ] }],
+    },
+    {
+      id: 'input.gyroToggle', label: '陀螺仪预设切换', category: '输入', scope: 'native-global', available: true,
+      description: '已开启则关闭，已关闭则按所选预设开启。仅本次运行生效，不记忆开关或改写预设；全局与游戏专用配置都可使用。',
+      parameters: [{ id: 'preset', label: '开启预设', type: 'select', default: 'fps', options: [
+        { value: 'fps', label: 'FPS射击' }, { value: 'racing', label: '赛车' },
+        { value: 'custom', label: '自定义' }, { value: 'steam', label: 'Steam' },
+      ] }],
+    },
+    { id: 'input.gyroPower', label: '陀螺仪开关', category: '输入', scope: 'native-global', available: true, description: '关闭 ↔ 开启 · 保持当前预设' },
+    {
+      id: 'input.virtualGamepadToggle', label: '虚拟手柄开关', category: '输入', scope: 'native-global', available: true,
+      description: '已开启则关闭，已关闭则按所选预设开启。仅本次运行生效，不记忆开关或改写全局/游戏专用配置。',
+      parameters: [{ id: 'preset', label: '开启预设', type: 'select', default: 'steamdeck', options: [
+        ...CONTROLLER_PERSONA_OPTIONS.filter(option => option.value !== 'disabled'),
+      ] }],
+    },
+    {
+      id: 'keyboard.numeric', label: '数字键盘', category: '键盘', scope: 'native-global', available: true,
+      parameters: [{ id: 'key', label: '按键', type: 'select', presentation: 'key-grid', gridColumns: 11, default: 'Digit1', options: numberKeyboardOptions }],
+    },
+    {
+      id: 'keyboard.symbol', label: '符号键盘', category: '键盘', scope: 'native-global', available: true,
+      parameters: [{ id: 'key', label: '按键', type: 'select', presentation: 'key-grid', gridColumns: 7, default: 'Backquote', options: symbolKeyboardOptions }],
+    },
+    {
+      id: 'keyboard.letter', label: '字母键盘', category: '键盘', scope: 'native-global', available: true,
+      parameters: [{ id: 'key', label: '按键', type: 'select', presentation: 'key-grid', gridColumns: 13, default: 'KeyA', options: letterKeyboardOptions }],
+    },
+    {
+      id: 'keyboard.leftFunction', label: '左侧键盘功能', category: '键盘', scope: 'native-global', available: true,
+      parameters: [{ id: 'key', label: '按键', type: 'select', presentation: 'key-grid', gridColumns: 4, default: 'Enter', options: leftKeyboardFunctionOptions }],
+    },
+    {
+      id: 'keyboard.rightFunction', label: '右侧键盘功能', category: '键盘', scope: 'native-global', available: true,
+      parameters: [{ id: 'key', label: '按键', type: 'select', presentation: 'key-grid', gridColumns: 3, default: 'PrintScreen', options: rightKeyboardFunctionOptions }],
+    },
+    { id: 'performance.autoAdjust', label: '自动调节', category: '性能', scope: 'hybrid', available: false },
+    { id: 'performance.editMode', label: '编辑性能档位', category: '性能', scope: 'frontend', available: false },
+    {
+      id: 'power.tdpAdjust', label: '调节 TDP', category: '性能', scope: 'hybrid', available: true,
+      parameters: [
+        { id: 'direction', label: '增加方向', type: 'select', default: 'up', options: [{ value: 'up', label: '方向上增加' }, { value: 'down', label: '方向下增加' }] },
+        { id: 'amount', label: '每次调节', type: 'select', default: '1', options: amountOptions('W') },
+        { id: 'linearAcceleration', label: '线性加速', type: 'boolean', default: true },
+      ],
+    },
+    {
+      id: 'display.brightnessAdjust', label: '调节亮度', category: '性能', scope: 'hybrid', available: true,
+      parameters: [
+        { id: 'direction', label: '增加方向', type: 'select', default: 'right', options: [{ value: 'right', label: '方向右增加' }, { value: 'left', label: '方向左增加' }] },
+        { id: 'amount', label: '每次调节', type: 'select', default: '5', options: amountOptions('%') },
+        { id: 'linearAcceleration', label: '线性加速', type: 'boolean', default: true },
+      ],
+    },
+    {
+      id: 'audio.volumeAdjust', label: '调节音量', category: '性能', scope: 'native-global', available: true,
+      parameters: [
+        { id: 'direction', label: '调节方向', type: 'select', default: 'up', options: [{ value: 'up', label: '增大音量' }, { value: 'down', label: '减小音量' }] },
+        { id: 'amount', label: '每次调节', type: 'select', default: '1', options: amountOptions('%') },
+        { id: 'linearAcceleration', label: '线性加速', type: 'boolean', default: true },
+      ],
+    },
+    {
+      id: 'performance.switchMode', label: '切换性能档位', category: '性能', scope: 'hybrid', available: false,
+      parameters: [{ id: 'direction', label: '下一个档位方向', type: 'select', default: 'up', options: [{ value: 'up', label: '方向上' }, { value: 'down', label: '方向下' }] }],
+    },
+  ];
+}
+export const CONTROLLER_SHORTCUT_ACTIONS = /* @__PURE__ */ createShortcutActions();
 
-const buttonSet = new Set(CONTROLLER_BUTTONS.map((item) => item.value));
-const triggerSet = new Set(CONTROLLER_TRIGGER_OPTIONS.map((item) => item.value));
-const actionMap = new Map(CONTROLLER_SHORTCUT_ACTIONS.map((item) => [item.id, item]));
+const buttonSet = /* @__PURE__ */ (() => new Set(CONTROLLER_BUTTONS.map((item) => item.value)))();
+const triggerSet = /* @__PURE__ */ (() => new Set(CONTROLLER_TRIGGER_OPTIONS.map((item) => item.value)))();
+const actionMap = /* @__PURE__ */ (() => new Map(CONTROLLER_SHORTCUT_ACTIONS.map((item) => [item.id, item])))();
 export const keyboardCodePattern = /^(?:Key[A-Z]|Digit[0-9]|F(?:[1-9]|1[0-9]|2[0-4])|BracketLeft|BracketRight|Backslash|Semicolon|Quote|Comma|Period|Slash|Numpad(?:[0-9]|Add|Subtract|Multiply|Divide|Decimal|Enter)|Backquote|Minus|Equal|Arrow(?:Up|Down|Left|Right)|(?:Control|Shift|Alt|Meta)(?:Left|Right)?|Tab|Enter|Escape|Space|Backspace|Delete|Insert|Home|End|PageUp|PageDown|CapsLock|NumLock|ScrollLock|PrintScreen|Pause|ContextMenu)$/;
 const mouseCodeSet = new Set(['MouseLeft', 'MouseMiddle', 'MouseRight', 'MouseBack', 'MouseForward']);
 function finite(value: unknown, fallback: number, min: number, max: number): number {

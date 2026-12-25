@@ -160,7 +160,7 @@ inline ApplicationClassification classifyExecutableFacts(const Context& context,
  // A matching PID, process birth and full path already prove this foreground game.
  // Keep that proof through a shared observation refresh and skip the name rules.
  // Explicit whitelist and configured names still qualify other foreground games.
- const bool game=(!gameLibrary||!isOemFrontend(executable))&&
+ const bool game=!isNonGameUtility(executable)&&(!gameLibrary||!isOemFrontend(executable))&&
   ((context.created!=0&&targetMatches)||matchesName(whitelist)||matchesName(configured));
  return {true,emulator,gameLibrary,game};
 }

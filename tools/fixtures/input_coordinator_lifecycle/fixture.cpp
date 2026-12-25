@@ -120,7 +120,14 @@ static bool fixturePrepareRejectionSelector(const std::wstring& selectedCase){
 }
 static bool fixtureMsiOwnedMetadata=false;
 static std::function<void()> fixtureMsiRuntimeProofEdges;
+static std::wstring fixtureRog160318ControlParent,fixtureRog180140GameParent;
 static bool fixtureMsiExactUsbRoot(const wchar_t* path,std::wstring& out){
+ if(path && std::wstring_view(path)==L"\\\\?\\hid#vid_0b05&pid_1b4c&mi_05&ig_00#offline_game#{4d1e55b2-f16f-11cf-88cb-001111000030}"){
+  out=fixtureRog180140GameParent;return !out.empty();
+ }
+ if(!fixtureRog160318ControlParent.empty() && path && std::wstring_view(path)==L"OFFLINE_RC73XA_OEM_5A"){
+  out=fixtureRog160318ControlParent;return true;
+ }
  if(!fixtureMsiOwnedMetadata){++forbiddenIo;throw std::logic_error("unadmitted-MSI-USB-identity-leaf");}
  const std::wstring value=path?path:L"";
  if(value==L"\\\\?\\HID#VID_0DB0&PID_1902#OFFLINE_MSI_COMMAND"){out=L"USB\\VID_0DB0&PID_1902\\7&OWNED&0&3";return true;}
@@ -185,6 +192,7 @@ static std::function<void()> fixtureLateHideDuringDecision;
 static bool fixtureRogInitialIdentityEnabled=false,fixtureRogInitialDiscoveryComplete=true;
 static unsigned fixtureRogInitialDiscoveryReads=0;
 static std::function<void()> fixtureRogInitialDiscoveryCallback;
+static std::function<void(const std::string&,nlohmann::json&)> fixtureRogInitialPipeReceipt;
 static std::string fixtureRogInitialShape="valid";
 struct HidHidePhysicalIdentity;
 static bool fixtureRogInitialDiscovery(std::vector<HidHidePhysicalIdentity>&,bool*);

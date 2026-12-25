@@ -1,3 +1,5 @@
+/** @jsx localizedElement */
+import { localizedElement } from './language';
 // Steam's gamepad DropDownMenu renderer ignores desktop positioning and opens a
 // centered modal. Keep its native trigger, but expand native Focusable options
 // in the same QAM row. No popup, portal, global patch or second focus tree.

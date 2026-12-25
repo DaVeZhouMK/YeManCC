@@ -38,3 +38,30 @@ for (const mode of ['denied', 'valid', 'receipt-retired', 'error-retired', 'hidd
   assert.equal(errMsg.value, mode === 'error-current' ? 'fixture error' : '');
   console.log('PASS Settings predownload: ' + mode);
 }
+
+// Invoke the real click handlers, not a model of the Settings decision.
+const actions = ast.statements.filter(n => ts.isFunctionDeclaration(n) &&
+  ['onCheckUpdate','onInstallUpdate','showUpdateGameNotice'].includes(n.name?.text));
+assert.equal(actions.length, 3);
+const sourceActions = ts.transpile(actions.map(n => n.getText(ast)).join('\n'), {target:ts.ScriptTarget.ES2022});
+for (const action of ['check','install']) for (const playing of [true,false]) {
+  const sent = [], toast = {value:''};
+  let expire, release;
+  const start = kind => { sent.push(kind); return new Promise(resolve => { release = resolve; }); };
+  const context = {
+    appVersion:'1.0.0', updateGameToast:toast, gameToastTimer:undefined,
+    clearTimeout(){}, setTimeout(fn){expire=fn;return 1;},
+    updateActionFeedback:()=>()=>{}, updateGameNotice:kind=>{
+      assert.deepEqual(sent,[kind]); // The action has already started. Nothing to confirm.
+      return playing ? '游戏正在运行' : '';
+    },
+    checkFromUpdatePage:()=>start('check'), downloadAndInstall:()=>start('install'),
+  };
+  const click=runInNewContext(sourceActions+'\n'+(action==='check'?'onCheckUpdate':'onInstallUpdate'), context);
+  const pending=click({currentTarget:{closest:()=>null}});
+  assert.deepEqual(sent,[action]);assert.equal(Boolean(toast.value),playing);
+  assert.equal(Boolean(expire),playing);expire?.();assert.equal(toast.value,'');
+  release(true);await pending;
+  console.log('PASS Settings nonblocking manual '+action+' playing='+playing);
+}
+

@@ -40,7 +40,7 @@ const DEFAULTS: UiSettings = {
   steamOptiClientLink: true,
   steamWallpaperBackgroundDownload: true,
   steamWallpaperDownloadCpuThreshold: 15,
-  backgroundOpacity: 1,
+  backgroundOpacity: 0.8,
   backgroundBlur: 0,
   backgroundPositionX: 50,
   backgroundPositionY: 50,

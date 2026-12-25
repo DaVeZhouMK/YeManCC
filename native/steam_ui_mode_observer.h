@@ -155,6 +155,8 @@ struct ModeReadSuperseded {
     std::uint32_t hintOriginLine = 0;
     ULONGLONG readStartedTick = 0, hintCount = 0;
     DWORD nextReadMs = 0;
+    // Diagnostic only. Count under the existing lock; emit once after release.
+    ULONGLONG modeHints = 0, windowHints = 0, connectionHints = 0;
 };
 // Same short-circuit order as the original notification gate. The label is
 // the first matching condition; one publication may match several.
@@ -264,11 +266,17 @@ class ModeObserver {
     void noteCacheClearLocked(const char* reason, std::uint32_t originLine = 0) noexcept {
         cacheMiss_ = {reason, originLine, ++cacheMissSequence_};
     }
-    void supersedeInFlightLocked(const char* cause, std::uint32_t originLine) noexcept {
+    enum class HintKind { Mode, Window, Connection };
+    void supersedeInFlightLocked(HintKind kind, std::uint32_t originLine) noexcept {
         if (!inFlight_) return;
         ++hintGeneration_;
-        if (!readDiscard_.hintCause && decky_ && config_.deckyReadSuperseded) {
-            readDiscard_.hintCause = cause;
+        if (!decky_ || !config_.deckyReadSuperseded) return;
+        if (kind == HintKind::Window) ++readDiscard_.windowHints;
+        else if (kind == HintKind::Connection) ++readDiscard_.connectionHints;
+        else ++readDiscard_.modeHints;
+        if (!readDiscard_.hintCause) {
+            readDiscard_.hintCause = kind == HintKind::Window ? "window-refresh" :
+                                     kind == HintKind::Connection ? "connection-refresh" : "mode-refresh";
             readDiscard_.hintOriginLine = originLine;
         }
     }
@@ -872,7 +880,7 @@ private:
                 sleeppower::powerCurrent(config_.admissionPowerReader, cachedPower_);
             if (invalidate) emptyRebuildPublished_ = false;
             if (invalidate && !joinInFlight) {
-                supersedeInFlightLocked(windowHint ? "window-refresh" : "mode-refresh", origin.line());
+                supersedeInFlightLocked(windowHint ? HintKind::Window : HintKind::Mode, origin.line());
                 if (windowHint && inFlight_) inFlightWindowHint_ = true;
             }
             if (invalidate) {
@@ -1088,7 +1096,7 @@ public:
             fieldIs("mode", "bigpicture") && fieldIs("deckyBackendConnected", true) && fieldIs("deckyHooksInstalled", true) &&
             fieldIs("deckyClientState", "socket-connecting") && fieldIs("deckyClientVerified", false) &&
             sleeppower::powerCurrent(config_.admissionPowerReader, cachedPower_);
-        supersedeInFlightLocked("connection-refresh", origin.line());
+        supersedeInFlightLocked(HintKind::Connection, origin.line());
         bool replacesRetiredScope = false;
         if (queuedDeckyWake_.generation && !sleeppower::powerCurrent(config_.admissionPowerReader, queuedDeckyWake_)) {
             parkedDeckyWake_ = queuedDeckyWake_;

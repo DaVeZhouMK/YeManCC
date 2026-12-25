@@ -10,6 +10,13 @@
 #include <iostream>
 #include <optional>
 
+// These extracted XUSB scenarios have no Sony source; the full-TU suite covers Sony.
+namespace ymcc::sonydual::desktop {
+inline bool claim(){return false;}
+inline void withdraw(){}
+inline constexpr bool owing=false;
+inline std::uint64_t preferred(){return 0;}
+}
 using namespace ymcc::mousePolicy;
 using json=Json;
 static constexpr unsigned CR_REMOVE_VETOED=0x17; // cfgmgr32.h; this fixture supplies its own Win32 types
@@ -383,7 +390,7 @@ static unsigned long long g_focusSessionSequence=0;
 static bool lightUiDemand=false;
 static unsigned lightSteamWork=0;
 static bool gamepadUiOutputIsolationEligible(){return lightUiDemand;}
-static bool focusLightIsolationCurrent(){return g_focusLightIsolationTicket.load()!=nullptr;}
+static bool focusLightIsolationCurrent(bool* = nullptr){return g_focusLightIsolationTicket.load()!=nullptr;}
 static bool deckLightSteamSessionReady(){return false;}
 static bool steamLightGamepadUiProbeCanIdle(){return true;}
 static void steamLightGamepadQueue(){++lightSteamWork;}
@@ -396,7 +403,7 @@ static std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Ready};
 static std::atomic<bool> g_focusIsolationGameOpen{false};
 static std::atomic<bool> g_focusIsolationNonSteamFse{false};
 static std::atomic<std::uint64_t> g_focusLightProofNotBefore{0},g_focusLightSuspendProofAfter{0};
-static bool focusLightVirtualIdle(){return fixturePersona=="disabled";}
+static bool focusLightVirtualIdle(bool* = nullptr){return fixturePersona=="disabled";}
 static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1&){return true;}
 static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1&){return true;}
 static constexpr unsigned WM_LIGHT_ISOLATION_RECHECK=1;

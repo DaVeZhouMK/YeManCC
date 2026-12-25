@@ -14,14 +14,59 @@ const mocks={
    if(!verify(result))throw Error('fixture rejected settings receipt');
    globalThis.__templateSettings=next;return result;
  };
- export const updateSettingsWithReceipt=updateMonitorEditorWithReceipt,updateMonitorUnderlayWithReceipt=updateMonitorEditorWithReceipt;`,
+ export const updateSettingsWithReceipt=async(fn,select)=>{
+   const next=await loadSettings();fn(next);globalThis.__templateSettings=next;return select(next);
+ };
+ export const updateMonitorUnderlayWithReceipt=updateMonitorEditorWithReceipt;`,
  './deckySidebar':`export const deckySidebar={get:async()=>null};`,
  './steamSettings':`export const steamSettings={get:async()=>({}),applyMonitor:async()=>({})};`,
  './yeman':`export async function readRtssMonitorState(){return {layout:await readOverlayLayout(),visible:false}};export const rtssRunning=async()=>false,toggleRtss=async()=>{},readOverlayLayout=async()=>'',setOverlayLayout=async()=>({}),readRtssZoom=async()=>5;`,
  './ipc':`export const on=()=>()=>{};`
 };
-const bundle=await build({stdin:{loader:'ts',resolveDir:root,contents:`export * from './src/bridge/monitorHudModel';export * from './src/bridge/monitorOutput';export * from './src/bridge/monitorHudWire';export * from './src/bridge/shortcutActionFeedback';export * from './src/bridge/desktopHudOwner';`},bundle:true,write:false,format:'esm',platform:'node',plugins:[{name:'memory-io',setup(b){b.onResolve({filter:/.*/},a=>mocks[a.path]&&(a.importer.endsWith('monitorOutput.ts')||a.importer.endsWith('shortcutActionFeedback.ts'))?{path:a.path,namespace:'memory'}:null);b.onLoad({filter:/.*/,namespace:'memory'},a=>({contents:mocks[a.path],loader:'ts'}));}}]});
+const bundle=await build({stdin:{loader:'ts',resolveDir:root,contents:`export * from './src/bridge/monitorHudModel';export * from './src/bridge/rtssOsdPolicy';export * from './src/bridge/monitorOutput';export * from './src/bridge/monitorHudWire';export * from './src/bridge/shortcutActionFeedback';export * from './src/bridge/desktopHudOwner';`},bundle:true,write:false,format:'esm',platform:'node',plugins:[{name:'memory-io',setup(b){b.onResolve({filter:/.*/},a=>mocks[a.path]&&(a.importer.endsWith('monitorOutput.ts')||a.importer.endsWith('shortcutActionFeedback.ts'))?{path:a.path,namespace:'memory'}:null);b.onLoad({filter:/.*/,namespace:'memory'},a=>({contents:mocks[a.path],loader:'ts'}));}}]});
 const m=await importMonitorBundle(bundle,'monitor-templates');const cases=[];const check=(name,fn)=>{fn();cases.push(name);};
+{
+ const current=()=>true, settings={rtss:{monitorOutput:{enabled:false},frameRates:{ac:{fps:120}}}};
+ globalThis.__templateSettings=structuredClone(settings);
+ const read=async()=>{let blocked;await m.readMonitorOutputPreferences(undefined,b=>blocked=b);return blocked;};
+ assert.equal(await read(),true);
+ await m.saveRtssOsdBlock(false,current);assert.equal(await read(),false);
+ const released=globalThis.__templateSettings.rtss;
+ assert.deepEqual(released,{...settings.rtss,osdBlocked:false});
+ const other=structuredClone(released);other.monitorOutput.ymccTemplate='B';
+ m.rearmRtssOnMasterChange(released,other);assert.equal(other.osdBlocked,false);
+ const on=structuredClone(other);on.monitorOutput.enabled=true;
+ m.rearmRtssOnMasterChange(other,on);assert.equal(on.osdBlocked,true);
+ globalThis.__templateSettings.rtss=on;
+ await assert.rejects(m.saveRtssOsdBlock(false,current));assert.equal(await read(),true);
+ const off=structuredClone(other);m.rearmRtssOnMasterChange(on,off);assert.equal(off.osdBlocked,true);
+ globalThis.__templateSettings.rtss=off;
+ await assert.rejects(m.saveRtssOsdBlock(false,()=>false));assert.equal(await read(),true);
+ await m.saveRtssOsdBlock(false,current);assert.equal(await read(),false);
+ await m.saveRtssOsdBlock(true,current);assert.equal(await read(),true);
+ cases.push('Independent RTSS mute: readback, user release, bank edit, both master edges, locked and retired requests');
+}
+check('English default, explicit follow and shared HUD language across styles, banks, reset and wire',()=>{
+ assert.deepEqual(m.HUD_LANGUAGES.map(x=>x.value),['follow','ja','zh-CN','en']);
+ assert.equal(m.normalizeMonitorOutput().ymcc.language,'en');
+ assert.equal(m.normalizeMonitorOutput({ymccLanguage:'unknown'}).ymcc.language,'en');
+ const initial=m.normalizeMonitorOutput({ymccTemplate:'A',ymcc:{crosshair:'dot',layout:'evaTall'}});
+ for(const {value} of m.HUD_LANGUAGES){
+  const choice={key:'language',value},context=m.monitorHudChoiceContext(initial);
+  const p=m.applyMonitorHudChoice(initial,context,choice);
+  assert(m.matchesMonitorHudChoice(p,context,choice));assert.equal(p.ymcc.crosshair,'dot');
+  assert.equal(m.sameHudLayoutAppearance(initial.ymcc,p.ymcc),value==='en');
+  assert.equal(m.sameHudAppearance(initial.ymcc,p.ymcc),value==='en');
+  assert.deepEqual(p.ymcc.fields,initial.ymcc.fields);
+  for(const style of ['retro','steamOs','desktop']){
+   m.selectMonitorStyle(p,style);
+   const wire=m.hudDisplayWirePreferences(p);
+   assert.equal(m.normalizeHudDisplayPreferences(wire).ymcc.language,value);
+  }
+  const switched=m.switchMonitorHudTemplate(p,'B');
+  assert.equal(switched.ymcc.language,value);assert.equal(m.resetMonitorHudTemplate(switched).ymcc.language,value);
+ }
+});
 check('factory presets hide the FPS cap while explicitly saved choices survive',()=>{
  for(const preset of ['simple','minimal','standard'])assert.equal(m.hudDataPresetFields(preset).fpsLimit,false);
  const p=m.normalizeMonitorOutput();assert.equal(p.ymccTemplates.A.fields.fpsLimit,false);assert.equal(p.ymccTemplates.B.fields.fpsLimit,false);

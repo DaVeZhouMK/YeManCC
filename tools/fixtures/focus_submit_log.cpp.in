@@ -284,21 +284,52 @@ static void checkFocusSubmitEvidence(const fspath::path& root) {
         focusSink::writeLog("info","before-all-clear");
         appendDomainLog("virtual","before-all-clear",json::object());
     }
+    const json periodicFrame={{"diagnosticOnly",true},{"diagnosticRecoveryReoffer",false},
+        {"formatVersion",2},{"frameScopeSchema",1},{"snapshotReason","periodic"}};
+    const auto frameHistory=epochs/L"virtual-gamepad-frames.log.1";
+    std::ofstream(frameHistory,std::ios::binary)<<"{}\n";
+    appendDomainLog("virtual","input-host-frame-evidence",periodicFrame);
+    const auto framesBefore=g_domainLogStreams[5].evidenceSnapshot();
+    {
+        ymcc::inputHost::diagnostics::Scope critical;
+        appendDomainLog("virtual","input-host-frame-evidence",periodicFrame);
+    }
     appendDomainLog("virtual","before-clear-active",json::object());
     appendDomainLog("virtual","input-idle-window",json::object());
     const auto history=epochs/L"virtual-gamepad-samples.log.1";
     std::ofstream(history,std::ios::binary)<<"{}\n";
     const auto eventsBefore=g_domainLogStreams[1].evidenceSnapshot();
     const auto samplesBefore=g_domainLogStreams[4].evidenceSnapshot();
+    auto& maintenance=focusSink::g_diagnosticLogMaintenance;
+    check("maintenance-initial-no-pause",maintenance.exportEvidenceLine()=="logMaintenanceV1=0,0,0,0,0,0,0,0\n");
     const auto clear=focusSink::deleteCurrent(fixturePermit(json::object()));
+    check("maintenance-actual-handler-pause-restored",maintenance.exportEvidenceLine()==
+          std::string("logMaintenanceV1=1,")+(clear.at("originalGates").at("gyro")==true?"1":"0")+",1,0,1,0,0,0\n");
+    {
+        ymcc::logging::DiagnosticLogMaintenance isolated;
+        std::mutex gate, writer;
+        auto capture=[] {return ymcc::logging::DiagnosticLogGates{true,false};};
+        auto stop=[&] {
+            check("maintenance-in-progress-distinct",isolated.exportEvidenceLine()=="logMaintenanceV1=0,0,0,0,0,0,0,1\n");
+            return true;
+        };
+        auto failed=[] {return std::vector<ymcc::logging::CurrentLogFileResult>{{"fixture","error","fixture"}};};
+        isolated.run(gate,[]{return true;},capture,stop,[]{return false;},failed,[](auto){return false;},writer);
+        check("maintenance-unacknowledged-no-delete",isolated.exportEvidenceLine()=="logMaintenanceV1=1,0,0,1,0,0,1,0\n");
+        isolated.run(gate,[]{return true;},capture,[]{return true;},[]{return true;},failed,[](auto){return true;},writer);
+        check("maintenance-delete-error-separate",isolated.exportEvidenceLine()=="logMaintenanceV1=2,1,0,1,1,1,1,0\n");
+    }
     const auto eventsAfter=g_domainLogStreams[1].evidenceSnapshot();
     const auto samplesAfter=g_domainLogStreams[4].evidenceSnapshot();
     check("delete-current-records-both-active-boundaries",
           eventsAfter.activeDeletes==eventsBefore.activeDeletes+1&&eventsAfter.acceptedAtDelete==eventsBefore.acceptedLines&&
           samplesAfter.activeDeletes==samplesBefore.activeDeletes+1&&samplesAfter.acceptedAtDelete==samplesBefore.acceptedLines&&
           !fspath::exists(epochs/L"virtual-gamepad-samples.log")&&fspath::file_size(history)==3);
+    const auto framesAfter=g_domainLogStreams[5].evidenceSnapshot();
+    check("frame-current-delete-preserves-backup",framesAfter.activeDeletes==framesBefore.activeDeletes+1&&
+        framesAfter.acceptedAtDelete==framesBefore.acceptedLines&&fspath::file_size(frameHistory)==3);
     check("epoch-delete-current-restored",clear.at("ok")==true&&clear.at("restored")==true&&domainLogEnabled("virtual"));
-    check("epoch-all-clear-no-old-files",drain()&&!fspath::exists(epochs/L"native-lifecycle.log")&&
+    check("epoch-all-clear-no-old-files",drain()&&!fspath::exists(epochs/L"virtual-gamepad-frames.log")&&!fspath::exists(epochs/L"native-lifecycle.log")&&
         !fspath::exists(epochs/L"app.log")&&!fspath::exists(epochs/L"focus-trace.log")&&
         !fspath::exists(epochs/L"virtual-gamepad.log"));
     {
@@ -350,9 +381,9 @@ static void checkFocusSubmitEvidence(const fspath::path& root) {
         appLine.find("fresh-app")!=std::string::npos&&!std::getline(app,extra));
     inputHostCriticalDiagnosticsClose();
     const auto finalQueue=inputHostCriticalDiagnosticsEvidence();
-    check("epoch-retired-sink-count",finalQueue.at("retiredSinkWritesV1")==13);
+    check("epoch-retired-sink-count",finalQueue.at("retiredSinkWritesV1")==14);
     check("epoch-retired-targets",finalQueue.at("retiredSinkWritesByLaneV1")==json{
-        {"gyro",0},{"virtual",1},{"focus",6},{"gyro-sampling",1},{"virtual-sampling",0},
+        {"gyro",0},{"virtual",1},{"focus",6},{"gyro-sampling",1},{"virtual-sampling",0},{"virtual-frames",1},
         {"native-resident",2},{"native-detail",0},{"app",3}});
     check("epoch-queue-closed-and-empty",finalQueue.at("closed")==true&&finalQueue.at("pendingRows")==0&&
         finalQueue.at("payloadBytes")==0&&finalQueue.at("sinkThrew")==0);

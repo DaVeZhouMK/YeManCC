@@ -43,6 +43,10 @@ $components = foreach ($name in $pins.Keys) {
     }
     [pscustomobject]@{file=$path;sha256=$pins[$name]}
 }
+$hwHash = Read-InstallerConstant 'hwHash'
+if ((Get-FileHash -LiteralPath $inputs.HwExecutable -Algorithm SHA256).Hash -ine $hwHash) {
+    throw 'Installer HWiNFO image does not match the qualified release input.'
+}
 $runtime = Join-Path $inputs.SystemRootSource '2系统环境包\2..NET+VC'
 $web = $inputs.WebViewBootstrapper
 $microsoft = @(
@@ -60,8 +64,10 @@ $signed = foreach ($path in ($microsoft + $inputs.HwExecutable)) {
     if ($path -eq $web -and (Get-Item -LiteralPath $path).Length -gt 5MB) { throw 'Expected the small WebView2 bootstrapper.' }
     [pscustomobject]@{file=$path;sha256=(Get-FileHash -LiteralPath $path).Hash;signature=$sig.Status.ToString()}
 }
+$hwPresetHash = Read-InstallerConstant 'hwPresetHash'
 foreach ($name in '1C盘主文件\Program Files\HWiNFO64\HWiNFO64.INI','1C盘主文件\Program Files\HWiNFO64\YeMan\HWiNFO64.INI') {
-    if (!(Test-Path -LiteralPath (Join-Path $inputs.SystemRootSource $name) -PathType Leaf)) { throw "Missing installer preset: $name" }
+    $presetPath = Join-Path $inputs.SystemRootSource $name
+    if ((Get-FileHash -LiteralPath $presetPath -Algorithm SHA256).Hash -ine $hwPresetHash) { throw "Unexpected installer preset: $name" }
 }
 if (!(Test-Path -LiteralPath (Join-Path $inputs.SystemRootSource '1C盘主文件\Program Files (x86)\RivaTuner Statistics Server') -PathType Container)) {
     throw 'Missing installer RTSS input.'

@@ -2282,6 +2282,7 @@ int __cdecl readSessionPower(sessionPower::SharedPowerV1* out,std::uint32_t byte
     *out=sessionPowerValue;return 1;
 }
 struct { void requestExitFence(){sessionCalls.emplace_back("decky-fence");} } g_deckySidebarRuntime;
+namespace ymcc::manualdebug { void retire(){sessionCalls.emplace_back("debug-retire");} }
 namespace ymcc::screenpads { void release(){sessionCalls.emplace_back("pads-release");} }
 void cpuUvTrialStop(const char*){}
 void closeScreenTouchpadsForExit(const char*){sessionCalls.emplace_back("pads-close");}
@@ -2355,7 +2356,7 @@ void win5PsSessionCase(){runCase(win5PsSessionName,[]{
     if(originalOffer.remote)offers.accepted(originalOffer);
 #endif
     check(sessionMessage(nullptr,WM_QUERYENDSESSION,0)==TRUE &&
-        sessionCalls==std::vector<std::string>{"pads-release","cancel-game-recovery","resume-owned","sg-query"},
+        sessionCalls==std::vector<std::string>{"debug-retire","pads-release","cancel-game-recovery","resume-owned","sg-query"},
         "query runs actual nonfinal cleanup without persisting a clean session or sealing input");
     check(!g_sgInSuspend&&!g_sgCleanupDone&&beforeQuery&&beforeQuery->current(),
         "nonfinal local cleanup does not revoke an unchanged public Ready observation");

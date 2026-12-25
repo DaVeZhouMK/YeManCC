@@ -25,6 +25,7 @@
 *.ico binary
 *.lib binary
 *.ovl binary
+tools/key-feedback-assets/*.wav binary
 *.png binary
 *.pow binary
 *.pyd binary

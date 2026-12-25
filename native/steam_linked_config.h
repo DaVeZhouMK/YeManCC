@@ -69,6 +69,10 @@ inline bool equivalent(std::wstring a, std::wstring b) {
     std::replace(b.begin(), b.end(), L'/', L'\\');
     return iequal(a, b);
 }
+// Lexical aliases may veto a launch, never authorize one or change a stored path.
+inline bool startupPathCollision(const std::wstring& a, const std::wstring& b) {
+    return equivalent(a, b) || iequal(fs::path(a).lexically_normal().native(), fs::path(b).lexically_normal().native());
+}
 inline bool validId(std::string_view id) {
     return !id.empty() && id.size() <= 128 && id.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_-") == id.npos;
 }
@@ -199,7 +203,7 @@ struct Store {
             if (other == selected) continue;
             for (bool enabled : {true, false}) {
                 const auto row = readRecord(path(other, enabled));
-                if (!row.exe.empty() && equivalent(row.exe, exe)) return false;
+                if (!row.exe.empty() && startupPathCollision(row.exe, exe)) return false;
             }
         }
         pins.push_back(std::move(gate));
@@ -355,7 +359,7 @@ struct Store {
         } else if (add) {
             wide = toWide(exe);
             if (exe.size() > maxBytes - 2 || !validExe(wide)) return status("unavailable");
-            for (const auto& candidate : fixed) if (equivalent(wide, toWide(candidate.exe))) return status("conflict");
+            for (const auto& candidate : fixed) if (startupPathCollision(wide, toWide(candidate.exe))) return status("conflict");
             id = customId(wide);
         } else if (!validId(id)) return status("unavailable");
 
@@ -405,7 +409,7 @@ struct Store {
                 const auto on = readRecord(path(choice, true)), off = readRecord(path(choice, false));
                 if ((on.state == Presence::Unknown && !cssBackend(on.exe)) || (off.state == Presence::Unknown && !cssBackend(off.exe)))
                     return status("unavailable");
-                if ((on.state == Presence::Present && equivalent(wide, on.exe)) || (off.state == Presence::Present && equivalent(wide, off.exe))) {
+                if ((on.state == Presence::Present && startupPathCollision(wide, on.exe)) || (off.state == Presence::Present && startupPathCollision(wide, off.exe))) {
                     if (!match.empty()) return status("conflict");
                     match = choice;
                 }

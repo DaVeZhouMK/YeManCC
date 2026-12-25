@@ -570,6 +570,119 @@ static void modeCancelDiagnosticCases(){
 #endif
 }
 
+// A runtime cause literal can exist in the binary while the log allowlist
+// drops it. Exercise both real projections, including on frozen headers.
+static int loaderEvidenceProbe(){
+ using Json=deckydiag::Json;
+ Json checks=Json::object();
+ auto retained=[&](const Json& detail,const char* key){
+  const auto row=deckydiag::record("bootstrap-watch",detail);
+  const auto sink=deckydiag::loaderLifecycleReceipt(row);
+  return row.contains(key)&&sink.contains(key)&&row.at(key)==detail.at(key)&&sink.at(key)==detail.at(key);
+ };
+ Json stop={{"scope","loader-stop"},{"pid",42u},{"loaderStopCause","launch-power-retired"},
+            {"bootstrapStage","loader-stop-started"}};
+ checks["launchPowerRetiredStart"]=retained(stop,"loaderStopCause");
+ stop["bootstrapStage"]="loader-stop-finished";
+ checks["launchPowerRetiredFinish"]=retained(stop,"loaderStopCause");
+ stop["loaderStopCause"]="runtime-stop";
+ checks["runtimeStopControl"]=retained(stop,"loaderStopCause");
+ stop["loaderStopCause"]="private";
+ checks["unapprovedCauseExcluded"]=!deckydiag::record("bootstrap-watch",stop).contains("loaderStopCause");
+ stop["loaderStopWait"]=0u;stop["loaderStopRootExited"]=true;stop["loaderStopExitKnown"]=false;
+ stop["loaderStopExitQueryErrorV1"]=5u;stop["loaderStopHadJobV1"]=true;
+ stop["loaderStopJobEmptyConfirmed"]=false;stop["loaderStopJobObservationV1"]="query-failed";
+ stop["loaderStopJobQueryError"]=87u;
+ for(const auto* key:{"loaderStopExitQueryErrorV1","loaderStopHadJobV1","loaderStopJobObservationV1","loaderStopJobQueryError"})
+  checks[key]=retained(stop,key);
+ Json exited={{"scope","loader-exit"},{"pid",42u},{"bootstrapStage","loader-exited"},
+              {"loaderExitKnownV1",false},{"loaderExitQueryError",5u}};
+ checks["loaderExitKnownV1"]=retained(exited,"loaderExitKnownV1")&&retained(exited,"loaderExitQueryError");
+ std::cout<<checks.dump()<<std::endl;
+ for(const auto& value:checks)if(value!=true)return 1;
+ return 0;
+}
+static void loaderExitQueryCases(){
+ using Json=deckydiag::Json;
+ Json detail={{"scope","loader-exit"},{"bootstrapStage","loader-exited"},{"pid",125u},{"error",0u}};
+ auto project=[&]{return deckydiag::record("bootstrap-watch",detail);};
+ check(project().at("error")==0u&&!project().contains("loaderExitKnownV1"),"legacy exit remains unqualified");
+ Json stop={{"scope","loader-stop"},{"bootstrapStage","loader-stop-finished"},{"pid",125u},
+            {"loaderStopRootExited",true},{"loaderStopExitKnown",false},{"loaderStopWait",0u},
+            {"loaderStopExitQueryErrorV1",5u},{"loaderStopHadJobV1",false}};
+ for(const auto* stage:{"loader-stop-started","loader-stop-finished"}){
+  auto input=stop;input["bootstrapStage"]=stage;
+  for(const auto* cause:{"launch-power-retired","runtime-stop","connection-rebuild","connection-reopen","private"}){
+   input["loaderStopCause"]=cause;
+   auto row=deckydiag::record("bootstrap-watch",input);
+   for(const auto& sink:{row,deckydiag::loaderLifecycleReceipt(row)})
+    check(std::string_view(cause)=="private"?!sink.contains("loaderStopCause"):sink.value("loaderStopCause","")==cause,
+          "both loader sinks retain only approved stop causes");
+  }
+ }
+ for(const auto* label:{"query-failed","deadline","closed-before-query","private"}){
+  auto input=stop;input["loaderStopHadJobV1"]=true;input["loaderStopJobEmptyConfirmed"]=false;
+  input["loaderStopJobObservationV1"]=label;input["loaderStopJobQueryError"]=6u;
+  auto row=deckydiag::record("bootstrap-watch",input);
+  for(const auto& r:{row,deckydiag::loaderLifecycleReceipt(row)}){
+   check(std::string_view(label)=="private"?!r.contains("loaderStopJobObservationV1"):
+         r.at("loaderStopJobObservationV1")==label,"Job observation allowlist");
+   check(std::string_view(label)=="query-failed"?r.at("loaderStopJobQueryError")==6u:
+         !r.contains("loaderStopJobQueryError"),"Job error only for failed query");
+  }
+  input["loaderStopJobEmptyConfirmed"]=true;
+  check(!deckydiag::record("bootstrap-watch",input).contains("loaderStopJobObservationV1"),"confirmed empty rejects conflicting observation");
+ }
+ auto stopped=deckydiag::record("bootstrap-watch",stop);
+ for(const auto& r:{stopped,deckydiag::loaderLifecycleReceipt(stopped)}){
+  check(r.at("loaderStopExitQueryErrorV1")==5u&&!r.contains("loaderStopExitCode"),"failed stop query retained");
+  check(r.at("loaderStopHadJobV1")==false,"no Job is distinct from unconfirmed empty");
+ }
+ for(const auto& patch:std::vector<Json>{{{"loaderStopWait",258u}},{{"loaderStopWait",0xffffffffu}},
+     {{"loaderStopExitKnown",true}},{{"loaderStopRootExited",false}},{{"loaderStopExitCode",0u}},
+     {{"loaderStopExitQueryErrorV1",true}},{{"loaderStopExitQueryErrorV1",0x100000000ull}},
+     {{"bootstrapStage","loader-stop-started"}}}){
+  auto invalid=stop;invalid.update(patch);
+  check(!deckydiag::record("bootstrap-watch",invalid).contains("loaderStopExitQueryErrorV1"),"reject invalid stop query context");
+ }
+ for(bool known:{false,true}){
+  detail["loaderExitKnownV1"]=known;detail["loaderExitQueryError"]=5u;
+  for(unsigned code:{0u,42u}){
+   detail["error"]=code;
+   auto row=project();
+   for(const auto& r:{row,deckydiag::loaderLifecycleReceipt(row)}){
+    check(r.at("loaderExitKnownV1")==known,"query state reaches both sinks");
+    check(known?r.at("error")==code:!r.contains("error"),"no fabricated exit code");
+    check(known?!r.contains("loaderExitQueryError"):r.at("loaderExitQueryError")==5u,"failure is separate");
+   }
+  }
+ }
+ detail["loaderExitKnownV1"]="private";
+ check(!project().contains("error")&&!project().contains("loaderExitKnownV1"),"reject untyped exit state");
+}
+static void modeWaitWindowCases(){
+ using Json=deckydiag::Json;
+ const char* field="modeTransportWindowV1";
+ Json detail={{"modeReadPath","live-path"},{"modeTransportWaitResult","busy"},
+              {"modeTransportWaitMs",750u},{field,Json::array({1000u,1750u})}};
+ for(const auto* status:{"busy","cancelled","acquired"}){
+  detail["modeTransportWaitResult"]=status;
+  const auto row=deckydiag::record("steam-mode-read",detail);
+  check(row.at(field)==detail.at(field),"Live contended wait retains its actual start and end");
+ }
+ for(const auto& bad:std::vector<Json>{Json::array({1750u,1000u}),Json::array({1000u,1751u}),
+     Json::array({true,751u}),Json::array({1000u}),Json::array({1000u,1750u,0u}),"private",nullptr}){
+  auto invalid=detail;invalid[field]=bad;
+  const auto row=deckydiag::record("steam-mode-read",invalid);
+  check(!row.contains(field)&&row.at("modeTransportWaitMs")==750u,"Invalid window does not discard valid wait result");
+ }
+ auto other=detail;other["modeReadPath"]="budget-cache";
+ check(!deckydiag::record("steam-mode-read",other).contains(field),"Cache cannot claim a live transport window");
+ check(!deckydiag::record("runtime",detail).contains(field),"Other events do not gain wait timestamps");
+ detail[field]=Json::array({0u,60001u});detail["modeTransportWaitMs"]=60000u;
+ check(deckydiag::record("steam-mode-read",detail).at(field)==detail[field],"Capped wait retains exact ticks");
+}
+
 static void modeTimeoutStageCases(){
  using Json=deckydiag::Json;
  const char* field="modeTransportTimeoutStage";
@@ -594,11 +707,13 @@ static void modeTimeoutStageCases(){
 }
 
 int main(int argc,char** argv){try{
+ if(argc==2&&std::string(argv[1])=="--loader-evidence-probe")return loaderEvidenceProbe();
+ if(argc==2&&std::string(argv[1])=="--loader-exit-query-only"){loaderExitQueryCases();std::cout<<"LOADER_EXIT_QUERY_OK passed="<<passed<<std::endl;return 0;}
  if(argc==2&&std::string(argv[1])=="--wallpaper-hint-queue-only"){wallpaperHintQueueCases();std::cout<<"WALLPAPER_HINT_QUEUE_OK passed="<<passed<<" realSteam=0\n";return 0;}
  if(argc==2&&std::string(argv[1])=="--snapshot-ingress-failure-only"){snapshotIngressFailureCases();std::cout<<"SNAPSHOT_INGRESS_FAILURE_OK passed="<<passed<<" realSteam=0\n";return 0;}
  if(argc==2&&std::string(argv[1])=="--mode-cancel-diagnostics-only"){modeCancelDiagnosticCases();std::cout<<"DECKY_MODE_CANCEL_DIAGNOSTICS_OK passed="<<passed<<" realSteam=0\n";return 0;}
  if(argc==2&&std::string(argv[1])=="--css-ready-scope-diagnostics-only"){cssReadyScopeDiagnosticCases();std::cout<<"CSS_READY_SCOPE_DIAGNOSTICS_OK passed="<<passed<<" realSteam=0\n";return 0;}
- if(argc==2&&std::string(argv[1])=="--mode-busy-diagnostics-only"){modeBusyDiagnosticCases();std::cout<<"DECKY_MODE_BUSY_DIAGNOSTICS_OK passed="<<passed<<" realSteam=0\n";return 0;}
+ if(argc==2&&std::string(argv[1])=="--mode-busy-diagnostics-only"){modeBusyDiagnosticCases();modeWaitWindowCases();std::cout<<"DECKY_MODE_BUSY_DIAGNOSTICS_OK passed="<<passed<<" realSteam=0\n";return 0;}
  if(argc==2&&std::string(argv[1])=="--startup-phase-diagnostics-only"){
    startupPhaseDiagnosticCases();
    using Json=deckydiag::Json;
@@ -667,7 +782,7 @@ int main(int argc,char** argv){try{
  if(argc!=1)throw std::runtime_error("Unknown readiness diagnostic selection");
  wallpaperHintQueueCases();
  snapshotIngressFailureCases();
- modeTimeoutStageCases();
+ modeTimeoutStageCases();modeWaitWindowCases();
 
  const steamsession::Session session{L"X:\\NeverRealSteam",123,0,100};
  steamui::ModeObserver observer;deckysidebar::Runtime decky;

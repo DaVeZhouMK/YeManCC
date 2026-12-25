@@ -609,7 +609,7 @@ static bool nativeRtssRetireLegacyPlugin(const fspath::path& root,const std::fun
 // Startup never invokes the compatibility script: the held suspended child
 // is the only object retired on a lost grant. Existing RTSS is not stopped.
 static json nativeRtssStart(const std::wstring& dir,const std::function<bool()>& current,
-    const std::function<bool()>& beforeLogonDispatch={}){
+    const std::function<bool()>& beforeLogonDispatch={},const std::function<bool()>& mutePermit={}){
     using ymcc::sleeppower::remote::KernelHandle;
     const auto allowed=[&]() noexcept {try{return current&&current();}catch(...){return false;}};
     const auto denied=[](const char* error){return json{{"ok",false},{"errorCode",error}};};
@@ -648,7 +648,8 @@ static json nativeRtssStart(const std::wstring& dir,const std::function<bool()>&
     }
     // Also cover RTSS starting after the app (and first logon). Never block
     // the limiter just because a profile is missing or the write was refused.
-    (void)ymcc::rtss::disableOsdSettings(dir,allowed);
+    const auto muteAllowed=[&]{return allowed()&&(!mutePermit||mutePermit());};
+    if(muteAllowed())(void)ymcc::rtss::disableOsdSettings(dir,muteAllowed);
     if(!nativeRtssRetireLegacyPlugin(dir,allowed))
         return denied(allowed()?"RTSS_LEGACY_PLUGIN_DISABLE_FAILED":"RTSS_OVERLAY_POWER_EXPIRED");
     (void)ymcc::rtssguard::protect(true);

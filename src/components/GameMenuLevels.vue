@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import {ref,onMounted,onBeforeUnmount,computed} from 'vue'
 import Dropdown from './Dropdown.vue'
-import {menuChoice,menuScreen,menuBusy,menuError,dedicatedScreen,chooseDisplay,showDisplay,displayFields} from '@/bridge/menuDisplay'
+import {prefs as appearance} from '@/locale/render'
+import {menuChoice,menuScreen,menuBusy,dedicatedScreen,chooseDisplay,rotationOptions,rotateDisplay,showDisplay,displayFields} from '@/bridge/menuDisplay'
 const fields=computed(displayFields)
 const sizes=computed(()=>fields.value.sizes)
+const directions=computed(()=>rotationOptions())
 const rates=computed(()=>fields.value.rates)
 const hide=showDisplay()
 onBeforeUnmount(hide)
@@ -42,13 +44,23 @@ import MenuWireless from './MenuWireless.vue'
    <Dropdown width="100%" aria-label="分辨率" :options="sizes" :model-value="menuChoice.size" :disabled="menuBusy||!menuScreen" :commit="(v,ok)=>chooseDisplay({...menuChoice,size:String(v)},ok)"/>
   </div>
   <div class="display-cell">
-   <svg viewBox="0 0 24 24"><path d="M21 10a9 9 0 1 0-2 8M21 4v6h-6M12 7v5l3 2"/></svg>
-   <strong>刷新率</strong>
-   <Dropdown width="100%" aria-label="刷新率" :options="rates" :model-value="menuChoice.hz" :disabled="menuBusy||!menuScreen" :commit="(v,ok)=>chooseDisplay({...menuChoice,hz:Number(v)},ok)"/>
+   <Dropdown width="100%" aria-label="旋转屏幕" popup-class="screen-rotation-list" :options="directions" :model-value="menuScreen?.angle??-1"
+     :disabled="menuBusy||!directions.length" :commit="(v,ok)=>rotateDisplay(Number(v),ok,()=>alive)">
+    <template #trigger>
+     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11a9 9 0 0 1 15-6l2 2m0-5v5h-5M21 13a9 9 0 0 1-15 6l-2-2m0 5v-5h5"/><rect x="7" y="9" width="10" height="6" rx="1" :transform="directions[menuScreen?.angle??0]?.label==='竖屏'?'rotate(90 12 12)':undefined"/></svg>
+     <span>旋转屏幕</span>
+    </template>
+   </Dropdown>
+  </div>
+  <div class="display-cell">
+   <Dropdown width="100%" aria-label="刷新率" :options="rates" :model-value="menuChoice.hz" :disabled="menuBusy||!menuScreen" popup-class="screen-rate-list" :commit="(v,ok)=>chooseDisplay({...menuChoice,hz:Number(v)},ok)">
+    <template #trigger>
+     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 10a9 9 0 1 0-2 8M21 4v6h-6M12 7v5l3 2"/></svg>
+     <span>{{menuChoice.hz ? menuChoice.hz+' Hz' : appearance.lang==='en'?'Refresh':'刷新率'}}</span></template>
+   </Dropdown>
   </div>
  </div>
  <slot/>
- <small v-if="menuError" role="status">{{menuError}}</small>
 <div class="paired" data-gp-game-row="brightness"> <div class="menu-level brightness" data-gp-game-row="brightness" data-gp-slider-draft @gp:slider-edit-cancel="cancelBrightnessEdit">
   <Slider v-if="brightnessView" :key="brightnessView.identity+brightnessView.dedicated+brightnessView.source" v-model="brightnessDraft"
     :label="brightnessView.dedicated?'专属亮度':'全局亮度'" :edit-scope="brightnessEditScope" :disabled="brightnessBusy" :min="0" :max="100" :step="1"
@@ -77,13 +89,13 @@ import MenuWireless from './MenuWireless.vue'
 .paired .menu-level{padding:3px 10px}
 .paired .menu-level :deep(.slider){grid-template-columns:60px minmax(0,1fr) 38px;gap:6px}
 .paired .menu-level :deep(.slider-val){text-align:right}
-.menu-display{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.menu-display{grid-template-columns:minmax(0,calc(50% - 4px)) repeat(2,minmax(0,1fr));gap:8px}
 .menu-display .display-cell{position:relative;display:block;isolation:isolate}.display-cell :deep(.dd){position:relative;z-index:0}
 .display-cell>svg,.display-cell>strong{position:absolute;pointer-events:none;z-index:5;top:50%;transform:translateY(-50%)}
 .display-cell>svg{width:16px;height:16px;left:12px;stroke:var(--accent);fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 .display-cell>strong{left:35px;font-size:14px;color:var(--text);font-weight:650}
 .menu-display .display-cell :deep(.dd-trigger){min-height:48px;padding:6px 12px 6px 109px;background:var(--console-surface-alt);border-radius:9px;border:1px solid var(--console-line);gap:6px}
-.menu-display .display-cell:nth-child(2) :deep(.dd-trigger){padding-left:85px}
+
 .display-cell :deep(.dd-value){justify-content:end;text-align:right;color:var(--text-dim);font-size:12px}
 .display-cell :deep(.dd-caret){color:var(--accent)}
 .paired .menu-level :deep(.slider-label){display:flex;align-items:center;justify-content:center;text-align:center;width:100%;white-space:nowrap}
@@ -92,5 +104,11 @@ import MenuWireless from './MenuWireless.vue'
 .menu-display .display-cell:lang(en) :deep(.dd-value){justify-content:start;text-align:left}
 .paired .menu-level:lang(en) :deep(.slider){grid-template-columns:80px minmax(0,1fr) 38px}
 .paired .menu-level:lang(en) :deep(.slider-label){font-size:12px;white-space:normal;line-height:1.1}
+.menu-display .display-cell:not(:first-child) :deep(.dd-trigger){
+ padding:0 2px;justify-content:center;gap:4px;white-space:nowrap;color:var(--text);font-weight:600;
+}
+.menu-display .display-cell:not(:first-child) :deep(.dd-caret){display:none}
+.menu-display .display-cell:not(:first-child) svg{width:16px;height:16px;flex:none;stroke:var(--accent);fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.menu-display .display-cell:not(:first-child):lang(en) :deep(.dd-trigger){gap:3px}
 </style>
 

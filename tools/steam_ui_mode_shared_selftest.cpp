@@ -452,6 +452,7 @@ namespace mode_source_directed {
 static void supersededModeRead(Case& c, const std::string& kind) {
     const bool health = kind == "health", retired = kind == "retired", off = kind == "off";
     const bool connectionFirst = kind == "connection";
+    const bool windowFirst = kind == "window-hint";
     const bool parked = kind == "parked";
     const bool waitingForBigPicture = kind == "waiting-bigpicture";
     Json receipts = Json::array();
@@ -482,7 +483,8 @@ static void supersededModeRead(Case& c, const std::string& kind) {
     bool accepted = h.observer.requestRefresh(h.session, false);
     auto origin = std::source_location::current();
     if (!health) {
-        accepted &= connectionFirst ? h.observer.requestConnectionRefresh(h.session, origin)
+        accepted &= windowFirst ? h.observer.requestWindowRefresh(h.session, origin)
+                  : connectionFirst ? h.observer.requestConnectionRefresh(h.session, origin)
                                     : h.observer.requestRefresh(h.session, true, origin);
         for (unsigned i = 0; i < 1000; ++i) {
             accepted &= connectionFirst ? h.observer.requestRefresh(h.session, true)
@@ -528,8 +530,10 @@ static void supersededModeRead(Case& c, const std::string& kind) {
     c.metadata["discardReceipts"] = receipts;
     if (!health && !retired && !off) {
         c.check("exactly-one-finite-discard-receipt-with-first-hint", receipts.size()==1 &&
-            receipts[0].size()==8 && receipts[0]["event"]=="steam-mode-read-superseded" &&
-            receipts[0]["hintCause"]==(connectionFirst?"connection-refresh":"mode-refresh") &&
+            receipts[0].size()==9 &&
+            receipts[0]["hintCountsV1"]==Json::array({connectionFirst?1000:windowFirst?0:1,windowFirst?1:0,connectionFirst?1:1000}) &&
+            receipts[0]["event"]=="steam-mode-read-superseded" &&
+            receipts[0]["hintCause"]==(windowFirst?"window-refresh":connectionFirst?"connection-refresh":"mode-refresh") &&
             receipts[0]["hintOriginLine"]==origin.line() && receipts[0]["hintCount"]==1001 &&
             receipts[0]["steamPid"]==h.session.pid && receipts[0]["steamBirth"]==std::to_string(h.session.created) &&
             receipts[0]["readStartedTick"].is_number_unsigned() && receipts[0]["readStartedTick"]>0 &&
@@ -548,6 +552,12 @@ static void supersededModeRead(Case& c, const std::string& kind) {
         !deckydiag::shouldLogSupersededModeRead(true, 1, "steam-bigpicture-required", "desktop") &&
         !deckydiag::shouldLogSupersededModeRead(true, 0, "steam-bigpicture-required", "unknown") &&
         !deckydiag::shouldLogSupersededModeRead(true, 0, "steam-ui-state-pending", "desktop"));
+    for(const auto& bad : {Json::array({1u,0u,0u}), Json::array({0u,2u,0u}), Json::array({1u,true,0u}),
+                           Json::array({1u,1u}), Json::array({~0ull,3u,0u})}) {
+        auto row=deckydiag::record("steam-mode-read-superseded",
+            {{"hintCount",2u},{"hintCause","mode-refresh"},{"hintCountsV1",bad}});
+        c.check("invalid-hint-split-keeps-original-receipt",row.size()==3 && !row.contains("hintCountsV1"));
+    }
     c.check("diagnostic-rejects-unlisted-fields-and-values", deckydiag::record("steam-mode-read-superseded",
         {{"hintCause", "private"}, {"hintCount", -1}, {"steamBirth", "bad"}, {"account", h.session.account},
          {"retryParked", "true"}}).size()==1);
@@ -947,7 +957,7 @@ int main(int argc, char** argv) {
     validSelection = validSelection && (selection == "--mode-source-before-invalidation" || selection == "--mode-source-before-unknown");
 #else
     const bool superseded = argc==4 && selection=="--mode-source-health-overlap" && std::string(argv[2])=="--case" &&
-        (std::string(argv[3])=="window" || std::string(argv[3])=="connection" || std::string(argv[3])=="health" ||
+        (std::string(argv[3])=="window" || std::string(argv[3])=="window-hint" || std::string(argv[3])=="connection" || std::string(argv[3])=="health" ||
          std::string(argv[3])=="retired" || std::string(argv[3])=="off" || std::string(argv[3])=="parked" ||
          std::string(argv[3])=="waiting-bigpicture" || std::string(argv[3])=="rebuild" || std::string(argv[3])=="qam-close" ||
          std::string(argv[3])=="rebuild-window" || std::string(argv[3])=="rebuild-single" || std::string(argv[3])=="rebuild-storm" ||

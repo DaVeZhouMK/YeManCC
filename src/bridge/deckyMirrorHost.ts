@@ -8,7 +8,8 @@ import { createTrainerMirrorActions, trainerMirrorSource } from './deckyTrainerA
 import { refreshGameTrainerRecovery } from './gameTrainerRecovery';
 import { getReadyGameTrainer, launchReadyGameTrainer, subscribeGameTrainerState } from './gameTrainer';
 import { DeckyLosslessObservation, deckyLosslessText, type DeckyLosslessDiagnostic } from './deckyLosslessState';
-import { dispatchDeckyMirrorPeer, dispatchDeckyMirrorRequest, observeDeckyMirrorRequestPeer } from './deckyMirrorExtensions';
+type DeckyLanguage = 'en' | 'ja' | 'zh-CN';
+import { registerDeckyMirrorExtension, dispatchDeckyMirrorPeer, dispatchDeckyMirrorRequest, observeDeckyMirrorRequestPeer } from './deckyMirrorExtensions';
 import { createMonitorMirrorActions } from './deckyMonitorActions';
 import { readMonitorOutputPreferences, onMonitorOutputPreferencesChanged, monitorOutputCoordinator } from './monitorOutput';
 import { selectableMonitorOutput } from './monitorHudModel';
@@ -57,7 +58,7 @@ function field(value: string, choices: Choice[], supported = true): MirrorField 
 const startupPhases = ['registered','native-context','fan-settings','ui-settings','placement','background-state','power-source','background-media','wake-state','fan-owner','boot-mode','performance','tray','ready'] as const;
 export type DeckyStartupPhase = typeof startupPhases[number];
 
-export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhase) => void; ready: () => void; stop: () => void } {
+export function startDeckyMirrorHost(): { bindLanguage: (read:()=>DeckyLanguage)=>void; startupPhase: (phase: DeckyStartupPhase) => void; ready: () => void; stop: () => void } {
   let hostReady = false;
   let provenance: NonNullable<MirrorSnapshot['provenance']> = { kind: 'unconfirmed' };
   let schedule: PerformanceScheduleConfig | null = null;
@@ -149,6 +150,32 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
   const gameTargetReady=()=>hostReady&&!ended&&isGameStatusCurrent();
   const readMutationPower=({readPower}:RelayMutationContext)=>readPower?
     readPower(signal=>powerLifecycle.get(undefined,signal)):powerLifecycle.get();
+  // Presentation only. No snapshot demand or hardware reads for language changes.
+  let readLanguage: (()=>DeckyLanguage) | undefined;
+  let stopLanguage: (()=>void) | undefined;
+  function bindLanguage(read:()=>DeckyLanguage) {
+    if (ended || readLanguage) return;
+    readLanguage=read;
+    let current: MirrorPeer | null = null;
+    const publish = () => {
+      if (!current || ended) return;
+      const {connection,runId} = current;
+      void invoke<boolean>('deckySidebar.mirrorReply',{connection,message:{
+        type:'ymcc-language',runId,lang:read(),
+      }},{timeoutMs:3000}).catch(()=>{ /* next snapshot carries the current preference */ });
+    };
+    const detach = registerDeckyMirrorExtension({
+      prefix:'ymcc-language.',request(){},
+      connected(peer){
+        if (peer.connected===false) { current=null; return; }
+        if (peer.connection===current?.connection && peer.runId===current.runId) return;
+        current=peer;
+        publish();
+      },
+    });
+    const unwatch=watch(read,publish);
+    stopLanguage=()=>{ unwatch(); detach(); current=null; };
+  }
   const stopMenuControls=startDeckyMenuControls(()=>hostReady&&!ended);
   const updaterHost=startDeckyUpdaterHost(()=>hostReady&&!ended);
   let steam:SteamRunningObservation = {availability:'unavailable'};
@@ -892,7 +919,8 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
       if(command !== 'fan.setEnabled' && command !== 'fan.setPreset' && command !== 'fan.setChoice') return Promise.reject(new Error('MIRROR_UNKNOWN_COMMAND'));
       return fanActions.request(command,args,context);
     },
-    reply: (connection,message) => invoke<boolean>('deckySidebar.mirrorReply',{connection,message},{timeoutMs:3000}),
+    reply: (connection,message) => invoke<boolean>('deckySidebar.mirrorReply',{connection,message:readLanguage && (message as {type?:string}).type==='snapshot'
+      ? {...message as object,lang:readLanguage()} : message},{timeoutMs:3000}),
   });
   let transportObservationEpoch=0;
   const rejectedSnapshot={window:-1,receipts:0},rejectedWallpaper={window:-1,receipts:0};
@@ -948,8 +976,8 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
   startupPhase('registered');
   attach();
   return {
-    startupPhase,
+    bindLanguage, startupPhase,
     ready() {if(ended)return;if(!hostReady){startupPhase('ready');hostReady=true;updaterHost.ready();relay.invalidateFresh(true);}attach();},
-    stop() { ended = true;gameSteamDisplayVisible=false;retireGameSteamDisplay(); stopMenuControls(); updaterHost.stop(); trainerActions.stop(); losslessObservation.dispose(); losslessProgramObservation.dispose(); fanActions.stop(); monitorActions.stop(); stopRequests(); stopPeers(); relay.dispose(); },
+    stop() { ended = true;gameSteamDisplayVisible=false;retireGameSteamDisplay(); stopLanguage?.(); stopMenuControls(); updaterHost.stop(); trainerActions.stop(); losslessObservation.dispose(); losslessProgramObservation.dispose(); fanActions.stop(); monitorActions.stop(); stopRequests(); stopPeers(); relay.dispose(); },
   };
 }

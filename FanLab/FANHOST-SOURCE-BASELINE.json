@@ -5,9 +5,9 @@
   "sourceDirectory": "real-host",
   "sourceFileCount": 54,
   "sourceFilesIndex": "fanhost-source-files.sha256",
-  "sourceFilesIndexSha256": "9E714C2DE4EDEC3E7653E9CB4F74DDE0A914E79782A3AC32D1F1DA96F2F71D05",
+  "sourceFilesIndexSha256": "9A75657DCDD79BE7ABF0884ADD011E49AF1DB1B579432F8675D54BA077BC5B95",
   "coreFiles": {
-    "Program.cs": "4D3C17A054D228276F8F3546DD6562548C805C144189374345991D6C39349E8D",
+    "Program.cs": "DD5D78FA4ABC5D7643936CD076DB506ED6C9B4B67AEC6A437485CBAB3D618CBC",
     "YeManFanHost.csproj": "6A06A6A2820F6DE8FD0D5CA192AE11B07F19DC913B70E1ED1EBC233995D0C5E3"
   },
   "omittedArtifacts": {
@@ -19,8 +19,8 @@
   "importedFrom": "C:\\SOFT\\YeManCC-Work\\FanLab\\real-host",
   "hcSourceBaseline": "HC-CANDIDATE-0.32.4.0-06c0b954-20260902",
   "rebaseline": {
-    "approvedBy": "v0.0.54 isolated export chain",
-    "date": "2026-12-23",
+    "approvedBy": "package-release.ps1 / build-workspace.ps1 (export chain, batch export)",
+    "date": "2026-12-25",
     "previousBaselineId": "FANHOST-REAL-HOST-20260902-HC-BOUNDARY",
     "previousRebaseline": {
       "approvedBy": "Existing v0.0.53 isolated export chain, tag commit 2bf8258089082ea579921fd9b940ca9fbd50d4d9 / FanLab/FANHOST-SOURCE-BASELINE.json",
@@ -1977,9 +1977,9 @@
     },
     "current": {
       "sourceFileCount": 54,
-      "sourceFilesIndexSha256": "9E714C2DE4EDEC3E7653E9CB4F74DDE0A914E79782A3AC32D1F1DA96F2F71D05",
+      "sourceFilesIndexSha256": "9A75657DCDD79BE7ABF0884ADD011E49AF1DB1B579432F8675D54BA077BC5B95",
       "coreFiles": {
-        "Program.cs": "4D3C17A054D228276F8F3546DD6562548C805C144189374345991D6C39349E8D",
+        "Program.cs": "DD5D78FA4ABC5D7643936CD076DB506ED6C9B4B67AEC6A437485CBAB3D618CBC",
         "YeManFanHost.csproj": "6A06A6A2820F6DE8FD0D5CA192AE11B07F19DC913B70E1ED1EBC233995D0C5E3"
       }
     },
@@ -1991,10 +1991,12 @@
       ],
       "removedFiles": [],
       "changedFiles": [
+        "PinnedSourceFanConsumer.cs",
+        "PinnedSourceFanSelection.cs",
         "Program.cs"
       ]
     },
-    "reason": "export chain re-record at export time: the read-only verifier reported 'FanHost source hash mismatch: Program.cs' (tree delta added={0} removed={1} changed={2}). Recomputed from the tree by tools/rebaseline-fanhost-source-baseline.ps1; previous values are kept nested inside the baseline. delta: ~ Program.cs",
+    "reason": "export chain re-record at export time: the read-only verifier reported 'FanHost source hash mismatch: PinnedSourceFanSelection.cs' (tree delta added={0} removed={1} changed={2}). Recomputed from the tree by tools/rebaseline-fanhost-source-baseline.ps1; previous values are kept nested inside the baseline. delta: ~ PinnedSourceFanConsumer.cs ~ PinnedSourceFanSelection.cs ~ Program.cs",
     "previousRecorded": {
       "sourceFilesIndexSha256": "A6F154BCA414659685168649FB0224C5856094190294697BF168016C8EC591C4",
       "programCsSha256": "8964E4B230876A59582BE6DDE50C47D3E545602BB56408A40ED5883769B0391A"

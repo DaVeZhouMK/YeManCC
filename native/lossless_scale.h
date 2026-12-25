@@ -259,7 +259,8 @@ public:
     bool frameChanged(){return SetWindowPos(target_,nullptr,0,0,0,0,frameFlags)!=FALSE;}
     bool redraw(){return RedrawWindow(target_,nullptr,nullptr,flags)!=FALSE;}
 };
-struct ScaleRequest{Identity ls,game;std::wstring profileTitle;bool reapply=false,refreshWindow=false,resetOnFailure=false;};
+using GameHandoff=ScaleInvoke (*)(const Identity&,const std::function<bool()>&);
+struct ScaleRequest{Identity ls,game;std::wstring profileTitle;bool reapply=false,refreshWindow=false,resetOnFailure=false;GameHandoff handoff=nullptr;};
 class ScalePorts {
     ScaleRequest request_;std::function<bool()> ready_;ScaleProcess process_,gameProcess_;NoFocusAutomation automation_;
     HANDLE mutex_=nullptr;bool locked_=false,opened_=false;std::uint64_t started_=GetTickCount64();
@@ -285,6 +286,10 @@ public:
         return request_.refreshWindow&&request_.reapply&&request_.game.pid&&request_.game.created;
     }
     void pauseForGameReturn()const{Sleep(300);}
+    ScaleInvoke returnGameOnce(){
+        if(!waitForGameReturn()||!request_.handoff||target_||!ready()||!valid())return {};
+        return request_.handoff(request_.game,[this]{return ready()&&valid();});
+    }
     bool foregroundMatches(){
         const auto h=GetForegroundWindow();if(!h||(target_&&h!=target_))return false;
         DWORD pid=0;GetWindowThreadProcessId(h,&pid);if(!pid||(request_.game.pid&&pid!=request_.game.pid)||(targetPid_&&pid!=targetPid_))return false;

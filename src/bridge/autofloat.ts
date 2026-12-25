@@ -195,7 +195,7 @@ async function applyTdpLimit(next: number, reassert = false, recoveryCurrent?: (
     (owner.current.isCurrent?.() ?? true) && (getPolicyGame()?.pid ?? 0) === gamePid && String(getPolicyGame()?.processCreated || '') === gameBirth &&
     Number.isFinite(owner.safeTdp) && owner.bank.tdp === owner.safeTdp && value <= Math.min(owner.safeTdp, owner.pendingTdpMax ?? owner.safeTdp) && value >= getTdpTarget(owner.safeTdp, owner.bank.auto.saving);
   if (value <= 0 || (!reassert && value === tdpLimit)) return tdpLimit;
-  const vendor = capability.cpuFamily === 'intel-arc-g3-extreme' ? 'intel' :
+  const vendor = (capability.cpuFamily === 'intel-arc-g3' || capability.cpuFamily === 'intel-arc-g3-extreme') ? 'intel' :
     tdpVendor !== 'unknown' ? tdpVendor : await detectVendor().catch(() => 'unknown' as Vendor);
   if (vendor === 'unknown') return tdpLimit;
   // 与顶部 TDP 滑块共用 setTdp 的实际下发路径；save:false 保证只改硬件临时值，不改 TDP最大值配置。
@@ -516,11 +516,11 @@ function captureFloatWritePower(): FloatWritePower | null {
 
 // CPU batch updates change saved indices. Reload only while the same operation
 // still owns the active scheme and its original power publication.
-async function reactivateFloatPolicyAfterWrite(power: FloatWritePower, current: () => Promise<boolean>): Promise<'not-requested' | 'command-ack' | 'unconfirmed'> {
+async function reactivateFloatPolicyAfterWrite(power: FloatWritePower, current: () => Promise<boolean>, cpuPolicyBatchId?: number): Promise<'not-requested' | 'command-ack' | 'unconfirmed'> {
   const active = await getActiveScheme().catch(() => '');
   if (active.toLowerCase() !== PW.YEMAN.toLowerCase() || !await current()) return 'not-requested';
   try {
-    await setActiveSchemeForPowerScope(PW.YEMAN, power.scope, power.publication);
+    await setActiveSchemeForPowerScope(PW.YEMAN, power.scope, power.publication, false, cpuPolicyBatchId);
     return await current() ? 'command-ack' : 'unconfirmed';
   } catch { return 'unconfirmed'; }
 }
@@ -911,14 +911,16 @@ async function drainFloatCpuWrites(): Promise<void> {
       const current = async () => isCurrent() && await owner.current().catch(() => false) && isCurrent();
       if (!await current()) continue;
       request.onSubmit?.();
-      const applied = await applyFloatPowerParams(params, { maxMHz: automaticCpuControls(owner.bank).maxMHz,
+      const trace: import('./yeman').CpuPolicyTrace = {};
+      const applied = await applyFloatPowerParams(params, { trace, maxMHz: automaticCpuControls(owner.bank).maxMHz,
         isCurrent, power }).catch(() => false);
-      const activationReceipt = applied && isCurrent() ? await reactivateFloatPolicyAfterWrite(power, current) : 'not-requested';
+      const activationReceipt = applied && isCurrent() ? await reactivateFloatPolicyAfterWrite(power, current, trace.cpuPolicyBatchId) : 'not-requested';
       request.applied = applied && isCurrent();
       if (evidence && isCurrent()) observePerformanceReceipt('performance.float-cpu', { source: 'autofloat',
         requestedMode: owner.side, maxMHz: params.acFreq, aggressiveness: params.acAggr,
         cpuReceipt: applied ? 'batch-ack' : 'batch-unconfirmed', activationReceipt,
-        ...evidence, verificationScope: 'policy-commands-and-pre-write-monitor-sample' });
+        ...trace, ...evidence, policyGamePid: owner.targetPid || null, policyGameBirth: owner.targetCreated || null,
+        verificationScope: 'policy-commands-and-pre-write-monitor-sample' });
     }
   } finally {
     ctlApplyRunning = false;
@@ -1121,7 +1123,7 @@ async function initializeFloatPeripherals(owner: ContinuousFloatOwner, target: F
     if (!isCurrent()) return;
     if (capability?.ready && targetRevision === tdpTargetRevision) {
       const target = resolveTdpTarget(owner.bank.tdp, capability);
-      const vendor = capability.cpuFamily === 'intel-arc-g3-extreme' ? 'intel' : await detectVendor().catch(() => 'unknown' as Vendor);
+      const vendor = (capability.cpuFamily === 'intel-arc-g3' || capability.cpuFamily === 'intel-arc-g3-extreme') ? 'intel' : await detectVendor().catch(() => 'unknown' as Vendor);
       if (!isCurrent() || targetRevision !== tdpTargetRevision) return;
       tdpRequestedMax = requested;
       tdpOriginal = receipt?.accepted ?? 0;

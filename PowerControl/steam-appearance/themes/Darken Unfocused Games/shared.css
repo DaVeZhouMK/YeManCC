@@ -16,10 +16,39 @@
     will-change: auto!important;
 }
 
+/* Mirror only the loaded carousel artwork. Never clone a URL, controller
+   badge, title or focus ring. Keep this independent of Round's outline mode. */
+@supports (-webkit-box-reflect: below 5px) {
+    :is(.basicgamecarousel_BasicGameCarouselItemMediaContainer_1HIFN,.UkS643S252c-) {
+        & :is(.appportrait_LibraryItemBox_WYgDg,._8yMpZzQWXLQ-,.WYgDg9NyCcMIVuMyZ_NBC) {
+            --ymcc-cover-reflection: linear-gradient(transparent 72%, rgba(0,0,0,.16) 87%, rgba(0,0,0,.46));
+            & img:is(.libraryassetimage_Image_24_Au,.K8IaOsBnrKc-):is(.libraryassetimage_Visible_yDr03,.lscFlVVPwOY-) {
+                -webkit-box-reflect: below 5px var(--ymcc-cover-reflection);
+            }
+        }
+        & :is(.appportrait_LibraryItemBox_WYgDg,._8yMpZzQWXLQ-,.WYgDg9NyCcMIVuMyZ_NBC):is(.gpfocus,.gpfocuswithin,.gpfocus-within,:focus-within),
+        & :is(.gpfocuswithin,.gpfocus-within,.gpfocus) > :is(.appportrait_LibraryItemBox_WYgDg,._8yMpZzQWXLQ-,.WYgDg9NyCcMIVuMyZ_NBC) {
+            --ymcc-cover-reflection: linear-gradient(transparent 66%, rgba(0,0,0,.26) 81%, rgba(0,0,0,.64));
+            /* A dark cover stays dark even at full reflection opacity. Lift only
+               its reflection, without touching Steam's shine or the focus ring. */
+            & :is(.libraryassetimage_Container_1R9r2,.pkvzFzigwfA-):has(> img:is(.libraryassetimage_Image_24_Au,.K8IaOsBnrKc-):is(.libraryassetimage_Visible_yDr03,.lscFlVVPwOY-))::after {
+                content: "";
+                position: absolute;
+                inset: calc(100% + 5px) 0 auto;
+                height: 31%;
+                pointer-events: none;
+                z-index: 1;
+                border-radius: inherit;
+                background: linear-gradient(rgba(186,222,255,.08), rgba(153,201,247,.035) 43%, transparent);
+            }
+        }
+    }
+}
+
 /* YMCC: observe this theme file without changing layout or input. */
 :root { --ymcc-receipt-darken-unfocused-games: 1; }
 
 /* YMCC file receipt: current option presence; no visual rule. */
 :root { --ymcc-file-2ec8ffe6c8f63bf7: 1; }
 /* YMCC content receipt: exact bundled file revision. */
-:root { --ymcc-content-1e6b95cd7b1e0c43: 1; }
+:root { --ymcc-content-8c06d251843c541a: 1; }

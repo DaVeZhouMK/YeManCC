@@ -54,7 +54,7 @@ const mocks={
     export async function readMonitorOutputRuntime(p){return {applied:p.output,ymccAvailable:true,rtssTemplate:p.rtssTemplate,rtssScale:p.rtssScale}};
     export const onMonitorOutputPreferencesChanged=()=>()=>{}, onMonitorHudAvailability=()=>()=>{};
     export const monitorOutputCoordinator={applyScoped:async p=>({ok:true,applied:p.output})};
-    export async function saveMonitorEditorChanges(edits){const saved=structuredClone(current);for(const change of edits.values())change.update(saved);current=saved;return {saved}};
+    export async function saveRtssOsdBlock(){throw Error('Unexpected RTSS policy write')}export async function saveMonitorEditorChanges(edits){const saved=structuredClone(current);for(const change of edits.values())change.update(saved);current=saved;return {saved}};
     export const saveMonitorHudChoice=async()=>current;`,
   settingsRepository:`import {readMonitorOutputPreferences} from './monitorOutput';export async function readPersistedMonitorOutput(scope){scope.check();return readMonitorOutputPreferences();}`,
   monitorData:`export const subscribeMonitorSnapshot=()=>()=>{},subscribeMonitorTdpState=()=>()=>{};`,

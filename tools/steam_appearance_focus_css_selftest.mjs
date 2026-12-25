@@ -92,6 +92,28 @@ try{
   if(apply==='Globally')await page.screenshot({path:path.join(out,'themes-unfocused.png')});
   await style.evaluate(el=>el.remove());await settle();
  }
+ const reflectionCss=themeStyles('Darken Unfocused Games','Globally');
+ const covers=await browser.newPage({viewport:{width:1100,height:420}});
+ await covers.setContent('<body class="BasicUI" style="background:#0f141b;margin:0"><main style="display:flex;gap:14px;padding:15px">'+
+   ['wide','portrait','legacy'].map((id,i)=>'<div class="'+(i===2?'basicgamecarousel_BasicGameCarouselItemMediaContainer_1HIFN':'UkS643S252c-')+'"><div class="host">'+
+     tile(id).replace(tileClass,i===2?tileClass:'_8yMpZzQWXLQ- Focusable').replace('libraryassetimage_Image_24_Au',i===2?'libraryassetimage_Image_24_Au libraryassetimage_Visible_yDr03':'K8IaOsBnrKc- lscFlVVPwOY-')+'</div></div>').join('')+'</main>');
+ await covers.addStyleTag({content:'.Focusable{position:relative;width:170px}#wide{width:546px}img{display:block;width:100%;height:256px;border-radius:10px;object-fit:cover}.badge{position:absolute;right:0;bottom:0}'+reflectionCss});
+ const reflections=()=>covers.evaluate(()=>[...document.querySelectorAll('img')].map(img=>getComputedStyle(img).webkitBoxReflect));
+ const resting=await reflections();
+ assert(resting.every(v=>v!=='none'&&v===resting[0]));
+ await covers.locator('#portrait').focus();
+ const selected=await reflections();
+ assert.notEqual(selected[1],resting[1]);assert.equal(selected[0],resting[0]);assert.equal(selected[2],resting[2]);
+ await covers.screenshot({path:path.join(out,'carousel.png')});
+ await covers.locator('#portrait').evaluate(el=>el.blur());
+ await covers.locator('#wide').evaluate(el=>el.parentElement.classList.add('gpfocuswithin'));
+ assert.deepEqual(await reflections(),[selected[1],resting[1],resting[2]]);
+ await covers.locator('#legacy').evaluate(el=>el.classList.add('gpfocus'));
+ assert.equal((await reflections())[2],selected[1]);
+ assert(await covers.evaluate(()=>[...document.querySelectorAll('.badge,.Focusable')].every(el=>getComputedStyle(el).webkitBoxReflect==='none')));
+ await covers.locator('#portrait img').evaluate(el=>el.classList.remove('lscFlVVPwOY-'));
+ assert.equal((await reflections())[1],'none');
+ await covers.close();cases.push('Wide, portrait and legacy covers reflect, focus follows selection, unloaded images and badges excluded');
  assert.deepEqual(errors,[]);
  const record={ok:true,cases,passed:cases.length,sourceHashes:hashes,measurements,errors,realSteamOperations:0,realCssOperations:0,limitation:'CSS selector/cascade browser regression; not a real Steam GPU frame/flicker acceptance'};
  fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(record,null,2));console.log(JSON.stringify(record,null,2));

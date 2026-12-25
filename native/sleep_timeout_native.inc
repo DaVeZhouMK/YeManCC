@@ -603,6 +603,11 @@ static void sgSleepTimeoutStop(const char* reason,const char* handoffVetoAtStop)
     const auto originGeneration=g_sgSleepTimeoutWindow.active()?g_sgSleepTimeoutGeneration:settledGeneration;
     const auto delivery=g_sgSleepTimeoutObservation.delivery;
     const auto expiryCheck=g_sgSleepTimeoutObservation.latestCheck;
+    // A delayed provisional timer can expire without ever receiving a 506.
+    // Keep its clock separate from an actual Windows entry and from wake proof.
+    const bool expiredObservation=g_sgSleepTimeoutObservation.waiting&&!g_sgSleepTimeoutWindow.active()&&
+        reason&&std::string_view(reason)=="observation-dispatch-window-expired"&&
+        sgSleepTimeoutObservationDeadlineExpired(settledOrigin,expiryCheck);
     const char* phase=g_sgSleepTimeoutWindow.requested?"requested":
         g_sgSleepTimeoutWindow.waiting?"armed":"observation";
     g_sgSleepTimeoutObservation.delivery={};
@@ -620,6 +625,8 @@ static void sgSleepTimeoutStop(const char* reason,const char* handoffVetoAtStop)
             {"phaseAtStop",phase},{"handlerVisits",delivery.visits},
             {"firstHandlerTickMs",delivery.visits?json(delivery.firstTick):json(nullptr)},
             {"lastHandlerTickMs",delivery.visits?json(delivery.lastTick):json(nullptr)},
+            {"observationExpiryCheck100ns",expiredObservation?json(std::to_string(expiryCheck)):json(nullptr)},
+            {"observationElapsedMs",expiredObservation?json((expiryCheck-settledOrigin)/ymcc::sleeptimeout::Window::unitsPerMs):json(nullptr)},
             {"expiredEntryFileTime100ns",delivery.expired506?json(std::to_string(delivery.expired506)):json(nullptr)},
             {"expiryCheck100ns",delivery.expired506?json(std::to_string(expiryCheck)):json(nullptr)}}},
         {"retirementEvidence",{

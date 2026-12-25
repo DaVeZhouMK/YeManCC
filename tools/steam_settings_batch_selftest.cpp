@@ -840,6 +840,27 @@ int main(int argc,char** argv){try{
     if(argc==2&&std::string(argv[1])=="--startup-overlay-only")return startupOverlayCases();
     const bool sectionOnly=argc==2&&std::string(argv[1])=="--section-only";
     if(!sectionOnly){
+    {
+        reset();
+        const json toast={{"controllerToast",{{"enabled",false},{"pid",777},{"birth","1"},{"account",42}}}};
+        check(!steamSettingsSet(toast).value("ok",false)&&!liveCalls&&jobs.empty(),"offline toast cannot queue");
+        running=true;
+        auto changed=toast;changed["controllerToast"]["account"]=43;
+        check(!steamSettingsSet(changed).value("ok",false)&&!liveCalls,"toast refuses another account");
+        changed=toast;changed["controllerToast"]["birth"]="2";
+        check(!steamSettingsSet(changed).value("ok",false)&&!liveCalls,"toast refuses replaced Steam");
+        changed=toast;changed["monitor"]={{"position",1}};
+        check(!steamSettingsSet(changed).value("ok",false)&&!liveCalls,"toast rejects mixed intents");
+        check(!steamSettingsSet(toast,{},[] {return false;}).value("ok",false)&&!liveCalls,"toast refuses retired power");
+        const auto previous=client;
+        check(!steamSettingsSet(toast).value("ok",false)&&liveSetCalls==1,"missing Steam acceptance is not success");
+        client.erase("controllerconnect_notification_toast");
+        check(client==previous&&writes==0&&storeWrites==0&&jobs.empty(),"toast leaves all other settings and disk alone");
+        overrideSet=true;replyOverride={{"ok",true},{"via","live"},{"runtimeAccepted",true},{"values",{{"controllerconnect_notification_toast",false}}}};
+        check(steamSettingsSet(toast).value("ok",false)&&liveSetCalls==2&&jobs.empty(),"toast confirms exact live reply");
+        writeGateHook=[] {activePid=778;};
+        check(!steamSettingsSet(toast).value("ok",false)&&liveSetCalls==2&&jobs.empty(),"session change blocks toast dispatch");
+    }
     reset();const auto original=disk;
     auto read=steamSettingsGet({{"scope","monitor"}});check(read["available"]==true&&read["scale"].get<double>()>.8,"get uses Steam value without rounding or writing");
     check(writes==0&&jobs.empty()&&prefs.empty(),"opening monitor page never queues or persists a change");

@@ -37,7 +37,8 @@ assert.match(fn('inputCaptureWindowsProcessingAdopt'), /if\(\(max3\|\|inputCaptu
 const onGamepad = fn('inputCaptureOnGamepad');
 const pitchGate = onGamepad.match(/^    const bool max3WindowsMotion = [^;]+;/m)?.[0];
 const projection = onGamepad.match(/^    MotionSensorFrame motionSensor;[\s\S]+?    const MotionContribution motionContribution = inputCaptureProcessMotionContribution\([^;]+;/m)?.[0];
-assert(pitchGate && projection, 'Compile the production MAX 3 direction decision and contribution call');
+const a1Gate = onGamepad.match(/^    const bool a1ProWindowsMotion = [^;]+;\s+const bool a1ProSteering = [^;]+;/m)?.[0];
+assert(a1Gate && pitchGate && projection, 'Compile the production MAX 3 direction decision and contribution call');
 
 const ownerMotion=['inputCaptureMotionDeviceClass','inputCaptureWindowsProcessingRetire','inputCaptureWindowsProcessingRecipeMatches',
     'inputCaptureWindowsProcessingMetadataMatches','inputCaptureWindowsProcessingInputMatchesImpl','inputCaptureWindowsProcessingInputMatches',
@@ -115,6 +116,8 @@ ${['trim_ascii','normalizeHcDmi','ymccResolveFamily','inputCaptureSensorProvider
     'inputCaptureResolveHcMotionSelector','inputCaptureHcWindowsLegacyNeeded','ymccApplyNamedImuMatrix',
     'inputCaptureWindowsStrictPairCurrent','inputHostClampShort','inputCaptureHcSteering',
     'inputCaptureHcSteeringAxisResolvesYaw','inputCaptureApplyCustomSensitivity','inputCaptureProcessMotionContribution'].map(fn).join('\n')}
+static InputCaptureSensorMeta sensorMeta;
+static WindowsSensorView windowsSensorView;
 static MotionContribution project(double cgx,double cgy,double cgz,bool controllerMotionRoute=false,
                                   bool gyroSubmitAllowed=true,bool frameSteeringYaw=false,
                                   double maxa=0,double may=0,double maz=-1) {
@@ -123,6 +126,7 @@ static MotionContribution project(double cgx,double cgy,double cgz,bool controll
     const bool motionTriggered=true,motionProcessorReady=true;
     const float psx=9,psy=7,wsx=-8,wsy=-10,gravityX=0.25f,gravityY=0,gravityZ=-1,frameAccelMultiplier=1;
 ${pitchGate}
+${a1Gate}
 ${projection}
     return motionContribution;
 }
@@ -176,6 +180,50 @@ int main(){
     // the direction judgment; the signed WinRT samples exercise both halves.
     g_realStickTest.motionActionEnabled=g_realStickTest.targetGyroEnabled=true;
     g_realStickTest.motionSensitivityX=g_realStickTest.motionSensitivityY=0.25;
+    {
+        // AOKZOE A1 Pro 7840U, PID 7152: calOut sequences 599,674,1033,1151.
+        // Simulated trigger held; the field recording only shows sensor motion.
+        const auto identity=g_machineIdentity;
+        const auto selector=g_hcMotionSelector;
+        g_machineIdentity.deviceClass="HandheldCompanion.Devices.AOKZOEA1Pro";
+        g_hcMotionSelector.gyroMatrixId="hc-06c0b954:aokzoe-a1:gyro:x-neg-z-y";
+        sensorMeta.gyroFamily=sensorMeta.accelFamily="winrt";
+        sensorMeta.gyroDeviceId=sensorMeta.accelDeviceId="ACPI#BMI0160#1#";
+        for(const auto& s : {Recorded{15.766,-2.380,0.082,true},Recorded{-22.991,2.258,-0.284,true},
+                             Recorded{0.446,-0.244,-16.092,false},Recorded{0.507,-0.244,25.961,false}}){
+            const auto out=project(s.gx,s.gy,s.gz);
+            const auto old=project(s.gx,s.gy,s.gz,true);
+            check(out.mapped && out.shortX==old.shortY && out.shortY==old.shortX,"A1 Pro swaps only local roll");
+            check(s.horizontal ? std::abs(out.shortX)>10*std::abs(out.shortY) : std::abs(out.shortY)>10*std::abs(out.shortX),"A1 Pro recorded dominant axis");
+        }
+        check(project(20,0,0,false,true,true).shortX==0,"A1 Pro yaw unchanged");
+        windowsSensorView.privateSource=true;
+        check(project(20,0,0).shortX==0,"A1 Pro alternate source unchanged");
+        windowsSensorView.privateSource=false;
+        g_realStickTest.motionInput="joystick-steering";
+        g_hcMotionSelector.accelMatrixId="hc-06c0b954:aokzoe-a1:accel:x-neg-y-neg-z-swap-yz";
+        // Synthetic WinRT gravity vectors, through the real A1 Pro HC transform.
+        const auto wheel=[&](double fore,double lateral,double normal,bool yaw=false,bool controller=false){
+            double x,y,z;
+            check(ymccApplyNamedImuMatrix(g_hcMotionSelector.accelMatrixId,fore,lateral,normal,x,y,z),"A1 Pro accel matrix");
+            return project(0,0,0,controller,true,yaw,x,y,z).shortX;
+        };
+        check(wheel(0,0,-1)==0&&wheel(0.6,0,-0.8)==0&&wheel(-0.6,0,-0.8)==0,"A1 Pro pitch must not steer");
+        const auto turn=wheel(0,0.25,-0.968);
+        check(turn>0&&wheel(0,-0.25,-0.968)==-turn,"A1 Pro symmetric lateral steer");
+        check(wheel(0.4,0.25,-0.88)==wheel(-0.4,0.25,-0.88,true),"pitch and yaw selection do not reverse steering");
+        g_realStickTest.invertHorizontal=true;
+        check(wheel(0,0.25,-0.968)==-turn,"horizontal inversion applies once");
+        g_realStickTest.invertHorizontal=false;
+        const auto generic=wheel(0,0,-1,false,true);
+        check(generic!=0,"external controller retains its own fused gravity");
+        g_hcMotionSelector.accelMatrixId="other";
+        check(project(0,0,0).shortX==generic,"unreviewed accel matrix stays unchanged");
+        g_realStickTest.motionInput="local-space";
+        sensorMeta.gyroDeviceId="ACPI#BMI0160#2#";
+        check(project(20,0,0).shortX==0,"other IMU unchanged");
+        g_machineIdentity=identity;g_hcMotionSelector=selector;
+    }
     for(const auto& s : {Recorded{0.732421875,-130.92041015625,0.6103515625,false},
                         Recorded{-3.35693359375,129.7607421875,-3.23486328125,false}}){
         double x,y,z;
@@ -264,6 +312,23 @@ int main(){
                   "provider pair agrees with independent parsing");
         };
         comparePair(view.metadata.gyroDeviceId,view.metadata.accelDeviceId);
+        // Exactly 15 provider bytes, one byte beyond, empty body, mixed case,
+        // and a second marker that must invalidate the shared class prefix.
+        const std::string shortAcpi=R"(\\\\?\\ACPI#bosc0200#1)";
+        const std::string gyroSuffix="#{09485f5a-759e-42c2-bd4b-a349b75c8643}";
+        const std::string accelSuffix="#{c2fb0f5f-e2d2-4c78-bcd0-352a9582819d}";
+        comparePair(shortAcpi+gyroSuffix,shortAcpi+accelSuffix);
+        check(pair[0]=="ACPI#BOSC0200#1" && pair[1]==pair[0],"short ACPI preserves the instance and casing");
+        comparePair(shortAcpi+gyroSuffix,shortAcpi+"2"+accelSuffix);
+        check(pair[0]!=pair[1],"short ACPI never joins another instance");
+        comparePair(shortAcpi+"2"+gyroSuffix,shortAcpi+"2"+accelSuffix);
+        comparePair(R"(\\\\?\\ACPI#)"+gyroSuffix,shortAcpi+accelSuffix);
+        comparePair(shortAcpi+gyroSuffix+"#tail",shortAcpi+accelSuffix);
+        std::size_t shared=99;
+        (void)inputCaptureSensorProviderKey(shortAcpi+gyroSuffix+"#tail",&shared);
+        check(shared==0,"nonterminal class cannot share a prefix");
+        (void)inputCaptureSensorProviderKey(shortAcpi+gyroSuffix,&shared);
+        check(shared==shortAcpi.size()+2,"short ACPI terminal prefix ends after opening brace");
         const std::string hid="HID#pad#one#{09485f5a-759e-42c2-bd4b-a349b75c8643}";
         comparePair(hid,hid+"other");
         comparePair(hid,hid+"ACPI#bosc0200#2#{class}");

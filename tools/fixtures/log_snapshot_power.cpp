@@ -40,6 +40,11 @@ int wmain(int argc, wchar_t** argv) {
         auto early=startup;
         early.update({{"stage","identity"},{"mode",nullptr},{"sourceRevision",nullptr},{"claim","none"},{"outcome","running"}});
         need(project(early).contains("bootModeStartup"),"pre-claim startup evidence missing");
+        auto incomplete=startup;
+        incomplete.update({{"stage","claim:active-unconfirmed"},{"outcome","already-claimed"},{"claim","none"},{"sourceRevision",0}});
+        if(!project(incomplete).contains("bootModeStartup"))throw std::runtime_error("unconfirmed prior claim missing");
+        incomplete["outcome"]="active-marked";
+        if(project(incomplete).contains("bootModeStartup"))throw std::runtime_error("inconsistent prior claim accepted");
         const EvidenceJson original={{"existing",true}};
         for(const auto& patch:std::vector<EvidenceJson>{
             {{"schema",2}},{{"stage","module:path:apply"}},{{"outcome","unknown"}},{{"mode","custom-title"}},

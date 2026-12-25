@@ -17,8 +17,8 @@ import { hasFrameTimeCurve, presentedFrameTime, boundedFrameTimeValues, hasExpli
 export type MonitorOutput = 'steam' | 'ymcc' | 'rtss';
 export type RtssMonitorTemplate = 'W' | 'L' | 'J';
 export const RTSS_MONITOR_TEMPLATES = [{ value: 'W', label: '横版监控' }, { value: 'L', label: '竖版监控' }, { value: 'J', label: '极端简单' }];
-export type HudBaseLayout = 'cinema' | 'singleRow' | 'verticalLedger' | 'capsule';
-export type HudLayout = HudBaseLayout | 'steamOs' | 'rtssClassic' | 'honeycomb' | 'transparent';
+export type HudBaseLayout = 'singleRow' | 'verticalLedger' | 'capsule';
+export type HudLayout = HudBaseLayout | 'steamOs' | 'rtssClassic' | 'evaWide' | 'evaTall' | 'cyberWide' | 'cyberTall';
 export const MONITOR_OUTPUTS = [
   { value: 'desktop', label: '自定义监控' }, { value: 'rtss', label: 'RTSS监控' },
 ];
@@ -33,28 +33,30 @@ export function monitorOutputChoice(prefs: MonitorOutputPreferences): string {
 }
 export type HudLayoutGroup = '横版' | '竖版' | '长方形';
 export const HUD_LAYOUTS: Array<{ value: HudLayout; label: string; group: HudLayoutGroup; base: HudBaseLayout }> = [
-  { value: 'cinema', label: '电影黑条', group: '横版', base: 'cinema' },
-  { value: 'singleRow', label: '单行横版监控', group: '横版', base: 'singleRow' },
+  { value: 'singleRow', label: '蓝黑 · 单行横版', group: '横版', base: 'singleRow' },
+  { value: 'verticalLedger', label: '蓝黑 · 数据清单', group: '竖版', base: 'verticalLedger' },
+  { value: 'capsule', label: '蓝黑 · 轻量胶囊', group: '长方形', base: 'capsule' },
+  { value: 'evaWide', label: 'EVA 红黑 · 横版', group: '横版', base: 'singleRow' },
+  { value: 'evaTall', label: 'EVA 红黑 · 竖版', group: '竖版', base: 'verticalLedger' },
+  { value: 'cyberWide', label: '赛博黄黑 · 横版', group: '横版', base: 'singleRow' },
+  { value: 'cyberTall', label: '赛博黄黑 · 竖版', group: '竖版', base: 'verticalLedger' },
   { value: 'rtssClassic', label: 'RTSS 经典横版', group: '横版', base: 'singleRow' },
-  { value: 'verticalLedger', label: '数据清单', group: '竖版', base: 'verticalLedger' },
-  { value: 'capsule', label: '轻量胶囊', group: '长方形', base: 'capsule' },
-  { value: 'transparent', label: '透明模板', group: '长方形', base: 'capsule' },
-  { value: 'honeycomb', label: '蜂窝监控', group: '长方形', base: 'capsule' },
 ];
 const hudLayoutBases = Object.fromEntries(HUD_LAYOUTS.map(item => [item.value, item.base])) as Record<HudLayout, HudBaseLayout>;
 // Shared layout identity for settings and HUD rendering.
 export function hudBaseLayout(layout: HudLayout): HudBaseLayout { return layout==='steamOs'?'singleRow':hudLayoutBases[layout] ?? 'capsule'; }
 // Appearance migration preserves existing data, font, image and scale choices.
 const retiredHudLayouts: Readonly<Record<string, HudLayout>> = {
+  cinema: 'singleRow', honeycomb: 'capsule', transparent: 'capsule',
   corner: 'capsule', neon: 'capsule', card: 'verticalLedger', glass: 'capsule',
   split: 'capsule', tactical: 'verticalLedger', circuit: 'verticalLedger',
-  bar: 'cinema', verticalRail: 'verticalLedger', dashboard: 'capsule', prism: 'capsule',
-  holo: 'cinema', scoreboard: 'cinema', verticalCompact: 'verticalLedger',
+  bar: 'singleRow', verticalRail: 'verticalLedger', dashboard: 'capsule', prism: 'capsule',
+  holo: 'singleRow', scoreboard: 'singleRow', verticalCompact: 'verticalLedger',
   verticalPanel: 'verticalLedger', matrix: 'capsule', focusBoard: 'capsule',
-  hText: 'cinema', hSplit: 'cinema', hTrack: 'cinema',
+  hText: 'singleRow', hSplit: 'singleRow', hTrack: 'singleRow',
   verticalPair: 'verticalLedger', verticalStack: 'verticalLedger', verticalIndex: 'verticalLedger',
   rLines: 'capsule', rRows: 'capsule', rBanded: 'capsule',
-  cinemaRule: 'cinema', cinemaRail: 'cinema', cinemaCorner: 'cinema',
+  cinemaRule: 'singleRow', cinemaRail: 'singleRow', cinemaCorner: 'singleRow',
   ledgerLine: 'verticalLedger', ledgerTick: 'verticalLedger', ledgerCorner: 'verticalLedger',
   capsuleWire: 'capsule', capsuleDash: 'capsule', capsuleGlow: 'capsule',
 };
@@ -69,7 +71,7 @@ export function isVerticalHudLayout(layout: HudLayout): boolean {
 }
 export function isHorizontalHudLayout(layout: HudLayout): boolean {
   const base = hudBaseLayout(layout);
-  return base === 'cinema' || base === 'singleRow';
+  return base === 'singleRow';
 }
 export const HUD_FONTS = [
   { value: 'system', label: '系统默认', family: "'Segoe UI','Microsoft YaHei UI',sans-serif" },
@@ -172,7 +174,7 @@ const classicIds = new Set<HudMetricId>(['fps','fps1','frametimeGraph','cpuPower
   'gpuClock','gpuUsage','gpuPower','vramUsed','vramUsage','ramUsed','ramUsage','netDown','netUp','diskRead','diskWrite',
   'batteryPercent','batteryPower','batteryTime','clock']);
 const classicFields=Object.freeze(Object.fromEntries(HUD_METRICS.map(({id})=>[id,classicIds.has(id)])) as HudMetricToggles);
-const steamOsIds=new Set<HudMetricId>(['fps','frametimeGraph','cpuUsage','cpuPower','gpuUsage','gpuPower','ramUsed','vramUsed','batteryPercent','batteryPower','batteryTime']);
+const steamOsIds=new Set<HudMetricId>(['fps','frametimeGraph','cpuUsage','cpuPower','cpuTemp','gpuUsage','gpuPower','gpuTemp','ramUsed','vramUsed','batteryPercent','batteryPower','batteryTime']);
 const steamOsFields=Object.freeze(Object.fromEntries(HUD_METRICS.map(({id})=>[id,steamOsIds.has(id)])) as HudMetricToggles);
 export function hudLayoutFields(appearance:Pick<HudDisplayAppearance,'layout'|'fields'>){
   return appearance.layout==='rtssClassic'?classicFields:appearance.layout==='steamOs'?steamOsFields:appearance.fields;
@@ -210,6 +212,14 @@ export const HUD_UNDERLAY_PRESETS = [
   { value: 'custom', label: '自定义图片' },
 ] as const;
 export type HudUnderlayPreset = typeof HUD_UNDERLAY_PRESETS[number]['value'];
+export const HUD_LANGUAGES = [
+  { value:'follow', label:'跟随' }, { value:'ja', label:'日语' },
+  { value:'zh-CN', label:'中文' }, { value:'en', label:'英语' },
+] as const;
+export type HudLanguage = typeof HUD_LANGUAGES[number]['value'];
+export function hudLanguage(raw:unknown): HudLanguage {
+  return HUD_LANGUAGES.find(item=>item.value===raw)?.value ?? 'en';
+}
 export const HUD_CROSSHAIRS = [
   { value: 'none', label: '关闭' }, { value: 'dot', label: '圆点' },
   { value: 'cross', label: '细十字' }, { value: 'gap', label: '空心十字' },
@@ -229,17 +239,19 @@ export function hudValueScales(raw: unknown): Partial<Record<HudMetricId, number
   return result;
 }
 function sameHudTypography(a: HudAppearance, b: HudAppearance): boolean {
-  return (a.textScale??1.2)===(b.textScale??1.2) && !!a.showCpuName===!!b.showCpuName && !!a.showGpuName===!!b.showGpuName &&
+  return (a.language??'en')===(b.language??'en') && (a.textScale??1.2)===(b.textScale??1.2) && !!a.showCpuName===!!b.showCpuName && !!a.showGpuName===!!b.showGpuName &&
     HUD_METRICS.every(metric=>(a.valueScales?.[metric.id]??1)===(b.valueScales?.[metric.id]??1));
 }
 export function hudHardwareName(value:unknown):string { return typeof value==='string'?value.replace(/[\u0000-\u001f\u007f]/g,'').trim().slice(0,128):''; }
 type MonitorStyleState = Pick<HudAppearance,'position'|'scale'|'dragX'|'dragY'|'dragLocked'|'crosshair'|'layout'>;
 export interface HudAppearance {
+  retroBackdrop?: number; steamBackdrop?: number;
   alternateStyle?: MonitorStyleState;
   thirdStyle?: MonitorStyleState;
   textScale?: number; valueScales?: Partial<Record<HudMetricId,number>>; showCpuName?: boolean; showGpuName?: boolean;
   visibility?: HudVisibility;
   crosshair?: HudCrosshair;
+  language?: HudLanguage;
   position: number; dragX?: number; dragY?: number; dragLocked?: boolean; dragRevision?: number; scale: number; saturation: number; opacity: number;
   layout: HudLayout; font?: HudFont; fpsFont?: HudFpsFont; radius: number; gap: number; hideUnavailable?: boolean; fpsEmphasis?: boolean; underlay?: 'none' | HudUnderlayPreset; underlayPreset?: HudUnderlayPreset; underlayImage?: string; underlayOpacity?: number;
 }
@@ -277,6 +289,8 @@ export interface MonitorOutputPreferences {
   gamepadStatusAppearance: GamepadMappingAppearance;
   // Display timing belongs to the output, independent of its appearance template.
   ymccVisibility?: HudVisibility;
+  // As with visibility, the active wire mirrors this shared preference.
+  ymccLanguage?: HudLanguage;
   ymccTemplate?: HudTemplateId; ymccTemplateRevision?: number;
   ymccTemplates?: Partial<Record<HudTemplateId, MonitorOutputPreferences['ymcc']>>;
   // Settings-only reset epochs protect each bank from writes queued before reset.
@@ -284,7 +298,7 @@ export interface MonitorOutputPreferences {
   ymcc: HudAppearance & { fields: HudMetricToggles; dataPresetVersion: 1; dataPreset: HudDataPresetId; dataPresetFields: Record<HudDataPresetId, HudMetricToggles>; fieldGroup: string }; rtssScale: number; rtssTemplate: RtssMonitorTemplate;
 }
 export type MonitorHudChoiceKey = keyof Pick<HudAppearance,
-  'visibility' | 'crosshair' | 'layout' | 'font' | 'fpsFont' | 'underlayPreset'>;
+  'visibility' | 'language' | 'crosshair' | 'layout' | 'font' | 'fpsFont' | 'underlayPreset'>;
 type HudStyleChoiceKey = Exclude<MonitorHudChoiceKey, 'visibility'>;
 export type MonitorHudChoice = { [K in HudStyleChoiceKey]-?: { key: K; value: NonNullable<HudAppearance[K]> } }[HudStyleChoiceKey]
   | { key: 'visibility'; from?: HudVisibility; value: HudVisibility }
@@ -317,6 +331,9 @@ export function applyMonitorHudChoice(current: MonitorOutputPreferences, context
   }
   if (choice.key === 'underlayImage' && ((current.ymcc.underlayImage ?? '') !== choice.from || choice.value === choice.from)) {
     throw new MonitorUnderlayChanged(current.ymcc.underlayImage ?? '');
+  }
+  if (choice.key === 'language') {
+    return normalizeMonitorOutput({ ...current, ymccLanguage: choice.value });
   }
   if (choice.key === 'visibility') {
     // Unlike appearance, timing belongs to both banks. A peer can change it
@@ -378,7 +395,7 @@ const simple: HudMetricId[] = [
 export const HUD_DEFAULT_APPEARANCE = {textScale: 1.2, showCpuName: false, showGpuName: false, visibility: 'always', layout: 'capsule', font: 'system', fpsFont: 'inherit', position: 1, dragLocked: false, dragRevision: 0, scale: .7, saturation: 1, opacity: .8, radius: 10, gap: 8, fpsEmphasis: true, hideUnavailable: true, underlay: 'ac8-pink', underlayPreset: 'ac8-pink', underlayOpacity: .25} as const;
 const minimal: HudMetricId[] = ['fps','cpuPower','cpuTemp'];
 // Standard = the current YMCC reference layout: FPS curve, CPU/GPU core
-// readings, memory usage graphics and battery block. All ten visual templates
+// readings, memory usage graphics and battery block. All custom visual templates
 // consume this same field set; the template changes arrangement only.
 const standard: HudMetricId[] = [
   'fps','fps1','frametimeGraph',
@@ -499,6 +516,7 @@ function normalizeFlatMonitorOutput(raw?: unknown, bank: HudTemplateId = 'A', di
     gamepadStatusAppearance: GAMEPAD_MAPPING_APPEARANCES.find(item => item.value === r.gamepadStatusAppearance)?.value ?? 'follow',
     ymcc: { ...(!displayOnly && record(y.thirdStyle).layout ? {thirdStyle:styleState(y.thirdStyle)} : {}), ...(!displayOnly && record(y.alternateStyle).layout ? {alternateStyle:styleState(y.alternateStyle)} : {}), visibility: HUD_VISIBILITIES.find(item => item.value === y.visibility)?.value ?? 'always', position: position(y.position,y.layout==='steamOs'?5:1), dragLocked: y.dragLocked === true, dragRevision: typeof y.dragRevision === 'number' && Number.isSafeInteger(y.dragRevision) && y.dragRevision >= 0 ? y.dragRevision : 0,
       ...(typeof y.dragX === 'number' && Number.isFinite(y.dragX) && typeof y.dragY === 'number' && Number.isFinite(y.dragY) ? {dragX: bounded(y.dragX, 0, 0, 1), dragY: bounded(y.dragY, 0, 0, 1)} : {}), scale: bounded(y.scale, y.layout==='steamOs'?1:HUD_DEFAULT_TEMPLATE_SCALES[bank], .2, 2), saturation: bounded(y.saturation, 1, 0, 1),
+      retroBackdrop: bounded(y.retroBackdrop,40/255,0,1), steamBackdrop: bounded(y.steamBackdrop,1,0,1),
       opacity: bounded(y.opacity, HUD_DEFAULT_APPEARANCE.opacity, 0, 1), layout: y.layout == null ? HUD_DEFAULT_TEMPLATE_LAYOUTS[bank] : normalizeHudLayout(y.layout),
       textScale: hudTextScale(y.textScale,1.2), valueScales: hudValueScales(y.valueScales), showCpuName: y.showCpuName===true, showGpuName: y.showGpuName===true,
       font: HUD_FONTS.find(item => item.value === y.font)?.value ?? 'system', fpsFont: HUD_FPS_FONTS.find(item => item.value === y.fpsFont)?.value ?? 'inherit',
@@ -518,6 +536,8 @@ function normalizeActiveMonitorOutput<T extends HudDisplayPreferences>(raw: unkn
   const visibility = readMonitorHudVisibility(raw) ?? 'always';
   prefs.ymccVisibility = visibility;
   prefs.ymcc.visibility = visibility;
+  prefs.ymccLanguage = hudLanguage(r.ymccLanguage ?? record(r.ymcc).language);
+  prefs.ymcc.language = prefs.ymccLanguage;
   prefs.ymccTemplate=selected;
   prefs.ymccTemplateRevision=typeof r.ymccTemplateRevision==='number'&&Number.isSafeInteger(r.ymccTemplateRevision)&&r.ymccTemplateRevision>=0?r.ymccTemplateRevision:0;
   return prefs;
@@ -549,6 +569,8 @@ export function normalizeMonitorOutput(raw?: unknown, includeTemplates=true): Mo
   };
   delete templates.A.visibility;
   delete templates.B.visibility;
+  delete templates.A.language;
+  delete templates.B.language;
   prefs.ymccTemplates = templates;
   return prefs;
 }
@@ -775,14 +797,14 @@ export function sameHudLayoutAppearance(a: HudDisplayAppearance, b: HudDisplayAp
 }
 export function sameHudAppearance(a: HudDisplayAppearance, b: HudDisplayAppearance): boolean {
   return sameHudTypography(a,b) && (a.visibility ?? 'always') === (b.visibility ?? 'always') && (a.crosshair ?? 'none') === (b.crosshair ?? 'none') && a.position === b.position && a.dragX === b.dragX && a.dragY === b.dragY && (a.dragLocked === true) === (b.dragLocked === true) && (a.dragRevision ?? 0) === (b.dragRevision ?? 0) && a.scale === b.scale && a.saturation === b.saturation &&
-    (a.font ?? 'system') === (b.font ?? 'system') && (a.fpsFont ?? 'inherit') === (b.fpsFont ?? 'inherit') && a.opacity === b.opacity && a.layout === b.layout && a.radius === b.radius && a.gap === b.gap &&
+    (a.font ?? 'system') === (b.font ?? 'system') && (a.fpsFont ?? 'inherit') === (b.fpsFont ?? 'inherit') && a.retroBackdrop === b.retroBackdrop && a.steamBackdrop === b.steamBackdrop && a.opacity === b.opacity && a.layout === b.layout && a.radius === b.radius && a.gap === b.gap &&
     a.hideUnavailable === b.hideUnavailable && (a.fpsEmphasis !== false) === (b.fpsEmphasis !== false) && (a.underlay ?? 'none') === (b.underlay ?? 'none') && (a.underlayPreset ?? 'none') === (b.underlayPreset ?? 'none') && (a.underlayOpacity ?? .28) === (b.underlayOpacity ?? .28) && (a.underlayImage ?? '') === (b.underlayImage ?? '') && sameHudFields(a.fields, b.fields);
 }
 // Renderer-only reuse: compare raw inputs against an owned normalized snapshot.
 // Strict option equality avoids treating absent legacy/default fields as already
 // normalized. Always compare every toggle, even if the raw object was mutated.
 // Preset banks remain normalized/persisted at packet/UI boundaries as before.
-const hudDisplayInputKeys = ['textScale','showCpuName','showGpuName','visibility','crosshair','position','dragX','dragY','dragLocked','dragRevision','scale','saturation','opacity','layout','font','fpsFont','radius','gap',
+const hudDisplayInputKeys = ['language','textScale','showCpuName','showGpuName','visibility','crosshair','position','dragX','dragY','dragLocked','dragRevision','scale','saturation','opacity','retroBackdrop','steamBackdrop','layout','font','fpsFont','radius','gap',
   'hideUnavailable','fpsEmphasis','underlay','underlayPreset','underlayOpacity','underlayImage'] as const;
 export function sameHudDisplayInput(owned: HudDisplayAppearance, raw: unknown): boolean {
   const input = record(raw), fields = record(input.fields);
@@ -790,12 +812,19 @@ export function sameHudDisplayInput(owned: HudDisplayAppearance, raw: unknown): 
   return HUD_METRICS.every(metric=>(owned.valueScales?.[metric.id]??1)===(valueScales[metric.id]??1)) && input.dataPresetVersion === 1 && hudDisplayInputKeys.every(key => owned[key] === input[key]) &&
     HUD_METRICS.every(metric => owned.fields[metric.id] === fields[metric.id]);
 }
+// A plug may replace remaining time or accompany watts without showing a
+// numeric percentage. Use only the existing, admitted battery-status proof.
+export function hudPlugVisible(data: HudData, fields?: HudMetricToggles) {
+  return data.batteryPlugged===true &&
+    (!fields || fields.batteryPercent || fields.batteryBar || fields.batteryPower || fields.batteryTime) &&
+    hudPercentValue(data,'batteryPercent')!==null;
+}
 export function sameHudData(a: HudData, b: HudData, fields?: HudMetricToggles): boolean {
   if(a===b && boundedOwned.has(a as object))return true;
   const immutable=boundedOwned.has(a as object)&&boundedOwned.has(b as object);
   if (a.source !== b.source || a.stale !== b.stale || a.hardwareSession !== b.hardwareSession || (a.gameLogo ?? '') !== (b.gameLogo ?? '') || (a.cpuName??'')!==(b.cpuName??'') || (a.gpuName??'')!==(b.gpuName??'')) return false;
   const selected = (id: HudMetricId) => !fields || fields[id];
-  if ((selected('batteryPercent') && a.batteryPlugged !== b.batteryPlugged) ||
+  if (hudPlugVisible(a,fields) !== hudPlugVisible(b,fields) ||
       (selected('batteryPower') && a.batteryPowerEstimated !== b.batteryPowerEstimated) ||
       (selected('batteryTime') && a.batteryTimeEstimated !== b.batteryTimeEstimated)) return false;
   if (!HUD_METRICS.every(metric => !selected(metric.id) || (a.values[metric.id] ?? null) === (b.values[metric.id] ?? null))) return false;
@@ -824,7 +853,7 @@ export function sameHudRenderData(a: HudData, b: HudData, fields: HudMetricToggl
   if (a === b) return true;
   if (a.source !== b.source || a.stale !== b.stale || a.hardwareSession !== b.hardwareSession ||
       (a.gameLogo ?? '') !== (b.gameLogo ?? '') || (a.cpuName ?? '') !== (b.cpuName ?? '') || (a.gpuName ?? '') !== (b.gpuName ?? '')) return false;
-  if ((fields.batteryPercent && a.batteryPlugged !== b.batteryPlugged) ||
+  if (hudPlugVisible(a,fields) !== hudPlugVisible(b,fields) ||
       (fields.batteryPower && a.batteryPowerEstimated !== b.batteryPowerEstimated) ||
       (fields.batteryTime && a.batteryTimeEstimated !== b.batteryTimeEstimated)) return false;
   if (!HUD_METRICS.every(metric => !fields[metric.id] || (a.values[metric.id] ?? null) === (b.values[metric.id] ?? null))) return false;

@@ -62,8 +62,30 @@ let downloadTask: Promise<boolean> | null = null;
 let downloadReceipt: { operationId: string; current: () => boolean } | null = null;
 let cacheClearReceipt: { operationId: string; current: () => boolean } | null = null;
 let installRequested = false;
+// A background manifest owns only a temporary display, never a user's click.
+export const backgroundChecking = ref(false);
+let retireVisibleCheck: (() => void) | undefined;
+export const transferCheck = reactive({ busy: false, message: '' });
+let transferReader: AbortController | undefined;
+function retireTransferCheck() {
+  const reader = transferReader;
+  transferReader = undefined;
+  transferCheck.busy = false;
+  transferCheck.message = '';
+  reader?.abort();
+}
 let backgroundAllowed = false, backgroundGamePaused = false, backgroundGeneration = 0;
 let pendingTarget: UpdateInfo | null = null;
+// On cold start, a saved hint can recover an interrupted handoff. Once this
+// manager accepts a live official manifest, a policy file (including a delayed
+// read) must not outrank it. The protected repair journal is independent.
+let liveManifestObserved = false;
+let pendingPolicyHint: UpdateInfo | null = null;
+function acceptLiveManifest(): void {
+  liveManifestObserved = true;
+  if (pendingTarget === pendingPolicyHint) pendingTarget = null;
+  pendingPolicyHint = null;
+}
 // This is a lookup hint only; the protected native journal owns repair authority.
 let displacedRepair: UpdateInfo | null = null;
 let successorProbe: Promise<void> | null = null;
@@ -85,6 +107,19 @@ function makeOperationId(): string {
   }
 }
 
+// Also translate saved pre-upgrade failures. The old native code used one
+// error for an unreadable listing and a genuinely rejected archive.
+function archiveFailure(detail: string): string | undefined {
+  switch (detail) {
+    case 'Update package archive entries are unsafe':
+      return '更新包目录未通过安全检查，已停止安装，未替换原程序';
+    case 'UPDATE_ARCHIVE_READER_UNAVAILABLE':
+      return '系统暂时无法读取更新包目录，已保留更新包，可重试安装';
+    case 'Failed to extract update package':
+      return '更新包解压失败，已保留更新包，可重试安装';
+  }
+}
+
 function merge(next: UpdateProgressState): void {
   const incomingId = String(next.operationId || '');
   if (incomingId && activeOperation && incomingId !== activeOperation) return;
@@ -95,12 +130,16 @@ function merge(next: UpdateProgressState): void {
   if (incomingId) updateSnapshot.operationId = incomingId;
   if (next.phase) updateSnapshot.phase = next.phase as UpdatePhase;
   for (const key of [
-    'repairAuthorized', 'installerActive', 'background', 'downloadActive', 'activeDownloadOperation', 'version', 'attempt', 'nextAttempt', 'retryInSeconds', 'remainingRetrySeconds',
+    'repairAuthorized', 'installerActive', 'background', 'backgroundPaused', 'downloadActive', 'activeDownloadOperation', 'version', 'attempt', 'nextAttempt', 'retryInSeconds', 'remainingRetrySeconds',
     'downloadedBytes', 'totalBytes', 'percent', 'speedBps',
     'etaSeconds', 'resumedBytes', 'stage', 'sha256',
     'lastError', 'message', 'error', 'updatedAt',
   ] as const) {
     if (next[key] !== undefined) updateSnapshot[key] = next[key] as never;
+  }
+  if (next.stage === 'install' && next.phase === 'failed' && next.error) {
+    const message = archiveFailure(next.error);
+    if (message) updateSnapshot.message = updateSnapshot.error = '更新失败：' + message;
   }
 }
 
@@ -218,9 +257,70 @@ export async function ensureUpdateManager(): Promise<boolean> {
   }
 }
 
+type BackgroundCheck = boolean | 'busy' | 'paused' | 'observing' | 'idle-scope';
+function checkFailure(error: unknown): string {
+  const detail = error instanceof Error ? error.message : String(error);
+  const reason = /UPDATE_MANIFEST_UNAVAILABLE/.test(detail)
+    ? '已自动尝试备用线路，暂时无法连接更新服务器，请稍后重试'
+    : /HTTP request deadline exceeded|WinHTTP (12002|12007|12029|12030)\b/.test(detail)
+      ? '暂时无法连接更新服务器，请稍后重试'
+      : /UPDATE_MANIFEST_(INVALID|CONFLICT|STALE)/.test(detail)
+        ? '服务器返回的版本信息无效或不一致，请稍后重试'
+        : detail === 'Update manifest check already running' ? '上一项检查正在结束，请稍后再试' : detail;
+  return `检查失败：${reason}`;
+}
+// Only the explicit Settings action may issue a read-only check alongside an
+// adopted transfer. Programmatic checks still respect the transfer lease.
+export async function checkFromUpdatePage(appVersion: string): Promise<boolean> {
+  const manifestPermit = captureUpdatePermit();
+  if (!manifestPermit || transferCheck.busy) return false;
+  const checkCurrent = manifestPermit.publicationCurrent;
+  await ensureUpdateManager();
+  if (!checkCurrent() || installRequested || updateCacheState.busy || updateSnapshot.installerActive) return false;
+  // A live background transfer retains its operation ID and exclusive cache
+  // lease. A user can independently read the manifest, not launch another ZIP.
+  if (updateSnapshot.background && ['downloading','validating'].includes(updateSnapshot.phase)) {
+    if (transferCheck.busy) return false;
+    const generation = maintenanceGeneration;
+    const reader = transferReader = new AbortController();
+    const owner = activeOperation, target = updateInfo.value;
+    const current = () => reader === transferReader && checkCurrent() && generation === maintenanceGeneration &&
+      !installRequested && !updateCacheState.busy;
+    transferCheck.busy = true;
+    transferCheck.message = '正在手动检查版本，后台下载不受影响';
+    try {
+      const latest = await checkUpdate(UPDATE_MANIFEST_URL, false, reader.signal, manifestPermit.wire);
+      if (!current()) return false;
+      acceptLiveManifest();
+      // Native observes the new official offer and retires an older background
+      // writer. Queue the identity, not a second writer. Its terminal receipt
+      // (or the adopted-owner read) is still required before moving the cache.
+      if (owner === activeOperation && target && target === updateInfo.value &&
+          isSuccessor(latest, target) && (!pendingTarget || isSuccessor(latest, pendingTarget))) {
+        pendingTarget = latest;
+        // The old writer may already have settled while this read was in flight.
+        if (!downloadTask && !['downloading', 'validating'].includes(updateSnapshot.phase)) selectPendingTarget();
+      }
+      transferCheck.message = `手动检查：服务器最新版本 v${latest.version}`;
+      return true;
+    } catch (error) {
+      if (current()) transferCheck.message = checkFailure(error);
+      return false;
+    } finally {
+      if (reader === transferReader) {
+        if (!current()) transferCheck.message = '';
+        transferReader = undefined;
+        transferCheck.busy = false;
+      }
+    }
+  }
+  transferCheck.message = '';
+  return checkForUpdate(appVersion);
+}
+
 export function checkForUpdate(appVersion: string, background?: boolean, admissionCurrent?: () => boolean): Promise<boolean>;
-export function checkForUpdate(appVersion: string, background: true, admissionCurrent: () => boolean, signal: AbortSignal): Promise<boolean | 'busy'>;
-export async function checkForUpdate(appVersion: string, background = false, admissionCurrent?: () => boolean, signal?: AbortSignal): Promise<boolean | 'busy'> {
+export function checkForUpdate(appVersion: string, background: true, admissionCurrent: () => boolean, signal: AbortSignal): Promise<BackgroundCheck>;
+export async function checkForUpdate(appVersion: string, background = false, admissionCurrent?: () => boolean, signal?: AbortSignal): Promise<BackgroundCheck> {
   const backgroundTicket = backgroundGeneration;
   const manifestPermit = captureUpdatePermit();
   if (!manifestPermit) return false;
@@ -229,6 +329,9 @@ export async function checkForUpdate(appVersion: string, background = false, adm
     : manifestPermit.publicationCurrent();
   if (!checkCurrent()) return false;
   await ensureUpdateManager();
+  if (!background && checkCurrent() && !installRequested && !updateCacheState.busy && !updateSnapshot.installerActive) {
+    if (backgroundChecking.value) retireVisibleCheck?.();
+  }
   if (!checkCurrent() || downloadTask || installRequested || updateCacheState.busy || updateSnapshot.installerActive === true ||
       background && updateSnapshot.stage === 'install' && updateSnapshot.repairAuthorized === true) return false;
   if (['checking', 'downloading', 'validating', 'installing'].includes(updateSnapshot.phase)) return false;
@@ -253,6 +356,16 @@ export async function checkForUpdate(appVersion: string, background = false, adm
     activeOperation = priorOperation;
     Object.assign(updateSnapshot, priorDisplay);
   };
+  let displayRetired = false;
+  const retire = () => {
+    if (!ownsCheck()) return;
+    displayRetired = true;
+    restoreCheckDisplay();
+    backgroundChecking.value = false;
+    retireVisibleCheck = undefined;
+  };
+  retireVisibleCheck = retire;
+  backgroundChecking.value = background;
   const acceptCheckResult = () => {
     if (!ownsCheck()) return false;
     if (checkCurrent()) return true;
@@ -267,7 +380,9 @@ export async function checkForUpdate(appVersion: string, background = false, adm
       return false;
     }
     const info = await checkUpdate(UPDATE_MANIFEST_URL, background, signal, manifestPermit.wire);
+    if (displayRetired && signal) return 'busy';
     if (!acceptCheckResult()) return false;
+    acceptLiveManifest();
     if (compareVersions(info.version, appVersion) > 0) {
       if (priorRepair && matchesUpdateTarget(info, priorRepair)) {
         restoreCheckDisplay();
@@ -277,6 +392,7 @@ export async function checkForUpdate(appVersion: string, background = false, adm
         displacedRepair = priorRepair;
         updateSnapshot.repairAuthorized = false;
       }
+      if (!priorInfo || !matchesUpdateTarget(info, priorInfo)) resetTransferDisplay();
       updateInfo.value = info;
       if (priorInstallFailure && priorInfo?.version === info.version && priorInfo.sha256.toUpperCase() === info.sha256.toUpperCase()) {
         Object.assign(updateSnapshot, { phase: priorPhase, stage: 'install', error: priorError,
@@ -299,6 +415,7 @@ export async function checkForUpdate(appVersion: string, background = false, adm
     }
     return true;
   } catch (error) {
+    if (displayRetired && signal) return 'busy';
     if (!acceptCheckResult()) return false;
     // A manifest outage does not invalidate the protected local repair or its cached package.
     if (priorRepair) {
@@ -312,16 +429,27 @@ export async function checkForUpdate(appVersion: string, background = false, adm
       restoreCheckDisplay();
       return 'busy';
     }
-    updateSnapshot.phase = 'failed';
     const detail = error instanceof Error ? error.message : String(error);
-    const reason = /UPDATE_MANIFEST_UNAVAILABLE|HTTP request deadline exceeded|WinHTTP (12002|12030)/.test(detail)
-      ? '暂时无法连接更新服务器，请稍后重试或切换网络'
-      : /UPDATE_MANIFEST_(INVALID|CONFLICT|STALE)/.test(detail)
-        ? '服务器返回的版本信息无效或不一致，请稍后重试'
-        : detail;
-    updateSnapshot.error = `检查失败：${reason}`;
+    if (background && /^(UPDATE_BACKGROUND_PAUSED:|Background update (?:paused|disabled))/.test(detail)) {
+      restoreCheckDisplay();
+      if (!signal) return false;
+      if (detail === 'UPDATE_BACKGROUND_PAUSED:idle-scope') return 'idle-scope';
+      return detail === 'UPDATE_BACKGROUND_PAUSED:power' || detail.includes('cache cleanup') ||
+        detail.includes('disabled') ? 'paused' : 'observing';
+    }
+    if (background && signal) {
+      restoreCheckDisplay();
+      throw new Error(checkFailure(error)); // scheduler owns the retry, not the manual status
+    }
+    updateSnapshot.phase = 'failed';
+    updateSnapshot.error = checkFailure(error);
     updateSnapshot.message = updateSnapshot.error;
     return false;
+  } finally {
+    if (retireVisibleCheck === retire) {
+      retireVisibleCheck = undefined;
+      backgroundChecking.value = false;
+    }
   }
 }
 
@@ -361,9 +489,11 @@ export function prepareUpdate(options: { background?: boolean; cacheOnly?: boole
     if (!canDispatch()) return false;
     const operationId = makeOperationId();
     downloadReceipt = { operationId, current };
-  activeOperation = operationId;
-  Object.assign(updateSnapshot, { operationId, phase: 'downloading', stage: 'download', version: info.version,
-    sha256: info.sha256, background: options.background === true, backgroundPaused: false, downloadedBytes: 0, totalBytes: 0, percent: 0, resumedBytes: 0, speedBps: 0, etaSeconds: 0, error: '', message: options.cacheOnly ? '正在核验已下载的更新包' : '正在下载更新包' });
+    resetTransferDisplay();
+    activeOperation = operationId;
+    Object.assign(updateSnapshot, { operationId, phase: 'downloading', stage: 'download', version: info.version,
+      sha256: info.sha256, background: options.background === true, error: '',
+      message: options.cacheOnly ? '正在核验已下载的更新包' : '正在下载更新包' });
     const superseded = () => options.background && !installRequested && pendingTarget && isSuccessor(pendingTarget, info!) ? pendingTarget : null;
     const deferSuccessor = () => {
       activeOperation = makeOperationId();
@@ -399,6 +529,10 @@ export function prepareUpdate(options: { background?: boolean; cacheOnly?: boole
           if (!options.background || settled) return settled;
           const receipt = await invoke<{ retired: boolean; active: boolean; activeOperation: string }>(
             'app.retireUpdateDownload', { operationId }, { timeoutMs: 5000 });
+          // The actual download can settle while this independent retirement
+          // IPC is in flight. Never rewrite the next owner or its status.
+          if (settled) return true;
+          if (retireDownload !== retire || activeOperation !== operationId || updateSnapshot.operationId !== operationId) return false;
           if (!receipt || receipt.retired !== true) return false;
           if (receipt.active === false && typeof receipt.activeOperation === 'string' && receipt.activeOperation !== operationId) {
             activeOperation = makeOperationId(); updateSnapshot.operationId = activeOperation;
@@ -418,6 +552,8 @@ export function prepareUpdate(options: { background?: boolean; cacheOnly?: boole
               merge(saved);
               if (saved.downloadActive === false) {
                 if (saved.phase === 'downloaded') finish();
+                else if (options.cacheOnly && saved.phase === 'interrupted' && !saved.error && !saved.backgroundPaused)
+                  finish(new Error('Verified cached update package is unavailable'));
                 else if (saved.phase === 'failed' || saved.phase === 'interrupted') finish(new Error(saved.error || saved.message || '下载已中断'));
               }
             }
@@ -461,6 +597,10 @@ export function prepareUpdate(options: { background?: boolean; cacheOnly?: boole
         info = successor; pendingTarget = null; updateInfo.value = info; continue;
       }
       if (!current()) return deferPower();
+      if (options.cacheOnly && error instanceof Error && error.message === 'Verified cached update package is unavailable') {
+        Object.assign(updateSnapshot, { phase: 'interrupted', stage: 'download', error: '', message: '未找到完整更新包，已有进度已保留' });
+        return false;
+      }
       if (options.background && (updateSnapshot.backgroundPaused || /Background (?:download|update) paused/.test(String(error)))) {
         updateSnapshot.backgroundPaused=true;
         Object.assign(updateSnapshot,{phase:'interrupted',stage:'download',error:'',message:'后台下载已暂停，下载进度已保留'});return false;
@@ -501,12 +641,22 @@ function isSuccessor(next: UpdateInfo, current: UpdateInfo): boolean {
        (next.version === current.version && next.sha256.toUpperCase() !== current.sha256.toUpperCase()));
   } catch { return false; }
 }
+// Progress belongs to a (version, SHA) pair, not to the settings page.
+// Do not touch the protected journal or a live operation's ownership here.
+function resetTransferDisplay(): void {
+  Object.assign(updateSnapshot, {
+    background: false, backgroundPaused: false, downloadActive: false, activeDownloadOperation: '',
+    downloadedBytes: 0, totalBytes: 0, percent: 0, resumedBytes: 0, speedBps: 0, etaSeconds: 0,
+    attempt: 0, nextAttempt: 0, retryInSeconds: 0, remainingRetrySeconds: 0, lastError: '', updatedAt: 0,
+  });
+}
 function selectPendingTarget(): void {
-  if (!pendingTarget || installRequested || updateSnapshot.installerActive === true ||
+  if (!pendingTarget || installRequested || updateSnapshot.phase === 'checking' || updateSnapshot.installerActive === true ||
       updateSnapshot.phase === 'installing' || updateSnapshot.stage === 'install' && updateSnapshot.repairAuthorized === true ||
       backgroundGamePaused || updateCacheState.busy) return;
   if (updateInfo.value && !isSuccessor(pendingTarget, updateInfo.value)) { pendingTarget = null; return; }
   updateInfo.value = pendingTarget; pendingTarget = null;
+  resetTransferDisplay();
   activeOperation = makeOperationId();
   Object.assign(updateSnapshot, initial, { phase: 'available', operationId: activeOperation, stage: 'download',
     version: updateInfo.value.version, sha256: updateInfo.value.sha256, message: '已切换至最新版本，等待后台下载' });
@@ -518,11 +668,13 @@ export function setBackgroundGamePaused(paused: boolean): void {
 }
 /** A persisted successor hint prevents a killed renderer from resuming or
  * announcing an old package that it already knows has been superseded. */
-export async function restoreBackgroundTarget(next: UpdateInfo): Promise<void> {
+export async function restoreBackgroundTarget(next: UpdateInfo, source: 'manifest' | 'policy' = 'manifest'): Promise<void> {
+  if (source === 'policy' && liveManifestObserved) return;
   if (updateCacheState.busy || !isValidSha256(next.sha256) || compareVersions(next.version, APP_VERSION) <= 0) return;
   if (updateInfo.value && !isSuccessor(next, updateInfo.value)) return;
   if (pendingTarget && !isSuccessor(next, pendingTarget)) return;
   pendingTarget = next;
+  pendingPolicyHint = source === 'policy' ? next : null;
   if (installRequested || updateSnapshot.installerActive === true || updateSnapshot.phase === 'installing' ||
       updateSnapshot.stage === 'install' && updateSnapshot.repairAuthorized === true) return;
   if (downloadTask || ['downloading', 'validating'].includes(updateSnapshot.phase)) await cancelNativeBackground();
@@ -542,7 +694,9 @@ export function probeBackgroundSuccessor(
   if (!current() || !permit.current() || !updateInfo.value || !['downloading', 'validating'].includes(updateSnapshot.phase)) return Promise.resolve();
   const task = (async () => {
     const next = await checkUpdate(UPDATE_MANIFEST_URL, true, manifestSignal, permit.wire);
-    if (manifestSignal?.aborted || !current() || !permit.current() || !updateInfo.value || !isSuccessor(next, updateInfo.value) || (pendingTarget && !isSuccessor(next, pendingTarget))) return;
+    if (manifestSignal?.aborted || !current() || !permit.current() || !updateInfo.value) return;
+    acceptLiveManifest();
+    if (!isSuccessor(next, updateInfo.value) || (pendingTarget && !isSuccessor(next, pendingTarget))) return;
     const saved = await invoke<boolean>('app.updatePredownloadTarget', { version: next.version, sha256: next.sha256, ...permit.wire }, { timeoutMs: 5000 });
     // Saving the hint must precede cancellation: a crash in the handoff may not
     // bring an obsolete package back as a fresh ready notification.
@@ -609,6 +763,7 @@ export async function downloadAndInstall(accepted?: () => void): Promise<void> {
   if (!permit?.publicationCurrent() || updateCacheState.busy || !info || installRequested || (!retryable && updateSnapshot.phase !== 'downloaded' && !downloadTask)) return;
   const repairing = !downloadTask && updateSnapshot.stage === 'install' && updateSnapshot.repairAuthorized === true;
   installRequested = true;
+  retireTransferCheck();
   const installSelected = async (operationId: string, target: UpdateInfo) => {
     if (!permit.publicationCurrent()) throw new IpcPostError('UPDATE_INSTALL_POWER_EXPIRED');
     const receipt = await installUpdate(operationId, target.version, target.sha256, permit.wire);
@@ -658,7 +813,8 @@ export async function downloadAndInstall(accepted?: () => void): Promise<void> {
       return;
     }
     updateSnapshot.phase = 'failed';
-    updateSnapshot.error = '更新失败：' + (error instanceof Error ? error.message : String(error));
+    const detail = error instanceof Error ? error.message : String(error);
+    updateSnapshot.error = '更新失败：' + (archiveFailure(detail) ?? detail);
     updateSnapshot.message = updateSnapshot.error;
   } finally {
     try {
@@ -686,12 +842,16 @@ export async function clearUpdateCache(): Promise<boolean> {
     return false;
   }
   const requireCurrent = () => { if (!permit.publicationCurrent()) throw Error(expired); };
+  // Restore the prior display before invalidating the reader. A busy,
+  // interrupted or lost cleanup receipt must not leave a permanent spinner.
+  retireVisibleCheck?.();
   Object.assign(updateCacheState, { busy: true, error: '', bytesFreed: 0, message: '正在停止后台下载并清理更新缓存' });
   maintenanceGeneration++;
+  retireTransferCheck();
   for (const release of maintenanceWaiters) release();
   maintenanceWaiters.clear();
   updateCacheState.revision++;
-  backgroundGeneration++; backgroundAllowed = false; pendingTarget = null;
+  backgroundGeneration++; backgroundAllowed = false; pendingTarget = null; pendingPolicyHint = null;
   try {
     // The retirement endpoint also fences POSTs still waiting in the IPC queue.
     const deadline = Date.now() + 45000;

@@ -71,13 +71,19 @@ static DWORD lastError;
 static DWORD GetLastError(){return lastError;}
 static std::vector<std::pair<HANDLE,std::array<BYTE,65>>> writes;
 static std::function<void()> afterOpen,afterWrite;
-static HANDLE CreateFileW(const wchar_t* path,int,int,void*,int,int,void*){
+static unsigned sharedReads;
+static HANDLE CreateFileW(const wchar_t* path,int access,int share,void*,int,int flags,void*){
+    if(flags!=FILE_ATTRIBUTE_NORMAL){
+        check(access==GENERIC_READ && share==(FILE_SHARE_READ|FILE_SHARE_WRITE) && std::wstring(path)==L"first",
+              "cloaked reader cannot write or open an alternate interface");
+        ++sharedReads;
+    }
     if(denyOpen){lastError=5;return INVALID_HANDLE_VALUE;}
     ++opens;
     if(afterOpen)afterOpen();
     return std::wstring(path)==L"first"?&first:&second;
 }
-static void CloseHandle(HANDLE){++closes;}
+static bool CloseHandle(HANDLE){++closes;return true;}
 static bool HidD_GetAttributes(HANDLE,HIDD_ATTRIBUTES* p){*p=deviceAttributes;return true;}
 static bool HidD_GetPreparsedData(HANDLE h,void** p){*p=h;return true;}
 static int HidP_GetCaps(void*,HIDP_CAPS* p){*p=deviceCaps;return 0;}
@@ -94,6 +100,13 @@ static bool HidD_SetFeature(HANDLE h,const BYTE* data,ULONG len){
 namespace ns=ymcc::neptune_source;
 using namespace ymcc::touchhaptic;
 static std::atomic<bool> g_externalPriorityVirtualSuspended{false};
+// Only the Sony input port is synthetic here. The selected-source, slot
+// arbitration and Neptune handoff branches are the production excerpts.
+namespace ymcc::sonydual {
+struct Frame {};
+static bool live=false;
+static bool read(Frame&){return live;}
+}
 // The non-Deck continuation is a sentinel, never a simulated successful start.
 @@START@@
     return false;
@@ -150,9 +163,159 @@ static bool oemProducerPublish(OemProducerId,uint64_t gen,uint64_t mask,uint64_t
     edges.push_back(mask);return true;
 }
 #include "neptune_shortcut_source.h"
+
+// Simulate only OS I/O and owner observations. Compile the real OVERLAPPED
+// retirement, publish, physical reader and pre-PREPARE decision below.
+static std::atomic<bool> g_inputCaptureStop{false};
+constexpr int TRUE=1,FILE_FLAG_OVERLAPPED=2;
+constexpr DWORD WAIT_OBJECT_0=0,WAIT_FAILED=0xffffffff,WAIT_TIMEOUT=258,ERROR_IO_INCOMPLETE=996,
+    ERROR_IO_PENDING=997,ERROR_NO_SUCH_DEVICE=433,ERROR_DEVICE_REMOVED=1617;
+struct OVERLAPPED {HANDLE hEvent;};
+static int eventId,processId;
+static bool completed,cancelDelayed,returnFrames,invalidPacket,oldDisconnected;
+static unsigned syncReports,framesLeft;
+
+static BYTE* destination;
+static unsigned cancels,reads,flushes;
+static HANDLE CreateEventW(void*,int,int,void*){++opens;return &eventId;}
+static bool ResetEvent(HANDLE){completed=false;return true;}
+static DWORD WaitForSingleObject(HANDLE h,int){return h==&eventId&&completed?WAIT_OBJECT_0:WAIT_TIMEOUT;}
+static bool HasOverlappedIoCompleted(OVERLAPPED*){return completed;}
+static bool CancelIoEx(HANDLE,OVERLAPPED*){++cancels;completed=!cancelDelayed;return true;}
+static void ZeroMemory(void* b,size_t n){std::memset(b,0,n);}
+static bool HidD_FlushQueue(HANDLE h){
+    ++flushes;
+    if(h==&first && oldDisconnected){oldDisconnected=false;lastError=ERROR_DEVICE_NOT_CONNECTED;return false;}
+    return true;
+}
+static bool ReadFile(HANDLE,BYTE* data,DWORD n,DWORD* bytes,OVERLAPPED*){
+    check(n==65,"one NCInput read");++reads;destination=data;
+    if(syncReports){
+        --syncReports;std::memset(data,0,65);data[1]=1;data[3]=9;data[4]=64;data[9]=0x80;
+        *bytes=65;return true;
+    }
+    lastError=ERROR_IO_PENDING;return false;
+}
+static bool GetOverlappedResult(HANDLE,OVERLAPPED*,DWORD* bytes,int){
+    if(!completed){lastError=ERROR_IO_INCOMPLETE;return false;}
+    std::memset(destination,0,65);destination[0]=invalidPacket;destination[1]=1;destination[3]=9;destination[4]=64;
+    destination[9]=0x80;destination[31]=4;destination[11]=1;*bytes=65;return true;
+}
+struct Field {template<class T> Field(const T&){}};
+static void appendNativeLifecycleLog(const char*,std::initializer_list<std::pair<const char*,Field>>){}
+@@OEM@@
+@@INGRESS@@
 static void receive(HANDLE rawDevice,Identity resolved,const RAWINPUT* packet,UINT receivedBytes,unsigned resolvedGeneration=3){
     [[maybe_unused]] const DWORD deckMessageTime=messageTime.value_or(static_cast<DWORD>(tickMs));
 @@RAW@@
+}
+using HidHidePhysicalIdentity=Candidate;
+static const std::string g_inputHostRunId="run";
+static struct Journal {
+    Candidate physical{"first",true,"HID\\VID_28DE&PID_1205&MI_02\\ONE","USB\\VID_28DE&PID_1205\\LOCAL"};
+    std::vector<Candidate> physicalSources{physical};
+    std::string transactionId="run";
+    bool active=true,neptuneRefreshAcknowledged=false,preReleaseCycleAttempted=false;
+    std::vector<std::string> hiddenByUs{physical.deviceInstanceId,physical.baseContainerDeviceInstanceId};
+} g_hidHideVisibilityJournal;
+struct HidHideVisibilitySnapshot {
+    bool valid=true,cloaking=true;
+    std::string inverseRaw="off";
+    std::vector<std::string> applications{"app"},hidden=g_hidHideVisibilityJournal.hiddenByUs;
+};
+static bool hidHideContainsPath(const std::vector<std::string>& v,const std::string& s){return std::find(v.begin(),v.end(),s)!=v.end();}
+static std::wstring hidHideCurrentModulePath(){return L"app";}
+static std::string hidHideInverseApplicationListState(std::string s){return s;}
+static bool inputHostNeptuneJournalLocked(){return true;}
+static std::uint64_t g_inputHostEpoch=2,g_inputHostBoundPowerGeneration,g_inputHostSwitchRecoveryStartDeadline;
+static struct Power {bool current()const{return powerId==g_inputHostBoundPowerGeneration;}} fakePower;
+static auto* t_inputHostRequestPower=&fakePower;
+static struct {int state=1;int steamPresence(){return state;}} g_steamSettingsObserver;
+static struct {bool virtualTargetEnabled=true;} g_realStickTest;
+static struct {
+    struct View {unsigned requestId=7;bool locked=true;std::string persona="elite";uint64_t remainingMs=30000;};
+    std::string requested="elite";
+    View view(uint64_t){View v;v.persona=requested;return v;}
+} g_virtualStartProtection;
+static bool g_inputHostHello=true,g_inputHostPrepared,g_inputHostPrepareMayHaveReachedHost,g_inputHostActive,
+    g_inputHostPowerAdmissionRevoked;
+static std::atomic<bool> g_inputReady{true};
+static HANDLE g_inputHostProcess=&processId;
+static std::string configuredPersona="elite";
+static std::string inputHostConfiguredPersona(){return configuredPersona;}
+static bool hardwareWriteAllowed();
+static bool inputHostExitFenceRaised(){return false;}
+static auto inputHostStartProtectionNow(){return tickMs;}
+static void hidHideInvalidateRawInputIdentityCache(const char*){++g_hidResolveCacheGeneration;}
+static unsigned cycles,returnedOwners,scans,queries;
+static bool detachDevice,wrongRoot,duplicate,ack,failPost,rawReturn,changeIntent,detachFile;
+static void hidHideCycleClearBusyIfStale(const char*){}
+static void hidHideCycleClearBusy(const char*,unsigned long long owner){check(owner==47,"release exact busy owner");++returnedOwners;}
+static bool hidHideCycleInstance(const std::wstring& path,const char*,DWORD timeout,unsigned long long* owner){
+    check(W2U(path)==g_hidHideVisibilityJournal.physical.baseContainerDeviceInstanceId && timeout && timeout<=5000,
+          "only exact local root under original budget");
+    ++cycles;if(!ack)return false;*owner=47;
+    neptuneVisibility::removed(&second);
+    if(detachDevice)neptuneVisibility::removed(&first);
+    if(detachFile)oldDisconnected=true;
+    if(changeIntent)++g_inputHostVirtualIntentRevision;
+    return true;
+}
+static bool hidHideCaptureVisibilitySnapshotViaPipe(HidHideVisibilitySnapshot& s){
+    s={};if(++queries>=2&&failPost)s.cloaking=false;return true;
+}
+static bool hidHideResolvePhysicalIdentities(std::vector<Candidate>& devices){
+    ++scans;
+    check(opens==closes,"release retired HID witness before enumerating replacement");
+    devices=g_hidHideVisibilityJournal.physicalSources;
+    if(wrongRoot)devices[0].baseContainerDeviceInstanceId+="B";
+    if(duplicate)devices.push_back(g_hidHideVisibilityJournal.physical);
+    return true;
+}
+static void fixtureRaw(){
+    RAWINPUT packet{};auto p=packet.data.hid.bRawData;p[1]=1;p[3]=9;p[4]=64;
+    receive(&first,{},&packet,sizeof(packet),g_hidResolveCacheGeneration.load());
+}
+static void Sleep(DWORD time){
+    tickMs+=time;
+    if(returnFrames && framesLeft){completed=true;--framesLeft;}
+    if(rawReturn)fixtureRaw();
+}
+static std::mutex g_inputHostMx;
+static bool gamepadSerialSubmitCurrentPower(std::function<void()> job){job();return true;}
+#include "neptune_visibility_start.h"
+namespace neptuneDigital {
+static unsigned primes=0;
+static void primeLocked(uint64_t intent,bool prepared){
+    ++primes;
+    check(!prepared&&intent==g_inputHostVirtualIntentRevision,"digital hook retains original intent");
+}
+}
+
+static unsigned restores,stops,finished;
+static std::atomic<bool> g_wakeHoldPhysicalUnhide{false},g_inputHostFaultHoldsStart{false};
+static bool inputHostStopHoldsPhysicalVisibility(const char* reason){return std::string_view(reason)=="persona-changed";}
+static void inputHostRestoreVisibilityViaPipeLocked(){
+    check(!ns::online()&&!neptuneVisibility::work,"reader retired before pre-target return");
+    ++restores;
+    g_hidHideVisibilityJournal.preReleaseCycleAttempted=true;
+}
+static void fixtureStop(const char* reason,bool transportUsable=true,bool targetMayExist=false,bool helloPreTargetTimeout=false){
+    const std::string_view postHideCleanupReason=reason;
+@@RETURN@@
+}
+static void inputHostStopLocked(const char* reason){++stops;fixtureStop(reason);}
+static bool ymStartAdmitSource(){return inputHostAdmitSelectedPhysicalSource();}
+static void inputHostStartProtectionFinish(uint64_t ticket,const char* outcome,const char*){
+    check(ticket==7&&std::string_view(outcome)=="failure","original start owns failed receipt");++finished;
+}
+static bool canPrepare(std::string requestedPersona="elite",bool dualCandidate=false){
+    constexpr bool hello=true,physicalSourceOnlineAtStart=true,kVirtualTestKeepPhysicalVisible=false;
+    const auto sourceAdmissionIntent=g_inputHostVirtualIntentRevision.load();
+    const auto startPower=t_inputHostRequestPower;
+    constexpr uint64_t requestTicket=7;
+@@DECK_TARGET@@
+    return true;
 }
 struct Target {
     std::shared_ptr<ns::MotorEndpoint> deckMotor;
@@ -163,7 +326,6 @@ struct Target {
 static Target g_feedbackPulseTarget;
 static bool g_feedbackPulseActive=false;
 
-static std::atomic<bool> g_inputReady{true};
 static std::mutex g_feedbackPulseMx;
 static bool hardwareWriteAllowed(){return true;}
 static std::vector<std::function<void()>> jobs;
@@ -327,6 +489,13 @@ static void runModel(std::string model){
               "Neptune rear buttons preserve all four independent bits alongside A");
     }
     check(inputHostAdmitSelectedPhysicalSource()&&inputHostWakePhysicalHandshakeReady(),"fresh slotless reader starts and wakes");
+    ymcc::sonydual::host=7;
+    check(!inputHostAdmitSelectedPhysicalSource(),"a live Neptune cannot stand in for a lost Sony source");
+    ymcc::sonydual::live=true;
+    check(inputHostAdmitSelectedPhysicalSource()&&fixtureSlots(true,true,15,4)==0,
+          "bound Sony suppresses other slots even under external priority");
+    ymcc::sonydual::host=0;ymcc::sonydual::live=false;
+    check(fixtureSlots(true,true,15,4)==4,"retiring Sony restores the normal priority decision");
     g_externalPriorityVirtualSuspended=true;
     check(!inputHostAdmitSelectedPhysicalSource()&&!inputHostWakePhysicalHandshakeReady(),"external priority suspension wins");
     g_externalPriorityVirtualSuspended=false;
@@ -648,6 +817,199 @@ static void dedicated(const char* board){
     check(!neptuneOemCurrent()&&edges.empty(),"ambiguous device cannot release");
     neptuneShortcut::retire();ns::invalidate();
 }
+#include "neptune_digital_table.h"
+static void doubleController(){
+    {
+        using namespace neptuneDigital;
+        BYTE physical[65]={0,130,61,6,1,0,4,0,0,0,0,0,1,1,2,0,0,0,0,0,0,0,1,2,0,64,0,0,0,0,0,0,0,41,0,16,0,0,0,0,0,0,0,43,0,1,0,0,0,0,0,0,0,82,0,2,0,0,0,0,0,0,0,79};
+        BYTE empty[65]={0,130,1,255};
+        Duty duty;
+        auto table=classify(physical);
+        auto read=[&]{return table;};
+        unsigned digitalWrites=0;
+        auto send=[&](int id){++digitalWrites;table=id==0x81?classify(empty):id==0x85?classify(physical):Table::Unknown;return true;};
+        auto current=[]{return true;};
+        check(!duty.update(true,read,send,current)&&!digitalWrites,"never restore foreign state");
+        check(duty.update(false,read,send,current)&&duty.ours&&digitalWrites==1,"SD actual 6 digital rows to verified empty");
+        check(duty.update(false,read,send,current)&&digitalWrites==2,"renew only our transient clear");
+        check(!duty.update(false,read,send,[]{return false;})&&digitalWrites==2,"power revocation blocks renewal");
+        check(duty.update(true,read,send,current)&&!duty.ours&&digitalWrites==3,"verified digital defaults restored exactly once");
+        table=Table::Empty;
+        check(!duty.update(false,read,send,current)&&digitalWrites==3,"do not claim Steam empty state");
+        {
+            Duty steam;
+            unsigned renewals=0;
+            auto renew=[&](int command){++renewals;return command==0x81;};
+            check(steam.update(false,read,renew,current,true)&&steam.renewing&&!steam.ours,
+                "K: owned cycle inherits empty without physical restore authority");
+            check(steam.update(false,read,renew,current)&&renewals==2,
+                "hold empty across watchdog deadline");
+            check(steam.update(true,read,renew,current)&&renewals==2&&!steam.renewing,
+                "OFF never writes defaults over an inherited empty table");
+        }
+        for(int i=0;i<64;++i){
+            physical[i]^=1;table=classify(physical);physical[i]^=1;
+            check(!duty.update(false,read,send,current)&&digitalWrites==3,"unknown device mapping is untouched");
+        }
+    }
+    for(unsigned side=0;side<4;++side){
+        ns::AttachTriggers guard;
+        BYTE l=0,r=0;
+        for(unsigned i=0;i<50;++i){
+            l=(side&1)?255:0;r=(side&2)?255:0;
+            guard.apply(1,1,1,l,r);
+            check(!l&&!r,"stuck trigger on attach is never forwarded");
+        }
+        l=0;r=200;guard.apply(1,1,1,l,r);
+        check(!l&&r==((side&2)?0:200),"release is independent of opposite trigger");
+        l=93;r=0;guard.apply(1,1,1,l,r);
+        check(l==93&&!r,"first fresh LT is not lost");
+        l=255;r=247;guard.apply(1,1,1,l,r);
+        check(l==255&&r==247,"both axes unchanged after real neutral");
+        for(unsigned n=2;n<=4;++n){
+            l=r=255;guard.apply(2,n>=3?2:1,n>=4?2:1,l,r);
+            check(!l&&!r,"target, power and source change rearm independently");
+            guard.apply(2,n>=3?2:1,n>=4?2:1,l,r);
+        }
+    }
+    namespace nv=neptuneVisibility;
+    auto reset=[](){
+        cancelDelayed=false;completed=true;
+        check(nv::stop(),"return before next scenario");
+        neptuneShortcut::retire();ns::invalidate();
+        tickMs+=100;g_machineIdentity.product="JUPITER";g_machineIdentity.systemProduct.clear();
+        g_inputHostBoundPowerGeneration=powerId;
+        g_inputHostSwitchRecoveryStartDeadline=tickMs+30000;
+        g_steamSettingsObserver.state=1;
+        configuredPersona=g_virtualStartProtection.requested="elite";
+        g_hidHideVisibilityJournal=Journal{};
+        cycles=scans=queries=returnedOwners=0;
+        framesLeft=1000;syncReports=0;oldDisconnected=detachFile=false;
+        detachDevice=returnFrames=ack=true;wrongRoot=duplicate=failPost=rawReturn=changeIntent=invalidPacket=false;
+        lastError=0;fixtureRaw();
+        check(ns::online(),"pre-existing Steam/Neptune source is live");
+    };
+    auto start=[](){return nv::beforeTarget(7,g_inputHostVirtualIntentRevision.load(),"elite");};
+    constexpr const char* rejected="neptune-post-hide-source-unproven";
+    reset();
+    check(canPrepare("steamdeck")&&!cycles&&!queries,"no Deck self-output refresh");
+    const auto primesBeforeSony=neptuneDigital::primes;
+    check(canPrepare("dualsense-edge",true)&&!cycles&&!queries&&neptuneDigital::primes==primesBeforeSony,
+          "selected Sony candidate never cycles or primes the internal Deck source");
+    g_machineIdentity.family=YmccFamily::Other;
+    check(canPrepare()&&canPrepare("dualsense-edge")&&!cycles&&!queries,"non-Deck Xbox and PS5 unchanged");
+    g_machineIdentity.family=YmccFamily::ValveSteamDeck;
+    reset();returnFrames=false;
+    check(!canPrepare()&&stops==1&&finished==1&&restores==1&&g_inputHostFaultHoldsStart&&!nv::work,
+          "missing post-cycle source stops before PREPARE and restores via live HELLO once");
+    fixtureStop(rejected);check(restores==1,"no duplicate pre-release cycle");
+    reset();g_inputHostFaultHoldsStart=false;
+    fixtureStop(rejected);check(restores==1,"no pre-release cycle for unissued refresh");
+    g_hidHideVisibilityJournal.neptuneRefreshAcknowledged=true;
+    fixtureStop(rejected,false);fixtureStop(rejected,true,true);fixtureStop(rejected,true,false,true);
+    g_wakeHoldPhysicalUnhide=true;fixtureStop(rejected);g_wakeHoldPhysicalUnhide=false;
+    g_hidHideVisibilityJournal.transactionId="other";fixtureStop(rejected);
+    check(restores==1,"no foreign, expired, wake, unreachable or post-target HELLO return");
+    reset();check(canPrepare()&&nv::directSource()&&cycles==1,"successful handoff reaches PREPARE");
+    fixtureStop("persona-changed");
+    check(nv::directSource()&&nv::work,"held physical lease survives persona handoff");
+    fixtureStop("virtual-target-disabled");
+    check(!nv::directSource()&&!nv::work&&restores==1,"OFF removes reader without duplicating ordinary return");
+    reset();configuredPersona=g_virtualStartProtection.requested="dualsense-edge";
+    check(canPrepare("dualsense-edge")&&cycles==1&&scans==1&&nv::directSource()&&queries==2,
+          "JUPITER PS5 cold start must retire Steam onboard handle and prove new reports");
+    fixtureStop("persona-changed");configuredPersona=g_virtualStartProtection.requested="elite";
+    check(canPrepare()&&cycles==1&&scans==1&&nv::directSource(),"PS5 to Xbox keeps verified source");
+    fixtureStop("persona-changed");configuredPersona=g_virtualStartProtection.requested="dualsense-edge";
+    check(canPrepare("dualsense-edge")&&cycles==1&&nv::directSource(),"Xbox to PS5 must not reset twice");
+    fixtureStop("virtual-target-disabled");check(!nv::work&&!ns::online(),"PS5 OFF returns shared reader");
+    reset();configuredPersona=g_virtualStartProtection.requested="dualsense-edge";returnFrames=false;
+    const auto previousRestores=restores;
+    check(!canPrepare("dualsense-edge") && cycles==1 && restores==previousRestores+1 && !nv::work,
+          "PS5 no physical input after refresh: refuse, return once");
+    reset();configuredPersona="dualsense-edge";
+    check(!canPrepare("dualsense-edge")&&!cycles,"Xbox ticket cannot authorize PS5");
+    reset();g_virtualStartProtection.requested="dualsense-edge";
+    check(!canPrepare("dualsense-edge")&&!cycles,"changed configuration is not the requested PS5 target");
+    reset();g_inputHostFaultHoldsStart=false;
+    ns::invalidate();neptuneShortcut::retire();
+    g_hidHideVisibilityJournal.active=false;g_inputHostProcess=nullptr;
+    nv::DiscoveryBudget budget;
+    for(int i=0;i<20;++i)check(budget.request(powerId,true)==(i<3),"bounded cold discovery");
+    check(!budget.request(powerId,false)&&budget.request(powerId,true),"real return permits later loss recovery");
+    nv::recoverNative(powerId+1,g_hidResolveCacheGeneration,g_inputHostVirtualIntentRevision);
+    check(!nv::work && !scans,"old power cannot bind");
+    duplicate=true;nv::checkNative();check(!nv::work && scans==1,"cold ambiguity refused");
+    duplicate=false;nv::checkNative();check(nv::work&&!cycles&&!nv::isolatedSource(),"OFF gets read only, not a hide receipt");
+    nv::pump();++tickMs;completed=true;nv::pump();
+    check(nv::directSource()&&ns::online()&&!nv::isolatedSource(),"Jupiter OFF no Raw Input: fresh direct reports");
+    g_hidHideVisibilityJournal.active=true;g_inputHostProcess=&processId;
+    configuredPersona=g_virtualStartProtection.requested="dualsense-edge";detachFile=true;
+    tickMs+=150;
+    check(!ns::online()&&nv::directSource(),"SD 02:46 pre-cloak hold outlasts report freshness");
+    returnFrames=false;
+    const auto stalledStart=tickMs;
+    check(!nv::beforeTarget(7,g_inputHostVirtualIntentRevision.load(),"dualsense-edge")&&!cycles&&!ns::online()&&
+        tickMs-stalledStart<=80,"stalled direct read cannot cycle or extend admission");
+    returnFrames=true;
+    check(canPrepare("dualsense-edge")&&cycles==1&&nv::isolatedSource(),"cold direct source still refreshes before PS5");
+    fixtureStop("virtual-target-disabled");check(!nv::work&&!nv::isolatedSource(),"PS OFF clears isolated ownership");
+    reset();g_inputHostFaultHoldsStart=false;g_steamSettingsObserver.state=0;
+    check(start()&&!cycles&&!nv::work,"cold launch without Steam keeps Raw Input");
+    reset();g_hidHideVisibilityJournal.hiddenByUs.pop_back();
+    check(!start()&&!cycles,"no refresh of a third-party root");
+    reset();g_hidHideVisibilityJournal.physical.deviceInstanceId="HID\\VID_28DE&PID_1205&MI_01\\MOUSE";
+    check(!start()&&!cycles,"never refresh mouse as a game collection");
+    reset();denyOpen=true;check(!start()&&!cycles,"read access required before disruption");denyOpen=false;
+    reset();ack=false;check(!start()&&cycles==1&&!returnedOwners,"cycle refusal is not success");
+    reset();detachDevice=false;
+    check(!start()&&cycles==1&&scans==0&&returnedOwners==1,"old live handle and unrelated arrival cannot admit Xbox");
+    reset();wrongRoot=true;check(!start()&&scans==1&&!nv::work,"replacement root refused");
+    reset();duplicate=true;check(!start()&&!nv::work,"two Neptune collections refused");
+    reset();changeIntent=true;check(!start()&&!nv::work&&!scans,"retired intent after ACK cannot bind");
+    reset();g_inputHostSwitchRecoveryStartDeadline=tickMs+10;returnFrames=false;
+    check(!start()&&tickMs==g_inputHostSwitchRecoveryStartDeadline,"no deadline extension");
+    reset();returnFrames=false;check(!start()&&cycles==1&&!ns::online(),"032920: detached and no reports blocks PREPARE");
+    reset();framesLeft=2;check(!start(),"one fresh queue boundary is not a continuous source");
+    reset();invalidPacket=true;check(!start()&&!ns::online(),"malformed frames cannot seed replacement");
+    reset();failPost=true;check(!start()&&queries==2,"post-cycle visibility drift refused");
+    reset();returnFrames=false;rawReturn=true;
+    check(start()&&cycles==1&&returnedOwners==1&&ns::online()&&!nv::directSource(),"real WM_INPUT return wins without duplicate reader");
+    reset();const auto old=ns::selection();
+    check(start()&&cycles==1&&returnedOwners==1&&scans==1&&nv::directSource(),"224307: one refresh then same-source direct HID");
+    const auto live=ns::read(tickMs,powerId,g_xinputTopologyEpoch,g_xinputSlotIdentityEpoch);
+    check(live.revision!=old.revision&&live.pad.buttons==0x1000&&live.pad.rear==2&&live.motion.observed,
+          "fresh replacement carries A, rear and IMU from one decoded packet");
+    const auto before=reads;
+    check(start()&&cycles==1&&scans==1&&reads==before,"held lease never cycles twice");
+    const auto flushBefore=flushes;
+    tickMs+=51;completed=true;nv::pump();
+    check(!ns::online()&&flushes==flushBefore+1,"delayed completion cannot refresh cached state");
+    nv::pump();++g_xinputTopologyEpoch;completed=true;nv::pump();
+    check(!ns::online(),"old topology completion cannot restore input");
+    nv::pump();++tickMs;completed=true;nv::pump();
+    check(ns::online()&&nv::directSource()&&scans==1,"BUS continues reading without device discovery");
+    const auto direct=ns::selection();
+    ++tickMs;fixtureRaw();nv::pump();
+    check(ns::online()&&!nv::directSource()&&ns::selection().revision!=direct.revision&&!nv::work,
+          "same collection takes over with no ambiguous double publication");
+    reset();detachDevice=false;detachFile=true;
+    check(start() && nv::directSource() && g_hidHideVisibilityJournal.neptuneRefreshAcknowledged,
+          "blocked WM_INPUT can use the original file disconnect witness");
+    const auto oldReads=reads;
+    syncReports=10;++tickMs;completed=true;nv::pump();
+    check(syncReports==3 && reads-oldReads==7 && scans==1,"bounded backlog drain counts previous pending completion");
+    tickMs+=51;nv::pump();
+    check(!ns::online(),"synchronous backlog must not manufacture a fresh sample");
+    reset();check(start(),"reopen after immediate return");cancelDelayed=true;
+    const auto oldCancels=cancels;
+    check(!nv::stop()&&!ns::online()&&nv::work,"pending cancellation is not terminal");
+    check(!nv::stop()&&cancels==oldCancels+1,"one cancellation even on repeated OFF");
+    completed=true;nv::pump();
+    check(!nv::work&&!ns::online(),"late completion discarded before rebind");
+    reset();check(start(),"new owner can bind after terminal");++powerId;nv::pump();
+    check(!ns::online()&&!nv::work&&opens==closes&&sharedReads>0,"power change closes reader and balances all handles");
+}
 int main(){
     g_machineIdentity.systemProduct="GALILEO";
     check(!admit(),"conflicting DMI refused");
@@ -656,6 +1018,6 @@ int main(){
     g_machineIdentity.systemProduct.clear();
     runModel("JUPITER");
     runModel("GALILEO");
-    dedicated("JUPITER");dedicated("GALILEO");
+    dedicated("JUPITER");dedicated("GALILEO");doubleController();
     std::cout<<"{\"passed\":true,\"checks\":"<<checks<<",\"opens\":"<<opens<<",\"closes\":"<<closes<<",\"reports\":"<<writes.size()<<"}\n";
 }

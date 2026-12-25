@@ -5,7 +5,7 @@ let now=1e9,seq=0,receive:(e:any)=>void=()=>{};
 const timers=new Map<number,{at:number;fn:()=>unknown}>(),calls:any[]=[],records:string[]=[];
 const parts=APP_VERSION.split('.').map(Number),info={version:`${parts[0]}.${parts[1]}.${parts[2]+1}`,sha256:'A'.repeat(64)};
 let state:any={phase:'idle',downloadActive:false},pending:any,manifestRequest:any;
-let holdProbe=false;
+let holdProbe=false, retireRequest:any;
 let initializationRequest:any;
 let clearBusy=false,clearError=false,retireLive=false,retireNoProof=false,retired=false,holdClear=false,clearRequest:any;
 const originals={setTimeout,clearTimeout,now:Date.now};
@@ -25,7 +25,7 @@ win.chrome={webview:{addEventListener(_name:string,cb:any){receive=cb;},postMess
  case 'app.updateState':if(mode==='late-initialize'&&!initializationRequest){initializationRequest=req;break;}reply({...state});break;
  case 'app.checkUpdate':if(mode==='late-check'||mode==='manual-check-publication'||holdProbe){manifestRequest=req;break;}reply(info);break;
  case 'app.downloadUpdate':pending=req;if(mode!=='missing-start')state={...req.args,phase:'downloading',stage:'download',downloadActive:true,activeDownloadOperation:req.args.operationId,downloadedBytes:1,attempt:1};break;
- case 'app.retireUpdateDownload':retired=true;if(retireNoProof){reply({retired:false});break;}reply({retired:true,active:retireLive,activeOperation:retireLive?req.args.operationId:'',background:retireLive});break;
+ case 'app.retireUpdateDownload':retired=true;if(mode==='late-retire-manual'){retireRequest=req;break;}if(retireNoProof){reply({retired:false});break;}reply({retired:true,active:retireLive,activeOperation:retireLive?req.args.operationId:'',background:retireLive});break;
  case 'app.cancelUpdateDownload':reply(true);break;
  case 'app.clearUpdateCache':if(holdClear){clearRequest=req;break;}reply({ok:!clearBusy&&!clearError,busy:clearBusy,bytesFreed:clearBusy?0:4096,message:clearError?'部分缓存被占用，请重试':clearBusy?'更新仍在停止':'更新缓存已清理'});break;
  case 'app.installUpdate':reply(true);break;
@@ -58,6 +58,19 @@ try{
   const fresh=m.checkForUpdate(APP_VERSION);await flush();assert.ok(manifestRequest);
   receive({data:{id:manifestRequest.id,result:info}});assert.equal(await fresh,true);
   check('fresh manual check may publish the current manifest',()=>assert.equal(m.updateInfo.value?.version,info.version));
+ }else if(mode==='clear-busy-check'||mode==='clear-busy-background'){
+  holdProbe=true;clearBusy=true;
+  const old=m.checkForUpdate(APP_VERSION,mode==='clear-busy-background');await flush();
+  assert.equal(m.updateSnapshot.phase,'checking');const late=manifestRequest;
+  assert.equal(await m.clearUpdateCache(),false);
+  check('busy cleanup cannot strand a retired manifest in checking',()=>{
+   assert.equal(m.updateSnapshot.phase,'idle');assert.equal(m.backgroundChecking.value,false);
+   assert.equal(m.updateCacheState.busy,false);assert.ok(m.updateCacheState.error);
+  });
+  receive({data:{id:late.id,error:'UPDATE_MANIFEST_UNAVAILABLE'}});assert.equal(await old,false);
+  holdProbe=false;
+  assert.equal(await m.checkFromUpdatePage(APP_VERSION),true);
+  check('manual retry after busy cleanup can acquire the view',()=>assert.equal(m.updateSnapshot.phase,'available'));
  }else if(mode==='late-check'){
   const checking=m.checkForUpdate(APP_VERSION);await flush();assert.ok(manifestRequest);
   assert.equal(await m.clearUpdateCache(),true);
@@ -102,7 +115,31 @@ try{
  }else{
   await m.checkForUpdate(APP_VERSION,true);
   const task=m.prepareUpdate({background:true});await flush();assert.ok(pending);
-  if(mode==='cleanup-probe'){
+  if(mode==='late-retire-manual'){
+   await advance(15000);await advance(180000);assert.ok(retireRequest);
+   receive({data:{id:pending.id,result:'package'}});assert.equal(await task,true);
+   holdProbe=true;const manual=m.checkFromUpdatePage(APP_VERSION);await flush();assert.ok(manifestRequest);
+   const id=m.updateSnapshot.operationId;
+   receive({data:{id:retireRequest.id,result:{retired:true,active:false,activeOperation:''}}});await flush();
+   check('late background retirement cannot steal a newer foreground check',()=>{
+    assert.equal(m.updateSnapshot.operationId,id);assert.equal(m.updateSnapshot.phase,'checking');
+   });
+   receive({data:{id:manifestRequest.id,result:info}});assert.equal(await manual,true);
+   check('foreground reply still owns its verified package',()=>assert.equal(m.updateSnapshot.phase,'downloaded'));
+  }else if(mode==='manual-transfer-clear'){
+   holdProbe=true;const old=m.checkFromUpdatePage(APP_VERSION);await flush();assert.ok(manifestRequest);
+   const oldId=manifestRequest.id;
+   assert.equal(await m.clearUpdateCache(),true);assert.equal(await task,false);
+   check('clearing a transfer immediately releases its manual read-only UI slot',()=>{
+    assert.equal(m.transferCheck.busy,false);assert.equal(m.transferCheck.message,'');
+   });
+   const fresh=m.checkFromUpdatePage(APP_VERSION);await flush();assert.notEqual(manifestRequest.id,oldId);
+   receive({data:{id:oldId,error:'UPDATE_MANIFEST_UNAVAILABLE'}});assert.equal(await old,false);
+   receive({data:{id:manifestRequest.id,result:info}});assert.equal(await fresh,true);
+   check('old transfer failure cannot cover the current manual result',()=>{
+    assert.equal(m.transferCheck.message,'');assert.equal(m.updateSnapshot.phase,'available');
+   });
+  }else if(mode==='cleanup-probe'){
    holdProbe=true;const probing=m.probeBackgroundSuccessor({wire:{powerScope:[1,0,0],powerPublicationRevision:1},current:()=>true});await flush();assert.ok(manifestRequest);
    receive({data:{id:pending.id,result:'package'}});await flush();
    let finished=false;void task.then(()=>finished=true);await flush();assert.equal(finished,false);

@@ -43,7 +43,26 @@ static void keyboardModifierObserveRaw(const RAWINPUT& r){ck(r.data.keyboard.VKe
 static bool hidHideRawInputNegativeCacheHit(HANDLE h){ck(h==device,"negative device");events.push_back("negative");return negative;}
 static void uiCostNoteWmInputFiltered(){events.push_back("filtered");}
 static void gamepadEval(){events.push_back("eval");}
-static void hidHideObserveRawInputDevice(HANDLE h){ck(h==device,"identity device");events.push_back("identity");}
+// This harness owns the generic dispatcher, not an actual controller.
+// Keep its original 1024-byte read oracle; Sony batches run in the full TU.
+enum class YmccFamily { None,ValveSteamDeck };
+static struct { YmccFamily family{}; } g_machineIdentity;
+namespace ymccCommonHid {
+enum class PipelineStage { RawMessage,SinkMessage,MainMessage,HeaderUnavailable,HidHeader,KeyboardHeader,MouseHeader,NegativeFiltered };
+static void observePipeline(PipelineStage) {}
+}
+enum class OemChordProfileId { None,OneXX2MiniPro,OneXCommonKeyboard };
+static std::atomic<int> g_oemBackProfileId{};
+static void oemOneXMiniObserveRawRear(HANDLE,const RAWKEYBOARD&){ck(false,"unexpected rear");}
+static void oemOneXCommonObserveRawTurbo(HANDLE,const RAWKEYBOARD&){ck(false,"unexpected turbo");}
+static void nativeRogFrontRaw(HANDLE,DWORD,bool){ck(false,"unexpected front key");}
+static bool commonControllerHidCapture(RAWINPUT*,UINT){return false;}
+static bool backgroundControllerUiCapture(RAWINPUT*,UINT){return false;}
+static bool sonyDualReadBatch(HRAWINPUT,const RAWINPUTHEADER&,UINT){ck(false,"generic control entered Sony batch lane");return false;}
+static void hidHideObserveRawInputDevice(HANDLE h,const RAWINPUT* r,UINT n,DWORD){
+ ck(h==device,"identity device");ck(r && n>=sizeof(RAWINPUTHEADER) && r->header.hDevice==h,"identity packet");
+ events.push_back("identity");
+}
 static void physicalHidCaptureRawInput(RAWINPUT* r,std::optional<unsigned long long> at){ck(r->data.hid.dwSizeHid==3&&r->data.hid.dwCount==1&&r->data.hid.bRawData[0]==0x5a,"physical payload bytes");ck(receiptPresent?(at&&*at==987654ULL):!at,"receipt timestamp transfer");events.push_back("physical");}
 static void rogCaptureRawInput(RAWINPUT* r){ck(r->data.hid.bRawData[0]==0x5a,"ROG payload");events.push_back("rog");}
 static bool oemRawKbAdmitDevice(HANDLE h){ck(h==device,"OEM device");events.push_back("admit");return admit;}
@@ -72,10 +91,12 @@ static UINT WINAPI fakeRaw(HRAWINPUT h,UINT cmd,LPVOID data,PUINT size,UINT hs){
 }
 static DWORD WINAPI fakeError(){++errorCalls;events.push_back("error");return errorValue;}
 static LRESULT WINAPI fakeDef(HWND h,UINT m,WPARAM w,LPARAM l){ck(h==g_hwnd&&m==WM_INPUT&&w==expectedWParam&&l==0x3333,"default cleanup args");events.push_back("def");return 77;}
+#define GetMessageTime() 0
 #define GetRawInputData fakeRaw
 #define GetLastError fakeError
 #define DefWindowProcW fakeDef
 #include "dispatcher.generated.h"
+#undef GetMessageTime
 #undef GetRawInputData
 #undef GetLastError
 #undef DefWindowProcW

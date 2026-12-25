@@ -19,7 +19,7 @@ import { readMonitorOutputPreferences, saveMonitorOutputPreferences, monitorOutp
 import { screenTouchpadsGet, screenTouchpadsSaveProfiles, screenTouchpadDefaults, screenTouchpadWriteKey, type ScreenTouchpadPersona, type ScreenTouchpadConfig } from './screenTouchpads';
 import { getMouseModeState, setMouseModeEnabled, setMouseModePolicy, setMouseBackend, type MouseModeState, type MouseBootContext } from './gameproc';
 import { batteryCharge } from './batteryCharge';
-import { duplicateStartupPaths, reservedStartupId, quickAppPathKey as applicationKey } from './quickAppDefaults';
+import { duplicateStartupPaths, startupCollisionKey, reservedStartupId, quickAppPathKey as applicationKey } from './quickAppDefaults';
 import { steamUi, type SteamUiState } from './steamUi';
 import { steamAppearance } from './steamAppearance';
 import { deckySidebar } from './deckySidebar';
@@ -1514,7 +1514,7 @@ async function commonStartupRows(signal = new AbortController().signal) {
         // path reserved against the quick library, but never treat its token
         // as a grant (or a receipt) for a built-in application.
         conflictingPaths: new Set(custom.filter(app => reservedStartupId(config.fixed, app.id))
-            .map(app => applicationKey(app.exe))),
+            .map(app => startupCollisionKey(app.exe))),
         duplicates: duplicateStartupPaths(custom),
         unreadable: config.unreadableCustom,
         rows: [
@@ -1542,7 +1542,7 @@ async function launchCommonApps(rows: Awaited<ReturnType<typeof commonStartupRow
         try {
             await launchOne(app.exe, receipt, current, async () => {
                 const latest = await commonStartupRows();
-                if (latest.duplicates.has(applicationKey(app.exe))) throw Error('自选启动项重复，已取消启动');
+                if (latest.duplicates.has(startupCollisionKey(app.exe))) throw Error('自选启动项重复，已取消启动');
                 const fresh = latest.rows.find(item => item.id === app.id);
                 if (!fresh?.enabled || fresh.token !== app.token || fresh.exe !== app.exe)
                     throw Error('启动项已变化，已取消启动');
@@ -1551,7 +1551,7 @@ async function launchCommonApps(rows: Awaited<ReturnType<typeof commonStartupRow
         if (app.id === 'steamscale')
             recordModule(receipt, 'frameGeneration', receipt.pending.length > pending ? 'waiting' :
                 receipt.skipped.length > skipped ? 'skipped' :
-                startupApps.get(receipt)?.get(applicationKey(app.exe)) === 'running' ? 'active' : 'requested');
+                startupApps.get(receipt)?.get(startupCollisionKey(app.exe)) === 'running' ? 'active' : 'requested');
     }
 }
 
@@ -1565,7 +1565,7 @@ async function launchOne(path: string, receipt: BootModeReceipt, isCurrent: Mous
     checkPower();
     if (!await isCurrent())
         return;
-    const key = applicationKey(path);
+    const key = startupCollisionKey(path);
     if (startupApps.get(receipt)?.has(key)) return;
     const exists = await readOnce(() => fs.exists(path), '应用文件 ' + path);
     checkPower();
@@ -1836,7 +1836,7 @@ async function scheduleLaunches(snapshot: BootModeSnapshot, receipt: BootModeRec
                     // A new custom record takes precedence over a queued library grant,
                     // even when the new record is disabled. Never adopt it mid-boot.
                     const linked = await commonStartupRows();
-                    if (linked.rows.some(row => applicationKey(row.exe) === key))
+                    if (linked.rows.some(row => startupCollisionKey(row.exe) === startupCollisionKey(key)))
                         throw Error('此应用已改由自选启动项管理，已取消旧启动请求');
                 }, launchPower, { id, libraryCurrent: () => {
                     // launchOne just refreshed the owner. Check the same settings
@@ -1921,7 +1921,7 @@ async function scheduleLaunches(snapshot: BootModeSnapshot, receipt: BootModeRec
                 if (ledger?.size) {
                     interrupted.add('softwareLaunch');
                     const scale = STEAM_ADDONS.find(app => app.key === 'steamscale');
-                    if (scale && ledger.has(applicationKey(scale.exe))) interrupted.add('frameGeneration');
+                    if (scale && ledger.has(startupCollisionKey(scale.exe))) interrupted.add('frameGeneration');
                 }
                 retireSleepingLaunch(owner, launchEpoch, delayPending && publishingDelay
                     ? [delayPending, steamPending] : [delayPending ?? steamPending],
@@ -2027,6 +2027,9 @@ function bootStartupTiming(publication: number | null) {
             return { schema: 1, ...observation, stage, elapsedMs: elapsed(end, started), stageMs: elapsed(end, since) };
         },
         mark(next: string) {
+            // Delayed Steam/scene work may settle after the boot observation.
+            // It can update module receipts, not the finished attempt's clock.
+            if (finished !== undefined) return;
             try { const time = now(); retain(stage, elapsed(time, since)); stage = next; since = time; }
             catch { /* Observation cannot change the original await. */ }
         },
@@ -3209,13 +3212,13 @@ async function applyBootModeInQueue(id: BootModeId, document: BootModeDocument, 
             const common = captured.common;
             const firstSkip = receipt.skipped.length;
             if (common.unreadable) receipt.skipped.push('通用开机启动：' + common.unreadable + ' 个自选启动文件无法读取，已保留原文件');
-            const reserved = new Set(common.rows.map(row => applicationKey(row.exe)));
+            const reserved = new Set(common.rows.map(row => startupCollisionKey(row.exe)));
             if (Array.isArray(plan.softwareLaunch.paths))
-                plan.softwareLaunch.paths = plan.softwareLaunch.paths.filter(path => !reserved.has(applicationKey(String(path))));
+                plan.softwareLaunch.paths = plan.softwareLaunch.paths.filter(path => !reserved.has(startupCollisionKey(String(path))));
             if (common.duplicates.size) receipt.skipped.push('通用开机启动：已跳过 ' + common.duplicates.size + ' 个重复路径，请移除多余的自选启动项');
             if (common.conflictingPaths.size) receipt.skipped.push('通用开机启动：自选项与内置项编号冲突，已跳过冲突项并保留原文件');
             for (const row of common.rows) {
-                const key = applicationKey(row.exe);
+                const key = startupCollisionKey(row.exe);
                 if (common.conflictingPaths.has(key) || common.duplicates.has(key)) continue;
                 if (!row.token) receipt.skipped.push('开机启动项配置异常，已跳过：' + row.id);
                 else if (row.enabled) linked.push(row);
@@ -3381,6 +3384,12 @@ export function restoreSelectedBootMode(power?: StartupPower, readSignal?: Abort
                 evidence.outcome = deferredThisBoot ? 'deferred' : 'already-claimed';
                 evidence.mode = currentResult?.mode ?? null;
                 evidence.sourceRevision = currentResult?.sourceRevision ?? null;
+                // A completed ownership marker is not a module receipt. Identify
+                // this exact legacy placeholder without re-claiming or replaying.
+                if (!deferredThisBoot && evidence.claim === 'none' && settings.extensions.bootModesActiveBoot === boot &&
+                    currentResult && equalSettingsDocuments(storedResult,
+                        unconfirmedStartupClaim(boot, currentResult.mode, currentResult.sourceRevision)))
+                    timing.mark('claim:active-unconfirmed');
                 // An older global claimant can leave neither a result nor an active marker.
                 // Record the uncertainty for this boot without replaying any side effects.
                 if (!deferredThisBoot && raw.bootEnabled === false && settings.extensions.bootModesGlobalClaimBoot === boot &&

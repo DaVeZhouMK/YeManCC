@@ -5,7 +5,7 @@
 //  - 游戏识别统一走 `bridge/gamedetect`（原 quickapp 内的逻辑已迁出，RTSS 等共用）。
 //  - 启动 LS：复用运行实例；自动模式比较安装版本，不复制安装文件。
 
-import { app, fs, shell, paths, steamInformation, proc, optiClient, losslessRuntime, type LosslessActivation } from './api';
+import { app, fs, shell, paths, steamInformation, proc, optiClient, losslessRuntime, type LosslessRuntimeReceipt, type LosslessActivation } from './api';
 import { syncOptiClientGame, flushOptiClientGames } from './optiscalerClientSync';
 import { parseLsProfiles, matchLsProfile, normalizeLsPath, lsExeKey, type LsProfile } from './losslessProfiles';
 import {readLosslessRuntime, invalidateLosslessRuntime, losslessRuntimeRevision, subscribeLosslessRuntime} from './losslessRuntimeState';
@@ -498,7 +498,7 @@ async function readLsSettingsText(file: string): Promise<string> {
 const lsWriteTimeoutMs = 2000;
 const lsWriteRecheckMs = [250, 500, 1000] as const;
 let pendingLsWrite = 0;
-async function waitForLsWrite(checkpoint: LosslessCheckpoint, delay: number): Promise<void> {
+async function waitForLsDelay(checkpoint: LosslessCheckpoint, delay: number): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try { await waitForLosslessRead(checkpoint, () => new Promise<void>(resolve => { timer = setTimeout(resolve, delay); })); }
   finally { if (timer !== undefined) clearTimeout(timer); }
@@ -513,7 +513,7 @@ async function settleLsWrite(checkpoint: LosslessCheckpoint, ticket: number): Pr
     const delay=lsWriteRecheckMs[attempt];
     if(status?.ticket!==ticket||status.state!=='running'||delay===undefined)
       throw new Error('小黄鸭配置仍有未确认写入，请稍后重试');
-    await waitForLsWrite(checkpoint, delay);
+    await waitForLsDelay(checkpoint, delay);
   }
 }
 async function prepareLsSettingsAccess(checkpoint: LosslessCheckpoint): Promise<void> {
@@ -531,12 +531,12 @@ async function prepareLsSettingsAccess(checkpoint: LosslessCheckpoint): Promise<
         if (['committed', 'failed', 'retired'].includes(current.state)) return;
         const delay = lsWriteRecheckMs[attempt];
         if (delay !== undefined && current.state === 'running') {
-          await waitForLsWrite(checkpoint, delay);
+          await waitForLsDelay(checkpoint, delay);
           continue;
         }
         if (delay !== undefined && current.state === 'reserved' &&
             Number.isSafeInteger(current.remainingMs) && current.remainingMs > 0 && current.remainingMs <= 8000) {
-          await waitForLsWrite(checkpoint, attempt === lsWriteRecheckMs.length - 1 ? Math.max(delay, current.remainingMs) : delay);
+          await waitForLsDelay(checkpoint, attempt === lsWriteRecheckMs.length - 1 ? Math.max(delay, current.remainingMs) : delay);
           continue;
         }
       }
@@ -685,6 +685,38 @@ let lsSettingsQueue: Promise<void> = Promise.resolve();
 export async function ensureLsProfile(gamePath: string, original: LosslessCheckpoint = () => {}, target?: LosslessReturnTarget): Promise<void> {
   await prepareLsProfile(gamePath,original,target);
 }
+// Only an explicit profile change may wait for a transiently missing WPF
+// button. Each read re-discovers the unique instance and creates a fresh
+// no-focus UIA client. Never retry a write, launch, close or Scale invocation.
+async function confirmLsProfileRuntime(gamePath:string,checkpoint:LosslessCheckpoint) {
+  const first=await waitForLosslessRead(checkpoint,readLosslessRuntime);
+  checkpoint();
+  if(!first.known)throw new Error('小黄鸭运行实例未确认，未写配置');
+  if(!first.running)return first;
+  const owned=losslessSession?.gamePath===normalizeLsPath(gamePath)&&losslessSession.pid===first.pid&&
+    losslessSession.processCreated===first.processCreated&&losslessSession.exe===normalizeLsPath(first.path);
+  let runtime=first;
+  if(!first.readable&&!owned){
+    for(const delay of [200,500]){
+      await waitForLsDelay(checkpoint,delay);
+      checkpoint();
+      invalidateLosslessRuntime();
+      runtime=await waitForLosslessRead(checkpoint,readLosslessRuntime);
+      checkpoint();
+      if(!runtime.known||!runtime.running||runtime.pid!==first.pid||runtime.processCreated!==first.processCreated||
+         normalizeLsPath(runtime.path)!==normalizeLsPath(first.path))
+        throw new Error('小黄鸭运行实例已变化，未写配置');
+      if(runtime.readable)break;
+    }
+    if(!runtime.readable)throw Object.assign(new Error('状态不可读，请退出小黄鸭后重试'),{code:'LOSSLESS_PROFILE_UNREADABLE'});
+  }
+  if(runtime.readable&&!['Scale','缩放','開始縮放','开始缩放'].includes(runtime.button)){
+    const current=await waitForLosslessRead(checkpoint,()=>getLosslessGameState(gamePath));
+    checkpoint();
+    if(current.enabled!==true)throw new Error('小黄鸭正在处理另一 EXE 或倒计时未归属，未关闭其它游戏');
+  }
+  return runtime;
+}
 async function prepareLsProfile(gamePath:string,original:LosslessCheckpoint,target?:LosslessReturnTarget):Promise<LsResolve|undefined>{
   const checkpoint = bindLosslessCheckpoint(original);
   return withLsSettingsLock(async () => {
@@ -705,16 +737,20 @@ async function prepareLsProfile(gamePath:string,original:LosslessCheckpoint,targ
     }
     const before = await waitForLosslessRead(checkpoint, () => readLsSettingsDocument(file));
     if (matchLsProfile(before.profiles, gamePath)?.enabled) return;
+    const approved=await confirmLsProfileRuntime(gamePath,checkpoint);
     const ls = await waitForLosslessRead(checkpoint, () => resolveLs(checkpoint));
     if(!ls.exe)throw new Error('未找到所选小黄鸭程序，请检查文件选择');
     const running = await waitForLosslessRead(checkpoint, () => proc.findExact(ls.exe)); checkpoint();
+    if(approved.running!==running.found||(running.found&&
+       (approved.pid!==running.pid||normalizeLsPath(approved.path)!==normalizeLsPath(ls.exe))))
+      throw new Error('小黄鸭运行实例已变化，未写配置');
     // LS retains Settings.xml in memory (and may hold the file). Close it
     // normally before taking the fresh document, so its later save cannot
     // discard an import or make atomic replacement fail.
     let closedByUs = false;
     try {
       if (running.found) {
-        await closeOriginalLossless(ls.exe, running.pid, checkpoint);
+        await closeOriginalLossless(ls.exe, running.pid, checkpoint, approved);
         closedByUs = true;
       }
       await ensureLsProfileUnlocked(gamePath, ls.exe, 0, checkpoint, target);
@@ -847,23 +883,7 @@ async function oneClickFrameGenAttempt(
     : null;
   const already = existing?.enabled === true;
   let prepared:LsResolve|undefined;
-  if (!already) {
-    const runtime=await waitForLosslessRead(checkpoint, readLosslessRuntime);checkpoint();
-    if(!runtime.known)throw new Error('小黄鸭运行实例未确认，未写配置');
-    if(runtime.running){
-      const off=['Scale','缩放','開始縮放','开始缩放'].includes(runtime.button);
-      // Config writes need LS to exit. Never close a foreign active/countdown
-      // or an unowned unreadable session just to create this game's profile.
-      const owned=losslessSession?.gamePath===normalizeLsPath(gamePath)&&losslessSession.pid===runtime.pid&&
-        losslessSession.processCreated===runtime.processCreated&&losslessSession.exe===normalizeLsPath(runtime.path);
-      if(!runtime.readable&&!owned)throw new Error('小黄鸭状态不可读，未关闭其它游戏或写配置');
-      if(runtime.readable&&!off){
-        const current=await waitForLosslessRead(checkpoint, () => getLosslessGameState(gamePath));checkpoint();
-        if(current.enabled!==true)throw new Error('小黄鸭正在处理另一 EXE 或倒计时未归属，未关闭其它游戏');
-      }
-    }
-    prepared=await prepareLsProfile(gamePath, checkpoint, gameTarget);
-  }
+  if (!already) prepared=await prepareLsProfile(gamePath, checkpoint, gameTarget);
 
   // Never scan twice and launch a different executable than the one used to seed this profile.
   let ls = prepared??await waitForLosslessRead(checkpoint, () => resolveLs(checkpoint,'launch',
@@ -1352,10 +1372,21 @@ async function launchOriginalLossless(executable: string, checkpoint: LosslessCh
   }
   return result;
 }
-async function closeOriginalLossless(executable: string, pid: number, original: LosslessCheckpoint): Promise<void> {
+async function closeOriginalLossless(executable: string, pid: number, original: LosslessCheckpoint, approved?:LosslessRuntimeReceipt): Promise<void> {
   const checkpoint = bindLosslessCheckpoint(original);
   const identity = await waitForLosslessRead(checkpoint, () => proc.identity(pid)); checkpoint();
-  if (!identity.valid || !identity.processCreated || normalizeLsPath(identity.path || '') !== normalizeLsPath(executable)) throw new Error('小黄鸭进程身份已变化，未关闭');
+  if (!identity.valid || !identity.processCreated || (approved && identity.processCreated !== approved.processCreated) ||
+      normalizeLsPath(identity.path || '') !== normalizeLsPath(executable)) throw new Error('小黄鸭进程身份已变化，未关闭');
+  if (approved) {
+    // A newer observer receipt can revoke the idle proof while findExact or
+    // identity is pending. Never use the previous button for the new session.
+    const latest = await waitForLosslessRead(checkpoint,readLosslessRuntime);
+    checkpoint();
+    if (!latest.known || !latest.running || latest.pid !== pid || latest.processCreated !== identity.processCreated ||
+        normalizeLsPath(latest.path) !== normalizeLsPath(executable) || latest.readable !== approved.readable ||
+        latest.button !== approved.button || latest.status !== approved.status)
+      throw new Error('小黄鸭状态已变化，未关闭');
+  }
   // One asynchronous WM_CLOSE to the exact WPF main window, including hidden
   // and taskbar-less windows. Never show/activate it or force-kill the process.
   const script = `$ErrorActionPreference='Stop'

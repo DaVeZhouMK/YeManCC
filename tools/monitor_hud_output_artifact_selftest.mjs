@@ -94,7 +94,7 @@ try {
   async function shape(label) {
     const state = await page.locator('#hud').evaluate(root => ({
       visibility: getComputedStyle(root).visibility,
-      fpsLabel: root.querySelector('[data-hud-metric="fps"] .hud-fps-label, [data-hud-metric="fps"] .hud-honeycomb-fps-caption')?.textContent.trim(),
+      fpsLabel: root.querySelector('[data-hud-metric="fps"] .hud-fps-label')?.textContent.trim(),
       fields: Object.fromEntries(Array.from(root.querySelectorAll('[data-hud-metric]'), node => {
         const value = node.dataset.hudMetric === 'fps' ? node.querySelector('strong') : node;
         return [node.dataset.hudMetric, value?.textContent.trim()];
@@ -111,7 +111,7 @@ try {
   }
   function noFps(state) {
     hardware(state);
-    assert.equal(state.fields.fps, 'FPS'); // Selected placeholder, not a measurement.
+    assert.equal(state.fields.fps, '—'); // Selected placeholder, not a measurement.
     for (const key of frameFields.slice(1)) assert(!Object.hasOwn(state.fields, key), JSON.stringify(state));
   }
   function hasFps(state, fps = 101) {
@@ -149,7 +149,7 @@ try {
     const preferences={enabled:true,output:'ymcc',ymcc:{fields,layout:'singleRow',scale:0.7,hideUnavailable:true}};
     await send({data,preferences});
     await page.clock.runFor(2960);
-    assert.equal((await shape('Win5 bin single observation')).fields.fps,'FPS');
+    assert.equal((await shape('Win5 bin single observation')).fields.fps,'—');
     const next = await consume(nextWire);
     assert.equal(next.fpsObservedAt-data.fpsObservedAt,3000);
     assert.equal(next.freshUntil.fps,packet.fpsValidUntil+3000);
@@ -179,13 +179,13 @@ try {
           await page.clock.runFor(2860);
           assert.equal((await shape('last 100ms of original proof')).fields.fps,'75');
           await page.clock.runFor(300);
-          assert.equal((await shape('expired before delayed delivery')).fields.fps,'FPS');
+          assert.equal((await shape('expired before delayed delivery')).fields.fps,'—');
         }else if(index)await page.clock.runFor(2960);
         const data=await consume(JSON.stringify(wire));
         assert.equal(data.fpsObservedAt,origin+Math.floor(index/2)*6000);
         await send({data,preferences});
         const state=await shape('background handoff '+index);
-        assert.equal(state.fields.fps,['FPS','FPS','75','75','92'][index]);
+        assert.equal(state.fields.fps,['—','—','75','75','92'][index]);
       }
       checks.push('Background poll cannot qualify on cached frames or delay the next valid game frame');
       const target=JSON.parse(background[4]);
@@ -194,7 +194,7 @@ try {
       const missingAt=await page.evaluate(()=>Date.now());
       await send({preferences,data:{source:'ymcc-uniform',hardwareSession:1,stale:false,
         values:{fps:null,cpuTemp:65},freshUntil:{hardware:missingAt+6000},coreUsage:[],coreClocks:[],frameTimes:[]}});
-      assert.equal((await shape('two diverted polls')).fields.fps,'FPS');
+      assert.equal((await shape('two diverted polls')).fields.fps,'—');
       await page.clock.runFor(2960);
       const resumedAt=await page.evaluate(()=>Date.now());
       await send({preferences,data:{source:'ymcc-uniform',hardwareSession:1,stale:false,
@@ -220,7 +220,7 @@ try {
         assert.equal(data.values.cpuTemp,65);
         assert.ok(data.freshUntil.hardware>at);
         await send({data,preferences});
-        assert.equal((await shape('local game replay '+index)).fields.fps,['FPS','FPS','60','60','FPS','75'][index]);
+        assert.equal((await shape('local game replay '+index)).fields.fps,['—','—','60','60','—','75'][index]);
       }
       checks.push('Editor ignored, game held for one background poll, expired and resumed on first fresh reading');
       await page.reload();
@@ -242,7 +242,7 @@ try {
           const data=await consume(JSON.stringify(wire));
           assert.equal(data.fpsTarget,['1',first.pid,first.processCreated].join('|'));
           await send({data,preferences});
-          assert.equal((await shape('RC71L '+first.pid+' poll '+index)).fields.fps,index?'120':'FPS');
+          assert.equal((await shape('RC71L '+first.pid+' poll '+index)).fields.fps,index?'120':'—');
         }
         checks.push('RC71L display '+first.game+' PID '+first.pid);
       }
@@ -261,11 +261,11 @@ try {
         }
         const data=await consume(JSON.stringify(wire));
         await send({data,preferences});
-        const expected=index<6?'FPS':index%20===10||index%2?'62':'61';
+        const expected=index<6?'—':index%20===10||index%2?'62':'61';
         assert.equal((await shape('500 ms update '+index)).fields.fps,expected);
       }
       await page.clock.runFor(6000);
-      assert.equal((await shape('500 ms silence')).fields.fps,'FPS');
+      assert.equal((await shape('500 ms silence')).fields.fps,'—');
       checks.push('500 ms alternating game readings, two desktop diversions and expiry');
       await page.reload();
       seq=0;
@@ -332,10 +332,10 @@ try {
   await send({ source: 'hwinfo-displayed', fps: 199 });
   const direct = await shape('Direct Displayed after Lossless');
   hasFps(direct, 199);
-  assert.equal(direct.fpsLabel, 'FPS帧数');
+  assert.equal(direct.fpsLabel, 'FPS');
   checks.push('Displayed winning preserves LS FPS and returning to the game restores the ordinary label');
   for (const [label, high, lower] of [
-    ['FPS帧数', ['hwinfo-presented', 120, 115], ['hwinfo-displayed', 61, 46]],
+    ['FPS', ['hwinfo-presented', 120, 115], ['hwinfo-displayed', 61, 46]],
     ['LS FPS', ['hwinfo-lossless-displayed', 180, 83], ['hwinfo-lossless-presented', 162, 74]],
   ]) {
     const pollAt = await page.evaluate(() => Date.now());
@@ -351,7 +351,7 @@ try {
   await send();
   const gameAgain = await shape('game source after Lossless output');
   hasFps(gameAgain);
-  assert.equal(gameAgain.fpsLabel, 'FPS帧数');
+  assert.equal(gameAgain.fpsLabel, 'FPS');
   checks.push('Lossless FPS is labeled on the production HUD and switches back to game FPS without relabeling the control');
   const panel = await page.locator('[data-monitor-hud]').elementHandle();
   for (const [crosshair, source] of [
@@ -363,7 +363,7 @@ try {
     await send({source, preferences:{enabled:true,output:'ymcc',ymcc:{fields,hideUnavailable:true,dragLocked:true,crosshair}}});
     const state = await shape(crosshair + ' / ' + source);
     hasFps(state);
-    assert.equal(state.fpsLabel, source.includes('lossless') ? 'LS FPS' : 'FPS帧数');
+    assert.equal(state.fpsLabel, source.includes('lossless') ? 'LS FPS' : 'FPS');
     assert.equal(await page.locator('[data-monitor-scene]').count(), crosshair==='none'?0:1);
     assert(await panel.evaluate(node => node === document.querySelector('[data-monitor-hud]')));
   }
@@ -372,7 +372,7 @@ try {
 
   for (const [source, fps, label] of [
     ['hwinfo-lossless-displayed', 180, 'LS FPS'],
-    ['hwinfo-presented', 101, 'FPS帧数'],
+    ['hwinfo-presented', 101, 'FPS'],
   ]) {
     await send({source, fps, averageOnly:true});
     const partial = await shape(source + ' average only after switch');

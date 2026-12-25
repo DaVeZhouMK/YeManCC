@@ -5,7 +5,7 @@ param(
  [Parameter(Mandatory)][string]$ReleaseManifest,
  [string]$SystemRootSource = $(if ([IO.Directory]::Exists('D:\Win11\TEST\野蛮整合优化系统')) { 'D:\Win11\TEST\野蛮整合优化系统' } else { [IO.Path]::Combine([IO.Path]::GetPathRoot([Environment]::SystemDirectory),'Win11\TEST\野蛮整合优化系统') }),
  [string]$WebViewBootstrapper = 'G:\YeManCC-Work\Environment\InstallerInputs\MicrosoftEdgeWebview2Setup.exe',
- [string]$HwExecutable = 'C:\Program Files\HWiNFO64\HWiNFO64.EXE',
+ [string]$HwExecutable = 'G:\YeManCC-Work\Environment\InstallerInputs\HWiNFO64-8.70-6150\HWiNFO64.EXE',
  [string]$BuildRoot,
  [ValidateRange(1,65534)][int]$InstallerRevision = 1,
  [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+$')][string]$DesktopRuntimeVersion = '10.0.15',
@@ -69,13 +69,41 @@ foreach($tree in @($hw,$rtss)){
  if(Get-ChildItem -LiteralPath $tree -Recurse -Force | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint } | Select-Object -First 1){throw 'Scheduler resource has reparse points'}
 }
 $hwStage=Join-Path $BuildRoot 'hw-source';$null=New-Item -ItemType Directory -Path (Join-Path $hwStage 'YeMan')
+$hwHash='8EC6B6363144996C0C8A2A0BD20214BEA3767668AF288A9E46E767FC776F0D8D'
+# Reject a revision-only repack of a release that predates this native image pin.
+# This checks compatibility, not authenticity; the release ZIP was verified above.
+function Assert-HwCorePin([string]$ZipPath,[string]$Pin) {
+    $zip=[IO.Compression.ZipFile]::OpenRead($ZipPath)
+    try {
+        $core=@($zip.Entries | Where-Object { $_.FullName.Replace('\','/') -ieq 'YeManCC/YeManCC.exe' })
+        if($core.Count -ne 1 -or $core[0].Length -gt 128MB){throw 'Missing or oversized YMCC core for HWiNFO check'}
+        $stream=$core[0].Open()
+        $reader=[IO.StreamReader]::new($stream,[Text.Encoding]::ASCII,$false)
+        try {
+            if(!$reader.ReadToEnd().Contains($Pin.ToLowerInvariant())){
+                throw 'Release core lacks the HWiNFO image pin; rebuild the program before bundling'
+            }
+        } finally { $reader.Dispose() }
+    } finally { $zip.Dispose() }
+}
+Assert-HwCorePin (Join-Path $stage 'program.zip') $hwHash
 $hwSig=Get-AuthenticodeSignature -LiteralPath $HwExecutable
 if($hwSig.Status -ne 'Valid'){throw 'Invalid local HWiNFO executable signature'}
 $hwOriginalHash=(Get-FileHash -LiteralPath $HwExecutable).Hash
+if($hwOriginalHash -ne $hwHash){throw 'Unqualified HWiNFO image: review native sensor policy before bundling'}
 Copy-Item -LiteralPath $HwExecutable -Destination (Join-Path $hwStage 'HWiNFO64.EXE')
 if((Get-FileHash -LiteralPath (Join-Path $hwStage 'HWiNFO64.EXE')).Hash -ne $hwOriginalHash){throw 'Local HWiNFO changed while being copied'}
-# Keep the supplied scheduling presets. Do not export this computer's live INI/backups.
-foreach($preset in @('HWiNFO64.INI','YeMan\HWiNFO64.INI')){Copy-Item -LiteralPath (Join-Path $hw $preset) -Destination (Join-Path $hwStage $preset)}
+$hwPresetHash='48CDAF01460262E51A7A01020C72D8E070762AF615911790AB2C1FBEC6FB40D8'
+# Align fresh-install defaults with managedIni(). Never edit installed/user INIs.
+foreach($preset in @('HWiNFO64.INI','YeMan\HWiNFO64.INI')){
+    $inputIni=Join-Path $hw $preset
+    if((Get-FileHash -LiteralPath $inputIni -Algorithm SHA256).Hash -ne $hwPresetHash){
+        throw "Review changed HWiNFO preset before packaging: $preset"
+    }
+    $ini=[IO.File]::ReadAllText($inputIni)
+    $ini=$ini.Replace('SensorAveragingInterval=1000',"SensorAveragingInterval=0`r`nPresentMon=1`r`nNvClockMeasuring=0`r`nUSBC_PD=0")
+    [IO.File]::WriteAllText((Join-Path $hwStage $preset),$ini,[Text.UTF8Encoding]::new($false))
+}
 $hwInfo=(Get-Item -LiteralPath (Join-Path $hwStage 'HWiNFO64.EXE')).VersionInfo
 $hwVersion=$hwInfo.FileVersion
 if($hwVersion -notmatch '^[0-9]+\.[0-9]+-[0-9]+$'){throw 'Unexpected HWiNFO version format'}

@@ -170,6 +170,19 @@ ${fseRetry}
 ${extract(main, 'nativeDesktopMouseStartupRetryCurrent').code}
 ${extract(main, 'nativeDesktopMouseColdHandoffCurrent').code}
 ${startCandidate}
+// Model only device selection here. The full TU exercises Sony visibility and claim.
+namespace ymcc::sonydual::desktop {
+inline bool claim(){return false;}
+inline void withdraw(){}
+inline int state(){return 0;}
+inline std::uint64_t source{},started{};
+inline std::uint64_t preferred(){return source;}
+inline bool begin(std::uint64_t rev){
+    if(!rev || rev!=source || g_nativeDesktopMouseRequest.load())return false;
+    started=rev;return true;
+}
+inline bool owing=false;
+}
 ${state}
 ${claim}
 ${fail}
@@ -629,6 +642,24 @@ int main() {
     if(nativeDesktopMouseSupported())return 88;
     g_machineIdentity.resolved=true;g_machineIdentity.family=YmccFamily::Other;
     if(nativeDesktopMouseSupported())return 89;
+    // Exercise the unmodified prepare branch with an old running XUSB
+    // owner. Pending is not success; no new native request may be made.
+    namespace dual=ymcc::sonydual::desktop;
+    g_machineIdentity.family=YmccFamily::Rog;g_machineIdentity.product="RC72LA";
+    g_desktopMouseBackendSelected=true;fixturePersona="disabled";
+    if(!nativeDesktopMouseSupported())return 205;
+    auto prior=std::make_shared<NativeDesktopMouseRequest>();
+    prior->input=NativeDesktopMouseRequest::kOutputClaimed;
+    g_nativeDesktopMouseRequest=prior;g_nativeDesktopMouseRefreshed=prior;
+    dual::source=906;
+    if(prepareReconnect([]{return false;})!=-1 || dual::started || g_nativeDesktopMouseRequest.load()!=prior)return 206;
+    fixturePersona="dualsense-edge";
+    if(prepareReconnect([]{return true;})!=-1 || dual::started || g_nativeDesktopMouseRequest.load()!=prior)return 207;
+    fixturePersona="disabled";
+    if(prepareReconnect([]{return true;})!=0 || pendingStage!="sony-dual-proof" ||
+       dual::started!=906 || prior->input!=-1 || g_nativeDesktopMouseRequest.load() || nativeDesktopMouseClaimOutput())return 208;
+    dual::source=0;dual::owing=true;
+    if(prepareReconnect([]{return true;})!=0 || pendingStage!="sony-dual-return" || g_nativeDesktopMouseRequest.load())return 209;
     return 0;
 }
 `, { flag: 'wx' });

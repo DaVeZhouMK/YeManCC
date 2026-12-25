@@ -884,6 +884,7 @@ def rotation_source(source=None, selection="rotation", archive_phase=None):
                             extract(text,'static bool domainLogExportSourceBoundary('),1)
         for path, field, token in (
             ('virtualGamepadLogPath', 'virtualGamepadWriterBoundary', 'VIRTUAL_GAMEPAD'),
+            ('virtualGamepadFramePath', 'virtualGamepadFramesWriterBoundary', 'VIRTUAL_GAMEPAD_FRAMES'),
             ('virtualGamepadSamplePath', 'virtualGamepadSamplesWriterBoundary', 'VIRTUAL_GAMEPAD_SAMPLES'),
             ('gyroSamplePath', 'gyroMotionSamplesWriterBoundary', 'GYRO_SAMPLES'),
             ('focusTraceLogPath', 'focusTraceWriterBoundary', 'FOCUS_TRACE'),
@@ -895,6 +896,11 @@ def rotation_source(source=None, selection="rotation", archive_phase=None):
             'static bool inputCaptureFlushLockedForExport(', 'static bool inputCaptureExportSourceBoundary('))
         tests=tests.replace('/* ACTUAL_INPUT_CAPTURE_SOURCE_BOUNDARY */',capture_boundary,1)
         resident_boundary=extract(text, 'static bool nativeLifecycleExportSourceBoundary(')
+        resident_boundary+='\n'+extract(text,'static bool nativeDetailExportSourceBoundary(')
+        detail_source='{nativeDetailLogPath, nativeDetailExportSourceBoundary, "nativeDetailWriterBoundary"}'
+        if text.count(detail_source)!=1:
+            raise ValueError('actual detail writer source missing or ambiguous')
+        tests=tests.replace('/* ACTUAL_NATIVE_DETAIL_WRITER_SOURCE */',detail_source,1)
         tests=tests.replace('/* ACTUAL_NATIVE_LIFECYCLE_SOURCE_BOUNDARY */',resident_boundary,1)
         resident_source='{nativeLifecycleLogPath, nativeLifecycleExportSourceBoundary, "nativeLifecycleWriterBoundary"}'
         if text.count(resident_source)!=1:
@@ -923,7 +929,7 @@ def rotation_source(source=None, selection="rotation", archive_phase=None):
         prelude = prelude.replace('#include "log_export_evidence.h"',
             '#include "log_jsonl_boundary.h"\n#define private public\n#include "buffered_domain_log.h"\n'
             '#undef private\n#include "log_export_evidence.h"', 1)
-    prelude += '\nstatic ymcc::logging::BufferedDomainLog g_domainLogStreams[5];\n'
+    prelude += '\nstatic ymcc::logging::BufferedDomainLog g_domainLogStreams[6];\n'
     prelude += extract(text,'static int domainLogStreamIndex(') + '\n'
     return prefix+prelude+'\n'+ports+helper+unports+'\n'+tests
 
@@ -952,6 +958,61 @@ def run_shared_facts(output_dir: pathlib.Path, selection: str = 'shared-facts', 
         from log_lane_audit import audit_zip, prior_snapshot_copy_failure_record
 
         result = json.loads(tested.stdout)
+        from route_log_field_returns import intake_receipt
+        clock_path=pathlib.Path(result['clockIntakeArchive'])
+        quick=intake_receipt(clock_path)
+        from route_log_field_returns import classify_manifest
+        audited=audit_zip(clock_path,{'baseEvents':[]})['commonEvidence']
+        full=audited['copyObservationEvidence']['writerSizeClocksV1']
+        batch=classify_manifest(clock_path,marker_targets={})['motionIntakeV1']
+        gyro='gyro-motion-samples.log'
+        windows=quick['writerWindowsV1']['byMember']
+        expected_rotation=dict(state='reported',attemptsAtAvailability=0,additionalAttempts=1,
+                               reopenedBelowLimit=1,reopenedAtOrAboveLimit=0,unknownReopenSize=0)
+        expected_rotation['callbackDeltaV1']=dict(state='reported',replaced=1,belowLimit=0,
+            sizeErrors=0,replaceErrors=0,unclassifiedAttempts=0)
+        frame_open=windows['virtual-gamepad-frames.log']['sourceOpenV1']
+        failed=frame_open['rotationIntervalV1']['callbackDeltaV1']
+        if (failed['state']!='reported' or failed['replaceErrors']!=1 or failed['replaced']!=0
+                or failed['lastError']['stage']!='replace' or failed['errorDomain']!='win32'
+                or not failed['lastError']['code'] or frame_open['additionalStreamAcceptedLines']!=1):
+            raise AssertionError('frame rollover failure must remain separate from accepted append')
+        comparisons=[windows[gyro]['sourceOpenV1'],batch['sampleWritersV1'][gyro]['sourceOpenV1'],
+                     audited['sampleSinkActivityV1']['sinks'][gyro]['openDeltaV1']]
+        save('rotation-intake-checks.json',json.dumps(dict(quick=windows,gyroWindows=comparisons),indent=2))
+        if (any(v.get('rotationIntervalV1')!=expected_rotation or v.get('additionalStreamAcceptedLines')!=1
+                for v in comparisons) or
+                windows['virtual-gamepad.log']['sourceOpenV1']['rotationIntervalV1']['additionalAttempts']!=0):
+            raise AssertionError('source-open rotation interval not isolated to gyro writer')
+        from measure_log_zip_delta import measure
+        pair=measure(pathlib.Path(result['beforeRotationArchive']),clock_path,[gyro,'virtual-gamepad-frames.log'],
+                     recover_first_rotation=True,compare_source_open=True)
+        save('rotation-pair-checks.json',json.dumps(pair,indent=2))
+        member,frame_member=pair['members']
+        frame_pair=frame_member['sourceOpenComparisonV1']
+        if (frame_pair['state']!='suffix-writer-unqualified' or
+                frame_pair['rotationBetweenOpensV1']['callbackWindowsV1']['duringLaterExport']!=failed):
+            raise AssertionError('frame callback result must not be used to qualify unbound rows')
+        compared=member['sourceOpenComparisonV1']
+        interval=compared.get('rotationBetweenOpensV1',{})
+        if (member['state']!='exact-prefix-in-first-rotation' or compared['state']!='no-exact-lf-suffix'
+                or interval.get('additionalAttempts')!=1 or interval.get('beforeLaterAvailability')!=0
+                or interval.get('duringLaterExport')!=1 or interval.get('reopenedBelowLimit')!=1
+                or interval['callbackWindowsV1']['beforeLaterAvailability']!=dict(state='no-attempts')
+                or interval['callbackWindowsV1']['duringLaterExport']!=expected_rotation['callbackDeltaV1']):
+            raise AssertionError('gyro rollover must be separate from an exact active suffix')
+        cuts=quick['sourceCutsV1']
+        delta=full['virtualMinusDetail']
+        clock_ok=(quick['crc']['state']=='checked' and quick['state']=='operation-matched'
+                  and cuts['attempt']==1 and len(cuts['byMember'])==3
+                  and all(v=='reported' for v in cuts['byMember'].values())
+                  and cuts['copySequenceV1']==full['copySequenceV1']==dict(state='reported',
+                      order=['native-lifecycle.log','native-detail.log','virtual-gamepad.log'])
+                  and cuts['virtualMinusDetail']==dict(tickMs=delta['tickMs'],order=delta['order'])
+                  and 'utc100ns' not in json.dumps(cuts))
+        save('clock-intake-checks.json',json.dumps(dict(passed=clock_ok,quick=cuts,full=full),indent=2))
+        if not clock_ok:
+            raise AssertionError('quick intake and full locked source clocks differ')
         resident_checks = []
         for key, expected in (('residentArchive', 'captured-under-writer-lock'),
                               ('residentFlushFailureArchive', 'flush-failed')):
@@ -976,6 +1037,11 @@ def run_shared_facts(output_dir: pathlib.Path, selection: str = 'shared-facts', 
                     copy = row['copyObservation']
                     boundary_ok = (copy.get(field) == expected and projected[field]['state'] == expected
                                    if name == 'native-lifecycle.log' else field not in copy and field not in projected)
+                    clock=copy.get('writerSizeClockV1')
+                    if expected=='captured-under-writer-lock' and name=='native-lifecycle.log':
+                        boundary_ok &= bool(clock and int(clock['utc100ns'])>0 and int(clock['tickMs'])>=0)
+                    else:
+                        boundary_ok &= 'writerSizeClockV1' not in copy
                     resident_checks.append(dict(archive=key, member=name, bytes=len(retained),
                         sha256=hashlib.sha256(retained).hexdigest(),
                         passed=(z.namelist().count(name) == 1 and retained == expected_file.read_bytes() and
@@ -1015,6 +1081,8 @@ def run_shared_facts(output_dir: pathlib.Path, selection: str = 'shared-facts', 
         path = pathlib.Path(result['writerBoundaryArchive'])
         virtual_checks = []
         lanes = {'virtual-gamepad.log': ('expected-virtual.log', 'virtualGamepadWriterBoundary'),
+                 'virtual-gamepad-frames.log': ('expected-frames.log', 'virtualGamepadFramesWriterBoundary'),
+                 'virtual-gamepad-frames.log.1': ('expected-frames.log.1', None),
                  'virtual-gamepad-samples.log': ('expected-virtual-samples.log', 'virtualGamepadSamplesWriterBoundary'),
                  'gyro-motion-samples.log': ('expected-gyro-samples.log', 'gyroMotionSamplesWriterBoundary'),
                  'virtual-gamepad-samples.log.1': ('expected-virtual-samples.log.1', None)}
@@ -1024,12 +1092,19 @@ def run_shared_facts(output_dir: pathlib.Path, selection: str = 'shared-facts', 
             receipt = json.loads(z.read('log-export-snapshot.json'))
             snapshot = receipt['files']
             for key, member, count in (('gyroSampleOpenV1','gyro-motion-samples.log',3),
+                                       ('virtualEventOpenV1','virtual-gamepad.log',2),
+                                       ('virtualFrameOpenV1','virtual-gamepad-frames.log',4),
                                        ('virtualSampleOpenV1','virtual-gamepad-samples.log',2)):
                 opening = receipt[key]
                 row, = (item for item in snapshot if item['entry'] == member)
+                if member=='virtual-gamepad.log':
+                    clock=row['copyObservation']['writerSizeClockV1']
+                    virtual_checks.append(dict(member=member,receipt='writerSizeClockV1',passed=(
+                        int(clock['utc100ns'])>0 and 0<=int(clock['tickMs'])<=int(opening['tickMs']))))
                 virtual_checks.append(dict(member=member, receipt=key, passed=(
                     opening['listIndex']==row['listIndex'] and opening['flushReturned'] is True and
                     opening['calls']==opening['streamAcceptedLines']==count and
+                    opening['rotationAtOpenV1']==dict(attempts=0,reopenedBelowLimit=0,reopenedAtOrAboveLimit=0) and
                     opening['scope']==member+';writer-cumulative-after-source-open;not-durability')))
             for name, (expected_file, field) in lanes.items():
                 retained = z.read(name)

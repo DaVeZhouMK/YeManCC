@@ -388,6 +388,7 @@ const persona = ref<ControllerPersona>('disabled');
 const displayPersona = computed(() => shortcutRuntime.value?.persona ?? persona.value);
 const controllerTitle = computed(() => {
   if (!snapshot.value && !shortcutRuntime.value) return '控制器';
+  if (showPhysicalDeck.value) return '手柄控制';
   if (displayPersona.value === 'disabled') return '手柄控制';
   if (displayPersona.value === 'steamdeck') return 'SteamDeck';
   const selected = basePersonaOptions.find(option => option.value === displayPersona.value);
@@ -403,13 +404,22 @@ watch([displayTargetEnabled, displayPersona, () => oemUsage.value?.familyId, () 
 }, { flush: 'sync' });
 const outputHeader = ref<HTMLElement|null>(null);
 const steamOnline = computed(() => virtualOutputRuntime.value?.steamRunning);
-const visiblePersonaOptions = computed(() => orderedControllerOptions(steamOnline.value));
+const visiblePersonaOptions = computed(() => {
+  const options = orderedControllerOptions(steamOnline.value);
+  if (!physicalDeck.value) return options;
+  return [{value:'steamdeck' as const,label:'SteamDeck实体手柄'},
+    ...options.filter(o => o.value === 'dualsense-edge' || o.value === 'elite')];
+});
 const physicalDeck = computed(() => virtualTargetPolicy.value?.steamDeckSelfOutputBlocked === true);
+// The physical option replaces OFF; it never enables self-emulation.
+const showPhysicalDeck = computed(() => physicalDeck.value &&
+  (!displayTargetEnabled.value || displayPersona.value === 'disabled' || displayPersona.value === 'steamdeck'));
+const outputNeedsSteam = (value: string) => needsSteam(value) && !(physicalDeck.value && value === 'steamdeck');
 const directDeck = computed(() => physicalDeck.value && !displayTargetEnabled.value &&
   displayPersona.value === 'disabled' && snapshot.value?.gyroMotion.activePreset === 'steam');
 const channelStatus = computed<VirtualOutputPresentation>(() => directDeck.value && virtualOutputStatus.value.text === '虚拟手柄-未开启'
   ? {tone:'off',text:'内置直连',detail:'Steam Deck 真机手柄'} : virtualOutputStatus.value);
-const selectedOutput = computed(() => directDeck.value ? 'steamdeck' : displayPersona.value);
+const selectedOutput = computed(() => showPhysicalDeck.value ? 'steamdeck' : displayPersona.value);
 const linkEnabled = computed(() => snapshot.value?.gyroMotion.virtualPadLink !== false);
 function toggleLink(event: MouseEvent) {
   if (!snapshot.value || gameLocked.value || startProtectionLocked.value) return;
@@ -584,7 +594,7 @@ async function saveTarget(nextEnabled: boolean, nextPersona: ControllerPersona, 
     if (direct || (nextPersona === 'elite' && snapshot.value.gyroMotion.activePreset === 'steam') ||
         (directDeck.value && nextPersona !== 'steamdeck')) {
       const kind = direct ? 'steam' : 'fps';
-      const power = direct || (nextEnabled && (gyroEnabled.value || (linkEnabled.value && !targetEnabled.value)));
+      const power = direct ? gyroEnabled.value : (nextEnabled && (gyroEnabled.value || (linkEnabled.value && !targetEnabled.value)));
       (patch.outputTarget as Record<string, unknown>).gyroEnabled = power;
       patch.gyroMotion = { ...gyroPresetSwitchPatch(kind, snapshot.value.gyroMotion),
         outputMode: 'virtual-stick', enabled: power };
@@ -656,8 +666,9 @@ function onPersona(value: string | number, event: MouseEvent): void {
   refreshTargetWait();
   if (gameLocked.value || externalPriorityBusy.value || frontendIsolationBusy.value || profileRemovalBusy.value) return;
   const direct = physicalDeck.value && value === 'steamdeck';
+  if (direct && !displayTargetEnabled.value && displayPersona.value === 'disabled' && !shortcutRuntime.value?.active) return;
   const next = !direct && isControllerPersona(value) ? value : 'disabled';   // 批112
-  if (targetBusy.value || startProtectionLocked.value) return;
+  if (targetBusy.value || startProtectionLocked.value || rogRepairBusy.value) return;
   if (controllerTargetSelectionError(next)) return;
   const enabled = next !== 'disabled';
   // Returning from a runtime override changes the visible choice even if the setting already matches.
@@ -671,6 +682,60 @@ function onPersona(value: string | number, event: MouseEvent): void {
       !button.getClientRects().length || getComputedStyle(button).visibility !== 'visible') return;
     sendKeyFeedback('DefaultOk', button, origin);
   } : undefined, direct);
+}
+// The normal OFF action returns only our own changes. Removing an older
+// hide requires its own deliberate action and a matching native offer.
+const rogOffer = ref(0), rogRepairBusy = ref(false), rogRepairNote = ref('');
+const rogVisibilityHint = ref('');
+// Native offers use a monotonically increasing Host epoch. A missing offer
+// clears the display but must not erase knowledge of a newer or settled Host.
+let newestRogOffer = 0, settledRogOffer = 0;
+// Only the native foreground watch / in-flight refresh pause the action.
+// An empty XInput mask alone is never authority to block a HID repair.
+const rogOwnerBusy = computed(() => rogVisibilityHint.value === 'isolation' || rogVisibilityHint.value === 'refresh');
+const rogRepairHint = computed(() => {
+  if (rogVisibilityHint.value === 'isolation') return '请先关闭上方的“呼出隔离”，等内置手柄重新连接。';
+  if (rogVisibilityHint.value === 'refresh') return '正在归还手柄，刷新结束后即可操作。';
+  if (rogVisibilityHint.value === 'no-input') return '暂未读到本机输入。如果刚关闭隔离，请稍候再试。';
+  return '';
+});
+const onLocalPad = computed(() => !displayTargetEnabled.value && displayPersona.value === 'disabled');
+const rogRepairBlocked = computed(() => !onLocalPad.value || !rogOffer.value || rogOwnerBusy.value || rogRepairBusy.value ||
+  targetBusy.value || startProtectionLocked.value || gameLocked.value || externalPriorityBusy.value ||
+  frontendIsolationBusy.value || profileRemovalBusy.value || !!profileRemoval.value || !snapshot.value);
+async function returnRogVisibility(event: MouseEvent) {
+  const button = event.currentTarget;
+  if (rogRepairBlocked.value || !controllerActive || !channelPowerReady || !isUiVisible() || editorOpen.value ||
+      controllerPage.value !== 'controller' || !(button instanceof HTMLButtonElement) ||
+      !controllerRoot.value?.contains(button) || !isControlAvailable(button) || !gamepadTargetInCurrentLayer(button)) return;
+  const power = captureSharedPowerPublicationPermit();
+  if (!power?.current()) return;
+  const presentation = personaPresentation, offer = rogOffer.value;
+  const current = () => controllerActive && presentation === personaPresentation && power.current() &&
+    onLocalPad.value && newestRogOffer === offer && (!rogOffer.value || rogOffer.value === offer);
+  rogRepairBusy.value = true;
+  rogRepairNote.value = '';
+  try {
+    const result = await invoke<{ok: boolean; reason: string}>('gamepad.rog.returnVisibility',
+      { offer, ...power.wire }, { timeoutMs: 15000 });
+    if (!current()) return;
+    if (result.ok) {
+      settledRogOffer = offer;
+      rogOffer.value = 0;
+      rogVisibilityHint.value = '';
+      rogRepairNote.value = '已确认内置手柄不在隐藏名单中。请切回 Steam 或游戏检查输入。';
+    } else if (result.reason === 'isolation') {
+      rogRepairNote.value = '手柄隔离正在使用此设备，请先关闭呼出隔离和模拟鼠标，再重试。';
+    } else if (result.reason === 'refresh-pending' || result.reason === 'device-changed') {
+      rogRepairNote.value = '尚未确认原内置手柄，未更改隐藏设置。请等手柄重新连接后再试。';
+    } else if (result.reason === 'busy') {
+      rogRepairNote.value = '手柄正在切换，请稍后重试。';
+    } else {
+      rogRepairNote.value = '未能确认解除隐藏。请检查 HidHide 配置及内置手柄连接。';
+    }
+  } catch {
+    if (current()) rogRepairNote.value = '未收到解除隐藏的确认，请检查 HidHide 配置。';
+  } finally { rogRepairBusy.value = false; }
 }
 onMounted(() => {
   channelStatusMounted = true;
@@ -686,6 +751,9 @@ onMounted(() => {
     if (!nextRuntimeScope || nextRuntimeScope !== sharedPowerOperationKey(previous)) {
       externalPriorityRuntime.value = null;
       virtualOutputRuntime.value = null;
+      rogOffer.value = 0;
+      rogVisibilityHint.value = '';
+      rogRepairNote.value = '';
     }
     if (pendingControllerRuntime) {
       const pending = pendingControllerRuntime;
@@ -765,7 +833,7 @@ onMounted(() => {
   // Native publishes the read-only backend state with gamepad.state; the card
   // only re-renders, it never disables anything. 用户裁决（2026-09-14）：
   // DS4 冲突告警已整体移除，不再消费 virtualInputConflicts。
-  stopBackendState = on<HidHideSetupSnapshot & { backendFaultHold?: boolean; recoveryFallback?: number; virtualOutput?: VirtualOutputRuntimeState; externalPriority?: ExternalPriorityRuntimeState; inputReceiptPowerScope?: unknown; inputReceiptPowerPublicationRevision?: unknown; oemPressedKeys?: string[] }>('gamepad.state', (state) => {
+  stopBackendState = on<HidHideSetupSnapshot & { rogVisibilityOffer?: number; rogVisibilityHint?: string; backendFaultHold?: boolean; recoveryFallback?: number; virtualOutput?: VirtualOutputRuntimeState; externalPriority?: ExternalPriorityRuntimeState; inputReceiptPowerScope?: unknown; inputReceiptPowerPublicationRevision?: unknown; oemPressedKeys?: string[] }>('gamepad.state', (state) => {
     if (controllerActive && channelStatusMounted && channelPowerReady && Array.isArray(state.oemPressedKeys) && state.oemPressedKeys.length && oemUsage.value) {
       const power = getSharedPowerLifecycle();
       const live = isUiPowerReady(power) ? sharedPowerWriteScope(power) : null;
@@ -790,6 +858,17 @@ onMounted(() => {
       setupSnapshot.value = { driverSetup, hidHideSetupNotice, driverSetupRedistDir, hidHideUnsupportedVersion, hidHideMaintenanceExit };
     }
     observeControllerRuntime(state.inputReceiptPowerScope, state.externalPriority, state.virtualOutput);
+    const offer = state.rogVisibilityOffer;
+    const nextOffer = Number.isSafeInteger(offer) && offer > 0 ? offer : 0;
+    if (!nextOffer || (nextOffer >= newestRogOffer && nextOffer > settledRogOffer)) {
+      if (nextOffer) newestRogOffer = nextOffer;
+      const hint = nextOffer ? state.rogVisibilityHint ?? '' : '';
+      if (nextOffer !== rogOffer.value || hint !== rogVisibilityHint.value) {
+        rogVisibilityHint.value = hint;
+        rogOffer.value = nextOffer;
+        rogRepairNote.value = '';
+      }
+    }
     faultHoldActive.value = state.backendFaultHold === true;
     recoveryFallbackState.value = state.recoveryFallback ?? 0;
   });
@@ -869,6 +948,15 @@ function closeShortcutEditor(restoreFocus: boolean): void {
         <div v-if="environmentNotice" :class="environmentNotice.tone === 'warning' ? 'fault-line' : 'environment-note'" role="status">
           <strong>{{ environmentNotice.title }}</strong><span class="environment-instructions">{{ environmentNotice.description }}</span>
         </div>
+        <div v-if="onLocalPad && rogOffer && !setupSnapshot.hidHideUnsupportedVersion" class="fault-line">
+          <strong>HidHide 仍在隐藏内置手柄</strong>
+          <span>Steam 和游戏可能看不到它。如果其他软件需要这项隐藏，请保留原设置。</span>
+          <span v-if="rogRepairHint" role="status">{{ rogRepairHint }}</span>
+          <button type="button" class="rog-repair" :disabled="rogRepairBlocked" @click="returnRogVisibility">
+            {{ rogRepairBusy ? '正在核对…' : '仅解除内置手柄隐藏' }}
+          </button>
+        </div>
+        <p v-if="onLocalPad && rogRepairNote" class="field-hint" role="status">{{ rogRepairNote }}</p>
         <div v-if="!setupSnapshot.hidHideUnsupportedVersion && targetEnabled && faultHoldActive" class="fault-line">
           <strong>虚拟输出已停写</strong>
           <span>后端创建或输入输出失败，已停止虚拟输出。请导出日志查看原因，重新选择虚拟手柄可重试。</span>
@@ -882,22 +970,22 @@ function closeShortcutEditor(restoreFocus: boolean): void {
           <div ref="outputHeader"/>
           <span :class="{online:steamOnline}">{{steamOnline===true?'● Steam 已开启':steamOnline===false?'● 未检测到 Steam':'● Steam 待确认'}}</span>
         </div>
-        <div class="persona-actions">
+        <div class="persona-actions" :class="{physical:physicalDeck}">
           <button
             v-for="o in visiblePersonaOptions"
             :key="o.value"
             type="button"
             class="persona-btn"
-            :class="{ active: o.value === selectedOutput, offline:steamOnline===false && needsSteam(o.value) }"
-            :data-gp-initial-focus="o.value === 'disabled' ? 'true' : undefined"
-            :disabled="gameLocked || (targetBusy || startProtectionLocked) || externalPriorityBusy || frontendIsolationBusy || profileRemovalBusy || !snapshot || (!(physicalDeck && o.value==='steamdeck') && !!controllerTargetSelectionError(o.value))"
+            :class="{ active: o.value === selectedOutput, offline:steamOnline===false && outputNeedsSteam(o.value) }"
+            :data-gp-initial-focus="o.value === (physicalDeck?'steamdeck':'disabled') ? 'true' : undefined"
+            :disabled="gameLocked || rogRepairBusy || (targetBusy || startProtectionLocked) || externalPriorityBusy || frontendIsolationBusy || profileRemovalBusy || !snapshot || (!(physicalDeck && o.value==='steamdeck') && !!controllerTargetSelectionError(o.value))"
             :title="physicalDeck && o.value==='steamdeck'?'内置直连':controllerTargetSelectionError(o.value)"
             data-key-feedback-own-cue
             @click="onPersona(o.value, $event)"
           >{{ o.label }}</button>
         </div>
 <p v-if="startProtectionLocked || targetProtectionNotice" class="field-hint" role="status" aria-live="polite">{{ targetProtectionNotice || '手柄切换处理中，请稍候。' }}</p>
-        <div v-if="steamOnline===false && needsSteam(selectedOutput)" class="steam-advisory" role="status">未检测到 Steam，可能无法使用</div>
+        <div v-if="steamOnline===false && outputNeedsSteam(selectedOutput)" class="steam-advisory" role="status">未检测到 Steam，可能无法使用</div>
         <div class="controller-preview-row">
           <ControllerChannelStatus :header="outputHeader" :link-enabled="linkEnabled" :toggle-link="toggleLink" :status="channelStatus" :gyro-supported="personaCapability.gyro" :gyro-enabled="shortcutRuntime?.gyroEnabled ?? gyroEnabled" :back-buttons="personaCapability.backButtons" :deck-motion-current="deckMotionCurrent" :physical-gyro-supported="physicalGyroSupported" :physical-back-buttons="physicalBackButtons" :physical-back-buttons-captured="physicalBackButtonsCaptured" :usage="oemUsage" :virtual-enabled="displayTargetEnabled" :persona="displayPersona" :observed-keys="observedOemKeys" @inspect-keys="readPhysicalChannelCapabilities">
             <div ref="controllerPreviewHost" class="controller-preview-host" aria-label="现有手柄实时预览"/>
@@ -913,7 +1001,7 @@ function closeShortcutEditor(restoreFocus: boolean): void {
 
 
     </section>
-    <ControllerShortcutsCard :preview-active="!editorOpen && controllerPage==='controller'" :preview-target="controllerPreviewHost" :persona="displayPersona" :steam-deck-active="displayTargetEnabled && displayPersona === 'steamdeck'" @open-editor="openShortcutEditor" />
+    <ControllerShortcutsCard :physical-deck-artwork="showPhysicalDeck" :preview-active="!editorOpen && controllerPage==='controller'" :preview-target="controllerPreviewHost" :persona="displayPersona" :steam-deck-active="displayTargetEnabled && displayPersona === 'steamdeck'" @open-editor="openShortcutEditor" />
 </div>
     <ControllerCalibrationCard v-if="controllerPage==='calibration'" :virtual-ready="displayTargetEnabled && virtualOutputStatus.tone==='on'" :disabled="targetBusy || startProtectionLocked || profileRemovalBusy" />
     <ControllerFeedbackCapabilitiesCard v-if="controllerPage==='feedback'" />
@@ -933,10 +1021,14 @@ function closeShortcutEditor(restoreFocus: boolean): void {
    按钮直接落在卡片上以获得对比与独立外轮廓；不再用 SegButton/bubble 包裹）。 */
 .persona-block{margin-top:12px}
 .game-override-notice{margin:0 0 8px;color:var(--accent);font-size:11px;font-weight:700}
+.persona-actions.physical .persona-btn:first-child{flex:1.6 1 0;white-space:nowrap}
 .persona-actions{display:flex;align-items:center;gap:7px}
 .persona-actions .persona-btn{flex:1 1 0;min-width:0;min-height:38px;padding:0 8px;border:1px solid rgba(255,255,255,.06);border-radius:8px;background:var(--bg-input);color:var(--text);font-size:11px;font-weight:700;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;white-space:nowrap;transition:background .12s,color .12s,border-color .12s}
 .persona-actions .persona-btn:hover:not(:disabled){color:var(--text)}
 .persona-actions .persona-btn.active{color:var(--accent);border-color:color-mix(in srgb,var(--accent) 45%,transparent);background:color-mix(in srgb,var(--accent) 10%,var(--bg-input))}
+.rog-repair{justify-self:start;margin-top:4px;padding:6px 10px;border:1px solid currentColor;border-radius:var(--radius-ctrl);background:transparent;color:#ffc46b;font:inherit;font-size:12px;cursor:pointer}
+.rog-repair:disabled{opacity:.55;cursor:default}
+.rog-repair:not(:disabled):hover{background:rgba(244,163,61,.12)}
 .persona-actions .persona-btn:disabled{opacity:.42;cursor:default}.fault-line{display:grid;gap:3px;margin:-2px 0 9px;padding:8px 9px;border-radius:var(--radius-ctrl)}.fault-line{border:1px solid rgba(244,163,61,.45);background:color-mix(in srgb,#f4a33d 10%,transparent)}.fault-line strong{color:#ffc46b;font-size:11px}.fault-line span{color:var(--text-dim);font-size:10px;line-height:1.45}.bubble-label{display:block;margin:0 0 8px;color:var(--text-dim);font-size:11px;font-weight:700}/* 能力反馈行（2026-09-30）：替换原来的「背键映射常开」说明文字。 */
 .environment-note{display:grid;gap:3px;margin:-2px 0 9px;padding:8px 9px;border:1px solid rgba(255,255,255,.08);border-radius:var(--radius-ctrl);background:var(--bg-input)}.environment-note strong{color:var(--text);font-size:11px}.environment-note span{color:var(--text-dim);font-size:10px;line-height:1.45}
 .controller-mouse-active{display:inline-flex;align-items:center;gap:5px;color:var(--accent);font-size:10px;white-space:nowrap;}

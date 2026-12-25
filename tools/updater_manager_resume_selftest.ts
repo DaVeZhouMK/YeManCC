@@ -45,6 +45,10 @@ win.chrome = {webview:{
       if(request.cmd === 'power.lifecycle') listener({data:{id:request.id,result:powerFact}});
       else if((accelGetCase || accelWakeCase) && request.cmd === 'updateAccel.get') accelReads.push(request.id);
       else if(settingsCase && request.cmd === 'app.updateState') heldReads.push(request.id);
+      else if(request.cmd === 'app.updateState' && process.argv.includes('--saved-archive-failure')) listener({data:{id:request.id,result:{
+        phase:'failed',stage:'install',operationId:'old-install',version:fixtureUpdateVersion,sha256:sha,
+        error:'Update package archive entries are unsafe',message:'无法安全读取更新包目录',
+      }}});
       else if(request.cmd === 'app.updateState') listener({data:{id:request.id,result:{
         phase:'downloading',stage:'download',operationId:'old-operation',version:fixtureUpdateVersion,sha256:sha,
         downloadedBytes:4096,totalBytes:8192,resumedBytes:4096,percent:50,
@@ -315,18 +319,81 @@ if (settingsCase) {
   process.exit(0);
 }
 await manager.ensureUpdateManager();
+if(process.argv.includes('--policy-hint-race')){
+  const future={version:versionParts.slice(0,2).concat(versionParts[2]+20).join('.'),sha256:'F'.repeat(64)};
+  manager.setBackgroundGamePaused(true);
+  await manager.restoreBackgroundTarget(future,'policy');
+  assert.equal(await manager.checkForUpdate(fixtureCurrentVersion),true);
+  const operation=manager.updateSnapshot.operationId;
+  manager.setBackgroundGamePaused(false);
+  check('a cached future hint queued while paused cannot override a newer live observation',()=>{
+    assert.equal(manager.updateInfo.value?.version,fixtureUpdateVersion);
+    assert.equal(manager.updateInfo.value?.sha256,sha);
+    assert.equal(manager.updateSnapshot.operationId,operation);
+  });
+  for(const stale of [future,{version:fixtureUpdateVersion,sha256:'F'.repeat(64)}]){
+    await manager.restoreBackgroundTarget(stale,'policy');
+    check('a late settings read cannot replace the live version or SHA '+stale.version,()=>{
+      assert.equal(manager.updateInfo.value?.version,fixtureUpdateVersion);
+      assert.equal(manager.updateInfo.value?.sha256,sha);
+      assert.equal(manager.updateSnapshot.operationId,operation);
+      assert(!calls.some(x=>['app.cancelUpdateDownload','app.downloadUpdate','app.installUpdate'].includes(x.cmd)));
+    });
+  }
+  console.log('UPDATER_POLICY_HINT_RACE_OK');process.exit(0);
+}
+if(process.argv.includes('--saved-archive-failure')){
+  check('restore old archive failure without blocking or changing its target',()=>{
+    assert.equal(manager.updateSnapshot.phase,'failed');
+    assert.equal(manager.updateSnapshot.stage,'install');
+    assert.match(manager.updateSnapshot.error,/安全检查.*停止安装/);
+    assert.equal(manager.updateInfo.value?.sha256,sha);
+    assert.equal(manager.updateInfo.value?.version,fixtureUpdateVersion);
+  });
+  const before=calls.length;
+  await manager.downloadAndInstall();
+  check('a user retry revalidates the saved ZIP without checking or downloading again',()=>{
+    assert.deepEqual(calls.slice(before).map(x=>x.cmd),['app.installUpdate']);
+    assert.equal(calls[before].args.sha256,sha);
+    assert.notEqual(calls[before].args.operationId,'old-install');
+    assert.equal(manager.updateSnapshot.phase,'installing');
+  });
+  Object.assign(manager.updateSnapshot,{phase:'failed',stage:'install',background:true,backgroundPaused:true,
+    downloadedBytes:8192,totalBytes:8192,percent:100,resumedBytes:4096,attempt:3,retryInSeconds:5,
+    lastError:'old route',error:'old archive'});
+  manager.updateInfo.value={version:fixtureUpdateVersion,sha256:'F'.repeat(64)};
+  assert.equal(await manager.checkForUpdate(fixtureCurrentVersion),true);
+  check('a different manifest identity cannot inherit old ready bytes, failure or pause',()=>{
+    assert.equal(manager.updateInfo.value?.sha256,sha);
+    assert.equal(manager.updateSnapshot.phase,'available');
+    assert.equal(manager.updateSnapshot.stage,'download');
+    assert.equal(manager.updateSnapshot.percent,0);
+    assert.equal(manager.updateSnapshot.downloadedBytes,0);
+    assert.equal(manager.updateSnapshot.totalBytes,0);
+    assert.equal(manager.updateSnapshot.resumedBytes,0);
+    assert.equal(manager.updateSnapshot.backgroundPaused,false);
+    assert.equal(manager.updateSnapshot.background,false);
+    assert.ok(!manager.updateSnapshot.lastError&&!manager.updateSnapshot.retryInSeconds&&!manager.updateSnapshot.attempt);
+  });
+  console.log('UPDATER_SAVED_ARCHIVE_RETRY_OK'); process.exit(0);
+}
 check('saved interrupted download remains retryable after manager restart',()=>{
   assert.equal(manager.updateSnapshot.phase,'interrupted');assert.equal(manager.updateInfo.value?.version,fixtureUpdateVersion);
   assert.equal(manager.updateSnapshot.downloadedBytes,4096);assert.equal(manager.updateSnapshot.sha256,sha);
 });
 if(process.argv.includes('--manifest-failover')){
   for(const error of ['UPDATE_MANIFEST_UNAVAILABLE','HTTP request failed (WinHTTP 12002, phase=send)',
+      'HTTP request failed (WinHTTP 12007, phase=send)','HTTP request failed (WinHTTP 12029, phase=send)',
       'HTTP request failed (WinHTTP 12030, phase=send)','UPDATE_MANIFEST_STALE','UPDATE_MANIFEST_INVALID','UPDATE_MANIFEST_CONFLICT']){
     manifestFailure=error;
     assert.equal(await manager.checkForUpdate(fixtureCurrentVersion),false);
     check('readable error, preserved target '+error,()=>{
       assert.equal(manager.updateSnapshot.phase,'failed');
-      assert.match(manager.updateSnapshot.error,/UNAVAILABLE|WinHTTP/.test(error)?/切换网络/:/版本信息无效或不一致/);
+      if(error.includes('WinHTTP')){
+        assert.match(manager.updateSnapshot.error,/无法连接更新服务器.*稍后重试/);
+        assert.doesNotMatch(manager.updateSnapshot.error,/已自动尝试/);
+      }else assert.match(manager.updateSnapshot.error,/UNAVAILABLE/.test(error)?/自动尝试备用线路.*更新服务器/:/版本信息无效或不一致/);
+      assert.doesNotMatch(manager.updateSnapshot.error,/切换网络/);
       assert.doesNotMatch(manager.updateSnapshot.error,/WinHTTP|UPDATE_MANIFEST/);
       assert.equal(manager.updateInfo.value?.sha256,sha);
     });
@@ -336,7 +403,7 @@ if(process.argv.includes('--manifest-failover')){
   check('fresh retry clears error without launching a download',()=>{
     assert.equal(manager.updateSnapshot.phase,'available');
     assert.equal(manager.updateSnapshot.error,'');
-    assert.equal(calls.filter(x=>x.cmd==='app.checkUpdate').length,7);
+    assert.equal(calls.filter(x=>x.cmd==='app.checkUpdate').length,9);
     assert(!calls.some(x=>['app.downloadUpdate','app.installUpdate'].includes(x.cmd)));
   });
   console.log('MANIFEST_UI_OK checks='+checks);
@@ -392,4 +459,29 @@ check('retry after staging disk full submits the same version and hash with a fr
   assert.notEqual(retry.args.operationId,failed.args.operationId);
   assert.equal(manager.updateSnapshot.phase,'installing');
 });
+for (const [error, text] of [
+  ['Update package archive entries are unsafe', /安全检查.*停止安装/],
+  ['UPDATE_ARCHIVE_READER_UNAVAILABLE', /无法读取更新包目录.*保留更新包/],
+  ['Failed to extract update package', /解压失败.*保留更新包/],
+] as const) {
+  manager.updateSnapshot.phase='downloaded'; manager.updateSnapshot.stage='install';
+  injectedInstallFailure=error;
+  const start=calls.length;
+  await manager.downloadAndInstall();
+  check('archive rejection stays local: '+error,()=>{
+    assert.equal(manager.updateSnapshot.phase,'failed');
+    assert.match(manager.updateSnapshot.error,text);
+    assert.doesNotMatch(manager.updateSnapshot.error,/unsafe|ARCHIVE|切换网络/);
+    assert.equal(manager.updateInfo.value?.sha256,sha);
+    assert.deepEqual(calls.slice(start).map(x=>x.cmd),['app.installUpdate']);
+  });
+  injectedInstallFailure='';
+  await manager.downloadAndInstall();
+  check('retry archive preparation without redownloading: '+error,()=>{
+    assert.equal(manager.updateSnapshot.phase,'installing');
+    assert.deepEqual(calls.slice(start).map(x=>x.cmd),['app.installUpdate','app.installUpdate']);
+    assert.equal(calls[start+1].args.sha256,sha);
+    assert.notEqual(calls[start+1].args.operationId,calls[start].args.operationId);
+  });
+}
 console.log(`UPDATER_MANAGER_RESUME_SELFTEST_OK checks=${checks} (mock IPC only; no native/network/install)`);

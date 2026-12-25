@@ -3,6 +3,7 @@ import InlineIcon from './InlineIcon.vue';
 import railImage from '@/assets/steam-decky-rail.png';
 import panelImage from '@/assets/steam-decky-panel.png';
 import englishPanelImage from '@/assets/steam-decky-panel-en.png';
+import japanesePanelImage from '@/assets/steam-decky-panel-ja.png';
 import { prefs } from '@/locale/render';
 </script>
 
@@ -26,7 +27,7 @@ import { prefs } from '@/locale/render';
       </div>
       <div class="mini-window">
         <div class="mini-page">
-          <img class="panel-source" alt="" draggable="false" :src="prefs.lang === 'en' ? englishPanelImage : panelImage"/>
+          <img class="panel-source" alt="" draggable="false" :src="prefs.lang === 'en' ? englishPanelImage : prefs.lang === 'ja' ? japanesePanelImage : panelImage"/>
           <svg class="panel-drag" viewBox="0 0 423 672" preserveAspectRatio="none" fill="none">
               <g transform="translate(40 63)">
                 <rect x="-3" y="-4" width="355" height="8" rx="4" fill="#333b44"/>

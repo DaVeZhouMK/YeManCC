@@ -3,12 +3,13 @@
 #include <array>
 #include <string_view>
 namespace ymcc::capabilities::controller {
-enum class InputKind { None, XInput, MsiDInput, Neptune };
+enum class InputKind { None, XInput, MsiDInput, Neptune, SonyDual };
 struct InputDescriptor { std::string_view capabilityId, origin; InputKind kind; std::array<std::string_view,2> sourceAliases; bool requiresConnectedMask, standardFrameConsumer; };
-inline constexpr std::string_view inputCatalogSha256 = "a1fde1a457ff217db28ef26336b6c1084ed20f29b03c66aa3d4e4f6d322d96e3";
-inline constexpr std::array<InputDescriptor, 3> inputProviders = {{
+inline constexpr std::string_view inputCatalogSha256 = "ea1814ea10f05170839574abe52b51eefa805be8d36bb0ad9801ea5256851b2a";
+inline constexpr std::array<InputDescriptor, 4> inputProviders = {{
     {"controller.input.xinput.standard", "existing-native-canonical-XInput-consumer", InputKind::XInput, {"xinput", "xinput-any-connected"}, true, true},
     {"controller.input.msi-dinput.standard", "existing-reviewed-native-MSI-DInput-consumer", InputKind::MsiDInput, {"msi-dinput", ""}, false, true},
     {"controller.input.neptune.standard", "valve-neptune-physical-hid", InputKind::Neptune, {"neptune-hid", ""}, false, true},
+    {"controller.input.sony-dual.standard", "sony-dualsense-physical-hid", InputKind::SonyDual, {"sony-dual-hid", ""}, false, true},
  }};
 } // namespace ymcc::capabilities::controller

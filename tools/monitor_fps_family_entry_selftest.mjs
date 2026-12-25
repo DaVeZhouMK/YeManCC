@@ -248,7 +248,7 @@ let session;
 try{session=await launchBootBrowser(workspaceChromium,{executablePath:process.env.YMCC_UI_BROWSER_EXE});browser=session.browser;const page=await browser.newPage({viewport:{width:1920,height:1080}});page.on('pageerror',e=>errors.push(String(e)));await page.clock.install({time:new Date(start)});await page.goto('http://127.0.0.1:'+server.address().port);await page.waitForFunction(()=>window.__reset);
  const layouts=await page.evaluate(()=>window.__layouts);
  const shape=async()=>{await page.clock.runFor(60);return page.evaluate(()=>window.__shape())};
- const empty=shapes=>{for(const s of shapes){assert.deepEqual(s.family,s.fpsSelected?['fps']:[],JSON.stringify(s));if(s.fpsSelected)assert.equal(s.fpsText,'FPS');assert(s.cpu)}};
+ const empty=shapes=>{for(const s of shapes){assert.deepEqual(s.family,s.fpsSelected?['fps']:[],JSON.stringify(s));if(s.fpsSelected)assert.equal(s.fpsText,'—');assert(s.cpu)}};
  for(const layout of layouts)for(const hide of [true,false])for(const showFPS of [true,false]){
    // Fixed SVG layouts keep their slots, not the custom HTML readout.
    if(layout==='rtssClassic'||layout==='steamOs'){
@@ -276,7 +276,11 @@ try{session=await launchBootBrowser(workspaceChromium,{executablePath:process.en
    }
    await page.evaluate(args=>window.__reset(...args),[layout,hide,showFPS]);await page.evaluate(()=>window.__feed(0,0,2077,null));let baseline=await shape();empty(baseline);
    for(const dt of [1000,2000,3000,3999]){await page.evaluate(dt=>window.__feed(dt),dt);const s=await shape();empty(s);for(let i=0;i<s.length;i++){assert(Math.abs(s[i].width-baseline[i].width)<.1);assert(Math.abs(s[i].height-baseline[i].height)<.1,JSON.stringify({layout,hide,showFPS,dt,baseline,actual:s}))}}
-   await page.evaluate(()=>window.__feed(4000));let admitted=await shape();for(const s of admitted){assert(s.family.includes('fps1'));assert(s.family.includes('frametimeGraph'));assert.equal(s.family.includes('fps'),showFPS);assert.equal(s.images,layout==='transparent'?0:1);if(showFPS){if(layout==='singleRow')assert(s.curveRect.left>=s.readoutRect.right-.5,JSON.stringify({layout,...s}));else{assert(s.curveRect.top>=s.readoutRect.bottom-.5,JSON.stringify({layout,...s}));assert(Math.abs(s.curveRect.left-s.readoutRect.left)<1,JSON.stringify({layout,...s}));assert(Math.abs(s.curveRect.width-s.readoutRect.width)<1,JSON.stringify({layout,...s}))}}}
+   await page.evaluate(()=>window.__feed(4000));let admitted=await shape();for(const s of admitted){assert(s.family.includes('fps1'));assert(s.family.includes('frametimeGraph'));assert.equal(s.family.includes('fps'),showFPS);assert.equal(s.images,1);if(showFPS){
+     const {curveRect:curve,readoutRect:hero}=s;
+     assert(curve.width>0 && hero.width>0 && curve.left>=hero.right-.5,JSON.stringify({layout,...s}));
+     assert(curve.bottom>hero.top && hero.bottom>curve.top,JSON.stringify({layout,...s}));
+   }}
    await page.evaluate(()=>window.__feed(7000,4000));const held=await shape();for(let i=0;i<held.length;i++){assert.deepEqual(held[i].family,admitted[i].family);assert(Math.abs(held[i].width-admitted[i].width)<.1)}
    await page.evaluate(()=>window.__feed(9000,4000));empty(await shape());
    // The fresh hardware packet at 9000 preserves admission for this same process.
@@ -312,7 +316,7 @@ try{session=await launchBootBrowser(workspaceChromium,{executablePath:process.en
  for(const s of await shape())assert(s.family.includes('fps1'));
  await page.evaluate(()=>window.__feed(4100,4100,2077,199,'rtss'));
  for(const s of await shape()){
-  assert.equal(s.fpsText,'FPS');assert.deepEqual(s.family,['fps']);assert(!s.text.includes('199'));
+  assert.equal(s.fpsText,'—');assert.deepEqual(s.family,['fps']);assert(!s.text.includes('199'));
  }
  for(const carrier of ['output','inline'])assert.equal(await page.locator('#'+carrier+' [data-hud-metric="fpsLimit"]').count(),1);
  await page.evaluate(()=>window.__feed(4500,4000));
@@ -322,7 +326,7 @@ try{session=await launchBootBrowser(workspaceChromium,{executablePath:process.en
  for(const dt of [0,1000,2000,3000])await page.evaluate(dt=>window.__feed(dt,dt,2077,120,'hwinfo-presented'),dt);
  for(const s of await shape())assert(s.family.includes('fps1'));
  await page.evaluate(()=>{window.__time=1700000008000});await page.clock.runFor(10000);
- for(const s of await page.evaluate(()=>window.__shape())){assert.deepEqual(s.family,['fps']);assert.equal(s.fpsText,'FPS')}
+ for(const s of await page.evaluate(()=>window.__shape())){assert.deepEqual(s.family,['fps']);assert.equal(s.fpsText,'—')}
  await page.evaluate(()=>window.__feed(9200,6000,2077,120,'hwinfo-presented'));
  for(const s of await shape()){assert(s.family.includes('fps1'),JSON.stringify(s));assert.equal(s.fpsText,'120')}
  checks.push('constant-positive HW stream resumes immediately after a delayed renderer delivery; expired pixels still withdraw');

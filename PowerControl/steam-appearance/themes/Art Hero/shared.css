@@ -34,6 +34,9 @@
     transition: none!important;
     visibility: visible;
     top: var(--met-game-carousel-font-height);
+    /* Anchor the centered caption by its bottom, about one text line below
+       the label origin. Keep custom height and compensate Mini Carousel once. */
+    --ymcc-hero-caption: translateY(calc(22px - 100%)) scale(calc(1 / var(--scale-value, 1)));
     position: absolute!important;   
 }
 
@@ -180,4 +183,4 @@
 /* YMCC file receipt: current option presence; no visual rule. */
 :root { --ymcc-file-74b82ed7acf53846: 1; }
 /* YMCC content receipt: exact bundled file revision. */
-:root { --ymcc-content-e6c529dded75a924: 1; }
+:root { --ymcc-content-79803f53b1b4c084: 1; }

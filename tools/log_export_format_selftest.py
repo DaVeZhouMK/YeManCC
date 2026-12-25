@@ -366,6 +366,63 @@ int wmain(int argc,wchar_t**argv){
      bufferGuide.find("hintDeclined")!=std::string::npos&&bufferGuide.find("boundaryFlushFailed")!=std::string::npos&&
      bufferGuide.find("not timed, close or export flushes")!=std::string::npos);
  const auto deckGuide=json::parse(guide.dump()).at("neptuneMotionV1");
+ const auto cutoff=deckGuide.value("matchWindowV1",std::string{});
+ const auto statusFlags=deckGuide.value("selectionContextV1",std::string{});
+ {
+    std::ostringstream manifest;
+    @@FRAME_MANIFEST@@
+    const auto lines=manifest.str();
+    check("deck-input-manifest-reference",lines.find("neptuneInputJoinV1=gyro-motion-samples.log gyro-status-second -> input-capture.jsonl controller-family-imu; see AI-READING-GUIDE.json neptuneMotionV1.inputComparisonV1")!=std::string::npos);
+    check("deck-manifest-domain-lanes-and-guide",
+          lines.starts_with("inputFrameDomainFiles=virtual-gamepad.log(events),virtual-gamepad-frames.log(periodic)")&&
+          lines.find("\nneptuneFrameReadJoin=gyro-status-second neptuneReceiptV1.frameReadV1")!=std::string::npos&&
+          lines.find("AI-READING-GUIDE.json neptuneMotionV1.frameReadJoinV1 and frameReadTimingV1")!=std::string::npos&&
+          lines.ends_with("not delivery proof\n"));
+ }
+ const auto& comparison=deckGuide.at("inputComparisonV1");
+ check("deck-input-conditional-axes",comparison.at("input")=="neptuneReceiptV1.notReadyAxesV1"&&
+       comparison.at("status").get<std::string>().find("neptuneSampleCurrent=true, processorReady=false")!=std::string::npos&&
+       comparison.at("axisOrder")==json::array({"dps.x","dps.y","dps.z","g.x","g.y","g.z"})&&
+       comparison.at("compare").get<std::string>().find("preserve signed zero")!=std::string::npos);
+ check("deck-input-no-delivery-inference",comparison.at("outputProven")==false&&comparison.at("deliveryProven")==false&&
+       comparison.at("identity").get<std::string>().find("neptuneMotionV1.join")!=std::string::npos&&
+       comparison.at("cut").get<std::string>().find("exportOperation.startedTickMs")!=std::string::npos&&
+       comparison.at("missing").get<std::string>().find("Missing evidence is unknown")!=std::string::npos);
+ const auto readJoin=deckGuide.at("frameReadJoinV1").get<std::string>();
+ const auto readTiming=deckGuide.at("frameReadTimingV1").get<std::string>();
+ check("deck-frame-read-identity-and-lanes",
+     readJoin.find("neptuneReceiptV1.frameReadV1.attempt and topology")!=std::string::npos&&
+     readJoin.find("source.readAttemptSequence and source.topologyGeneration")!=std::string::npos&&
+     readJoin.find("writerPid, writerProcessCreation100ns and powerGeneration")!=std::string::npos&&
+     readJoin.find("virtual-gamepad.log and virtual-gamepad-frames.log")!=std::string::npos&&
+     readJoin.find("exclude mirrored Native rows")!=std::string::npos);
+ check("deck-frame-read-order-not-delivery",
+     readTiming.find("sampleTickMs <= observedTick <= exportOperation.startedTickMs")!=std::string::npos&&
+     readTiming.find("repeated matches are ambiguous")!=std::string::npos&&
+     readTiming.find("not a Host ACK, motion admission or game delivery")!=std::string::npos);
+ check("deck-inclusive-cutoff-both-streams",
+     cutoff.find("sampleTickMs <= exportOperation.startedTickMs")!=std::string::npos&&
+     cutoff.find("t <= exportOperation.startedTickMs")!=std::string::npos&&
+     cutoff.find("same tick is unordered")!=std::string::npos);
+ check("deck-rotation-and-repeat-units",
+     cutoff.find("earliest retained t")!=std::string::npos&&
+     cutoff.find("status rows separately from distinct keys")!=std::string::npos);
+ check("deck-condition-on-same-status",
+     statusFlags.find("motionEnabled and hostAlive on that same row")!=std::string::npos&&
+     statusFlags.find("other-route")!=std::string::npos&&statusFlags.find("motion-unobserved")!=std::string::npos);
+ const auto packing=deckGuide.at("neptunePackingV1").get<std::string>();
+ check("archive-run-clock",guide.at("updateArchiveV1").at("event")=="update-archive"&&
+     guide.at("updateArchiveV1").at("group").get<std::string>().find("archiveRunV1")!=std::string::npos&&
+     guide.at("updateArchiveV1").at("clock").get<std::string>().find("staging")!=std::string::npos);
+ check("transfer-resume-stage",guide.at("updateTransferV1").at("resumeStageV1").get<std::string>().find("length-complete")!=std::string::npos);
+ check("transfer-run-not-manifest-request",guide.at("updateTransferV1").at("event")=="update-transfer"&&
+     guide.at("updateTransferV1").at("group").get<std::string>().find("transferRunV1")!=std::string::npos);
+ check("update-boundaries-are-distinct",guide.at("updateManifestAttemptsV1").at("startEvent")=="update-manifest-start"&&
+     guide.at("updateManifestAttemptsV1").at("event")=="update-manifest"&&guide.at("updateManifestAttemptsV1").contains("pair"));
+ check("sensor-gate-snapshot-only",deckGuide.at("sensorDetailEnabledV1").get<std::string>().find("Not gate history")!=std::string::npos);
+ check("deck-pending-tail-not-total",deckGuide.at("neptuneTailCopiesV1").get<std::string>().find("empty or non-Neptune tail")!=std::string::npos);
+ check("deck-process-packing-not-hardware",packing.find("queuedSlots")!=std::string::npos&&
+     packing.find("foldedOffers")!=std::string::npos&&packing.find("missing means unknown")!=std::string::npos);
  const auto& copies=deckGuide.at("neptuneCopiesV1");
  check("deck-packed-physical-rows-not-report-keys",copies.at("min")==2&&copies.at("max")==16&&copies.at("absent")==1&&
      copies.at("scope").get<std::string>().find("including this physical row")!=std::string::npos);
@@ -397,6 +454,7 @@ int wmain(int argc,wchar_t**argv){
   fs::create_directories(root/L"steam"/L"logs");
   std::vector<std::pair<std::wstring,std::wstring>> entries;
   for(const auto* name:{L"input-capture.jsonl.prev",L"gyro-motion-samples.log.1",L"monitor-detail.log",
+                        L"virtual-gamepad.log.1",L"virtual-gamepad-samples.log",L"virtual-gamepad-frames.log.1",
                         L"gyro-motion.log",L"controller-motion-evidence.json",L"unrelated.log"}){
    std::ofstream(root/name,std::ios::binary)<<"{}\n";
    entries.emplace_back(root.wstring(),name);
@@ -409,13 +467,16 @@ int wmain(int argc,wchar_t**argv){
    const auto frame=json::parse(line);
    if(frame.at("record")=="file_begin")byName[frame.at("entry").get<std::string>()]=frame;
   }
-  check("cadence-keeps-original-lanes",byName.size()==7&&byName.at("input-capture.jsonl.prev").at("lane")=="detail"&&
+  check("cadence-keeps-original-lanes",byName.size()==10&&byName.at("input-capture.jsonl.prev").at("lane")=="detail"&&
       byName.at("controller-motion-evidence.json").at("lane")=="unclassified-or-mixed");
   check("cadence-distinguishes-samples-events-and-export",guide.contains("cadenceV1")&&
       byName.at("input-capture.jsonl.prev").value("cadenceV1","")=="frame-detail-and-events"&&
       byName.at("gyro-motion-samples.log.1").value("cadenceV1","")=="periodic-status"&&
       byName.at("monitor-detail.log").value("cadenceV1","")=="gated-monitor-snapshots"&&
       byName.at("gyro-motion.log").value("cadenceV1","")=="events-or-legacy-mixed"&&
+      byName.at("virtual-gamepad.log.1").value("cadenceV1","")=="virtual-events-or-legacy-mixed"&&
+      byName.at("virtual-gamepad-samples.log").value("cadenceV1","")=="virtual-performance-samples"&&
+      byName.at("virtual-gamepad-frames.log.1").value("cadenceV1","")=="virtual-periodic-frames"&&
       byName.at("controller-motion-evidence.json").value("cadenceV1","")=="export-snapshot");
   check("cadence-excludes-third-party-and-unknown",!byName.at("steam/logs/monitor-detail.log").contains("cadenceV1")&&
       !byName.at("unrelated.log").contains("cadenceV1"));
@@ -776,7 +837,11 @@ def mouse_hold_gate_zip_roundtrip(run):
 def finite_outcomes_guide_source():
     source=(ROOT/'native/main.cpp').read_text(encoding='utf-8-sig')
     hashes=extract(source,'static std::string sha256FileCancellable(const std::wstring& path, const std::function<bool()>& cancelled) {')+'\n'+extract(source,'static std::string sha256File(const std::wstring& path) {')
-    return PRELUDE+'\n'+hashes+'\n'+FINITE_OUTCOME_GUIDE_TESTS
+    manifest=[]
+    for key in ('inputFrameDomainFiles','neptuneInputJoinV1','neptuneFrameReadJoin'):
+        statement,=[line for line in source.splitlines() if line.strip().startswith('manifest << "'+key+'=')]
+        manifest.append(statement)
+    return PRELUDE+'\n#include <sstream>\n'+hashes+'\n'+FINITE_OUTCOME_GUIDE_TESTS.replace('@@FRAME_MANIFEST@@','\n'.join(manifest))
 
 
 TOUCHPAD_RECOVERY_GUIDE_TESTS=r'''

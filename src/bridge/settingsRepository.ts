@@ -1,5 +1,6 @@
 import { migrateControllerPersona } from './controllerPersona';
 import { effectiveMonitorOutput } from './monitorHudVisibility';
+import { rearmRtssOnMasterChange, rtssOsdBlocked } from './rtssOsdPolicy';
 import { rememberOrdinaryBootPreferences, captureBootPreferenceWrite, assertBootPreferenceOwner, bootStartupReceiptOwner, guardFirstBootPreferenceWrite, type BootPreferenceWrite, type MonitorBootEdit } from './bootModeGlobalPreferences';
 export { rememberOrdinaryPerformancePreferences } from './bootModeGlobalPreferences';
 import { fs, settingsStore, type InputRuntimePower } from './api';
@@ -200,7 +201,7 @@ const DEFAULTS: UnifiedSettings = {
     steamWallpaperPauseOnBattery: false,
     steamControllerCursorHide: true,
     steamMenuGameIdRepair: true,
-    backgroundOpacity: 1,
+    backgroundOpacity: 0.8,
     backgroundBlur: 0,
     backgroundPositionX: 50,
     backgroundPositionY: 50,
@@ -1462,6 +1463,9 @@ export function cachedBootStartupReceiptOwner() {
 
 async function writeBootPreference(next:UnifiedSettings,current:UnifiedSettings,generation:number,path:string,options:BootPreferenceWrite,
   confirmMonitorEditor?: (document: UnifiedSettings) => boolean, scoped?: Omit<ScopedSettingsWrite, 'confirm'>):Promise<UnifiedSettings> {
+  // All master writers (overview, shortcut, Decky and boot restore) merge here.
+  // Never re-arm merely for reading an OFF setting or changing a template.
+  rearmRtssOnMasterChange(current.rtss,next.rtss);
   if(!options.bootContext){
     const write=(revision?:number)=>confirmMonitorEditor
       ? writeSettings(next,current,generation,path,false,revision,scoped?.check,revision!==undefined,
@@ -2083,7 +2087,7 @@ export async function readPersistedUiScopedSwitch(key: import('./uiSettings').Ui
 }
 
 /** Read the monitor output without cache, migration, or default-file recovery. */
-export async function readPersistedMonitorOutput(scope: ScopedSettingsRead): Promise<unknown> {
+export async function readPersistedMonitorOutput(scope: ScopedSettingsRead, observeOsd?: (blocked: boolean) => void): Promise<unknown> {
   const generation = settingsGeneration;
   const check = () => {
     assertSettingsGeneration(generation);
@@ -2092,6 +2096,7 @@ export async function readPersistedMonitorOutput(scope: ScopedSettingsRead): Pro
   await writeQueue;
   const settings = await loadScopedSettings({ ...scope, check });
   check();
+  observeOsd?.(rtssOsdBlocked(settings.rtss));
   return effectiveMonitorOutput(settings);
 }
 

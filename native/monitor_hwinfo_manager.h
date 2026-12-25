@@ -302,13 +302,16 @@ struct SensorRuntimeCheck {
     bool b850m;
     SensorRuntime result=SensorRuntime::Unconfirmed;
     bool retainB850mFallbacks=false;
+    unsigned cStateRows=0;
 };
 inline bool isManagedRuntimeGroup(std::uint32_t id,std::uint32_t instance,bool b850m){
     if(id==0xF0000101u||id==0xF0000302u)return instance<=31;
     return instance==0&&(id==0xF00F5000u||(b850m&&id==0xF7067010u));
 }
 inline SensorRuntime sensorRuntimeFromView(const unsigned char* view,std::size_t capacity,
-    const Proof& proof,bool b850m,unsigned expected=0,bool retainB850mFallbacks=false){
+    const Proof& proof,bool b850m,unsigned expected=0,bool retainB850mFallbacks=false,unsigned* cStateRows=nullptr){
+    if(cStateRows)*cStateRows=0;
+    unsigned residencyRows=0;
     const auto& [index,version,revision,so,ss,sc,ro,rs,rc,known,period]=proof.layout;
     if(!view||version!=2||!known||so<48||so>ro||ro>=capacity||
         ss<136||ss>16384||!sc||sc>4096||sc>(ro-so)/ss||
@@ -320,19 +323,20 @@ inline SensorRuntime sensorRuntimeFromView(const unsigned char* view,std::size_t
             std::memcpy(&value, p, sizeof(value));
             return value;
         };
-        enum class Group : unsigned char { Other, Suppressed, Fallback };
+        enum class Group : unsigned char { Other, Suppressed, Fallback, Residency };
         std::array<Group,4096> managed{};
         for (std::size_t i = 0; i < sc; ++i) {
             const auto* group = view + so + i * ss;
             const auto id = readU32(group), instance = readU32(group + 4);
             if(retainB850mFallbacks&&id==0xF7067010u&&instance==0)managed[i]=Group::Fallback;
-            else if(isManagedRuntimeGroup(id,instance,b850m))managed[i]=Group::Suppressed;
+            else if(isManagedRuntimeGroup(id,instance,b850m))managed[i]=id==0xF0000302u?Group::Residency:Group::Suppressed;
         }
         bool publishing = false, temperature = false, voltage = false, fallbacksUsable = true;
         for (std::size_t i = 0; i < rc; ++i) {
             const auto* row = view + ro + i * rs;
             const auto slot = readU32(row + 4);
             if (slot >= sc) return SensorRuntime::Unconfirmed;
+            if(managed[slot]==Group::Residency){++residencyRows;publishing=true;continue;}
             if(managed[slot]==Group::Suppressed)publishing=true;
             if(managed[slot]!=Group::Fallback)continue;
             const auto kind=readU32(row), readingId=readU32(row+8);
@@ -365,7 +369,10 @@ inline SensorRuntime sensorRuntimeFromView(const unsigned char* view,std::size_t
     };
     const auto observed = readRuntime();
     if (observed == SensorRuntime::Unconfirmed || !publicationCurrent(clockMs())) return SensorRuntime::Unconfirmed;
-    if (observed == SensorRuntime::Publishing) return observed;
+    if (observed == SensorRuntime::Publishing) {
+        if(cStateRows)*cStateRows=residencyRows;
+        return observed;
+    }
 
     // Recheck absence because group IDs and row slots can change while the
     // producer still presents the same second-resolution header.
@@ -388,7 +395,7 @@ inline std::optional<Proof> sharedProof(unsigned expected=0,SensorRuntimeCheck* 
     const auto birthSecond=retiredMappingsOnly&&cutoff?settingsPublicationBirthSecond(cutoff->birth100ns):std::nullopt;
     unsigned absent=0,retired=0;
     if(cutoff)cutoff->rejectedMap=false;
-    if(runtime)runtime->result=SensorRuntime::Unconfirmed;
+    if(runtime){runtime->result=SensorRuntime::Unconfirmed;runtime->cStateRows=0;}
     if(noMappings)*noMappings=false;
     if(!periodAllowed(expected))return {};
     if(noMappings)*noMappings=true;
@@ -415,7 +422,7 @@ inline std::optional<Proof> sharedProof(unsigned expected=0,SensorRuntimeCheck* 
                 cutoff->rejectedMap=true;
                 continue;
             }
-            if(runtime)runtime->result=sensorRuntimeFromView(view,info.RegionSize,*proof,runtime->b850m,expected,runtime->retainB850mFallbacks);
+            if(runtime)runtime->result=sensorRuntimeFromView(view,info.RegionSize,*proof,runtime->b850m,expected,runtime->retainB850mFallbacks,&runtime->cStateRows);
             return proof;
         }
     }
@@ -517,8 +524,18 @@ struct SensorJournalOperations {
         require(read(kind)==std::optional<std::string>{value},"Sensor receipt write unconfirmed");
     }
     std::wstring executable;
-    static constexpr auto currentImage="670a7f202ec2086b34e46e9c11d8a00643a44e2f6cff314b13016828fc9efb3f";
-    static constexpr std::uint64_t legacyBytes=11484648,currentBytes=11552232;
+    static constexpr auto previousImage="670a7f202ec2086b34e46e9c11d8a00643a44e2f6cff314b13016828fc9efb3f";
+    static constexpr auto currentImage="8ec6b6363144996c0c8a2a0bd20214bea3767668af288a9e46e767fc776f0d8d";
+    static constexpr std::uint64_t legacyBytes=11484648,previousBytes=11552232,currentBytes=12694504;
+    static constexpr const char* expectedImage(std::uint64_t bytes){
+        if(bytes==currentBytes)return currentImage;
+        if(bytes==previousBytes)return previousImage;
+        if(bytes==legacyBytes)return verifiedSensorImage;
+        return nullptr;
+    }
+    static constexpr bool supportsFallbacks(std::uint64_t bytes){
+        return bytes==currentBytes||bytes==previousBytes;
+    }
     Handle verifiedImage;
     bool verifiedLegacy=false;
     bool verified(){
@@ -529,9 +546,10 @@ struct SensorJournalOperations {
         if(!file)winFail(8,"HWiNFO image could not be hashed");
         LARGE_INTEGER size{};
         if(!GetFileSizeEx(file.h,&size))winFail(8,"HWiNFO image length unavailable");
-        if(size.QuadPart!=legacyBytes&&size.QuadPart!=currentBytes)return false;
+        const auto expected=expectedImage(size.QuadPart);
+        if(!expected)return false;
         const bool legacy=size.QuadPart==legacyBytes;
-        if(sha256SensorImage(file.h)!=(legacy?verifiedSensorImage:currentImage))return false;
+        if(sha256SensorImage(file.h)!=expected)return false;
         verifiedLegacy=legacy;
         verifiedImage=std::move(file);
         return true;
@@ -624,7 +642,7 @@ inline std::string legacyPolicyHealth(std::string health){
 inline bool sensorCandidate(const std::wstring& exe){
     WIN32_FILE_ATTRIBUTE_DATA data{};
     if(!GetFileAttributesExW(exe.c_str(),GetFileExInfoStandard,&data)||data.nFileSizeHigh)return false;
-    return data.nFileSizeLow==SensorJournalOperations::legacyBytes||data.nFileSizeLow==SensorJournalOperations::currentBytes;
+    return SensorJournalOperations::expectedImage(data.nFileSizeLow)!=nullptr;
 }
 inline bool matchingManagedGlobalPeriod(const Json& status){
     return matchingManagedGlobalPeriod(status.at("globalMs").get<unsigned>(),status.at("runtimePeriodMs").get<unsigned>());
@@ -673,7 +691,7 @@ inline Json monitorSettingsStatusReadback(const std::wstring& exe,bool probe,con
         WIN32_FILE_ATTRIBUTE_DATA image{};
         if((probe&&(!supported||sensor.verifiedLegacy))||
             (!probe&&(!GetFileAttributesExW(exe.c_str(),GetFileExInfoStandard,&image)||image.nFileSizeHigh||
-                image.nFileSizeLow!=SensorJournalOperations::currentBytes)))health="unconfirmed-sensor-image";
+                !SensorJournalOperations::supportsFallbacks(image.nFileSizeLow))))health="unconfirmed-sensor-image";
     }
     if(health.starts_with("unconfirmed"))saving.reset();
     SensorRuntimeCheck runtime{b850m,SensorRuntime::Unconfirmed,retainB850mFallbacks};
@@ -761,6 +779,7 @@ inline Json monitorSettingsStatusReadback(const std::wstring& exe,bool probe,con
         if(saving.has_value()){saving.reset();health="unconfirmed-sensor-runtime";}
     }
     return {{"preset",preset?pollPresetName(*preset):"custom"},{"sensorSaving",saving?Json(*saving):Json(nullptr)},
+        {"cStateRows",proof&&health=="unconfirmed-sensor-publishing"?runtime.cStateRows:0u},
         {"sensorSavingAvailable",supported},{"sensorPolicy",health},{"sensorCheckNeeded",!saving.has_value()},
         {"runtimePeriodMs",proof?proof->layout.back():0},{"monitorInputsConfirmed",monitorInputsConfirmed&&proof.has_value()},
         {"globalMs",intervals.global},{"smartCycles",intervals.smart},{"ecCycles",intervals.ec}};

@@ -2,7 +2,8 @@
 // Steam shortcuts use the same native menu transport as the touch buttons.
 // PS/Xbox still use their original virtual Guide pulse in the caller.
 static bool nativeSteamShortcutEmit(ymcc::FrontendButton button,uint64_t sourceEpoch,uint64_t wmiGeneration,
-    uint64_t wmiSequence,bool keyboardWmiFallback,OemProducerTokens producerTokens) {
+    uint64_t wmiSequence,bool keyboardWmiFallback,OemProducerTokens producerTokens,bool (*routeCurrent)()=nullptr,
+    NativeSteamQamOrigin (*physicalOrigin)()=nullptr) {
     auto power=g_gamepadSerialReady;
     const bool captured=power.generation?sharedPowerLifecycleCurrent(power):captureSharedPowerLifecycle(power);
     const auto revision=GamepadSerialEvent::captureRevision();
@@ -14,11 +15,11 @@ static bool nativeSteamShortcutEmit(ymcc::FrontendButton button,uint64_t sourceE
     const auto actionEpoch=sourceEpoch==kOemShortcutUnboundEpoch?g_oemShortcutEdgeEpoch.load(std::memory_order_acquire):sourceEpoch;
     const auto coldDeadline=nativeSteamMenuColdDeadline(GetTickCount64());
     const bool quick=button==ymcc::FrontendButton::SteamQuickAccess;
-    const auto origin=quick?nativeSteamQamOrigin():NativeSteamQamOrigin{};
+    const auto origin=quick?(physicalOrigin?physicalOrigin():nativeSteamQamOrigin()):NativeSteamQamOrigin{};
     const auto qamTicket=ymcc::qamfollowup::snapshot();
     const auto statusDemand=g_gamepadStatusOverlay.accessoryDemand();
-    const auto allowed=[power,generation,actionEpoch,revision,wmiGeneration,keyboardWmiFallback,producerTokens] {
-        return sharedPowerLifecycleCurrent(power) && currentPowerGeneration()==generation && GamepadSerialEvent::currentRevision(revision) &&
+    const auto allowed=[power,generation,actionEpoch,revision,wmiGeneration,keyboardWmiFallback,producerTokens,routeCurrent] {
+        return (!routeCurrent || routeCurrent()) && sharedPowerLifecycleCurrent(power) && currentPowerGeneration()==generation && GamepadSerialEvent::currentRevision(revision) &&
             actionEpoch==g_oemShortcutEdgeEpoch.load(std::memory_order_acquire) && oemProducerTokensCurrent(producerTokens) &&
             (!wmiGeneration || msiWmiGenerationCurrent(wmiGeneration)) &&
             (!keyboardWmiFallback || !msiWmiShortcutAuthoritative()) &&

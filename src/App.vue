@@ -74,6 +74,7 @@ let stopLosslessRuntimeOwner:(()=>void)|null=null;
 import { startGameTrainerAutoPrepare } from '@/bridge/gameTrainerAuto';
 let stopGameTrainerAutoPrepare: (() => void) | null = null;
 import { applyIndependentFrameRates } from '@/bridge/frameRateLimits';
+import { prefs as appearancePrefs } from '@/locale/render';
 import { startDeckyMirrorHost } from '@/bridge/deckyMirrorHost';
 import { startSpeedCleanupReadback } from '@/bridge/speedhack';
 import type { startUpdatePredownload } from '@/bridge/updatePredownloadService';
@@ -3219,6 +3220,7 @@ onMounted(async () => {
   controllerShortcutRuntime = startControllerShortcutRuntime();
   stopSpeedCleanupReadback = startSpeedCleanupReadback();
   deckyMirrorHost = startDeckyMirrorHost();
+  deckyMirrorHost.bindLanguage(()=>appearancePrefs.lang === 'ja' ? 'ja' : appearancePrefs.lang === 'en' ? 'en' : 'zh-CN');
   deckyMirrorHost.startupPhase('native-context');
   monitorHudHost = startMonitorHudHost();
   stopBootModeReceipts = observeBootModeRuntimeReceipts();

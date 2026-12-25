@@ -68,6 +68,34 @@ class ReverseSignalTests(unittest.TestCase):
                 self.assertEqual(item['value'], encoded)
                 self.assertEqual(item['commonFrameCopies'], projection)
 
+    def test_virtual_frame_copy_projection_preserves_original_and_validates_lane(self):
+        from ai_log_reader import iter_ai_records
+        encoded=dict(frame(),diagnosticOnly=True,diagnosticRecoveryReoffer=False,
+                     snapshotReason='periodic',frameScopeSchema=1,frameCopiesV1=3)
+        del encoded['source']['readCompletedTick'],encoded['frameProof']['hostReceipt']['sampleSequence']
+        bad=dict(encoded,source=dict(encoded['source'],readStartedTick=True))
+        conflict=dict(encoded,source=dict(encoded['source'],readCompletedTick=1000))
+        edge=dict(encoded,snapshotReason='state-change')
+        del edge['frameScopeSchema']
+        with fixture_temporary_directory(pathlib.Path(__file__).absolute().parents[1], prefix='ymcc-controller-reverse-') as directory:
+            path=pathlib.Path(directory)/'virtual-frame.zip'
+            with zipfile.ZipFile(path,'w') as archive:
+                for member, records in [('virtual-gamepad.log',[edge]),('virtual-gamepad.log.1',[encoded]),
+                        ('virtual-gamepad-frames.log',[encoded,bad,conflict,edge,dict(encoded,ok=False)]),
+                        ('virtual-gamepad-frames.log.1',[encoded]),('nested/virtual-gamepad-frames.log',[encoded]),
+                        ('virtual-gamepad-samples.log',[encoded])]:
+                    archive.writestr(member,'\n'.join(map(json.dumps,records)))
+            projected=[r for r in iter_ai_records(path) if 'commonFrameCopies' in r]
+            self.assertEqual(len(projected),6)
+            good=[r for r in projected if r['commonFrameCopies']['state']=='restorable']
+            self.assertEqual(len(good),4)
+            for r in good:
+                self.assertIn(r['value'],(encoded,edge))
+                self.assertEqual(r['commonFrameCopies']['restoredFields'],{'source':{'readCompletedTick':1000},
+                    'frameProof':{'hostReceipt':{'sampleSequence':7}}})
+            self.assertEqual({r['commonFrameCopies']['state'] for r in projected if r not in good},
+                             {'invalid-copy-source','conflicting-inline-fields'})
+
     def test_ambiguous_compact_frame_does_not_establish_ack(self):
         from controller_signal_reverse_audit import read_archive
         row = frame()
@@ -111,6 +139,11 @@ class ReverseSignalTests(unittest.TestCase):
         self.assertEqual(foreground["classReadError"], 5)
 
     def test_valid_local_ack_does_not_prove_external_delivery(self):
+        for key in ("ok","success"):
+            failed = frame_check(dict(frame(), **{key:False}))
+            self.assertFalse(failed["localAckBound"])
+            self.assertIn("explicit-frame-failure", failed["localAckIssues"])
+            self.assertTrue(frame_check(dict(frame(), **{key:0}))["localAckBound"])
         result = frame_check(frame())
         self.assertTrue(result["localAckBound"])
         self.assertTrue(result["currentReadCallWindow"])
@@ -338,6 +371,34 @@ class ReverseSignalTests(unittest.TestCase):
             for filename, rows in files.items():
                 bundle.writestr(filename, rows if isinstance(rows, str) else "\n".join(json.dumps(row) for row in rows))
         return audit_archive(path)
+
+    def test_dedicated_frame_only_admits_periodic_and_deduplicates_native(self):
+        periodic=dict(frame(),diagnosticOnly=True,diagnosticRecoveryReoffer=False,
+                      snapshotReason='periodic',frameScopeSchema=1)
+        result=self.archive({'virtual-gamepad-frames.log':[periodic,dict(periodic,ok=False),
+            dict(periodic,snapshotReason='state-change'),self.activity()],
+            'native-detail.log':[periodic],'virtual-gamepad-frames.log.1':[dict(periodic,observedTick=1200)],
+            'nested/virtual-gamepad-frames.log':[dict(periodic,observedTick=1300)]})
+        self.assertEqual(result['summary']['frameEvidenceRows'],2)
+        self.assertEqual(result['coverage']['crossFileDuplicates'],1)
+        self.assertEqual(result['coverage']['activityDrains']['otherRows'],0)
+
+    def test_exported_frame_rotation_names(self):
+        periodic=dict(frame(),diagnosticOnly=True,diagnosticRecoveryReoffer=False,
+                      snapshotReason='periodic',frameScopeSchema=1)
+        for name in ('virtual-gamepad.log.previous','virtual-gamepad-frames.log.previous',
+                     'virtual-gamepad-frames.log.prev'):
+            self.assertEqual(self.archive({name:[periodic]})['summary']['frameEvidenceRows'],1)
+            result=self.archive({name:[periodic],name.upper():[periodic]})
+            self.assertNotIn('frameEvidenceRows',result['summary'])
+            self.assertIn(name,result['coverage']['skippedFiles'])
+
+    def test_dedicated_frame_case_alias_excludes_both(self):
+        periodic=dict(frame(),diagnosticOnly=True,diagnosticRecoveryReoffer=False,
+                      snapshotReason='periodic',frameScopeSchema=1)
+        result=self.archive({'virtual-gamepad-frames.log':[periodic],'VIRTUAL-GAMEPAD-FRAMES.LOG':[periodic]})
+        self.assertNotIn('frameEvidenceRows',result['summary'])
+        self.assertIn('virtual-gamepad-frames.log',result['coverage']['skippedFiles'])
 
     def test_native_and_domain_mirroring_not_double_counted(self):
         result = self.archive({"native-lifecycle.log": [frame()], "virtual-gamepad.log": [frame()]})

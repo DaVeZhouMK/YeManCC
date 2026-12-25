@@ -4,7 +4,8 @@ import { captureSharedPowerPublicationPermit, getSharedPowerLifecycle, isSharedP
 import { APP_VERSION } from '@/version';
 import { ensureUpdateManager, refreshAdoptedUpdate, checkForUpdate, prepareUpdate, cancelBackgroundUpdate, updateInfo, updateSnapshot, probeBackgroundSuccessor, restoreBackgroundTarget, setBackgroundGamePaused, updateCacheState } from './updateManager';
 import { validateUpdateManifest } from './yeman';
-import { getPolicyGame, isPolicyGameCurrent, subscribePolicyGameReadiness, subscribePolicyGameStatus } from './gamePolicyTarget';
+import { updateGameNotice } from './updateActivityNotice';
+import { getPolicyGame, isPolicyGameCurrent, refreshPolicyGameStrict, subscribePolicyGameReadiness, subscribePolicyGameStatus } from './gamePolicyTarget';
 import { registerUpdatePredownloadProvider, updatePredownloadState } from './updatePredownload';
 import { createUpdatePredownloadScheduler, type PredownloadPolicy, type PredownloadWritePermit } from './updatePredownloadScheduler';
 import { presentUpdateReady } from './updateReadyNotice';
@@ -76,12 +77,15 @@ export function startUpdatePredownload(): { stop(): void } {
     try{
       const hint=validateUpdateManifest({version:saved.targetVersion,sha256:saved.targetSha256});
       await ensureUpdateManager();
-      if(current())await restoreBackgroundTarget(hint);
+      if(current())await restoreBackgroundTarget(hint,'policy');
     }catch{/* Corrupt/obsolete hints never authorize a download. */}
   };
+  let lastIdleRefresh = -Infinity;
   const scheduler = createUpdatePredownloadScheduler({
     now: Date.now, timer: (fn, ms) => setTimeout(fn, ms), clearTimer: timer => clearTimeout(timer as ReturnType<typeof setTimeout>),
     online: () => navigator.onLine !== false, canRun,
+    pauseMessage: () => updateGameNotice() || (!isSharedPowerLifecycleAdmitted(getSharedPowerLifecycle())
+      ? '正在等待电源状态恢复，后台更新已暂停' : '后台更新等待空闲状态确认，仍可手动检查'),
     capturePolicyReadScope: () => {
       const permit = captureWritePermit();
       return () => permit?.current() === true;
@@ -109,7 +113,21 @@ export function startUpdatePredownload(): { stop(): void } {
       const current = () => !reader.signal.aborted && permit.current();
       try{
         const checked=await checkForUpdate(APP_VERSION,true,current,reader.signal);
-        return current()?checked:'retired';
+        if (current() && canRun() && (checked === 'observing' || checked === 'idle-scope') &&
+            performance.now() - lastIdleRefresh >= 30000) {
+          // Ask the shared authority only on a Native denial, not on manual input
+          // or a recurring foreground poll. An old reply cannot grant admission.
+          lastIdleRefresh = performance.now();
+          const revision = activityRevision;
+          const stillIdle = () => current() && revision === activityRevision && canRun();
+          if (checked === 'idle-scope') void syncActivity();
+          else void refreshPolicyGameStrict().then(() => {
+            if (stillIdle()) scheduler.wake();
+          }).catch(() => { /* keep the ordinary bounded retry */ });
+        }
+        // Real failures throw. A declined/retired read has no ownership of the
+        // current status (which may be an unrelated failed manual request).
+        return current() ? (checked === false ? 'busy' : checked) : 'retired';
       }finally{if(initialManifestRead===reader)initialManifestRead=null;}
     },
     prepare: cacheOnly => {

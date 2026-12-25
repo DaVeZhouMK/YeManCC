@@ -22,13 +22,20 @@ write('model-under-test.mjs', bundle.outputFiles[0].text);
 const m = await import(pathToFileURL(path.join(out, 'model-under-test.mjs')));
 const cases = []; const check = (label, fn) => { fn(); cases.push(label); };
 const defaults = m.normalizeMonitorOutput({ymccTemplate:'A'}); // Full bank A fixture; default B is covered by monitor_templates_selftest.
-check('Honeycomb is selectable and survives independent banks, display wire, and export without changing defaults',()=>{
- const option=m.HUD_LAYOUTS.find(x=>x.value==='honeycomb');assert.equal(option.label,'蜂窝监控');assert.equal(option.group,'长方形');
- const p=m.normalizeMonitorOutput({ymccTemplate:'A',ymcc:{layout:'honeycomb',scale:1},ymccTemplates:{B:{layout:'honeycomb',scale:1.4}}});
- const b=m.switchMonitorHudTemplate(p,'B');assert.equal(b.ymcc.layout,'honeycomb');assert.equal(b.ymcc.scale,1.4);
- const a=m.switchMonitorHudTemplate(b,'A');assert.equal(a.ymcc.layout,'honeycomb');assert.equal(a.ymcc.scale,1);
- const exported=m.monitorTemplateDocument(a);assert.equal(exported.sampleDataIncluded,false);const restored=m.normalizeMonitorOutput(JSON.parse(JSON.stringify(exported.preferences)));assert.equal(restored.ymccTemplates.B.layout,'honeycomb');assert.equal(m.normalizeMonitorOutput(restored,false).ymcc.layout,'honeycomb');
- assert.equal(m.normalizeMonitorOutput().ymcc.layout,'capsule');assert.equal(m.hudBaseLayout('honeycomb'),'capsule');
+check('Seven instruments retain each bank, display wire and fields; removed styles migrate without changing demand',()=>{
+ const instruments=['singleRow','verticalLedger','capsule','evaWide','evaTall','cyberWide','cyberTall'];
+ assert.deepEqual(m.HUD_LAYOUTS.filter(l=>l.value!=='rtssClassic').map(l=>l.value),instruments);
+ const fields=m.hudDataPresetFields('minimal');
+ for(const [raw,expected] of [...instruments.map(k=>[k,k]),['cinema','singleRow'],['honeycomb','capsule'],['transparent','capsule']]){
+  const p=m.normalizeMonitorOutput({ymccTemplate:'A',ymcc:{layout:raw,scale:1,fields},ymccTemplates:{B:{layout:raw,scale:1.4,fields}}});
+  const b=m.switchMonitorHudTemplate(p,'B');assert.equal(b.ymcc.layout,expected);assert.equal(b.ymcc.scale,1.4);
+  const a=m.switchMonitorHudTemplate(b,'A');assert.equal(a.ymcc.layout,expected);assert.equal(a.ymcc.scale,1);
+  const exported=m.monitorTemplateDocument(a);assert.equal(exported.sampleDataIncluded,false);
+  const restored=m.normalizeMonitorOutput(JSON.parse(JSON.stringify(exported.preferences)));
+  assert.equal(restored.ymccTemplates.B.layout,expected);assert.equal(m.normalizeHudDisplayPreferences(restored).ymcc.layout,expected);
+  assert.deepEqual(restored.ymcc.fields,fields);assert.deepEqual(m.hudNativeDemand(m.hudLayoutFields(restored.ymcc)),m.hudNativeDemand(fields));
+ }
+ assert.equal(m.normalizeMonitorOutput().ymcc.layout,'capsule');
 });
 check('Retired peak graph is discarded; legacy extra category migrates into battery',()=>{
  const old=m.normalizeMonitorOutput({ymcc:{fields:{cpuPeakBar:true},fieldGroup:'附加'}});

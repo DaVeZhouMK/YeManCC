@@ -1,3 +1,5 @@
+/** @jsx localizedElement */
+import { localizedElement, useDeckyLanguage } from './language';
 import {MenuSettings} from './MenuSettings';
 export {MenuSettings,DisplaySettings,MenuPage} from './MenuSettings';
 import {supportsOfficialUpdaterConsumer} from './deckyLoaderConsumer';
@@ -8,6 +10,7 @@ import {type UpdaterView} from './deckyUpdaterProtocol';
 declare const SP_REACT:any;
 const React=SP_REACT;
 export function CompatibleUpdateConfirm({updater,target,ui,closeModal}:any){
+  useDeckyLanguage();
   const {ModalRoot,Focusable,DialogButton}=ui;const [notice,setNotice]=React.useState(''),[busy,setBusy]=React.useState(false);const lock=React.useRef(false),mounted=React.useRef(true);
   React.useEffect(()=>()=>{mounted.current=false;},[]);
   const cancel=()=>{if(!lock.current)closeModal?.();};
@@ -15,6 +18,7 @@ export function CompatibleUpdateConfirm({updater,target,ui,closeModal}:any){
   return <ModalRoot onCancel={cancel} closeModal={cancel}><div style={{padding:24,maxWidth:600}}><h2>安装 YMCC 更新</h2><p>YMCC {target.targetVersion}，Decky 将随本次 YMCC 更新。</p><p>更新包已由 YMCC 校验。安装会关闭并重新打开 YMCC，请先退出正在运行的游戏。</p>{notice&&<p role="alert">{notice}</p>}<Focusable flow-children="row" focusable={false} style={{display:'flex',gap:12}}><DialogButton disabled={busy} onClick={cancel}>取消</DialogButton><DialogButton disabled={busy} onClick={confirm}>{busy?'正在确认…':'确认安装并重启 YMCC'}</DialogButton></Focusable></div></ModalRoot>;
 }
 export function YmccPackageUpdateRow({host,ui,cache,client}:any){
+  useDeckyLanguage();
   const {Field,DialogButton,Focusable}=ui;const updater=React.useMemo(()=>new DeckyUpdaterClient(client,host.crypto.randomUUID()),[client]);const [state,setState]=React.useState(()=>updater.snapshot());const [error,setError]=React.useState('');const mounted=React.useRef(true);
   React.useEffect(()=>{const off=updater.subscribe(()=>setState({...updater.snapshot()}));updater.open();setState({...updater.snapshot()});return()=>{mounted.current=false;off();updater.close();};},[updater]);
   const view=state.view as UpdaterView|null;

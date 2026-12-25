@@ -38,7 +38,7 @@ try{
  const pages={};for(const side of sides){const page=pages[side]=await browser.newPage({viewport:{width:1920,height:1080},deviceScaleFactor:1});page.on('pageerror',error=>errors.push(side+': '+error));await page.goto('http://127.0.0.1:'+server.address().port+'/'+side);await page.waitForFunction(()=>window.ready);}
  if(current){
   const page=pages.after;
-  for(const layout of ['cinema','singleRow','rtssClassic','verticalLedger','capsule','transparent','honeycomb']){
+  for(const layout of ['singleRow','rtssClassic','verticalLedger','capsule','evaWide','evaTall','cyberWide','cyberTall']){
    for(const clock of [false,true]){
     const work=await page.evaluate(([layout,clock])=>window.configure(layout,clock),[layout,clock]);
     const hud=page.locator('[data-monitor-hud]');

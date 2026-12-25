@@ -1504,14 +1504,30 @@ static bool msiNativeForegroundXusbInventoryMaySettle(const MsiNativeForegroundX
 }
 
 static int externalPriorityUsbPortKindWithEvidence(const std::string&,json*,DWORD);
-static bool nativeAllyClassicInternal(const std::string& root,const std::vector<std::wstring>& locations){
-    if(locations.size()!=1 || _wcsicmp(locations.front().c_str(),
-        L"PCIROOT(0)#PCI(0801)#PCI(0003)#USBROOT(0)#USB(2)")!=0)return false;
+// LocationPaths is a list for ONE devnode. ACPI aliases cannot grant a
+// port or defeat the single PCI path required by the InputHost helper.
+static constexpr wchar_t kAllyClassicPort[]=L"PCIROOT(0)#PCI(0801)#PCI(0003)#USBROOT(0)#USB(2)";
+static bool nativeAllyClassicInternal(const std::string& root,const std::vector<std::wstring>& locations,
+        const char** blocker=nullptr){
+    bool found=false;
+    for(const auto& path:locations){
+        if(_wcsicmp(path.c_str(),kAllyClassicPort)==0)found=true;
+        else if(_wcsnicmp(path.c_str(),L"ACPI(",5)!=0){
+            if(blocker)*blocker="rc71l-conflicting-port";
+            return false;
+        }
+    }
+    if(!found){
+        if(blocker)*blocker="rc71l-port-not-ready";
+        return false;
+    }
 #ifdef YMCC_MSI_FOREGROUND_ISOLATION_TEST
-    return g_msiNativeForegroundTestIo.classicConnector && g_msiNativeForegroundTestIo.classicConnector(root)==0;
+    const auto kind=g_msiNativeForegroundTestIo.classicConnector?g_msiNativeForegroundTestIo.classicConnector(root):-1;
 #else
-    return externalPriorityUsbPortKindWithEvidence(root,nullptr,0)==0;
+    const auto kind=externalPriorityUsbPortKindWithEvidence(root,nullptr,0);
 #endif
+    if(kind!=0 && blocker)*blocker=kind==1?"rc71l-external-port":"rc71l-connector-unavailable";
+    return kind==0;
 }
 static bool nativeForegroundRogCurrentXusbTargets(const std::string& root,std::vector<std::string>& targets,bool* retryable=nullptr) {
     if(retryable)*retryable=false;
@@ -3769,11 +3785,14 @@ static std::optional<std::string> nativeDesktopMouseNewLeafLocked(std::vector<Na
     const bool msi=lease.profile==ymcc::nativeForeground::Profile::Msi;
     const bool rog=lease.profile==ymcc::nativeForeground::Profile::Rog;
     if(!nativeForegroundBuildLeafPlan(lease.root,targets,xusbCount,nullptr,(msi || rog)?lease.desktopMouse.get():nullptr))return std::nullopt;
-    if(rog && (!lease.nativeRootPortCycle || targets.size()!=lease.desktopHiddenTargets.size() ||
-       (nativeAllyClassicRoot(lease.root) && !nativeAllyClassicInternal(lease.root,lease.locations))))return std::nullopt;
-    if((msi || rog) && (!ymcc::msi::samePhysicalLocation(lease.locations,msiForegroundIsolationLocations(lease.root)) ||
-        std::any_of(targets.begin(),targets.end(),[&](const auto& t){return t.xusb && !nativeDesktopMousePlanContains(lease,t);})))
-        return std::nullopt;
+    if(rog && (!lease.nativeRootPortCycle || targets.size()!=lease.desktopHiddenTargets.size()))return std::nullopt;
+    if(msi || rog){
+        const auto currentLocations=msiForegroundIsolationLocations(lease.root);
+        if(!ymcc::msi::samePhysicalLocation(lease.locations,currentLocations) ||
+           (rog && nativeAllyClassicRoot(lease.root) && !nativeAllyClassicInternal(lease.root,currentLocations)) ||
+           std::any_of(targets.begin(),targets.end(),[&](const auto& t){return t.xusb && !nativeDesktopMousePlanContains(lease,t);}))
+            return std::nullopt;
+    }
     if(late)late->reset();
     std::string firstNew;
     for(const auto& target:targets){
@@ -4328,10 +4347,22 @@ static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* re
     }
     s.nativeRootPortCycle=nativeRogCycleRoot(s.profile,s.root);
     auto locations=msiForegroundIsolationLocations(s.root);
-    if(classic && (!sourceDiscoveryComplete.value_or(false) ||
-        source.vendorId!=0x045e || source.productId!=0x028e ||
-        !nativeAllyClassicInternal(s.root,locations))){
-        msiNativeForegroundReceipt("deferred","rc71l-internal-source-unverified");return;
+    if(classic){
+        const char* blocker=nullptr;
+        if(source.vendorId!=0x045e || source.productId!=0x028e)blocker="rc71l-source-mismatch";
+        else if(!sourceDiscoveryComplete.value_or(false))blocker="rc71l-discovery-incomplete";
+        else (void)nativeAllyClassicInternal(s.root,locations,&blocker);
+        if(blocker){
+            if(s.desktopMouse && (strcmp(blocker,"rc71l-discovery-incomplete")==0 ||
+               strcmp(blocker,"rc71l-port-not-ready")==0 || strcmp(blocker,"rc71l-connector-unavailable")==0)){
+                g_msiNativeForegroundSourceRetryNeeded=true;
+                nativeDesktopMouseScheduleMissingSourceRetryLocked(*s.desktopMouse,GetTickCount64());
+            }
+            msiNativeForegroundReceipt("deferred","rc71l-internal-source-unverified",blocker,
+                MsiNativeForegroundHelperReceipt::LeaseOwner,sourceDiscoveryComplete);return;
+        }
+        // Do not let a shared ACPI alias satisfy later same-location checks.
+        locations.assign(1,kAllyClassicPort);
     }
     if(sourceRescan && sourceRescanSameRoot && !ymcc::msi::samePhysicalLocation(s.locations,locations)){
         msiNativeForegroundReceipt("deferred","replacement-source-location-changed");return;

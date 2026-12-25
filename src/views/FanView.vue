@@ -756,7 +756,14 @@ async function refreshTelemetry(): Promise<void> {
       // FAN-926R-WAKEUI: a lost session does not come back on its own (the Host
       // recovery ends exhausted and only re-arms on the next power event), so the
       // copy must not promise a 10 second guard recovery.
-      statusMessage.value = remoteLeaseMismatch ? '风扇租约已失效，请重新打开开关' : '风扇服务已停止，请重新打开开关';
+      const failure = typeof state.lastError === 'string' ? state.lastError : '';
+      if (failure.includes('PINNED_FAN_OWNERSHIP_LOST')) {
+        statusMessage.value = '手动控扇已失效，请检查其他控扇软件后重新开启';
+      } else if (/PINNED_FAN_DUTY_(DRIFT|MISMATCH)/.test(failure)) {
+        statusMessage.value = '风扇占空比回读不符，控制已停止';
+      } else {
+        statusMessage.value = remoteLeaseMismatch ? '风扇租约已失效，请重新打开开关' : '风扇服务已停止，请重新打开开关';
+      }
       stopTelemetry();
     } else if (recovering.value) {
       adoptConfirmedControlSupport();
@@ -1711,7 +1718,7 @@ onUnmounted(() => { stopFanMirrorBlocker(); stopFanMirrorDisplay(); });
     <section class="fan-card controls-card" aria-label="风扇控制状态">
       <div class="stats">
         <div><small>CPU 温度</small><b v-if="temperature!==null">{{Math.round(temperature)}}<em> °C</em></b><b v-else class="missing">{{temperatureText}}</b></div>
-        <div title="当前温度对应的风扇曲线设定值，并非实测转速。"><small>当前转速</small><b v-if="controlEstablished && temperature!==null">{{expectedDuty}}<em> %</em></b><b v-else>—</b></div>
+        <div title="当前温度对应的风扇曲线设定值，并非实测转速。"><small>目标占空比</small><b v-if="controlEstablished && temperature!==null">{{expectedDuty}}<em> %</em></b><b v-else>—</b></div>
         <Toggle class="fan-toggle" compact :model-value="controlEstablished" label="风扇控制" :title="controlText"
           :mixed="controlStartPending || controlRecoveryPending || closing" :disabled="controlSwitchLocked"
           gp-row="0" gp-col="0" :commit="async (value,ok)=>{ await toggleControl(); if (controlEstablished===value) ok() }"/>

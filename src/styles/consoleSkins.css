@@ -1,0 +1,1021 @@
+/* Main UI and its teleported controls share the selected palette in tokens.css.
+   The default material is in blueBlack.css; this file covers the two opt-in skins. */
+/* Original seven-segment numerals only. Inline the 1 KiB WOFF so the
+   instrument readouts require no system font, file lookup or network request. */
+@font-face {
+  font-family:"YMCC Seven";
+  src:url("data:font/woff;base64,d09GRgABAAAAAAQMAAoAAAAAB6gAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAABPUy8yAAABZAAAADgAAABgSERHEWNtYXAAAAG0AAAALgAAADQADACMZ2x5ZgAAAfwAAAFbAAAEZtRmRsNoZWFkAAAA9AAAADYAAAA2IK4++GhoZWEAAAEsAAAAIAAAACQFcAGpaG10eAAAAZwAAAAYAAAAGAKPAh1sb2NhAAAB5AAAABgAAAAYBUcGQG1heHAAAAFMAAAAGAAAACAAEwAsbmFtZQAAA1gAAACoAAABMjIQcNlwb3N0AAAEAAAAAAwAAAAgAAMAAAABAAAAAQAAq/X8618PPPUAAwPoAAAAAN/WfYAAAAAA39Z9gAAh/+QByQM0AAAAAwACAAAAAAAAeJxjYGRgYG75P4eBgfEVgyKDIuNJBkYGVMAIAGviBB14nGNgZGBg4GbQYmBnAAEmMIkEAAZFAEB4nGNgZnzFOIGBlYGFgTBgRObY29vbMzAwGDBYMrf8n8PAwNzCkAKTY+piNmFgYFBgYAAADq0G3wHqAAAAIQFvACEANgAhACEAIQA2ACEAIXicHcdBDcAwDAQwtwmEASiEfccfQRHdpLwsY6PwKGtsB63nX4I3yZ37AVHLBpUAAAAAAAAAQwBdAJcA0wEBATsBfQGiAe8CM3icjVPNSsNAEJ7pGiNKA6HUUMGti0jw1hBNPBVy6a2HhiI+gjfPvoXgW/gSevCSQ9/Bg/e+gN2WTPOza5Y0l2UyhPn+ZuAYxPYXM3YHFpyBCx5cwjXAIBaeLdD272PPpRfzhs9ib2j7Lr0Rx2Q8lRt8HCXzfn+ejOQHsulYfvJh2WHnnCdyzWerhbO5charGZfrhHNMqdX7oRb08AUczNgpsQANNytn4bc6BiwDc403Um0TVyr/MZavIWIYyu0y/0oL6ipj+RYEkxMq/YRzAAuiLphF3YaJS82wBqr8qs0COAKh+JPjwoB0eYR3o/gl8rmiQinN6/3RvIcgmDxrNrb56CsYJk2pjtVU5Fegup7WrVNR1fT2Ko3YWoL4Xm1ejV+neFHoZhCRpyUHw843N9ywzwC2Uc1ttyvy6J8ut1SK7XZTueh2n/e8xIGMi719OhR1QcgY+A7Kqf2DAHicbcs9CoNAEIbh198QE4SApArEOqAo5AbbpLFRECwtFhFEYUXPkBPkvEHZoEWmGB6++QY488FgGQNv3cuYHPC0LXwu2vau43Diru3i8cDCsI8YBDy1TXxe2hY3Sm1713G4orRdAt5VJkRYyFn2uWymrlZbEKZxUko1tsPK5RCtByoyBIKQAsmMpCdH0jDRUaP+NkJSYhJKJIqRlmGX/j6i7eML0k4ma3icY2BmwAsAAH0ABA==") format("woff");
+  font-style:normal;
+  font-weight:400;
+  font-display:swap;
+  unicode-range:U+0030-0039;
+}
+
+:root[data-theme="red-black"] {
+  /* Signal black: red is the structure; yellow is the requested value;
+     mint is the filled portion of an adjustable scale, not a health warning. */
+  --console-line: #584047;
+  --edge-light: 213 222 247;
+  --surface-top: 30 33 42;
+  --surface-base: 13 16 23;
+  --plate-top: 37 40 49;
+  --console-surface-alt: #1a1d25;
+  --frame: #a54a43;
+  --cells: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='48' height='28'%3E%3Cpath d='M0 0h16l8 14-8 14H0m24-14h16l8 14m-8-14L48 0' fill='none' stroke='%23ff261e' stroke-opacity='.28' stroke-width='1'/%3E%3C/svg%3E");
+  --signal-grid: linear-gradient(#ff402117 1px,transparent 1px) 0 0 / 100% 13px,
+                 linear-gradient(90deg,#ff402117 1px,transparent 1px) 0 0 / 16px 100%;
+  --stripes: repeating-linear-gradient(-55deg,#ff3530 0 7px,#100305 7px 14px);
+  --console-heading:#ff5942;
+  --console-rule:var(--stripes) right / 46% 7px no-repeat,
+                 linear-gradient(#b52a17 0 0) center / 100% 1px no-repeat;
+  --console-tick:linear-gradient(90deg,#ff771e 62%,transparent 62% 68%,#ff451c 68% 85%,transparent 85% 91%,var(--counter) 91%);
+  --console-frame:var(--console-tick) left 12px top / 54px 3px no-repeat,
+                  var(--stripes) right 12px bottom / 40px 3px no-repeat,var(--instrument-panel);
+  --console-grid:var(--signal-grid),linear-gradient(140deg,#1d242d,#0e1118);
+  --console-hero:var(--cells),linear-gradient(120deg,#202630,#0e1118);
+  --meter-ticks: repeating-linear-gradient(90deg,#ff6f30 0 1px,transparent 1px 6px);
+  --lit-tab: linear-gradient(135deg,#160305 5px,transparent 5px),
+             linear-gradient(-45deg,#160305 5px,transparent 5px),var(--accent);
+  --hex-sign: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 75 32'%3E%3Cg stroke='%23ff4028' stroke-width='1.4' fill='%231c0607'%3E%3Cpath d='M2 12l6-10h12l6 10-6 10H8zM25 20l6-10h12l6 10-6 10H31z'/%3E%3Cpath d='M48 12l6-10h12l6 10-6 10H54z' fill='%23ff4929'/%3E%3C/g%3E%3Cpath d='M7 12h14m9 6h14m-14 4h14' stroke='%23ff5838' stroke-width='2'/%3E%3Cpath d='M53 9h14m-14 3h14m-14 3h14' stroke='%23270301' stroke-width='1.7'/%3E%3C/svg%3E");
+}
+:root[data-theme="cyberpunk"] {
+  /* Yellow / graphite, cold auxiliary data channel. */
+  --console-line: #414d56;
+  --edge-light: 172 220 251;
+  --surface-top: 27 38 47;
+  --surface-base: 11 17 24;
+  --plate-top: 36 49 58;
+  --console-surface-alt: #19232c;
+  --frame: #847938;
+  --trace: #ed6059;
+  --lit-tab:linear-gradient(-45deg,#101417 6px,var(--accent) 6px);
+  --console-heading:var(--accent);
+  --console-rule:linear-gradient(90deg,var(--readout) 4px,transparent 4px) left center / 100% 4px no-repeat,
+                 linear-gradient(var(--trace) 0 0) center / 100% 1px no-repeat;
+  --console-frame:linear-gradient(135deg,var(--accent) 6px,transparent 6px) left top / 13px 13px no-repeat,
+                  linear-gradient(#9c4947 0 0) right bottom / 18% 1px no-repeat,var(--instrument-panel);
+  --console-grid:var(--dots),#13191c;
+  --console-hero:var(--dots),linear-gradient(110deg,#242b2e,#13181b);
+  --console-tick:linear-gradient(90deg,var(--accent) 0 72%,transparent 72% 81%,var(--readout) 81%);
+  --dots: radial-gradient(#d6f6ff24 .7px,transparent .85px) 0 0 / 5px 5px;
+}
+
+:root:is([data-theme="red-black"],[data-theme="cyberpunk"]) {
+  --veil-alpha:var(--wall-veil,.8);
+  --rail-alpha:var(--wall-railShade,.9);
+  --card-alpha:var(--wall-cardShade,.95);
+  /* Static, neutral highlights. Share the wallpaper controls, not the selection tint. */
+  --instrument-panel:linear-gradient(155deg,rgb(var(--edge-light) / calc(var(--card-alpha)*.075)),transparent 42%,rgb(var(--edge-light) / calc(var(--card-alpha)*.018))),
+                     linear-gradient(135deg,rgb(var(--surface-top) / var(--card-alpha)),rgb(var(--surface-base) / var(--card-alpha)) 76%);
+  --plate:linear-gradient(147deg,rgb(var(--plate-top) / var(--card-alpha)),rgb(var(--surface-top) / var(--card-alpha)) 70%);
+  --rail-paint:linear-gradient(175deg,rgb(var(--surface-top) / var(--rail-alpha)),rgb(7 11 17 / var(--rail-alpha)) 72%,rgb(var(--surface-base) / var(--rail-alpha)));
+  --panel-wash:radial-gradient(ellipse 85% 40% at 6% 18%,rgb(var(--edge-light) / .075),transparent),
+               linear-gradient(162deg,var(--bg-panel),var(--bg-solid) 73%,var(--bg-nav));
+  --skin-edge:inset 0 1px #e2f1ff12,inset 0 -1px #0003,0 3px 8px #02060d24;
+  --console-surface: rgb(var(--surface-base) / var(--card-alpha));
+  --border: var(--console-line);
+  --accent-surface: color-mix(in srgb,var(--accent) 13%,var(--bg-panel));
+  --accent-border: color-mix(in srgb,var(--accent) 53%,var(--bg-panel));
+  --focus-ring: 0 0 0 2px var(--accent),0 0 10px color-mix(in srgb,var(--accent) 26%,transparent);
+  --radius: var(--radius-card);
+  --console-faint: color-mix(in srgb,var(--accent) 7%,var(--bg-panel));
+}
+
+/* Tint the wallpaper once, behind both columns. Keep overlays and text opaque. */
+:root:is([data-theme="red-black"],[data-theme="cyberpunk"]) .app-root .app-backdrop {
+  background:radial-gradient(ellipse 70% 36% at 90% 0%,rgb(var(--edge-light) / calc(var(--veil-alpha)*.105)),transparent),
+             linear-gradient(155deg,rgb(7 11 18 / var(--veil-alpha)),rgb(6 10 16 / var(--veil-alpha)) 48%,rgb(4 7 13 / var(--veil-alpha))) !important;
+  box-shadow:inset 0 1px #dff6ff1f,inset 1px 0 #a4dbff20,inset -1px 0 #a4dbff16;
+}
+
+/* Keep the shared shell independent of the active route and KeepAlive state. */
+:root:is([data-theme="red-black"],[data-theme="cyberpunk"]) :is(.app-body,#ymcc-game-dock,.ts-native-window) {
+  color:var(--text);
+
+  & .app-main { background:transparent; }
+  & .navrail { background:var(--rail-paint);border-color:var(--console-line); }
+  & .nav-brand { border-color:var(--console-line); }
+  & .nb-title { color:var(--text); }
+  & .nav-item:not(.active,:hover,.focused) { color:var(--text-dim); }
+  & .nav-item:hover { color:var(--text);background:var(--accent-surface); }
+  & .nav-quit { background:#41191e;box-shadow:inset 0 0 0 1px #8a3c3d;color:#ff9a90;border-radius:var(--radius-ctrl); }
+  & .nav-quit:is(:hover,.focused) { background:#ba3035;color:white; }
+  & .topmon-bar { background:color-mix(in srgb,var(--bg-solid) 86%,transparent);box-shadow:inset 0 -1px var(--console-line); }
+  /* Leave the readings at their intrinsic width; only the game title can scroll. */
+  & .game-recognition-control { max-width:calc(51% / var(--text-factor,1)); }
+  & .tm-metrics { flex:1 0 max-content; }
+  & .tm-cell { flex:1 0 auto;padding-inline:2px; }
+  & .tm-label { color:var(--text-dim); }
+  & .game-recognition-status { max-width:100%;padding-inline:6px;gap:4px;background:var(--bg-panel);border-color:var(--frame);border-radius:var(--radius-ctrl); }
+  & .game-recognition-hint { color:var(--accent); }
+  & .game-recognition-popover { background:var(--panel-wash);backdrop-filter:none;border-color:var(--console-line); }
+  & .continuous-performance.integrated-ui {
+    --surface:var(--bg-panel);
+    --surface-alt:var(--bg-input);
+    --text-secondary:var(--text-dim);
+    --border:var(--console-line);
+    /* The game's banner already has a grid gap. Take space out of the
+       vertical gutters, never the controls or the gamepad safe area. */
+    &:has(.profile-editing-notice) {
+      --trim: clamp(0px, (var(--text-factor,1) - 1) * 25px, 2.5px);
+      row-gap:7px;
+      & .slider-dropdown-row {min-height:70px;padding-block:8px 11px;}
+      & .auto-bubble {padding-block:calc(9px - var(--trim));}
+      & .saving-section {padding-bottom:calc(8px - var(--trim));}
+      & .bias-section {padding-block:calc(10px - var(--trim));}
+      & .core-section {padding-top:calc(8px - var(--trim));}
+      & .parameter-summary>div {gap:calc(6px - var(--trim));}
+      & .profile-editing-notice {padding-block:calc(4px - var(--trim));}
+    }
+    & .control-bubble { border-color:var(--console-line);border-radius:var(--radius-card);background:var(--instrument-panel);box-shadow:var(--skin-edge);backdrop-filter:none; }
+    & :is(.control-modes,.power-modes,.power-schemes) { background:var(--bg-solid); }
+    & :is(.control-modes,.power-modes,.power-schemes) button {
+      color:var(--text-dim);border-radius:var(--radius-ctrl);
+    }
+    & :is(.control-modes,.power-modes,.power-schemes) .active {
+      color:var(--text-on-accent);background:var(--control-accent);border-color:var(--control-accent);
+    }
+    & .parameter-summary b { color:var(--readout);font-variant-numeric:tabular-nums; }
+    & .parameter-summary .turbo-badge.lit { background:var(--accent-surface);color:var(--accent); }
+    & .metric-label strong { color:var(--text); }
+    & .metric-label small { color:var(--text-dim); }
+    & :is(.core-heading b,.manual-frequency-heading b,.range-summary b) { color:var(--control-accent); }
+    & .bias-labels span:first-child { color:var(--signal); }
+    & .bias-labels span:last-child { color:var(--counter); }
+    & .bias-slider .slider-track-bg { background:linear-gradient(90deg,var(--signal),var(--counter)); }
+    & .core-slider .slider-track-bg { background:linear-gradient(90deg,var(--counter) 0 var(--core-split),var(--signal) var(--core-split) 100%); }
+    & :is(.simulation-entry,.dd-trigger,.toggle,.profile-delete) { border-radius:var(--radius-ctrl); }
+    & :is(.simulation-entry,.dd-trigger,.toggle:not(.active)) { background:var(--bg-input);border-color:var(--console-line); }
+    & :is(.core-active .dd-trigger:not(:disabled),.toggle.active) { color:var(--control-accent);border-color:var(--accent-border);background:var(--accent-surface); }
+    & .profile-editing-notice { margin-block:0;border-radius:var(--radius-card);background:var(--accent-surface);border-color:var(--accent-border); }
+  }
+  & .integrated-game-menu {
+    & .game-quick-header { border:0;border-radius:var(--radius-card); }
+    & .game-quick-header::before,& .game-quick-header::after {
+      content:"";position:absolute;pointer-events:none;
+    }
+    & .game-quick-header::before { inset:0;z-index:0; }
+    & .game-quick-target {z-index:1;}
+    & .game-quick-footer button {display:flex;align-items:center;justify-content:center;gap:6px;}
+    & .game-quick-footer .controller-key {
+      --controller-key-size:18px;
+      display:inline-grid;place-items:center;width:var(--controller-key-size);height:var(--controller-key-size);margin:0;border-radius:50%;
+      font-size:.9em;line-height:1;background:#ffbc43;color:#141215;text-shadow:none;
+    }
+    & .game-quick-footer .quick-key-b {background:#fb5960;color:white;}
+    & :where(.quick-game-controls button,.quick-action,.quick-speed,.y-lossless-gear,
+           .display-cell .dd-trigger,.dual-tools .game-rules-head:not(.recording),.wireless,.game-quick-footer button) {
+      border-radius:var(--radius-ctrl);border-color:var(--console-line);background:var(--plate);
+    }
+    & :is(.menu-level,.custom-profile-actions,.custom-auto-memory,.custom-profile-actions button,.radio-power,.radio-label) {
+      border-radius:var(--radius-ctrl);
+    }
+    & .dual-tools .game-rules-head:not(.recording) {border-width:1px;border-style:solid;}
+    & .dual-tools .game-rules-head:not(.recording):is(.focused,:focus-visible,.active,.pending) {
+      border-color:var(--accent);
+      background:var(--accent-surface);
+    }
+    & .custom-profile-actions {background:var(--bg-panel);}
+    & :is(.custom-profile-actions button,.custom-auto-memory)[aria-pressed="true"] {
+      background:var(--accent-surface);color:var(--accent);border-color:var(--accent-border);
+    }
+    & .menu-level { background:transparent; }
+    & .quick-game-controls button:not(.danger) :is(svg,.app-icon) { color:var(--accent); }
+    & .quick-game-controls button.danger { color:var(--danger);border-color:#8e3a3f;background:#30161b; }
+    & .quick-lossless {border-radius:var(--radius-ctrl) 0 0 var(--radius-ctrl)}
+    & .y-lossless-gear {border-radius:0 var(--radius-ctrl) var(--radius-ctrl) 0}
+    & .radio-power[aria-checked=true] { color:var(--accent);background:var(--accent-surface); }
+    & :is(button.active,button[aria-expanded=true],button:hover:enabled):not(.danger,.recording) { border-color:var(--accent); }
+  }
+  & :is(.continuous-performance,.integrated-game-menu) .slider-track-wrap:has(input.focused) {
+    outline-color:var(--accent);box-shadow:none;
+  }
+  & .continuous-performance button:enabled:hover {border-color:var(--control-accent);}
+  & button:is(.focused,:focus-visible):enabled {
+    outline:2px solid #fff;outline-offset:-3px;box-shadow:var(--focus-ring);
+  }
+}
+
+:root[data-theme="red-black"][data-face] {
+  --unit-face:var(--face);
+}
+
+/* Signal black: power rails, hexagonal plates and etched scales.
+   Use decorative layers, never clip an interactive element or its focus ring. */
+:root[data-theme="red-black"] :is(.app-body,#ymcc-game-dock,.ts-native-window) {
+  & .navrail {
+    border-color:var(--frame);
+    background:var(--stripes) top / 100% 5px no-repeat,var(--rail-paint);
+  }
+  & .nav-brand {border-color:var(--frame)}
+  & .nb-title {color:var(--readout)}
+  & .nav-items .nav-item.active {
+    border-radius:0;
+    background:var(--lit-tab) border-box;
+    box-shadow:inset 0 1px #ff7161,inset 0 -1px #a7150e;
+  }
+  & .nav-items .nav-item.active::before {
+    inset:5px 6px auto auto;width:19px;height:6px;border-radius:0;
+    background:repeating-linear-gradient(-60deg,#190100 0 3px,transparent 3px 5px);
+  }
+  & .nav-items .nav-item.active :is(.nav-icon,.nav-label) {color:#110204;font-weight:750}
+  & .nav-quit:not(:hover,.focused) {
+    background:var(--stripes) left / 10px 100% no-repeat,var(--stripes) right / 10px 100% no-repeat,#19171f;
+    color:#ff7661;box-shadow:inset 0 0 0 1px #d73425;
+  }
+  & .topmon-bar {
+    background:linear-gradient(180deg,#10151e,#0a0e14);
+    box-shadow:inset 0 -1px #a51912,0 2px 6px #bb040414;
+  }
+  & .game-recognition-status {background:var(--bg-nav);border-color:var(--console-line);}
+  & .game-recognition-hint {color:var(--readout)}
+  & .tm-value:not(.p-charge,.p-discharge,.p-zero,.t-hot,.t-warm) {color:var(--readout)}
+  & .tm-label {color:#ffa578}
+
+  & .continuous-performance.integrated-ui {
+    & .integrated-title h1 {
+      color:#ff5441;font-weight:900;letter-spacing:.025em;
+      text-shadow:none;
+    }
+    & .integrated-supply i:not(.battery) {background:var(--counter)}
+    & .integrated-heading::after {
+      content:"";flex:1;order:1;min-width:0;height:11px;
+      background:var(--stripes) right / 68% 100% no-repeat,
+                 linear-gradient(#c5341b 0 0) center / 100% 1px no-repeat;
+    }
+    & .simulation-entry {
+      order:2;color:#ff9c55;border:1px solid #f75a25;
+      box-shadow:var(--skin-edge);background:var(--plate);
+    }
+    & :is(.control-modes,.power-modes,.power-schemes) {
+      background:var(--bg-input);border-color:var(--console-line);
+    }
+    & :is(.control-modes,.power-modes,.power-schemes) button {border-radius:1px;}
+    & :is(.control-modes,.power-modes,.power-schemes) .active {
+      color:#150100;background:var(--lit-tab) border-box;border-color:transparent;
+    }
+    & .power-modes .active svg {color:inherit}
+    &.dc .power-modes button.active {background:var(--dc-accent);}
+
+    /* Three actual summary values, no duplicated text or decorative readings. */
+    & .parameter-summary {
+      background:var(--cells),linear-gradient(90deg,#232831,#10141b 50%,#1b2029);
+      border-radius:0;
+      box-shadow:inset 0 1px #ff412a,inset 0 -1px #ff412a;
+      clip-path:polygon(0 50%,8px 0,calc(100% - 8px) 0,100% 50%,calc(100% - 8px) 100%,8px 100%);
+    }
+    & .parameter-summary>div+div {border-color:#ae2d1f}
+    & .parameter-summary span {color:#ffd2ab;}
+    & .parameter-summary b {color:var(--readout);font-weight:650;}
+    & .parameter-summary .turbo-badge.lit {background:#ff4932;color:#160404;font-weight:700;border-radius:1px}
+    & .profile-editing-notice {
+      border-color:#b73122;
+      background:var(--stripes) left / 6px 100% no-repeat,linear-gradient(90deg,#232832,#10151d);
+    }
+    & .profile-mode-label {color:#ffb25a}
+    & :is(.limits-bubble,.auto-bubble,.manual-bubble) {
+      position:relative;
+      background:var(--instrument-panel);border-color:#a4321c;border-radius:6px;
+    }
+    & .limits-bubble {
+      background:var(--signal-grid),linear-gradient(180deg,#242b35e0,#11151c 49%,#1d242e 51%,#0e1219);
+      box-shadow:inset 0 0 0 2px #0b0204,inset 0 0 0 3px #691810;
+    }
+    & :is(.limits-bubble,.auto-bubble,.manual-bubble)::before,
+    & :is(.limits-bubble,.auto-bubble,.manual-bubble)::after {
+      content:"";position:absolute;pointer-events:none;
+    }
+    & :is(.limits-bubble,.auto-bubble,.manual-bubble)::before {
+      inset:-1px auto auto 10px;
+      width:66px;height:4px;transform:skewX(-34deg);
+      background:var(--console-tick);
+    }
+    & :is(.limits-bubble,.auto-bubble,.manual-bubble)::after {
+      right:12px;bottom:-1px;width:48px;height:4px;background:var(--stripes);
+    }
+    & .metric-label>span,& .core-heading>span {color:#ffad6d}
+    & .metric-label strong:has(small) {
+      font-family:"YMCC Seven",var(--unit-face,"Segoe UI"),sans-serif;
+      font-synthesis:none;font-weight:400;letter-spacing:.035em;
+      color:var(--readout);text-shadow:0 0 4px #ff870944;
+    }
+    & .metric-label small {color:#ffbc68;letter-spacing:0;}
+    & .range-ends {color:#ffad78}
+    & .dd-trigger {color:#ffddd2;background:var(--bg-input);border-color:var(--console-line)}
+    & .dd-caret {color:var(--signal)}
+    & .core-heading b,& .bias-labels output {color:var(--readout)}
+    & :is(.core-active .dd-trigger:not(:disabled),.toggle.active) {
+      border-color:#ba4622;color:#ffb058;background:var(--bg-input);
+    }
+    & .bias-slider .slider-track-bg {
+      background:linear-gradient(90deg,#ff7130,var(--readout) 50%,var(--counter));
+    }
+    & .core-slider .slider-track-bg {
+      background:linear-gradient(90deg,var(--counter) 0 var(--core-split),var(--signal) var(--core-split) 100%);
+    }
+  }
+
+  & .integrated-game-menu {
+    & .game-quick-header {
+      border-radius:0;
+      clip-path:polygon(0 0,calc(100% - 18px) 0,100% 18px,100% 100%,18px 100%,0 calc(100% - 18px));
+    }
+    & .game-quick-header::before {
+      background:linear-gradient(0deg,#080b11fc,#11151ca6 24%,transparent 62%),
+                 linear-gradient(120deg,#b5d5ff0e,transparent 60%);
+    }
+    & .game-quick-header::after {
+      inset:0;box-shadow:inset 0 0 0 1px #ff3124;
+      background:linear-gradient(225deg,#ff3828 14px,transparent 14px),
+                 linear-gradient(45deg,#ff3828 14px,transparent 14px),
+                 var(--stripes) left top / 100% 7px no-repeat,
+                 var(--stripes) right bottom / 38% 7px no-repeat,
+                 var(--hex-sign) right 10px bottom 12px / 75px 32px no-repeat,
+                 linear-gradient(var(--counter) 0 0) right 7px top 30px / 2px 7px no-repeat,
+                 linear-gradient(var(--counter) 0 0) right 7px top 40px / 2px 3px no-repeat;
+    }
+    & .game-quick-target {
+      margin-inline:18px 9px;padding-inline:10px min(22%,84px);
+      background:linear-gradient(90deg,#ff4931 4px,transparent 4px);
+      color:var(--readout);text-shadow:0 1px 4px #070100;
+    }
+    & .quick-game-controls button {
+      background:linear-gradient(#fa3d26 0 0) top center / 22% 2px no-repeat,var(--plate);
+      border-color:#af3222;border-radius:3px;
+    }
+    & .quick-game-controls button.danger {
+      background:var(--stripes) left top / 100% 5px no-repeat,#241820;
+      color:#ff8b75;border-color:#b12321;
+    }
+    & .quick-game-controls button:not(.danger):is(.focused,:focus-visible) {
+      background:var(--accent);color:var(--text-on-accent);
+      box-shadow:inset 0 0 0 3px #160002,0 0 0 1px var(--accent);
+    }
+    & .quick-game-controls button:not(.danger):is(.focused,:focus-visible) :is(svg,.app-icon) {color:inherit;}
+    & .custom-profile-actions button[aria-pressed=true],& .custom-auto-memory[aria-pressed=true] {
+      background:var(--lit-tab) border-box;border-color:transparent;color:#160403;
+    }
+    & .game-quick-actions :is(.quick-action:not(.quick-lossless),.quick-speed) {
+      background:linear-gradient(#ff4326 0 0) left center / 3px 22px no-repeat,var(--plate);
+    }
+    & :is(.display-cell .dd-trigger,.game-rules-head:not(.recording),.wireless) {
+      border-color:#842b21;
+    }
+    & .radio-power[aria-checked=true] {color:var(--counter);background:#0c241e;}
+    & .game-quick-footer {
+      border-color:transparent;
+      background:var(--stripes) right top / 15% 4px no-repeat,
+                 var(--stripes) left top / 15% 4px no-repeat,
+                 linear-gradient(#a82013 0 0) center top / 100% 1px no-repeat;
+    }
+    & .game-quick-footer button {color:var(--text);background:var(--plate);border-color:var(--console-line)}
+  }
+}
+
+/* Voltage: cut plates, strong yellow selections and cyan instrument data. */
+:root[data-theme="cyberpunk"] :is(.app-body,#ymcc-game-dock,.ts-native-window) {
+  & .nav-items .nav-item.active {
+    box-shadow:none;
+    border-radius:0;background:linear-gradient(-45deg,#101417 8px,var(--accent) 8px) border-box;
+  }
+  & .nav-items .nav-item.active :is(.nav-icon,.nav-label) { color:#101315; }
+  & .nav-items .nav-item.active::before {
+    inset:3px 5px auto auto;background:repeating-linear-gradient(-56deg,#171b1f 0 2px,transparent 2px 5px);width:19px;height:7px;border-radius:0;
+  }
+  & .nav-brand {border-color:var(--accent)}
+  /* Fine control traces stay in the gutters, outside the touch targets. */
+  & .topmon-bar {box-shadow:inset 0 -1px #773537;}
+  & .game-recognition-status {border-color:#936147;}
+  & .navrail {border-color:#743436;}
+  & .tm-value:not(.p-charge,.p-discharge,.p-zero,.t-hot,.t-warm) {color:var(--readout)}
+  & .continuous-performance.integrated-ui {
+    & .integrated-title h1 {color:var(--accent);font-style:italic;}
+    & .integrated-heading::after {
+      content:"";height:10px;flex:1;min-width:0;order:1;
+      background:linear-gradient(var(--readout) 0 0) left center / 4px 4px no-repeat,
+        linear-gradient(var(--trace) 0 0) 4px 5px / 15px 1px no-repeat,
+        linear-gradient(45deg,transparent 43%,var(--trace) 44% 56%,transparent 57%) 19px 5px / 5px 5px no-repeat,
+        linear-gradient(var(--trace) 0 0) right bottom / calc(100% - 23px) 1px no-repeat;
+    }
+    & .simulation-entry {order:2;}
+    & :is(.control-modes,.power-modes,.power-schemes) .active {
+      background:linear-gradient(135deg,#14191b 5px,var(--control-accent) 5px) border-box;
+      border-color:transparent;
+    }
+    & .power-modes .active svg {color:var(--text-on-accent);}
+    & .parameter-summary {
+      background:linear-gradient(var(--trace) 0 0) right top / 26% 1px no-repeat,var(--dots),#191e21;
+      box-shadow:inset 3px 0 var(--accent),inset 0 0 0 1px #485155;
+    }
+    & .parameter-summary>div+div {border-color:#934445;}
+    & .limits-bubble .metric-label strong small {font-style:normal;}
+    & :is(.limits-bubble,.auto-bubble,.manual-bubble) {
+      background:linear-gradient(135deg,#363e43 8px,transparent 8px) top left / 16px 16px no-repeat,var(--instrument-panel);
+      border-radius:0;border-color:#424b4d;position:relative;
+    }
+    & .limits-bubble::before,& :is(.auto-bubble,.manual-bubble)::before {
+      content:"";position:absolute;pointer-events:none;top:-1px;left:-1px;width:11px;height:11px;background:linear-gradient(135deg,var(--accent) 50%,transparent 50%);
+    }
+    & .metric-label strong {color:var(--accent);font-style:italic;}
+    & .core-heading b {color:var(--readout);}
+    & .dd-trigger {color:var(--text);border-color:#495459;background:var(--bg-solid);}
+    & .dd-caret {color:var(--readout);}
+    & .profile-editing-notice {box-shadow:inset 3px 0 var(--accent);border-color:var(--frame);background:#29271a}
+  }
+  & .integrated-game-menu {
+    & .game-quick-header {border-radius:0;clip-path:polygon(0 0,100% 0,100% calc(100% - 20px),calc(100% - 20px) 100%,0 100%);}
+    & .game-quick-header::before {
+      background:linear-gradient(0deg,#05080aff,#070d13a6 21%,transparent 57%),linear-gradient(120deg,#091c2352,transparent 60%);
+    }
+    & .game-quick-header::after {
+      inset:0;
+      background:linear-gradient(120deg,var(--accent) 0 66%,transparent 67%) left top/65px 7px no-repeat,
+                 repeating-linear-gradient(-60deg,#0a0d10 0 3px,transparent 3px 6px) right 16px bottom 4px/64px 5px no-repeat,
+                 linear-gradient(-60deg,var(--accent) 0 78%,transparent 78%) right bottom/108px 12px no-repeat,
+                 linear-gradient(90deg,var(--accent) 0 22%,transparent 22%) left bottom/100% 3px no-repeat;
+    }
+    & .game-quick-target {color:var(--accent);font-style:italic;text-shadow:0 1px 4px #000;}
+    & .quick-game-controls button:not(.danger) {background:linear-gradient(135deg,#445158 6px,transparent 6px),var(--plate);}
+    & .quick-game-controls button:not(.danger):is(.focused,:focus-visible) {
+      color:var(--text-on-accent);
+      box-shadow:inset 0 0 0 3px #171714,0 0 0 1px var(--accent);
+      background:linear-gradient(-45deg,#191d21 7px,transparent 7px) border-box,var(--accent);
+    }
+    & .quick-game-controls button:not(.danger):is(.focused,:focus-visible) :is(svg,.app-icon) {color:var(--text-on-accent);}
+    & .custom-profile-actions button[aria-pressed=true] {background:var(--accent);border-color:var(--accent);color:#0b0f11;}
+    & :is(.quick-action,.quick-speed,.display-cell .dd-trigger,.dual-tools .game-rules-head:not(.recording)) {
+      background:linear-gradient(-45deg,#596469 5px,transparent 5px),var(--plate);
+    }
+    & :is(.quick-action,.quick-speed,.display-cell,.dual-tools) svg,& .game-rules-head-icon {color:var(--readout);stroke:var(--readout);}
+    & .quick-action small,& .quick-speed small {color:#bdc7ca;}
+    & .game-quick-actions {
+      background:linear-gradient(#ad4645 0 0) center / 1px 100% no-repeat;
+    }
+    & .game-quick-footer {
+      border-color:transparent;
+      background:linear-gradient(var(--trace) 0 0) left top / 14% 2px no-repeat,
+        linear-gradient(var(--readout) 0 0) right top / 5px 3px no-repeat,
+        linear-gradient(#95423e 0 0) center top / 100% 1px no-repeat;
+    }
+    & .game-quick-footer button:not(.cancel) {color:var(--accent);border-color:var(--frame);}
+    & .game-quick-footer .quick-key-y {background:var(--accent);}
+    & .radio-power[aria-checked=true] {color:var(--readout);background:#133436;}
+  }
+}
+
+:root[data-theme="red-black"] body {
+  /* Clip the paint of Slider.vue's real percentage, not its range input.
+     Bias and core split scales keep their original endpoints and direction. */
+  & .slider:not(.bias-slider,.core-slider) {
+    & :is(.slider-track-bg,.slider-fill) {
+      height:9px;border:0;border-radius:0;
+      mask-image:repeating-linear-gradient(118deg,#000 0 5.5px,transparent 5.5px 8px);
+    }
+    & .slider-track-bg {background:#8f1316;}
+    & .slider-fill {
+      background-image:linear-gradient(180deg,#b4ffcd 0 14%,#54ffac 14% 100%) !important;
+    }
+  }
+  & .limits-bubble .slider-track-wrap::before {
+    content:"";position:absolute;pointer-events:none;inset:1px 0 auto;height:3px;
+    background:var(--meter-ticks);opacity:.72;
+  }
+  & .slider input[type=range]::-webkit-slider-thumb {
+    background:var(--readout);border-radius:2px;border:2px solid #2a0904;
+    box-shadow:0 0 0 1px #ff9726;
+  }
+}
+
+:root[data-theme="cyberpunk"] body {
+  & .slider-track-bg,& .slider-fill {border-radius:0;}
+  & .slider input[type=range]::-webkit-slider-thumb {
+    border-radius:1px;background:var(--accent);border:1px solid #0c1013;
+    box-shadow:0 0 0 1px var(--accent);transform:scaleX(.65);
+  }
+  & :is(.bias-slider,.core-slider) input[type=range]::-webkit-slider-thumb {background:white;box-shadow:0 0 0 1px white}
+}
+
+/* One set of control states for routed pages, extensions and body teleports.
+   Paint inside the existing bounds: no sizing changes to the gamepad grid. */
+:root:is([data-theme="red-black"],[data-theme="cyberpunk"]) body {
+  & .settings-sections {--section-border:var(--console-line)}
+  & :is(.settings-section-tabs,.controller-page-tabs,.touch-mouse-tabs) > button:is(:enabled,:disabled) {
+    border-radius:var(--radius-ctrl);
+  }
+  & :is(.console-heading,.gyro-page-heading,.boot-heading,.radial-settings-page,.mwing,
+        .editor-heading,.editor-bar,.radial-editor-header,.gyro-simulation-heading,.workbench-header)
+        :is(h1,h2),
+  & .boot-workbench-top h2 {color:var(--console-heading)}
+
+  /* The title line occupies empty space only on the unpaired headings. */
+  & :is(.console-heading,.boot-heading):has(>h1:only-child)::after {
+    content:"";flex:1;min-width:0;height:9px;background:var(--console-rule);pointer-events:none;
+  }
+  & :is(.settings-section-tabs,.controller-page-tabs,.touch-mouse-tabs,.gyro-scene-tabs,
+        .custom-template-tabs,.mouse-policy-modes,.window-placement-options,.wall-ui .modes,
+        .wall-ui .speeds,.wall-ui .files,.persona-actions,.boot-mode-strip,.boot-scope) button,
+  & :is(.integrated-page-body,.mhome,.mwing,.editor-dialog,.boot-workbench,.gyro-simulation-window) .seg-btn {
+    border-radius:var(--radius-ctrl);
+    background:var(--plate);border-color:var(--console-line);color:var(--text-dim);
+  }
+  & :is(.settings-section-tabs,.controller-page-tabs,.touch-mouse-tabs,.gyro-scene-tabs,
+        .custom-template-tabs,.mouse-policy-modes,.window-placement-options,.wall-ui .modes,
+        .wall-ui .speeds,.wall-ui .files,.persona-actions,.boot-mode-strip,.boot-scope)
+        button:is([aria-pressed=true],.active):not(.offline),
+  & :is(.integrated-page-body,.mhome,.mwing,.editor-dialog,.boot-workbench,.gyro-simulation-window) .seg-btn.active {
+    color:var(--text-on-accent);background:var(--lit-tab) border-box;
+    border-color:transparent;box-shadow:none;
+    & :is(svg,.seg-main,.seg-detail,.inline-icon) {color:inherit}
+  }
+  & :is(.app-content,.standalone-body,.mwing,.boot-workbench,.editor-dialog,.keyboard-output-dialog,
+        .ts-native-window,.gyro-simulation-window,.radial-editor-window,.editor-backdrop,.y-ls-settings,.debug-panel)
+        button:not(.ymcc-switch,.chart-node-hit,.device-key,.gp-dpad-key,.controller-key,.radial-sector,.dd-option) {
+    border-radius:var(--radius-ctrl);
+  }
+  & :is(.app-content,.standalone-body,.mwing,.boot-workbench,.editor-dialog,.gyro-simulation-window,
+        .editor-backdrop,.radial-editor-window,.y-ls-settings) :is(input[type=text],input[type=number],select,textarea) {
+    background-color:var(--bg-input);color:var(--text);border-color:var(--console-line);border-radius:var(--radius-ctrl);
+  }
+
+  /* Preserve mixed, disabled and DC/danger semantics from SwitchControl.vue. */
+  & .ymcc-switch {
+    border-radius:var(--radius-ctrl);
+    & .ymcc-switch-track {border-radius:var(--radius-ctrl);border-color:var(--console-line);background:var(--bg-solid)}
+    & .ymcc-switch-knob {border-radius:1px;background:var(--text-dim);box-shadow:none}
+    &.on .ymcc-switch-track {background:var(--switch-color);border-color:var(--switch-color)}
+    &.on .ymcc-switch-knob {background:var(--text-on-accent)}
+    &.mixed:not(.on) .ymcc-switch-track {border-color:var(--switch-color);background:var(--accent-surface)}
+    &.mixed:not(.on) .ymcc-switch-knob {background:var(--switch-color)}
+  }
+  & :is(.app-content,.standalone-body,.mwing,.boot-workbench,.editor-dialog,.gyro-simulation-window,
+        .radial-editor-window,.editor-backdrop,.keyboard-output-dialog,.y-ls-settings) .dd .dd-trigger {
+    border-radius:var(--radius-ctrl);background:var(--bg-input);border-color:var(--console-line);
+    color:var(--text);
+  }
+  & .dd-trigger .dd-caret {color:var(--dd-accent,var(--accent))}
+  & :is(.launch-menu-item:not(.launch-menu-danger):hover,.opti-option-btn.selected,
+        .opti-option-btn:not(.uninstall):hover,.quick-app-page .topology-btn.on) {
+    background:var(--accent-surface);color:var(--accent);border-color:var(--accent);
+  }
+  & :is(.dd-menu.dd-menu,.menu-fly,.launch-menu,.mouse-backend-popover,.rule-context,
+        .game-rules-body,.output-picker:not(.output-library-overlay)) {
+    --dd-popup-menu-radius:var(--radius-card);
+    --dd-popup-option-radius:var(--radius-ctrl);
+    background:var(--bg-solid);border-color:var(--frame);border-radius:var(--radius-card);
+    backdrop-filter:none;box-shadow:0 9px 22px #0009;
+  }
+  & :is(.dd-menu,.menu-fly,.game-rules-body,.launch-menu,.lossless-menu,.y-menu-options) button {
+    border-radius:var(--radius-ctrl);
+  }
+  & .dd-menu .dd-option[data-hl=true]:enabled {
+    color:var(--text);background:var(--accent-surface);box-shadow:inset 3px 0 var(--dd-accent,var(--accent));
+  }
+  & .dd-menu .dd-opt-selected:not(.dd-opt-muted) {color:var(--dd-accent,var(--readout))}
+  & .dd-menu :is(.dd-group-heading,.dd-opt-sub) {color:var(--text-dim)}
+  & :is(.app-content,.mwing,.boot-workbench,.editor-dialog,.radial-editor-window,.gyro-simulation-window,
+        .editor-backdrop,.maintenance-modal,.debug-panel,.y-ls-settings) button:enabled:hover:not(.ymcc-switch,.device-key,.chart-node-hit,.danger) {
+    border-color:var(--accent);
+  }
+
+  /* :focus-visible and the product's navigation class only, not pointer focus. */
+  & .slider-track-wrap:has(input:enabled:is(.focused,:focus-visible)) {
+    outline:2px solid var(--accent);outline-offset:2px;border-radius:var(--radius-ctrl);box-shadow:none;
+  }
+  & .slider-track-wrap input[type=range].focused::-webkit-slider-thumb {box-shadow:0 0 0 2px var(--accent)}
+  & :is([data-gp-modal],.app-content,.standalone-body,.dd-menu,.mwing)
+      button:enabled:is(.focused,:focus-visible):not(.device-key,.chart-node-hit,.gp-dpad-key) {
+    outline:2px solid white;outline-offset:-3px;box-shadow:var(--focus-ring);
+  }
+  & :is(.app-content,[data-gp-modal]) button.ymcc-switch:is(:focus-visible,.focused):enabled {
+    outline-offset:-1px;
+  }
+}
+
+:root[data-theme="red-black"] body {
+  & .ymcc-switch.on .ymcc-switch-track {
+    background:repeating-linear-gradient(-57deg,#1b05042e 0 3px,transparent 3px 6px),var(--switch-color);
+  }
+  & :is(.console-heading,.gyro-page-heading,.boot-heading) h1 {text-shadow:0 0 6px #ff120544}
+  & .ymcc-switch.on .ymcc-switch-knob {background:#ffefd5;box-shadow:inset 0 0 0 1px #4d0a05}
+  & .ymcc-switch:not(.on,.mixed) .ymcc-switch-knob {background:#b4938c}
+}
+:root[data-theme="cyberpunk"] body {
+  & :is(.console-heading,.gyro-page-heading,.boot-heading) h1 {font-style:italic}
+  & .ymcc-switch-track .ymcc-switch-knob {
+    background-image:linear-gradient(135deg,var(--bg-solid) 3px,transparent 3px);
+  }
+  & .ymcc-switch.on .ymcc-switch-knob {
+    background-image:linear-gradient(-45deg,var(--switch-color) 4px,transparent 4px);
+  }
+  & .dd-trigger .dd-caret {color:var(--readout)}
+}
+
+/* Paint only product surfaces. Artwork, launch icons, illumination choices,
+   wallpapers and HUD content keep their own media and colors. */
+:root:is([data-theme="red-black"],[data-theme="cyberpunk"]) body {
+  & .app-root .integrated-page-body :is(.card,.fan-card):not(.custom-library-entry-card,.feedback-card),
+  & .app-content :is(.type-card,.debug-card,.radial-settings-card,.plugin-bubble,.steam-session-bar,
+       .startup-sections .common-summary,.startup-sections .settings-section-panel,.mhome .box,.recent-sleep,.sleep-group,
+       .sleep-time-table,.calibration-workbench,.feedback-bubble,.gyro-overview-card,.gyro-workflow-card),
+  & :is(.mwing .box,.mwing .allmetrics,.monitor-output-settings .card) {
+    border-color:var(--console-line);border-radius:var(--radius-card);
+    background:var(--console-frame);box-shadow:var(--skin-edge);backdrop-filter:none;
+  }
+  & :is(.app-root .integrated-page-body,.app-content,.mwing)
+    :is(.card .card,.node-card,.row-card,.usbip-prompt-card,.screen-touchpads-bubble,
+       .controller-channel,.backend-bubble,.mouse-rule-editor,.desktop-mouse-profile,
+       .custom-key-row,.gyro-stick-preview,.gyro-flow-summary,.gyro-gate,.settings-section-basics,
+       .sleep-file-estimate,.wall-ui .tune,.version-strip,.update-progress-panel,.download-box,
+       .profile-editing-notice,.scaleBox,.monitor-metric-region,.launch .app,.launch .chooser) {
+    background:var(--plate);border-radius:var(--radius-card);border-color:var(--console-line);
+  }
+  & .app-content :is(.profile-editing-notice,.controller-preview-host,.gyro-stick-preview,
+      .chart-wrap,.visual-well,.feedback-card .pad-stage,.boot-mode-cards,.launch-icon,
+      .wallpaper-preview-frame,.steam-console .art-clip,.steam-console .library-bubble) {
+    border-color:var(--console-line);border-radius:var(--radius-card);
+  }
+  & :is(.app-content,.mwing,.gyro-simulation-window) :is(.card-title,.bar>strong,.mhome .box>b,
+      .monitor-master .toggle-label,.boot-current strong,.recent-sleep header strong,.feedback-title-row strong,
+      .sleep-group-head strong,.axis-heading strong,.launch-apps-head .sub-title,.type-card h3,.feedback-title-row h3) {
+    color:var(--text);
+  }
+  & :is(.app-content,.mwing) :is(.card-title,.sub-title,.settings-section-heading,.sleep-time-label) :is(svg,.inline-icon) {
+    color:var(--signal);
+  }
+  & .app-content :is(.settings-section-heading,.sleep-time-head,.sleep-group-head,.recent-sleep header,
+      .gyro-workflow-section,.mouse-rule-list,.controller-page-tabs,.type-card .type-row,.controller-heading-actions,
+      .settings-section-panel,.gyro-info-row,.sleep-time-row,.feedback-title-row,.touchpad-master,.monitor-switches) {
+    border-color:var(--console-line);
+  }
+  & .app-content :is(.settings-section-panel,.settings-section-bank-actions) {border-radius:var(--radius-card)}
+  & :is(.app-content,.mwing) :is(.type-card .type-row strong,.field-label,.mouse-settings-hint,
+      .corehint,.recent-sleep header,.controller-current-persona,.controller-feature-status,
+      .touch-mouse-persona,.guard-option small,.shortcut-empty,.quick-sub,.legend,.display-control-label,.sc-detail) {
+    color:var(--text-dim);
+  }
+  & .app-content :is(.shortcut-editor-open,.gyro-simulation-open,.vibrate-button,.boot-panel-reload,
+      .plugin-stack .micro,.steam-power-button,.appearance-edit,.appearance-refresh,.mapping-button,
+      .custom-layout-open,.mouse-rule-heading button,.fan-log-action,.monitor-data-level,.wake-dialog button,
+      .release-actions button,.quick-btn,.add-app-btn:not(.restore-default-btn),.topology-btn,.support-links button,
+      .launch-apps-head .add-app-btn:not(.restore-default-btn),.debug-card .action-btn,.radial-settings-card button) {
+    border-color:var(--console-line);color:var(--text);background:var(--plate);
+  }
+  & .app-content :is(.shortcut-editor-open,.gyro-simulation-open,.steam-power-button,.mapping-button,
+      .mouse-backend-buttons button.active,.release-actions button[aria-pressed=true],
+      .radial-settings-card button[aria-pressed=true],.launch .app button[aria-pressed=true]) {
+    background:var(--accent-surface);color:var(--accent);border-color:var(--accent-border);
+  }
+  & .app-content :is(.shortcut-count,.controller-channel .channel-count,.gyro-rate-values b,
+      .boot-current b,.disk-stats b,.version-strip strong,.sleep-file-estimate strong,
+      .custom-library-summary strong,.recent-sleep .session>b,.appearance-count,.gyro-virtual-status.on) {
+    color:var(--readout);
+  }
+
+  /* Fan graph: style the original series and scale, not the live position or hit layer. */
+  & .fan-control-page {
+    & .controls-card .stats {border-color:var(--frame)}
+    & .controls-card .stats b:has(em) {color:var(--readout)}
+    & .stats em {color:var(--signal)}
+    & .chart-wrap {background:var(--console-grid)}
+    & .fan-chart>g:not(.live-mark)>path {stroke:var(--console-line)}
+    & .fan-chart>g:not(.live-mark)>circle {fill:var(--bg-solid);stroke:var(--accent)}
+    & .fan-chart .number {fill:var(--text)}
+    & .chart-card .node-card.active .dd-trigger:enabled {border-color:var(--accent-border)}
+    & .fan-status-banner.supported strong {color:var(--readout)}
+  }
+
+  /* Controller, motion and touch surfaces. The actual device artwork is not recolored. */
+  & :is(.controller-page,.gyro-integrated-page,.touch-mouse-page,.gyro-simulation-window) {
+    & :is(.persona-block,.gyro-signal,.gyro-preset-field,.axis-column,.feedback-card,
+       .gyro-info-row,.gyro-workflow-section,.touchpad-master,.custom-template-row) {border-color:var(--console-line)}
+    & :is(.controller-preview-host,.visual-well,.gyro-stick-preview,.pad-stage) {background:var(--console-grid)}
+    & :is(.calibration-scope,.mouse-mode-backends,.mouse-rule-empty,.controller-channel-list,
+       .shortcut-empty,.touchpad-memory-note,.screen-touchpad-feedback) {border-color:var(--console-line)}
+    & :is(.gyro-flow-summary,.backend-bubble,.shortcut-empty,.custom-key-list,.axis-column) {
+      background-color:var(--bg-panel);border-radius:var(--radius-card);
+    }
+    & :is(.gyro-signal.powered,.controller-output-status .online) {color:var(--counter)}
+    & [data-tone=on] .channel-led {background:var(--counter)}
+    & :is(.persona-btn.offline,.gyro-state.unavailable) {color:var(--text-dim)}
+    & .controller-channel[data-feature=gyro][aria-pressed=true] {border-color:var(--accent-border)}
+    & .availability-chip.available {border-color:var(--accent-border);color:var(--readout)}
+  }
+
+  /* Steam settings chrome is separate from the depicted Steam/Decky screens. */
+  & .steam-console {
+    & .card.custom-library-entry-card.pair {background:transparent;border-color:transparent;box-shadow:none;backdrop-filter:none}
+    & :is(.library-bubble,.state-card,.link-options) {background:var(--console-frame);border-color:var(--console-line);border-radius:var(--radius-card)}
+    & .custom-library-summary>div {background:var(--bg-input);border-color:var(--console-line);border-radius:var(--radius-ctrl)}
+    & .custom-library-open-button {background:var(--lit-tab) border-box;color:var(--text-on-accent);border-color:transparent}
+    & .custom-library-open-button svg {color:inherit}
+    & :is(.custom-library-subtitle,.plugin-copy small) {color:var(--text-dim)}
+    & .theme-grid>div {border-color:var(--console-line);background:var(--plate);border-radius:var(--radius-ctrl)}
+    & :is(.plugin-line,.steam-quick-mapping,.steam-option-row) {border-color:var(--console-line)}
+    & .store-icon {background:var(--bg-input);border-radius:var(--radius-ctrl)}
+    & :is(.sc-action,.mapping-value,.decky-repair-button,.steam-wallpaper-download-now) {color:var(--readout)}
+  }
+  & .startup-sections {
+    & :is(.boot-mode-cards,.boot-current,.boot-panel-actions button,.launch .start,.common-summary,
+        .startup-setting-list,.boot-mute) {border-color:var(--console-line);border-radius:var(--radius-card)}
+    & .boot-mode-cards {background:var(--bg-nav)}
+    & .boot-mode-cards button:not([aria-pressed=true]) {color:var(--text-dim)}
+    & .boot-panel-actions button:not(.primary) {background:var(--plate);color:var(--text)}
+    & :is(.boot-panel-actions button.primary,.launch button.add) {
+      color:var(--text-on-accent);background:var(--lit-tab) border-box;border-color:transparent;
+    }
+    & .launch button:not(.add,.remove,[aria-pressed=true]) {background:var(--bg-input);color:var(--text);border-color:var(--console-line)}
+    & .launch .play svg {color:var(--accent)}
+  }
+
+  & .sleep-console {
+    & :is(.sleep-time-head,.sleep-scale,.sleep-power-grid,.sleep-hibernate-size,.guard-option) {border-color:var(--console-line)}
+    & :is(.sleep-time-head,.sleep-static-action,.sleep-file-estimate) {background:var(--bg-input);border-radius:var(--radius-ctrl)}
+    & .recent-sleep .session:not(:last-child) {border-color:color-mix(in srgb,var(--console-line) 60%,transparent)}
+    & .recent-sleep .mode {color:var(--signal)}
+    & .recent-sleep .strategy.triggered {color:var(--counter)}
+    & .supply-label.ac {color:var(--accent)}
+    & .supply-label.dc {color:var(--dc-accent)}
+  }
+  & :is(.mhome,.mwing) {
+    & :is(.hw-buttons button,.cpu-entry,.eco,.pair.links .entry,.pair.foot button,.chips button,.action-btn) {
+      border-color:var(--console-line);background:var(--plate);color:var(--text);
+    }
+    & .pair.links .entry svg {color:var(--signal)}
+    & .pair.links .entry.lit small {color:var(--text-dim)}
+    & :is(.entry.lit,.hw-data[aria-checked=true],.eco[aria-pressed=true],.cpu-entry.enabled,
+        .chips button[aria-checked=true],.cpu-limit.enabled .dd-trigger) {
+      color:var(--accent);background:var(--accent-surface);border-color:var(--accent-border);
+    }
+    & :is(.region>strong,.region>b,.scaleBox b,.monitor-compact-title strong) {color:var(--readout)}
+    & :is(.pair,.region,.allmetrics) {border-color:var(--console-line)}
+    & .chips button[aria-checked=true] i {color:var(--counter)}
+    & .region .chips button:not([aria-checked=true]) {color:var(--text-dim)}
+    & .cpu-alerts .cpu-entry.enabled {border-color:var(--accent);background:var(--accent-surface)}
+  }
+  & .settings-console-page {
+    & .release-box .version-strip .action-btn {background:var(--accent-surface);border-color:var(--accent-border);color:var(--accent)}
+    & .version-strip span {color:var(--text-dim)}
+    & .support-settings-card .feedback-qq-number {color:var(--readout)}
+    & .support-settings-card .out-arrow {color:var(--text-dim)}
+    & .wall-ui .options {border-color:var(--console-line)}
+    & .wall-ui :is(.wallpaper-preview-label,.expand-wall) {background:var(--bg-solid);border-color:var(--frame);color:var(--text)}
+  }
+  & :is(.app-content,.gyro-simulation-window) {
+    & :is(.calibration-panel,.gyro-stick-preview) svg :is(radialGradient,linearGradient) stop {
+      stop-color:color-mix(in srgb,var(--text) 17%,var(--bg-input));
+    }
+    & :is(.calibration-panel,.gyro-stick-preview) svg :is(radialGradient,linearGradient) stop:last-child {stop-color:var(--bg-panel)}
+    & :is(.calibration-panel,.gyro-stick-preview) svg :is(radialGradient,linearGradient)[id$="-recess"] stop:first-child {stop-color:var(--bg-solid)}
+    & .gyro-space-caption {border-color:var(--console-line)}
+    & .trigger-visual rect[fill="#101a29"] {fill:var(--bg-solid);stroke:var(--console-line)}
+    & .gyro-signal.powered .toggle-desc {color:var(--counter)}
+    & .calib-btn {border-color:var(--console-line);background:var(--plate)}
+    & :is(.axis-letter,.drag-hint,.trigger-caption) {fill:var(--text-dim)}
+  }
+  & .app-content :is(.fan-card .stats,.controller-channel-list,.session,.recent-sleep header,.boot-current) {
+    font-variant-numeric:tabular-nums;
+  }
+  & .app-content :is(.recent-sleep header,.boot-mode-cards,.gyro-gate,.controller-channel-list) {
+    background:var(--console-hero);border-radius:var(--radius-ctrl);
+  }
+  & .app-content .boot-mode-cards .boot-mode-media {background-color:var(--bg-solid)}
+  & .app-content .controller-page .controller-channel-list .controller-channel {
+    background-color:color-mix(in srgb,var(--bg-panel) 84%,transparent);
+  }
+  & .app-content .fan-control-page .fan-card.controls-card {
+    background:var(--console-tick) left 12px top / 54px 3px no-repeat,
+      var(--console-hero) top / 100% 48% no-repeat,var(--instrument-panel);
+  }
+  /* Give long labels room before the switch, chart and chip grid.
+     Do not reduce the font, the switch size or its hit area. */
+  & .fan-control-page:lang(en) .prefs {
+    grid-template-columns:1fr 1.21fr;gap:10px;
+    & .toggle-row {gap:4px;white-space:normal}
+    & .toggle-label {line-height:1.13;text-wrap:balance;overflow-wrap:normal}
+  }
+  & .fan-control-page:lang(en) .node-grid {grid-template-columns:3.2em repeat(4,minmax(0,1fr));gap:4px}
+  & .gyro-simulation-editor .gyro-gate {
+    grid-template-columns:1.15fr 1fr;gap:8px;
+    & .gyro-signal {gap:5px;padding-right:6px}
+    & .toggle-row {gap:4px}
+  }
+  & .mwing:lang(en) .region {grid-template-columns:4.6em minmax(0,1fr)}
+  & .mwing:lang(en) .chips button {padding-inline:2px}
+  & .mwing:lang(en) .chips button[aria-checked=false] i {display:none}
+  & .controller-page:lang(en) .controller-channel-list.linked {
+    grid-template-columns:1.05fr 1.07fr 1fr;gap:4px;
+    & .controller-channel {padding-inline:3px;gap:3px}
+    & .channel-name {white-space:normal;text-wrap:balance;line-height:1.12}
+  }
+  & .quick-app-page {
+    & .launch-card {border-color:var(--console-line);background-color:transparent;color:var(--text)}
+    & .launch-icon {background-color:var(--bg-input)}
+    & .display-block .sub-head button {border-color:var(--console-line);background:var(--plate);color:var(--text)}
+    & .music-folder-btn {background:var(--accent-surface);border-color:var(--accent-border)}
+  }
+}
+
+:root[data-theme="red-black"] body {
+  & .fan-control-page .controls-card .stats b:has(em) {
+    font-family:"YMCC Seven",var(--unit-face,"Segoe UI"),sans-serif;
+    font-weight:400;font-synthesis:none;
+    letter-spacing:.035em;text-shadow:0 0 4px #ff870944;
+  }
+  & .fan-control-page .fan-chart>polyline {stroke:var(--counter)}
+  & .fan-control-page .fan-chart #fan-shade stop {stop-color:var(--counter)}
+  & .fan-control-page .chart-wrap {box-shadow:inset 0 0 0 1px #681e12}
+  & :is(.controller-page,.gyro-integrated-page,.touch-mouse-page) .profile-editing-notice {
+    background:var(--stripes) left / 5px 100% no-repeat,var(--plate);
+  }
+}
+:root[data-theme="cyberpunk"] body {
+  & .fan-control-page .fan-chart>polyline {stroke:var(--readout)}
+  & .fan-control-page .fan-chart #fan-shade stop {stop-color:var(--readout)}
+  & :is(.controller-page,.gyro-integrated-page,.touch-mouse-page) .profile-editing-notice {
+    box-shadow:inset 3px 0 var(--accent);
+  }
+}
+
+/* Secondary workspaces may be teleported to body, the Y dock or a standalone
+   WebView. Use their own roots, not the current sidebar page as the gate. */
+:root:is([data-theme="red-black"],[data-theme="cyberpunk"]) body {
+  & :is(.mwing.mwing,.monitor-editor-window,.boot-workbench,.editor-dialog.editor-dialog,
+       .editor-backdrop .editor,.keyboard-output-dialog,.ts-native-window,
+       .radial-editor-window,.gyro-simulation-window,.debug-panel) {
+    background:var(--bg-solid);border-color:var(--console-line);color:var(--text);
+    backdrop-filter:none;
+  }
+  & :is(.mwing,.monitor-editor-window,.boot-workbench,.editor-dialog,.editor-backdrop .editor,
+       .keyboard-output-dialog,.ts-native-window,.radial-editor-window,.gyro-simulation-window,.debug-panel) {
+    & :is(.editor-top,.editor-header,.boot-workbench-top,.workbench-header,.radial-editor-header,
+         .gyro-simulation-heading,.monitor-compact-heading,.workbench-footer,.radial-editor-footer,
+         .boot-workbench-columns>aside,.editor-pane,.results-pane,.radial-editor-list,
+         .radial-editor-properties,.gyro-simulation-preview,.editor-scroll,.boot-workbench>footer) {
+      border-color:var(--console-line);background-color:var(--bg-panel);
+    }
+    & :is(.editor-bubble,.status-bubble,.editor-layout .card,.action-management-dock,
+         .watt-timeline,.score-table-wrap,.rule-context,.boot-module:not(.single),.boot-origin-warning,
+         .boot-fields,.input-panel .backend-panel,.monitor-panel,.radial-editor-workbench,.mapping-controls,
+         .profile-controls,.sliders,.calibration-panel,.gyro-workflow-card,.gyro-overview-card) {
+      background:var(--console-frame);border-color:var(--console-line);border-radius:var(--radius-card);
+      box-shadow:none;backdrop-filter:none;
+    }
+    & :is(.mirror-selection,.creation-guide,.rule-item,.output-summary,.binding,.child-list,
+         .preview-selector,.score-table thead,.score-table tr.current,.monitor-data-editor) {
+      background-color:var(--bg-input);border-color:var(--console-line);border-radius:var(--radius-ctrl);
+    }
+    & :is(.header-actions button,.editor-actions button,.global-action,.small-action,.rule-pagination button,
+         .boot-mode-fields button,.boot-workbench-top>button,.boot-workbench>footer button,.radial-editor-list button,
+         .radial-editor-properties button,.gyro-simulation-heading button,.mapping-controls button,.sweep-button,
+         .baseline-button,.workbench-header button,.machine-picker button,.editor-close-actions button,.creation-controls button,
+         .output-choice,.monitor-editor-close):not(.ymcc-switch,.dd-trigger,.danger,.primary,.remove-child,[aria-pressed=true],.active) {
+      background:var(--plate);color:var(--text);border-color:var(--console-line);
+    }
+    & :is(.boot-workbench-columns nav button,.boot-mode-fields button,.layers button,.controller-channel,
+        .radial-editor-list button,.output-choice,.rule-item,.binding button,.mapping-controls button)
+        :is(.inline-icon,.app-icon) {color:inherit}
+    & :is(.boot-mode-fields button,.layers button,.rule-item,.binding button,.mapping-controls button,
+        .output-choice,.radial-editor-list button):is([aria-pressed=true],.selected,.active):not(.ymcc-switch) {
+      color:var(--accent);background:var(--accent-surface);border-color:var(--accent-border);
+    }
+    & :is(.primary,.apply,.small-action.new-action,.boot-workbench-columns nav button[aria-pressed=true],
+        .creation-next,.creation-finish,.save-current) {
+      color:var(--text-on-accent);background:var(--lit-tab) border-box;border-color:transparent;
+    }
+    & :is(.eyebrow,.editor-heading strong,.ts-game-name,.workbench-label,.boot-mode-fields .summary b,
+         .editor-save-state,.monitor-compact-title strong,.boot-module h3,.gyro-preview-entry) {color:var(--readout)}
+    & :is(.boot-field,.boot-module,.gyro-scene-viewport,.table-heading,.machine-bar,.score-table tr,
+         .score-table th,.score-table td,.editor-global-actions,.mirror-legend,.rule-list,.keyboard-grid) {
+      border-color:var(--console-line);
+    }
+    & :is(.mirror-stage,.wheel-stage,.editor-body .controller) {background:var(--console-grid)}
+    & .mirror-legend .live-dot {background:var(--counter)}
+    & .gyro-scene-tabs button.active {color:var(--text-on-accent);background:var(--lit-tab) border-box}
+    & .gyro-scene-viewport {border-color:var(--frame)}
+    & .gyro-game-pedal:not(.held) {background:var(--plate);color:var(--text);border-color:var(--console-line)}
+    & .gyro-play-button:not(.active) {background:var(--lit-tab) border-box;color:var(--text-on-accent);border-color:transparent}
+  }
+  & .boot-workbench {
+    & .boot-workbench-columns nav button:not([aria-pressed=true]) {background:transparent;color:var(--text-dim)}
+    & .boot-module.single {background:transparent}
+    & .boot-module .details {color:var(--text)}
+    & .boot-module :is(.details small,.corehint) {color:var(--text-dim)}
+    & .boot-module :is(.pair.tune,.monitor>section,.input-panel .current,.input-panel .providers) {
+      background:var(--plate);border-color:var(--console-line);border-radius:var(--radius-card);
+    }
+    & .boot-module .monitor [aria-pressed=true] i {background:var(--counter);box-shadow:none}
+    & .boot-mode-fields .summary {border-color:var(--console-line)}
+    & .boot-module .boot-power-side button[aria-pressed=true] {box-shadow:inset 3px 0 currentColor}
+    & .boot-module .boot-power-side button:last-child[aria-pressed=true] {color:var(--dc-accent);border-color:var(--dc-accent)}
+    & .boot-workbench-top .boot-mode-strip button[aria-pressed=true] {color:var(--text-on-accent);background:var(--lit-tab) border-box;border-color:transparent}
+    & .boot-config-scroll .boot-module .boot-fields {background:var(--instrument-panel)}
+    & .boot-module .boot-mode-fields :is(.details .tune,.input-panel .backend-panel) {background:var(--console-grid)}
+    & .boot-module :is(.line,.details,.pair,.corehint,.boot-field,.templates,.shared-quick) {border-color:var(--console-line)}
+    & :is(.boot-mode-fields,.boot-power-side) button[aria-pressed=true] {
+      color:var(--accent);background:var(--accent-surface);border-color:var(--accent-border);
+    }
+  }
+  & .ts-native-window {
+    & :is(.score-table thead,.score-table th) {background:var(--bg-input)}
+    & .score-table tr.current {background:var(--accent-surface)}
+    & .results-pane .watt-timeline {background:var(--console-grid)}
+    & .dd-trigger {border-color:var(--console-line)}
+    & .watt-scrubber input::-webkit-slider-runnable-track {
+      background:linear-gradient(to right,var(--counter) var(--watt-position),var(--console-line) var(--watt-position));
+      border-radius:1px;
+    }
+    & .watt-scrubber input::-webkit-slider-thumb {
+      background:var(--readout);border:2px solid var(--bg-solid);box-shadow:0 0 0 1px var(--accent);border-radius:2px;
+    }
+    & :is(.ab-legend span,.watt-ticks,.watt-timeline-heading label,.watt-timeline-heading small,
+        .chart-header strong small,.chart-scores,.chart-scores b,.row-watt small,.score-table th,
+        .score-table .reference-number,.score-table .table-arrow,.score-table .equal) {color:var(--text-dim)}
+    & .watt-timeline-heading strong {color:var(--readout)}
+    & .chart.gpu {--curve-color:var(--counter)}
+    & .chart.cpu {--curve-color:var(--signal)}
+    & .chart .chart-header strong {color:var(--curve-color)}
+    & .chart .curve-b {stroke:var(--curve-color)}
+    & .chart .current-dot {fill:var(--curve-color);stroke:var(--bg-solid)}
+    & .chart .chart-axis line {stroke:var(--console-line)}
+    & .chart .chart-axis text {fill:var(--text-dim)}
+    & .score-table .current th {color:var(--readout)}
+    & .ab-legend .legend-b i {border-color:var(--counter)}
+
+    /* Allocate the three numeric columns by their actual content. The fixed
+       15/28/28/29 split can paint a second delta on top of the first. */
+    & .results-pane .score-table-wrap {overflow:auto;scrollbar-color:var(--frame) transparent;background:var(--bg-solid)}
+    & .score-table {
+      table-layout:auto;
+      & col {width:auto!important}
+      & :is(td,th) {padding-inline:2px;--panel-text-min:var(--ymcc-note-text)}
+      & thead th:last-child {white-space:normal;line-height:1.12}
+      & td:last-child span {margin-left:3px}
+      & .table-arrow {margin-inline:1px}
+      & .table-percent {margin-left:2px}
+      & .row-watt {padding-inline:1px}
+    }
+    & .frequency-summary .frequency-heading:lang(en) {gap:2px}
+    & .frequency-heading:lang(en) .turbo-badge {padding-inline:2px}
+    & .parameter-summary:lang(en)>div {padding-inline:1px}
+  }
+
+  /* Only tint the panel inside a shade; never make a full-screen modal opaque. */
+  & :is(.maintenance-modal>section,.boot-notice-overlay>div,.boot-support-overlay>div,.sleep-confirm,
+       .ts-confirm-dialog,.music-folder-notice,.appearance-reset-dialog,.diagnostic-log-delete-dialog,
+       .profile-remove-dialog,.editor-close-dialog,.reset-confirm,.y-ls-settings,.quick-dialog,
+       .trainer-menu,.lossless-menu,.value-scan,.output-library-overlay .output-action-grid) {
+    color:var(--text);border-radius:var(--radius-card);border-color:var(--frame);
+    background:var(--console-frame),var(--bg-solid);
+    box-shadow:0 12px 32px #0009;
+    & :is(h2,h3,.rc-title,.quick-dialog-title) {color:var(--text)}
+    & :is(p,.rc-desc):not([role=alert],.error,.danger) {color:var(--text-dim)}
+    & button:not(.ymcc-switch,.dd-trigger,.danger,.primary,.uninstall) {border-radius:var(--radius-ctrl)}
+  }
+  & .y-ls-settings footer button:first-child {
+    color:var(--text-on-accent);background:var(--lit-tab) border-box;border-color:transparent;
+  }
+  & :is(.y-menu-options,.menu-fly,.game-speed-list.dd-menu,.game-rules-body) {
+    /* Override the shared Y menu's fixed blue outline and radius. */
+    border-color:var(--frame)!important;border-radius:var(--radius-card)!important;
+    & button {border-radius:var(--radius-ctrl)!important}
+  }
+  & :is(.boot-notice-overlay,.boot-support-overlay,.editor-close-dialog,.sleep-confirm,.maintenance-modal,
+       .ts-confirm-dialog,.appearance-reset-dialog,.reset-confirm,.diagnostic-log-delete-dialog,.profile-remove-dialog,
+       .keyboard-output-dialog,.output-picker,.y-ls-settings,.value-scan) {
+    & button:not(.ymcc-switch,.dd-trigger,.primary,.danger,.uninstall,.active,[aria-pressed=true]) {
+      border-color:var(--console-line);
+    }
+    & button:is(.active,[aria-pressed=true]):not(.ymcc-switch,.danger,.uninstall) {
+      background:var(--accent-surface);border-color:var(--accent);color:var(--accent);
+    }
+  }
+}
+
+/* The Steam quick-menu guide is a live image, not a generic card. Its two
+   grid rows share a moving art layer. Trim only the frame; leave the stage,
+   hit targets, masks between rows, and Decky animation geometry alone. */
+:root:is([data-theme="red-black"],[data-theme="cyberpunk"]) .steam-console .custom-library-entry-card.pair {
+  & .tap-story {
+    border-radius:var(--radius-card);
+    border-color:var(--frame);
+  }
+  & .tap-story::after {
+    content:"";position:absolute;inset:0;z-index:3;pointer-events:none;
+    border-radius:inherit;
+  }
+}
+:root[data-theme="red-black"] .steam-console .custom-library-entry-card.pair .tap-story::after {
+  background:
+    var(--console-tick) left 12px top / 54px 3px no-repeat,
+    var(--stripes) right 12px bottom / 40px 3px no-repeat,
+    linear-gradient(135deg,var(--bg-solid) 5px,var(--signal) 5px 6px,transparent 6px),
+    linear-gradient(-45deg,var(--bg-solid) 5px,var(--accent) 5px 6px,transparent 6px);
+}
+:root[data-theme="cyberpunk"] .steam-console .custom-library-entry-card.pair .tap-story::after {
+  background:
+    linear-gradient(135deg,var(--accent) 6px,transparent 6px),
+    linear-gradient(-45deg,var(--accent) 6px,transparent 6px),
+    linear-gradient(var(--accent) 0 0) left top / 31px 2px no-repeat,
+    linear-gradient(var(--readout) 0 0) left 35px top / 5px 2px no-repeat,
+    linear-gradient(var(--accent) 0 0) right bottom / 38px 2px no-repeat;
+}

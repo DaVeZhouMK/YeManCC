@@ -1,8 +1,9 @@
 // Production 1% LOW admission/display proof. Native rows come from the real
 // Output class using synthetic observations only; sampleRtss is never called.
 import fs from 'node:fs';import path from 'node:path';import crypto from 'node:crypto';import assert from 'node:assert/strict';
-import {createRequire} from 'node:module';import {pathToFileURL} from 'node:url';import {spawnSync} from 'node:child_process';
-import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+import {createRequire} from 'node:module';import {pathToFileURL} from 'node:url';import {trackChild} from './fixtures/monitor_native_publication.mjs';
+import {pinMonitorBuild} from './fixtures/baseline_build_storage.mjs';
+import {monitorWorkspaceMsvc} from './fixtures/monitor_workspace_msvc.mjs';
 import {withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
 const currentOnly=process.argv[2]==='--current-only';
 assert.equal(process.argv.length,currentOnly?3:2,'Expected --current-only or no arguments');
@@ -12,19 +13,31 @@ async function runFixture(evidence) {
  if(!currentOnly)fs.accessSync(path.join(baseline,'src/bridge/monitorFrameTime.ts'),fs.constants.R_OK);
  const receipt=evidence&&path.join(evidence,'FPS1-PROOF-RESULT.json');
  if(receipt)assert(!fs.existsSync(receipt),'FPS1 proof receipt already exists');
- return withHwinfoFixtureOutput(null,'fps1-proof',async(out,env)=>{
+ const child=trackChild();
+ return withHwinfoFixtureOutput(null,'fps1-proof',async out=>{
  const task=out;
  const tempKeys=['TEMP','TMP','TMPDIR','ESBUILD_TEMP_DIR'];
  const saved=new Map(tempKeys.map(key=>[key,process.env[key]]));
  for(const key of tempKeys)process.env[key]=out;
- for(const key of Object.keys(env))if(/^(CL|_CL_|LINK|_LINK_|LIBPATH|VSCMD_DEBUG)$/i.test(key))delete env[key];
- env.VSCMD_SKIP_SENDTELEMETRY='1';
 const{build,stop}=createRequire(root+'/package.json')('esbuild'),io=globalThis.__fps1ProofIO={},pins={},checks=[],operations={},traces={};const hash=data=>crypto.createHash('sha256').update(data).digest('hex');
 try {
 const nativePins=Object.fromEntries(['native/monitor_frame_output.h','native/monitor_frame_time.h','native/monitor_freshness.h','deps/json/json.hpp'].map(file=>[file,hash(fs.readFileSync(file))]));
 const program=`#define NOMINMAX\n#include <windows.h>\n#include <string>\n#include <fstream>\n#include "json.hpp"\nusing json=nlohmann::json;\n#include "${root.replaceAll('\\','/')}/native/monitor_frame_output.h"\nint main(int argc,char**argv){if(argc!=2)return 2;using namespace ymcc::monitorframe;Output o;constexpr uint64_t base=1700000000000ULL;json rows=json::array();o.bind(77,99,base-1000);o.hardware(base/1000,120,88,20,30,"game",base,8.3,1000);\nfor(uint64_t delta=0;delta<=6500;delta+=100){const auto at=base+delta;if(delta&&delta%1000==0)o.hardware(at/1000,120,-1,20,30,"game",at,8.3,1000);rows.push_back({{"now",at},{"expectedLow",delta<5000?88:-1},{"fps",o.packet(at)}});}\no.hardware((base+7000)/1000,120,0,20,30,"game",base+7000,8.3,1000);rows.push_back({{"now",base+7000},{"expectedLow",0},{"fps",o.packet(base+7000)}});\no.bind(78,100,base+8000);rows.push_back({{"now",base+8000},{"expectedLow",-1},{"fps",o.packet(base+8000)}});\no.hardware((base+9000)/1000,120,44,20,30,"new game",base+9000,8.3,3000);rows.push_back({{"now",base+9000},{"expectedLow",44},{"fps",o.packet(base+9000)}});std::ofstream(argv[1])<<rows.dump(2);}\n`;
-fs.writeFileSync(path.join(task,'native-proof.cpp'),program);const cmd=path.join(task,'build-native-proof.cmd');fs.writeFileSync(cmd,calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat')+'cl /nologo /std:c++20 /utf-8 /EHsc "'+path.join(task,'native-proof.cpp')+'" /I"'+root+'\\deps\\json" /Fo"'+path.join(task,'native-proof.obj')+'" /Fe"'+path.join(task,'native-proof.exe')+'"\r\nif errorlevel 1 exit /b 1\r\n"'+path.join(task,'native-proof.exe')+'" "'+path.join(task,'NATIVE-PROOF-ROWS.json')+'"\r\nexit /b %errorlevel%\r\n');
-const native=spawnSync('cmd.exe',['/d','/s','/c','""'+cmd+'""'],{cwd:out,env,windowsVerbatimArguments:true,encoding:'utf8',windowsHide:true,timeout:55000,maxBuffer:2e6});fs.writeFileSync(path.join(task,'NATIVE-BUILD.log'),(native.stdout||'')+(native.stderr||''));assert.equal(native.status,0,native.stdout+'\n'+native.stderr);
+const {vc,env}=monitorWorkspaceMsvc(task);
+const deadline=performance.now()+55000;
+const invoke=(command,args)=>{
+ const timeout=Math.floor(deadline-performance.now());
+ assert(timeout>0,'FPS1 native budget exhausted');
+ const r=child.run(command,args,{cwd:task,env,encoding:'utf8',windowsHide:true,timeout,maxBuffer:2e6});
+ assert.equal(r.status,0,((r.stdout||'')+(r.stderr||'')).slice(-2400));
+};
+fs.writeFileSync(path.join(task,'native-proof.cpp'),program,{flag:'wx'});
+invoke(vc,['/nologo','/std:c++20','/utf-8','/EHsc','native-proof.cpp','/I'+path.join(root,'deps/json'),
+ '/Fofps1-native.obj','/Fefps1-native.exe']);
+const linked=pinMonitorBuild(task,'fps1-native');
+linked.releaseObject();
+invoke(path.join(task,'fps1-native.exe'),[path.join(task,'NATIVE-PROOF-ROWS.json')]);
+linked.retire(false);
 const nativeRows=JSON.parse(fs.readFileSync(path.join(task,'NATIVE-PROOF-ROWS.json')));
 assert.equal(nativeRows.length,69);
 async function load(side){const base=side==='before'?baseline:root,h=io[side]={now:200000,cadence:0},ref='globalThis.__fps1ProofIO['+JSON.stringify(side)+']';const plugin={name:'fps1-proof-'+side,setup(b){b.onResolve({filter:/^\.\/(ipc|api|monitorAppliedTdp)$/},a=>({path:a.path,namespace:'inert'}));b.onLoad({filter:/.*/,namespace:'inert'},a=>({loader:'ts',contents:a.path==='./ipc'?'export async function invoke(){throw Error("No IPC")}export function on(){return()=>{}}':a.path==='./api'?'export const fs={};':'export function advanceMonitorTdpDisplay(){}export function subscribeMonitorTdpState(){return()=>{}}'}));b.onLoad({filter:/\.ts$/},a=>{let text=fs.readFileSync(a.path,'utf8');(pins[side]??={})[path.relative(base,a.path).replaceAll('\\','/')]=hash(text);if(a.path.endsWith('monitorFrameTime.ts')){const mark='export function monitorProducerLifetimeMs(period: unknown): number | null {';assert.equal(text.split(mark).length,2);text=text.replace(mark,mark+' ++'+ref+'.cadence;');}return{contents:text,loader:'ts',resolveDir:path.dirname(a.path)};});}};const contents=['monitorData','monitorHudModel','monitorFrameTime','monitorHudFreshness'].map(name=>'export * from '+JSON.stringify(path.join(base,'src/bridge/'+name+'.ts'))+';').join('\n');const built=await build({stdin:{contents,resolveDir:root,loader:'ts'},bundle:true,write:false,format:'esm',platform:'node',plugins:[plugin]}),file=path.join(out,side+'.mjs');fs.writeFileSync(file,built.outputFiles[0].text);return{m:await import(pathToFileURL(file).href+'?'+Date.now()),h};}
@@ -57,7 +70,7 @@ console.log(JSON.stringify({ok:true,baselineStatus,cases:checks.length,operation
    delete globalThis.__fps1ProofIO;
    for(const [key,value] of saved){if(value===undefined)delete process.env[key];else process.env[key]=value;}
  }
- });
+ },{retainScratch:child.pending});
 }
 if(process.env.YMCC_FPS1_PROOF_OUT)await withHwinfoFixtureOutput(process.env.YMCC_FPS1_PROOF_OUT,'fps1-proof-receipt',runFixture);
 else await runFixture(null);

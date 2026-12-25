@@ -228,6 +228,7 @@ static void work(){
 }
 static void reset(){g_sgStaticScanDelay={};g_sgStaticScanPreference=-1;g_sgStaticScanRevision=1;g_sgStaticScanArmedRevision=0;g_sgStaticScanStartedRevision=0;g_sgStaticScanArmedContinuation.reset();g_sgStaticScanRunning=false;
  g_sgStaticScanPowerCancelRevision=0;
+ g_sgStaticScanKernelCancelRevision=0;g_sgStaticScanArmedWake=false;
  g_sgStaticScanQueuedArm={};
  fixtureRestorePending=0;fixtureRestoreFailure=false;fixtureRestoreLabelMissing=false;
  refuseTimerSet=false;
@@ -556,6 +557,36 @@ static unsigned run(){unsigned checks=0;auto expect=[&](bool ok,const char* name
  expect(timerDue==tick+60000,"failed replacement releases the key for valid redelivery");
  tick=timerDue;sgStaticScanTimer();work();pump();
  expect(scans==1&&scanWrites==2,"redelivery after replacement timer failure scans once");
+ reset();sgStaticScanPreference(true,true);pump();sgStaticScanCancel("kernel-power-506");pump();
+ sgStaticScanResumeButtonDelay(testScheduleGeneration,suspendSerial,[]{return true;});pump();
+ expect(!timerDue&&!scans,"button cannot revive startup without a committed wake arm");
+ for(int mode=0;mode<8;++mode){
+  reset();sgStaticScanPreference(true,true);pump();sgStaticScanSchedule(false);pump();
+  const auto generation=testScheduleGeneration;const auto serial=suspendSerial;
+  const auto previous=timerDue;
+  ++tick;
+  sgStaticScanCancel(mode==3?"sleep":"kernel-power-506");
+  if(mode!=1)pump();
+  if(mode==4)++testScheduleGeneration;
+  if(mode==5)++suspendSerial;
+  if(mode==6)sgStaticScanPreference(false);
+  // Accepted 507 after an already committed Ready: no second Ready is sent.
+  sgStaticScanResumeButtonDelay(generation,serial,[&]{
+   if(mode==7)sgStaticScanCancel("kernel-power-506");
+   return mode!=2;
+  });
+  pump();
+  if(mode<2){
+   expect(timerDue==previous+1,"accepted 507 must replace the canceled Ready delay");
+   ++tick;sgStaticScanResumeButtonDelay(generation,serial,[]{return true;});pump();
+   expect(timerDue==previous+1,"repeat button does not postpone the replacement");
+   tick=timerDue;sgStaticScanTimer();work();pump();
+   expect(scans==1&&scanWrites==2&&!timerDue,"one scan after same-episode 507");
+   sgStaticScanCancel("kernel-power-506");pump();
+   sgStaticScanResumeButtonDelay(generation,serial,[]{return true;});pump();
+   expect(!timerDue&&scans==1,"spent wake key cannot be reclaimed by another button");
+  }else expect(!timerDue&&!scans&&!scanWrites,"stale or superseded 507 cannot replace the delay");
+ }
  for(int order=0;order<3;++order){
   reset();sgStaticScanPreference(true,true);pump();sgStaticScanSchedule(false);pump();
   const auto oldDue=timerDue;

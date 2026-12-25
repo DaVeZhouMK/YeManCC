@@ -1594,6 +1594,7 @@ type FanRecoveryState = 'idle' | 'queued' | 'recovering' | 'controlled' | 'needs
 
 /** Failure-triggered work on the existing recovery owner; no steady-state poller. */
 interface FanControlSelfHeal {
+  retiredHeartbeatSource?: number;
   context: FanAdmissionContext;
   session: number;
   deadlineAt: number;
@@ -1896,6 +1897,7 @@ export class FanHostLifecycle {
   private readonly onControlDisplay?: (active: boolean, curve: readonly FanNode[]) => void;
   private controlDisplayRemote: FanState | undefined;
   private sourceSessionGeneration: number | undefined;
+  private sourceHeartbeatReopen?: { generation: number; intent: number };
   private controlDisplayActive = false;
   private controlDisplayCurve: FanNode[] = [];
   private controlDisplayRetryPending = false;
@@ -4386,6 +4388,9 @@ export class FanHostLifecycle {
         deadlineAt: monotonicNowMs() + 30_000, probesLeft: startupRequired ? 10 : 5,
         probeLimit: startupRequired ? 10 : 5, writesLeft: context.endedRearmAttempt !== undefined ? 0 : 2,
         observeOnly: mode === 'observe-only', startupRequired, observeReadyWake,
+        retiredHeartbeatSource: context.action === 'heartbeat-self-heal' && !forceObserveOnly
+          && error instanceof FanApiError && error.status === 409 && error.errorCode === 'HC_SESSION_UNAVAILABLE'
+          ? this.sourceSessionGeneration : undefined,
         preparationPath: unconfirmedFanPreparationPath(error),
         acquireOfferFinalized: error instanceof FanApiError && error.acquireOfferFinalized } };
     this.recoveryAttempts = 0;
@@ -4581,6 +4586,21 @@ export class FanHostLifecycle {
       if (!current()) { retry(); return; }
       if (readEpoch !== this.heartbeatEpoch) { retry(); return; }
       if (monotonicNowMs() >= heal.deadlineAt) { attention('deadline'); return; }
+      // A failed heartbeat can retire only the source transport, leaving the
+      // authenticated Host alive. Require the original generation's exact
+      // auto-return + close proof. No lost acknowledgement or general fault
+      // can trigger this path. The existing lifecycle rechecks Native before Open.
+      if (remote && heal.retiredHeartbeatSource !== undefined && heal.context.generation > 0
+          && heal.retiredHeartbeatSource === this.sourceSessionGeneration
+          && remote.sourceFanAutomaticReturned === true && remote.hardwareWritesObserved === true
+          && this.retiredSourceSessionNeedsOpen(remote, heal.context.generation)
+          && this.lease === null && this.desiredCurve?.length && !this.isSleepWindow()
+          && (this.sourceHeartbeatReopen?.generation !== heal.context.generation
+            || this.sourceHeartbeatReopen.intent !== heal.context.intentRevision)) {
+        this.sourceHeartbeatReopen = { generation: heal.context.generation, intent: heal.context.intentRevision };
+        this.noteRecoveryIntentPending('heartbeat-source-return-confirmed', heal.context.generation);
+        return;
+      }
       // No feedback alone never authorizes replay. A terminal owner that has
       // actually retired HC can instead take the original exact-exit startup.
       // Keep the same deadline/budgets and permit only one such replacement.

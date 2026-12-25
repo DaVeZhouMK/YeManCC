@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "update_extract_space.h"
+#include "update_archive_reader.h"
 #include "update_stage_cleanup.h"
 #include <cctype>
 #include <filesystem>
@@ -15,23 +16,42 @@ struct RunOut { bool ran=true; int exitCode=0; std::string out; };
 static std::vector<std::wstring> calls;
 static int cancelDuring=0,failDuring=0,pauseForParsing=0,cancellations=0,cleanup=0;
 static bool retired=false;
+static int listingCase=0;
 static bool installCanceled(){return retired||pauseForParsing==1||(pauseForParsing>1&&--pauseForParsing==1);}
 static std::string trim_ascii(std::string value){return value;}
 static std::wstring quote_windows_arg(const std::wstring& value){return L"\""+value+L"\"";}
 static RunOut runCapture(const std::wstring& command,unsigned timeout,const std::function<bool()>& canceled={}){
-    if(timeout!=120000)throw std::runtime_error("wrong deadline");
+    if(!timeout||timeout>120000)throw std::runtime_error("wrong deadline");
+    if((command.find(L" -tf ")!=command.npos||command.find(L" -tvf ")!=command.npos)&&timeout>8000)
+        throw std::runtime_error("tar probe consumed the extraction budget");
     calls.push_back(command);
     const auto step=static_cast<int>(calls.size());
     if(step==cancelDuring)retired=true;
     if(canceled&&canceled()){++cancellations;return {true,1223,{}};}
     if(step==failDuring)return {true,2,{}};
+    if(command.find(L"powershell.exe")!=std::wstring::npos){
+        if(listingCase==9&&step==4)return {true,41,"YMCC-ZIP-REJECTED\r\n"};
+        if(listingCase==11&&step==5)return {true,42,{}};
+        if(listingCase==2)return {true,41,"YMCC-ZIP-REJECTED\r\n"};
+        if(listingCase==3)return {true,0,"unexpected output"};
+        if(listingCase==4&&step==3)return {true,0,"YMCC-ZIP-OK 6\n"};
+        if(!listingCase)return {false,0,{}};
+        return {true,0,"YMCC-ZIP-OK 5\r\n"};
+    }
+    if(listingCase==5&&step==1)return {true,0,"../escape.txt\n"};
+    if(listingCase==6&&step==2)return {true,0,"lrwxrwxrwx 0 0 5 Jan 1 00:00 link\n"};
+    if(listingCase==7&&step==1)return {true,0,"probe.txt\nprobe.txt\n"};
+    if(listingCase>0&&listingCase<5&&step==1)return {true,0,"PowerControl/????.vbs\nPowerControl/????.vbs\n"};
     if(step==1&&pauseForParsing<0){pauseForParsing=4;return {true,0,"probe.txt\n"};}
     if(step==1)return {true,0,"probe.txt\n"};
     if(step==2)return {true,0,"-rw-r--r-- 0 0 5 Jan 1 00:00 probe.txt\n"};
     return {};
 }
+static std::vector<uint64_t> traceRuns;
+static void recordUpdateArchive(const ymcc::update_archive::Plan&,const char*,bool,uint64_t run) {traceRuns.push_back(run);}
+static int freshStages=0;
 /* HELPERS */
-static std::string stage(const std::wstring& staging){
+static std::string stage(std::wstring staging){
     const auto zip=L"package.zip";
     constexpr auto powerExpired="UPDATE_INSTALL_POWER_EXPIRED",powerInterrupted="interrupted";
     const auto installCurrent=[] {return !installCanceled();};
@@ -39,6 +59,12 @@ static std::string stage(const std::wstring& staging){
     try {
 /* VALIDATION */
         ymcc::update_stage::PrelaunchCleanup prelaunch([]() noexcept{++cleanup;});
+        const auto resetStageForRetry=[&](const std::optional<uint64_t>& bytes){
+            ++freshStages;
+            if(bytes!=5||listingCase==10)return false;
+            staging+=L"-fresh";
+            return true;
+        };
 /* EXTRACTION */
         prelaunch.handoff();
         return {};
@@ -46,10 +72,13 @@ static std::string stage(const std::wstring& staging){
 }
 int wmain(int argc,wchar_t** argv){try{
     if(argc!=2)throw std::runtime_error("expected a private staging path");
-    const auto reset=[](int cancel=0,int fail=0,bool parsing=false){calls.clear();retired=false;cancelDuring=cancel;failDuring=fail;cancellations=cleanup=0;pauseForParsing=parsing?-1:0;};
+    const auto reset=[](int cancel=0,int fail=0,bool parsing=false){calls.clear();retired=false;traceRuns.clear();freshStages=0;cancelDuring=cancel;failDuring=fail;cancellations=cleanup=0;pauseForParsing=parsing?-1:0;};
     unsigned checks=0;
     const auto check=[&](bool ok,const char* message){++checks;if(!ok)throw std::runtime_error(message);};
     const auto run=[&]{return stage(argv[1]);};
+    ymcc::update_archive::Plan expired;
+    expired.started-=120001;
+    check(!expired.remaining()&&!expired.remaining(8000),"archive deadline was renewed");
     reset();retired=true;check(run()=="UPDATE_INSTALL_POWER_EXPIRED"&&calls.empty()&&cleanup==0,"retired work launched tar");
     for(int point:{1,2,3}){
         reset(point);check(run()=="UPDATE_INSTALL_POWER_EXPIRED","power interruption misclassified");
@@ -57,7 +86,40 @@ int wmain(int argc,wchar_t** argv){try{
         check(cleanup==(point==3?1:0),"wrong stage cleanup ownership");
     }
     reset(0,0,true);check(run()=="UPDATE_INSTALL_POWER_EXPIRED"&&calls.size()==1,"retirement between archive passes reached detailed listing");
-    reset(0,2);check(run()=="Update package archive entries are unsafe"&&cleanup==0,"ordinary listing error changed");
+    reset(0,2);check(run()=="UPDATE_ARCHIVE_READER_UNAVAILABLE"&&calls.size()==3&&cleanup==0,"two unavailable readers must not approve a stage");
+    listingCase=1;
+    reset();check(run().empty()&&calls.size()==3&&calls[1].find(L"powershell.exe")!=std::wstring::npos&&
+        calls[2].find(L"powershell.exe")!=std::wstring::npos,"lossy names need a matched Unicode reader and extractor");
+    reset(0,1);check(run().empty()&&calls.size()==3,"unavailable tar can use the independent reader");
+    for(int point:{2,3}){
+        reset(point);check(run()=="UPDATE_INSTALL_POWER_EXPIRED"&&cleanup==(point==3?1:0)&&calls.size()==point,
+            "power revocation must stop Unicode validation or extraction");
+    }
+    listingCase=2;reset();check(run()=="Update package archive entries are unsafe"&&calls.size()==2&&cleanup==0,"rejected ZIP must not be extracted");
+    listingCase=3;reset();check(run()=="UPDATE_ARCHIVE_READER_UNAVAILABLE"&&cleanup==0,"exit zero without a receipt is not approval");
+    listingCase=4;reset();check(run()=="Failed to extract update package"&&cleanup==1,"a changed expansion count must clean staging");
+    for(int kind:{5,6,7}){
+        listingCase=kind;reset();check(run()=="Update package archive entries are unsafe"&&calls.size()==(kind==6?2:1)&&cleanup==0,
+            "definitive unsafe path, link or duplicate must not switch readers");
+    }
+    listingCase=8;
+    reset(0,3);check(run().empty()&&calls.size()==5&&freshStages==1&&cleanup==0,
+        "failed tar extraction should validate again and extract once into a new stage");
+    check(traceRuns.size()==4 && traceRuns[0]==traceRuns[1] && traceRuns[2]==traceRuns[3] && traceRuns[0]!=traceRuns[2],
+        "failed tar and recovered ZIP must not share a diagnostics serial");
+    check(calls[3].find(L"powershell.exe")!=std::wstring::npos&&calls[4].find(L"powershell.exe")!=std::wstring::npos,
+        "both recovery steps must use the Unicode reader");
+    for(int point:{4,5}){
+        reset(point,3);check(run()=="UPDATE_INSTALL_POWER_EXPIRED"&&cleanup==1&&calls.size()==point,
+            "power revocation must retire the retry without a helper");
+    }
+    listingCase=9;reset(0,3);check(run()=="Update package archive entries are unsafe"&&calls.size()==4&&freshStages==0&&cleanup==1,
+        "alternate reader rejection must not retry extraction");
+    listingCase=10;reset(0,3);check(run()=="UPDATE_STAGING_CREATE_FAILED"&&calls.size()==4&&freshStages==1&&cleanup==1,
+        "failed restaging cannot reuse tar output");
+    listingCase=11;reset(0,3);check(run()=="Failed to extract update package"&&calls.size()==5&&cleanup==1,
+        "no recursion after alternate extractor fails");
+    listingCase=0;
     reset(0,3);check(run()=="Failed to extract update package"&&cleanup==1,"ordinary extraction error changed");
     reset();check(run().empty()&&calls.size()==3&&cancellations==0&&cleanup==0,"valid install preparation did not reach handoff");
     check(calls[0].find(L" -tf ")!=std::wstring::npos&&calls[1].find(L" -tvf ")!=std::wstring::npos&&calls[2].find(L" -xf ")!=std::wstring::npos,"wrong capture order");

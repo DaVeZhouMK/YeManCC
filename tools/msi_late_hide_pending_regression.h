@@ -252,8 +252,11 @@ static void msiLateHidePendingConsumerCases(){
             const auto request=orphanPrep(persona);
             bool clean=false;{std::lock_guard<InputHostMutex> lock(g_inputHostMx);clean=inputHostOwnedCleanupProvenLocked();}
             wakeCheck(clean,"independent first-start setup has real settled ownership: "+persona);
-            wakeCheck(inputHostRetireUnownedRogWakeHoldForStart()==rog&&g_wakeHoldPhysicalUnhide.load()==!rog,
-                "only known ROG retires an unowned first-start hold: "+persona);
+            // GPD152301 also retires this exact empty first-ON hold. Keep the
+            // armed/owned GPD negative below separate from this clean case.
+            const bool retire=rog||row.family==YmccFamily::Gpd;
+            wakeCheck(inputHostRetireUnownedRogWakeHoldForStart()==retire&&g_wakeHoldPhysicalUnhide.load()==!retire,
+                "known ROG and GPD retire only unowned first-start holds: "+persona);
             const auto after=g_virtualStartProtection.view(startProtectionClock);
             wakeCheck(after.requestId==request.requestId&&after.persona==request.persona&&after.phase=="pending"&&
                 after.remainingMs==request.remainingMs&&after.fallbackAttempts==0&&!g_inputHostProcess&&
@@ -281,6 +284,12 @@ static void msiLateHidePendingConsumerCases(){
             else if(boundary=="MSI"){g_machineIdentity.family=YmccFamily::MsiClaw;
                 g_machineIdentity.manufacturer="MICRO-STAR INTERNATIONAL CO., LTD.";g_machineIdentity.product="MS-1T91";}
             else {g_machineIdentity.family=YmccFamily::Gpd;g_machineIdentity.manufacturer="GPD";g_machineIdentity.product="G1617-01";}
+            if(boundary=="GPD"){
+                wakeCheck(inputHostRetireUnownedRogWakeHoldForStart()&&!g_wakeHoldPhysicalUnhide.load(),
+                    "clean GPD first-start hold can retire with no native writer");
+                g_wakeHoldPhysicalUnhide=true;
+                g_msiNativeForegroundPowerHold=true;
+            }
             const auto remaining=g_virtualStartProtection.view(startProtectionClock).remainingMs;
             const auto owned=g_hidHideVisibilityJournal.active;const auto host=g_inputHostProcess;
             wakeCheck(!inputHostRetireUnownedRogWakeHoldForStart()&&g_wakeHoldPhysicalUnhide.load()&&
@@ -290,6 +299,7 @@ static void msiLateHidePendingConsumerCases(){
                 g_virtualStartProtection.view(startProtectionClock).fallbackAttempts==0&&
                 hides()==0&&fixtureRogDeferredCycles.empty()&&fixtureRogInitialDiscoveryReads==0,
                 "owned or inadmissible first-start hold stays protected without spending budget: "+boundary);
+            if(boundary=="GPD")g_msiNativeForegroundPowerHold=false;
             if(g_inputHostProcess==wakeHost.handle)g_inputHostProcess=nullptr;
         }
         // The sampler owns this mutex on another thread: try_lock must report
@@ -730,16 +740,23 @@ static void msiLateHidePendingConsumerCases(){
                     invalidate(end,deadline);
                     check(!ymcc::inputHost::targetReturnRuntime::contextCurrent(),
                         "delayed query or durable commit cannot reserve/adopt hide with retired debt");
+                    // Match inputHostRequestPreparedLocked's per-command
+                    // hardware scope, including the release-only exception.
+                    const auto requestCurrent=[](const char* command,json* out,const char* phase){
+                        const InputHostRequestPowerScope scope(t_inputHostRequestPower,
+                            inputHostRequestNeedsHardwarePower(command,json::object()));
+                        return inputHostFrameSubmissionRequestCurrent(command,out,phase);
+                    };
                     json response;
-                    check(!inputHostFrameSubmissionRequestCurrent("HIDHIDE_HIDE",&response,"delayed-hide-write") &&
+                    check(!requestCurrent("HIDHIDE_HIDE",&response,"delayed-hide-write") &&
                         response.value("status","")=="visibility-context-retired" &&
                         !response.value("deviceWriteAttempted",true),
                         "actual final pipe admission rejects retired debt before issuing hide");
                     json cycleResponse,unhideResponse;
-                    check(!inputHostFrameSubmissionRequestCurrent("HIDHIDE_CYCLE",&cycleResponse,"delayed-cycle-write") &&
+                    check(!requestCurrent("HIDHIDE_CYCLE",&cycleResponse,"delayed-cycle-write") &&
                         cycleResponse.value("status","")=="visibility-context-retired" &&
                         !cycleResponse.value("deviceWriteAttempted",true) &&
-                        inputHostFrameSubmissionRequestCurrent("HIDHIDE_UNHIDE",&unhideResponse,"owned-unhide") &&
+                        requestCurrent("HIDHIDE_UNHIDE",&unhideResponse,"owned-unhide") &&
                         fixtureRogDeferredCycles.empty(),
                         "actual CYCLE RequestCurrent rejects retired debt while owned UNHIDE remains permitted");
                     check(!inputHostFrameSubmissionMayIssue(nullptr),
@@ -1054,6 +1071,504 @@ static void msiLateHidePendingConsumerCases(){
                 g_xinputSourceReconfirmMask.load()==1&&fixtureRogDeferredCycles.empty(),
                 std::string("query cannot adopt retired observation: ")+stage+"/"+boundary);
         }
+        // RC73XA 123756: slot 0 dropped during native-isolation return;
+        // the same slot was back before HELLO, but neither identity existed.
+        const auto elitePrep=[&](){
+            initialPrep();
+            g_machineIdentity.product=row.family==YmccFamily::AsusRogAllyX?"RC73XA":"RC73YA";
+            g_virtualStartProtection.~VirtualStartProtection();
+            new (&g_virtualStartProtection) ymcc::VirtualStartProtection();
+            g_realStickTest.virtualTargetPersona=g_inputHostBoundPersona=g_inputHostBuildPersona="elite";
+            return g_virtualStartProtection.admit("elite",startProtectionClock).requestId;
+        };
+        initialTicket=elitePrep();
+        initialCheck(ymStartRecoverRogPendingIdentity(initialTicket)&&fixtureRogInitialDiscoveryReads==1&&
+            g_xinputPhysicalSourceMask==1&&g_xinputSourceReconfirmMask.load()==0&&!g_inputHostPrepared,
+            "123756 Elite recovers exact unique internal gamepad before PREPARE");
+        for(const char* shape:{"multiple","virtual","empty","external","known","post-prepare"}){
+            initialTicket=elitePrep();
+            const std::string kind=shape;
+            if(kind=="external")fixtureRogDeferredPortKind=1;
+            else if(kind=="known")g_xinputReconfirmIdentity="original";
+            else if(kind=="post-prepare")g_inputHostPrepareMayHaveReachedHost=true;
+            else fixtureRogInitialShape=kind;
+            initialCheck(!ymStartRecoverRogPendingIdentity(initialTicket)&&!g_xinputPhysicalSourceMask&&
+                g_xinputSourceReconfirmMask.load()==1&&fixtureRogDeferredCycles.empty(),
+                "123756 Elite cannot borrow source: "+kind);
+        }
+        for(const std::string shape:{"unique","multiple","reconfirmed","no-proof","cancelled","drop-in-hello"}){
+            initialTicket=elitePrep();
+            if(shape=="multiple")fixtureRogInitialShape="multiple";
+            if(shape=="reconfirmed")g_xinputReconfirmIdentity="known-return";
+            if(shape=="no-proof")g_xinputSourceReconfirmMask=0;
+            if(shape=="drop-in-hello"){g_xinputPhysicalSourceMask=1;g_xinputSourceReconfirmMask=0;}
+            if(shape=="cancelled")fixtureRogInitialDiscoveryCallback=[](){++g_inputHostVirtualIntentRevision;};
+            g_inputHostProcess=nullptr;g_inputHostHello=false;g_inputHostEpoch=g_inputHostEpochMirror=0;
+            g_inputHostRunId.clear();g_inputHostBoundPersona.clear();g_inputHostBuildPersona.clear();
+            const auto previousLive=fixtureXinputSourceLive;fixtureXinputSourceLive=true;
+            fixtureRogInitialPipeReceipt=[&](const std::string& command,json& receipt){
+                // Simulate BUS committing its own known identity during HELLO.
+                if(command=="HELLO"&&shape=="reconfirmed"){
+                    g_xinputPhysicalSourceMask=1;g_xinputSourceReconfirmMask=0;
+                    g_hidHidePhysicalIdentity.resolved=true;g_hidHidePhysicalIdentity.physicalIdentity="known-return";
+                }else if(command=="HELLO"&&shape=="drop-in-hello"){
+                    g_xinputPhysicalSourceMask=0;g_xinputSourceReconfirmMask=1;
+                }else if(command=="PREPARE_TARGET"){
+                    receipt["targetPnpDetail"]="fixture;pnp-primary-root-ids="+W2U(fixtureEliteRoot)+
+                        "[started];pnp-hid-ids="+W2U(fixtureEliteHid)+"[started]";
+                }
+            };
+            const bool started=inputHostStart();
+            fixtureRogInitialPipeReceipt={};
+            const auto& trace=g_startEntrySeam.trace;
+            const auto hide=std::find(trace.begin(),trace.end(),"hidhide-apply");
+            const auto target=std::find(trace.begin(),trace.end(),"pipe:PREPARE_TARGET");
+            const auto reads=fixtureRogInitialDiscoveryReads;
+            if(shape=="unique"||shape=="reconfirmed"||shape=="drop-in-hello"){
+                initialCheck(reads==(shape=="reconfirmed"?0:1)&&hide!=trace.end()&&hide<target&&target!=trace.end(),
+                    "123756 Elite actual Start admits and hides before PREPARE: "+shape);
+                initialCheck(started&&g_inputHostPrepared&&g_inputHostNeutralized&&g_xinputPhysicalSourceMask==1&&
+                    !g_xinputSourceReconfirmMask&&detail("input-host-xbox-startup").value("slot",99)==1&&
+                    !detail("input-host-started").value("physicalSourcePending",true)&&
+                    g_virtualStartProtection.view(startProtectionClock).requestId==initialTicket,
+                    "123756 Elite actual Start verifies separate Xbox slot with physical source: "+shape);
+            }else{
+                initialCheck(!started&&reads==(shape=="no-proof"?0:1)&&hide==trace.end()&&target==trace.end()&&
+                    !g_inputHostProcess&&!g_inputHostPrepared&&!g_hidHideVisibilityJournal.active&&
+                    !g_xinputPhysicalSourceLocked&&!g_xinputSourceReconfirmMask&&
+                    g_inputHostFaultHoldsStart.load()==(shape!="cancelled"),
+                    "123756 Elite unresolved actual Start retires HELLO without creating a dead target: "+shape);
+            }
+            cases.back()["elite123756"].push_back({{"shape",shape},{"reads",reads},{"started",started},
+                {"trace",trace},{"xbox",detail("input-host-xbox-startup")},{"offline",true}});
+            if(g_inputHostProcess)inputHostStop("offline-owned-cleanup");
+            fixtureXinputSourceLive=previousLive;
+        }
+        // RC73XA 160318: first Start succeeded, then the exact admitted
+        // physical source disappeared while the virtual endpoint stayed up.
+        if(row.family==YmccFamily::AsusRogAllyX){
+            namespace repair=ymcc::rogSourceReturn;
+            namespace verify=ymcc::inputHost::switchVerificationRuntime;
+            const auto savedLive=fixtureXinputSourceLive;
+            const auto savedGate=g_hardwareWriteGate.load();
+            const auto savedFallback=g_inputHostFallbackXinputRead;
+            const auto savedIntent=g_inputHostVirtualIntentRevision.load();
+            const auto savedMatch=g_inputHostRequestedPersonaMatchesBound.load();
+            const auto savedRoot=g_xinputReconfirmPhysicalRoot;
+            const auto checkLoss=[&](bool ok,const std::string& label){check(ok,("ROG160318 "+label).c_str());};
+            HidHidePhysicalIdentity pad;
+            pad.resolved=true;pad.vendorId=0x0b05;pad.productId=0x1b4c;pad.usagePage=1;pad.usage=5;
+            pad.baseContainerDeviceInstanceId="USB\\VID_0B05&PID_1B4C\\OFFLINE_ROOT";
+            pad.deviceInstanceId="HID\\VID_0B05&PID_1B4C&MI_05&IG_00\\OFFLINE_GAME";
+            pad.sourcePath="\\\\?\\hid#vid_0b05&pid_1b4c&mi_05&ig_00#offline_game#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+            pad.physicalIdentity=pad.deviceInstanceId+"|"+pad.baseContainerDeviceInstanceId;
+            const auto configure=[&](){
+                const auto ticket=elitePrep();
+                g_machineIdentity.resolved=true;
+                g_machineIdentity.deviceClass="HandheldCompanion.Devices.XboxROGAllyX";
+                g_hardwareWriteGate=true;g_inputHostRequestedPersonaMatchesBound=true;
+                auto& j=g_hidHideVisibilityJournal;j.active=true;j.physical=pad;j.physicalSources={pad};
+                j.transactionId=g_inputHostRunId;j.before.valid=j.before.cloaking=true;j.before.inverseRaw="off";
+                j.before.hidden={U2W(pad.deviceInstanceId)};
+                repair::episode={};
+                return ticket;
+            };
+            for(const char* persona:{"elite","steamdeck","dualsense-edge"}){
+                configure();g_inputHostBuildPersona=g_realStickTest.virtualTargetPersona=persona;
+                auto& j=g_hidHideVisibilityJournal;const auto plan=hidHidePhysicalTargets(pad);
+                j.rogFseMi05Only=hidHideRogMi05Admission(pad,j.before,1,plan);
+                checkLoss(j.rogFseMi05Only&&hidHideRogUnchangedGamePath(j)&&j.hiddenByUs.empty(),
+                    std::string("prehidden MI05 stays foreign without a root reset: ")+persona);
+                j.hiddenByUs={U2W(pad.deviceInstanceId)};
+                checkLoss(!hidHideRogUnchangedGamePath(j),"owned game retains original return duty");
+                j.hiddenByUs.clear();j.before.hidden.push_back(U2W(pad.baseContainerDeviceInstanceId));
+                checkLoss(!hidHideRogMi05Admission(pad,j.before,1,plan)&&!hidHideRogUnchangedGamePath(j),
+                    "already hidden root never treated as game-only");
+            }
+            for(const std::string shape:{"child-only","none-hidden","inverse-on","app-missing","already-complete"}){
+                prep(true);g_machineIdentity.product="RC73XA";
+                g_machineIdentity.deviceClass="HandheldCompanion.Devices.XboxROGAllyX";
+                fixtureRogPartialShape=shape;
+                fixtureRogDeferredAfterHide=[&](){
+                    auto& j=g_hidHideVisibilityJournal;
+                    j.physical=pad;j.physicalSources={pad};j.hiddenByUs.clear();
+                    j.before.valid=j.before.cloaking=true;j.before.inverseRaw="off";
+                    j.before.hidden={U2W(pad.deviceInstanceId)};
+                    j.rogFseMi05Only=hidHideRogMi05Admission(pad,j.before,1,hidHidePhysicalTargets(pad));
+                };
+                const auto queued=dispatch();
+                const bool valid=shape=="child-only";
+                cases.back()["prehiddenLate"][shape]={{"receipt",detail("late-hide-complete")},
+                    {"journalMi05",g_hidHideVisibilityJournal.rogFseMi05Only},{"snapshots",fixtureRogDeferredSnapshots}};
+                checkLoss(queued.hasPending && inputHostLateHideEpisodeAlreadyCompleted(queued.episode)==valid &&
+                    debtRetained()!=valid && fixtureRogDeferredCycles.empty() && g_hidHideVisibilityJournal.hiddenByUs.empty(),
+                    "late readback verifies the foreign game path, never claims or cycles it: "+shape);
+                if(valid)checkLoss(detail("late-hide-complete").value("deferredRefreshOutcome","")=="prehidden-game-no-refresh",
+                    "real worker settles late MI05 without inventing root ownership");
+            }
+            for(const std::string shape:{"lost","returned","missing-ack","wrong-root","unknown","external","stale",
+                    "intent","power","host","blocked","expired","off","off-unrelated","off-returned","persistent",
+                    "port-external","port-unknown","parent-changed","pid-changed","no-control","write-refused",
+                    "late-redirect","late-returned","late-persistent","late-expired","late-host","late-no-ack",
+                    "late-intent","late-power","late-external","late-failed","late-no-edge","late-repeat","late-epoch","late-busy",
+                    "on-redirected","late-short-redirect","late-session-redirect","late-delayed-worker","late-replaced-game"}){
+                const auto ticket=configure();
+                auto baseline=g_hidHideVisibilityJournal;
+                baseline.rogFseMi05Only=hidHideRogMi05Admission(pad,baseline.before,1,hidHidePhysicalTargets(pad));
+                fixtureSwitchOwnedHideSeed=true; // Existing positive Restore seam also retires its simulated journal.
+                g_hidHideVisibilityJournal={};
+                g_inputHostProcess=nullptr;g_inputHostHello=false;g_inputHostEpoch=g_inputHostEpochMirror=0;
+                g_inputHostRunId.clear();g_inputHostBoundPersona.clear();g_inputHostBuildPersona.clear();
+                fixtureXinputSourceLive=true;
+                fixtureRogInitialPipeReceipt=[](const std::string& cmd,json& receipt){
+                    if(cmd=="PREPARE_TARGET")receipt["targetPnpDetail"]="fixture;pnp-primary-root-ids="+
+                        W2U(fixtureEliteRoot)+"[started];pnp-hid-ids="+W2U(fixtureEliteHid)+"[started]";
+                };
+                const bool created=inputHostStart();
+                fixtureRogInitialPipeReceipt={};
+                checkLoss(created&&g_inputHostPrepared&&g_inputHostNeutralized,"real initial Start before loss: "+shape);
+                g_inputHostActive=true;
+                g_hidHideVisibilityJournal=baseline;
+                g_hidHideVisibilityJournal.transactionId=g_inputHostRunId;
+                g_xinputSourceReconfirmMask=1;g_xinputPhysicalSourceMask=0;
+                g_inputHostSwitchVerificationPending=ticket;
+                g_virtualStartProtection.beginVerification(ticket,"success",startProtectionClock);
+                auto& a=verify::acceptedSource;a.requestId=ticket;a.context.host=g_inputHostEpoch;
+                a.context.power=currentPowerGeneration();a.context.intent=g_inputHostVirtualIntentRevision.load();
+                a.source.route=ymcc::input::recoveryHealth::Route::XInput;
+                a.source.sequence=37600;a.source.completed=GetTickCount64()-20;
+                g_xinputConnectedMask=g_xinputVirtualEndpointMask=2;
+                g_xinputReconfirmIdentity=ascii_lower(pad.physicalIdentity);
+                g_xinputReconfirmPhysicalRoot=ascii_lower(pad.baseContainerDeviceInstanceId);
+                if(shape=="missing-ack")a={};
+                if(shape=="wrong-root")g_xinputReconfirmPhysicalRoot="other-device";
+                if(shape=="unknown")g_xinputSlotUnknownMask=1;
+                if(shape=="blocked")g_hardwareWriteGate=false;
+                // Exercise the actual OEM boundary, port check and parent match.
+                // Only the OS queries, rebind and final device write are inert.
+                static unsigned calls,writes;
+                static std::string deviceCase;
+                calls=writes=0;deviceCase=shape;uint64_t seq=37600;
+                const auto savedOps=g_rogSessionOpsFake;
+                const auto savedFake=g_rogSessionOpsFakeActive.load();
+                const auto savedControl=g_rog.hasControl,savedIdentity=g_rog.identityMatched;
+                const auto savedPid=g_rog.productId;const auto savedPath=g_rog.controlPath;
+                fixtureRog160318ControlParent=shape=="parent-changed"?L"USB\\VID_0B05&PID_1B4C\\OTHER":U2W(pad.baseContainerDeviceInstanceId);
+                fixtureRogDeferredPortKind=shape=="port-external"?1:shape=="port-unknown"?-1:0;
+                g_rogSessionOpsFake={};
+                g_rogSessionOpsFake.ensureSession=[](){
+                    ++calls;
+                    if(deviceCase=="intent")++g_inputHostVirtualIntentRevision;
+                    if(deviceCase=="late-busy" && calls==2)g_xinputSlotUnknownMask=1;
+                    if(deviceCase=="late-session-redirect" && calls==2)g_gamebarTraceVersion.fetch_add(2);
+                    if(deviceCase=="power")g_inputHostPowerAdmissionRevoked=true;
+                    if(deviceCase=="host")++g_inputHostEpoch;
+                    g_rog.hasControl=deviceCase!="no-control";g_rog.identityMatched=true;
+                    g_rog.productId=deviceCase=="pid-changed"?0x1abe:0x1b4c;
+                    g_rog.controlPath=L"OFFLINE_RC73XA_OEM_5A";
+                    return g_rog.hasControl;
+                };
+                g_rogSessionOpsFake.writeFace=[](){++writes;return deviceCase!="write-refused";};
+                g_rogSessionOpsFakeActive=true;
+                const auto tick=[&](unsigned delta){
+                    fixturePowerClockOffset+=delta;startProtectionClock+=delta;
+                    const auto at=GetTickCount64();
+                    g_inputHostFallbackXinputRead={{++seq,at,at,currentPowerGeneration(),g_xinputTopologyEpoch.load(),shape!="stale"},
+                        xinputPhysicalConnectedMask(),g_xinputSlotIdentityEpoch.load(),1,true};
+                    repair::maintain();
+                };
+                const auto originalBarVersion=g_gamebarTraceVersion.load();
+                const int originalBarRedirect=g_gamebarTraceInputRedirected.load();
+                if(shape=="on-redirected")g_gamebarTraceInputRedirected=1;
+                tick(0);tick(500);
+                checkLoss(!calls,"no OEM operation during ordinary disconnect: "+shape);
+                const bool off=shape.starts_with("off");
+                if(off){
+                    const auto oldHost=g_inputHostEpoch;
+                    startProtectionClock+=30001;fixturePowerClockOffset+=30001;
+                    const auto id=g_virtualStartProtection.admit("disabled",startProtectionClock).requestId;
+                    g_realStickTest.virtualTargetPersona="disabled";g_realStickTest.virtualTargetEnabled=false;
+                    ++g_inputHostVirtualIntentRevision;
+                    g_inputHostSwitchVerificationPending=id;
+                    if(shape=="off"){
+                        const auto& j=g_hidHideVisibilityJournal;
+                        const auto observe=[&](auto trial,const char* reason){
+                            repair::observeReturn(trial,trial.before,reason);
+                        };
+                        repair::offeredEpoch=0;
+                        auto trial=j;trial.hiddenByUs={U2W(pad.deviceInstanceId)};observe(trial,"virtual-target-disabled");
+                        trial=j;trial.before.inverseRaw="on";observe(trial,"virtual-target-disabled");
+                        trial=j;trial.before.hidden.push_back(U2W(pad.baseContainerDeviceInstanceId));observe(trial,"virtual-target-disabled");
+                        trial=j;trial.transactionId+="2";observe(trial,"virtual-target-disabled");
+                        observe(j,"app-exit");
+                        checkLoss(!repair::visibleOffer(),"180140 no stale, owned, inverse, composite or implicit action");
+                        trial=j;trial.before.hidden.push_back(L"HID\\FOREIGN");trial.before.applications={L"OTHER",L"YMCC"};
+                        observe(trial,"virtual-target-disabled");
+                        checkLoss(repair::visibleOffer()==oldHost && j.hiddenByUs.empty(),
+                            "180140 explicit repair offered, no ownership transfer or automatic mutation");
+                    }
+                    inputHostStop("virtual-target-disabled");
+                    const auto preRelease=detail("hidhide.p-hid-restore");
+                    checkLoss(preRelease.value("status","")=="prehidden-rog-game-path-preserved",
+                        "180140 real pre-release cannot report an unsent unhide: "+shape);
+                    checkLoss(id && verify::rogOffSignal.baseline.host==oldHost &&
+                        verify::rogOffSuccessReceipt.requestId==id && !g_inputHostProcess,
+                        "real Stop keeps prior signal duty until current input: "+shape);
+                    if(shape=="off-unrelated")++verify::rogOffSignal.baseline.host;
+                    g_xinputConnectedMask=g_xinputVirtualEndpointMask=0;
+                    tick(0);
+                }
+                if(shape=="external"||shape=="off-returned")g_xinputConnectedMask|=4;
+                if(shape=="returned"){g_xinputSourceReconfirmMask=0;g_xinputPhysicalSourceMask=1;g_xinputConnectedMask=3;}
+                if(shape=="expired")startProtectionClock+=30001;
+                tick(2100);tick(100);
+                const auto v=g_virtualStartProtection.view(startProtectionClock);
+                cases.back()["returnBoundary"][shape]={{"on",repair::episode.on},{"ticket",v.requestId},
+                    {"epoch",g_inputHostEpoch},{"counter",g_inputHostEpochCounter.load()},{"phase",v.phase},
+                    {"first",repair::episode.first},{"offReceipt",verify::rogOffSuccessReceipt.requestId},
+                    {"signal",verify::rogOffSignal.requestId},{"busy",verify::busyLocked()},
+                    {"clean",verify::disabledCleanLocked()},{"intent",g_inputHostVirtualIntentRevision.load()},
+                    {"observedIntent",repair::episode.intent},{"enabled",g_realStickTest.virtualTargetEnabled},
+                    {"lastStop",detail("input-host-cleanup-evidence")}};
+                const bool late=shape.starts_with("late-");
+                const bool attempt=late||shape=="lost"||shape=="persistent"||shape=="off"||shape=="write-refused";
+                checkLoss(writes==unsigned(attempt)&&calls<=1,"exact current loss alone enables once: "+shape);
+                if(shape=="on-redirected"){
+                    checkLoss(!calls && !writes && g_inputHostPrepared,"guard: no ON write under Game Bar redirect");
+                    g_gamebarTraceInputRedirected=0;++g_gamebarTraceVersion;
+                    tick(250);tick(1400);
+                    checkLoss(!writes,"guard: no pre-redirect time credited after release");
+                    tick(750);
+                    checkLoss(writes==1 && calls==1,"guard: normal ON enable after fresh post-redirect grace");
+                    g_xinputSourceReconfirmMask=0;g_xinputPhysicalSourceMask=1;g_xinputConnectedMask=3;
+                }
+                if(late){
+                    const int oldRedirect=g_gamebarTraceInputRedirected.exchange(0);
+                    const int oldVisible=g_gamebarTraceVisible.exchange(0);
+                    g_xinputSourceReconfirmMask=0;g_xinputPhysicalSourceMask=1;g_xinputConnectedMask=3;
+                    tick(400);
+                    startProtectionClock+=11000;fixturePowerClockOffset+=11000;
+                    const auto phase=shape=="late-failed"?"failure":"success";
+                    checkLoss(g_virtualStartProtection.finishVerification(ticket,phase,startProtectionClock),"180140 original switch final: "+shape);
+                    g_inputHostSwitchVerificationPending=0;tick(54000);
+                    g_xinputSourceReconfirmMask=1;g_xinputPhysicalSourceMask=0;g_xinputConnectedMask=2;
+                    g_gamebarTraceInputRedirected=1;
+                    if(shape!="late-no-edge")repair::dropped();
+                    tick(shape=="late-delayed-worker"?181000:0);tick(69000);
+                    if(shape=="late-redirect")checkLoss(detail("input-host-rog-source-return").value("stage","")=="runtime-loss-observed",
+                        "180140 receipt before Game Bar release, no write yet");
+                    checkLoss(calls==1 && writes==1 && g_inputHostPrepared,"180140 no operation during redirected input: "+shape);
+                    if(shape=="late-expired")tick(120000);
+                    if(shape=="late-returned"){g_xinputSourceReconfirmMask=0;g_xinputPhysicalSourceMask=1;g_xinputConnectedMask=3;}
+                    if(shape=="late-host")++a.context.host;
+                    if(shape=="late-epoch")++repair::dropHost;
+                    if(shape=="late-no-ack")a={};
+                    if(shape=="late-intent")++g_inputHostVirtualIntentRevision;
+                    if(shape=="late-power")g_inputHostPowerAdmissionRevoked=true;
+                    if(shape=="late-external")g_xinputConnectedMask|=4;
+                    g_gamebarTraceInputRedirected=0;
+                    tick(300);tick(1500);
+                    if(shape=="late-short-redirect")g_gamebarTraceVersion.fetch_add(2);
+                    if(shape=="late-replaced-game"){
+                        auto& j=g_hidHideVisibilityJournal;
+                        auto changed=pad;
+                        changed.deviceInstanceId+="2";changed.physicalIdentity=changed.deviceInstanceId+"|"+changed.baseContainerDeviceInstanceId;
+                        changed.sourcePath.insert(changed.sourcePath.find("#{"),"2");
+                        j.physical=changed;j.physicalSources={changed};
+                        g_xinputReconfirmIdentity=ascii_lower(changed.physicalIdentity);
+                    }
+                    checkLoss(calls==1,"180140 fresh samples must span grace after redirect: "+shape);
+                    tick(650);tick(250);
+                    if(shape=="late-busy"){
+                        checkLoss(writes==1 && calls==2 && detail("input-host-rog-source-return").value("stage","")=="validation-deferred",
+                            "180140 a lost final confirmation is not a write");
+                        g_xinputSlotUnknownMask=0;tick(500);tick(500);
+                    }
+                    const bool interrupted=shape=="late-short-redirect" || shape=="late-session-redirect";
+                    if(interrupted){
+                        checkLoss(writes==1,"guard: no stale enable across a fast redirect at "+shape);
+                        tick(600);tick(800);
+                        checkLoss(writes==1,"guard: grace counted from first new sample only "+shape);
+                        tick(1400);
+                    }
+                    if(shape=="late-delayed-worker")checkLoss(!repair::latePending() && calls==1,
+                        "guard: scheduling delay cannot renew a runtime loss budget");
+                    if(shape=="late-replaced-game")checkLoss(calls==1,"guard: a different game interface cannot inherit a pending loss");
+                    const bool intervene=interrupted || shape=="late-redirect" || shape=="late-persistent" || shape=="late-repeat" || shape=="late-busy";
+                    checkLoss(writes==1+unsigned(intervene) && calls==writes+unsigned(shape=="late-busy" || shape=="late-session-redirect"),
+                        "180140 only a new exact sustained loss after success: "+shape);
+                    if(intervene)checkLoss(detail("input-host-rog-source-return").value("stage","")=="runtime-enable",
+                        "180140 runtime action does not borrow switch");
+                    if(shape!="late-persistent"){
+                        g_xinputSourceReconfirmMask=0;g_xinputPhysicalSourceMask=1;g_xinputConnectedMask=3;
+                        tick(300);
+                        checkLoss(!repair::latePending(),"180140 idle again after recovery: "+shape);
+                        if(shape=="late-repeat"){
+                            g_xinputSourceReconfirmMask=1;g_xinputPhysicalSourceMask=0;g_xinputConnectedMask=2;
+                            repair::dropped();tick(300);tick(2100);
+                            checkLoss(writes==3,"180140 a distinct real second loss can recover once");
+                            g_xinputSourceReconfirmMask=0;g_xinputPhysicalSourceMask=1;g_xinputConnectedMask=3;
+                        }
+                    }
+                    g_gamebarTraceInputRedirected=oldRedirect;g_gamebarTraceVisible=oldVisible;
+                }
+                g_gamebarTraceVersion=originalBarVersion;
+                g_gamebarTraceInputRedirected=originalBarRedirect;
+                if(shape=="lost" || shape.starts_with("port-") || shape=="parent-changed" ||
+                   shape=="pid-changed" || shape=="no-control" || shape=="write-refused"){
+                    g_xinputSourceReconfirmMask=0;g_xinputPhysicalSourceMask=1;g_xinputConnectedMask=3;
+                }
+                tick(4500);
+                checkLoss(!traced("hidhide-cycle:pre-release"),"unchanged prehidden path never resets the USB port: "+shape);
+                if(shape=="off"){
+                    const auto token=repair::visibleOffer();
+                    const auto savedIo=g_msiNativeForegroundTestIo;
+                    const auto savedParent=fixtureRog180140GameParent;
+                    startProtectionClock+=30001;fixturePowerClockOffset+=30001;g_inputHostSwitchVerificationPending=0;
+                    const auto offer=repair::offer;
+                    // ROG205051, 0.0.54.0 56174500, RC73XA. Replay one offer
+                    // continuously, not independent resets between clicks.
+                    // Wall times are evidence labels only; no waits or hardware.
+                    {
+                        using Hint=repair::OfferState;
+                        const auto savedWatch=g_msiNativeForegroundWatchGameSources.load();
+                        const auto savedPending=g_msiNativeForegroundCyclePending.load();
+                        const auto savedActive=g_msiNativeForegroundLease.active;
+                        const auto path=U2W(pad.deviceInstanceId);
+                        auto state=offer.state;
+                        unsigned writes=0,reads=0;
+                        const auto step=[&](const char* at,const char* stage,unsigned expectedWrites,unsigned expectedReads){
+                            const auto result=repair::returnVisibility(token,[]{return true;});
+                            const auto log=detail("input-host-rog-visibility-return");
+                            const auto success=std::string_view(stage)=="exact-game-path-clear";
+                            checkLoss(result.value("reason","")==stage && result.value("ok",false)==success &&
+                                writes==expectedWrites && reads==expectedReads &&
+                                log.value("unhideAttempted",!success)==success && log.value("unhideAccepted",!success)==success &&
+                                log.value("configurationReturned",!success)==success && log.value("externalVisibility","")=="unknown",
+                                std::string("205051 single-offer read/write receipt ")+at);
+                            cases.back()["rog205051"].push_back({{"at",at},{"result",result},{"commands",writes},
+                                {"reads",reads},{"offerStillLive",repair::visibleOffer()==token}});
+                        };
+                        g_msiNativeForegroundTestIo.snapshot=[&](HidHideVisibilitySnapshot& snap){++reads;snap=state;return true;};
+                        g_msiNativeForegroundTestIo.visibility=[&](const std::wstring& target,bool hide){
+                            ++writes;
+                            checkLoss(!hide && target==path,"205051 one command for selected game interface, not root");
+                            std::erase(state.hidden,target);return true;
+                        };
+                        fixtureRog180140GameParent=U2W(pad.baseContainerDeviceInstanceId);
+                        fixtureRogDeferredPortKind=0;
+                        g_msiNativeForegroundWatchGameSources=23;g_msiNativeForegroundCyclePending=false;
+                        g_msiNativeForegroundLease.active=true;
+                        checkLoss(repair::offerState(token,1)==Hint::Foreground && repair::offerState(0,0)==Hint::Ready,
+                            "205051 locally live XInput cannot authorize recovery through foreground owner; unrelated UI unchanged");
+                        for(const auto at:{"20:05:39.702","20:05:40.517","20:05:41.151","20:05:43.106"})
+                            step(at,"isolation",0,0);
+                        g_msiNativeForegroundWatchGameSources=0;g_msiNativeForegroundCyclePending=true;
+                        checkLoss(repair::offerState(token,0)==Hint::Refresh,"205051 isolation OFF still has an in-flight refresh");
+                        step("control:refresh-not-terminal","refresh-pending",0,0);
+                        g_msiNativeForegroundLease.active=false;g_msiNativeForegroundCyclePending=false;
+                        fixtureRog180140GameParent.clear();
+                        checkLoss(repair::offerState(token,0)==Hint::NoInput,"205051 helper completion is not a device arrival");
+                        step("20:05:49.441","device-changed",0,0);
+                        checkLoss(repair::visibleOffer()==token && hidHideSnapshotEquals(state,offer.state),
+                            "205051 isolation and missing path must keep offer and all settings unchanged");
+                        fixtureRog180140GameParent=U2W(pad.baseContainerDeviceInstanceId);
+                        checkLoss(repair::offerState(token,1)==Hint::Ready && !writes && !reads,
+                            "205051 20:05:49.838 actual return only permits another user action, never auto-replay");
+                        step("20:05:50.383","exact-game-path-clear",1,2);
+                        step("control:replayed-click","expired",1,2);
+                        checkLoss(!repair::visibleOffer() && state.hidden==std::vector<std::wstring>{L"HID\\FOREIGN"} &&
+                            state.cloaking && state.inverseRaw==offer.state.inverseRaw && state.applications==offer.state.applications,
+                            "205051 selected MI05 stays absent, unrelated entries untouched; external opening is separate field evidence");
+                        g_msiNativeForegroundWatchGameSources=savedWatch;g_msiNativeForegroundCyclePending=savedPending;
+                        g_msiNativeForegroundLease.active=savedActive;
+                    }
+                    checkLoss(token && !g_inputHostProcess && nativeLifecycleEventIsBase("input-host-rog-visibility-return"),
+                        "180140 exact offer survives original Host retirement");
+                    for(const std::string mode:{"stale","changed-port","owner","no-publication","changed-power","new-intent","inventory",
+                            "different-pad","late-removed","inverse","root-hidden","other-app","other-path","query-failed","already-clear",
+                            "write-failed","still-hidden","post-query-failed","post-other-app","already-clear-removed","post-device-removed",
+                            "post-power-retired","post-root-hidden","new-isolation","post-isolation","clear"}){
+                        repair::offeredEpoch=token;
+                        auto snapshot=offer.state;
+                        const auto originalEdge=g_msiNativeForegroundEdge.load();
+                        bool publication=true;unsigned reads=0,commands=0;
+                        const auto path=U2W(pad.deviceInstanceId);
+                        fixtureRog180140GameParent=mode=="inventory"?L"":U2W(pad.baseContainerDeviceInstanceId);
+                        if(mode=="different-pad")fixtureRog180140GameParent+=L"_OTHER";
+                        fixtureRogDeferredPortKind=mode=="changed-port"?1:0;
+                        if(mode=="owner")g_msiNativeForegroundLease.active=true;
+                        if(mode=="inverse")snapshot.inverseRaw="on";
+                        if(mode=="root-hidden")snapshot.hidden.push_back(U2W(pad.baseContainerDeviceInstanceId));
+                        if(mode=="other-app")snapshot.applications.push_back(L"OTHER_APP");
+                        if(mode=="other-path")snapshot.hidden.push_back(L"OTHER_PATH");
+                        if(mode.starts_with("already-clear"))std::erase(snapshot.hidden,path);
+                        g_msiNativeForegroundTestIo.snapshot=[&](auto& out){
+                            out=snapshot;++reads;
+                            if(mode=="new-intent")++g_inputHostVirtualIntentRevision;
+                            if(mode=="new-isolation" || (mode=="post-isolation" && reads==2))++g_msiNativeForegroundEdge;
+                            if(mode=="changed-power")publication=false;
+                            if(mode=="late-removed" || mode=="already-clear-removed" ||
+                               (reads==2 && mode=="post-device-removed"))fixtureRog180140GameParent.clear();
+                            if(reads==2 && mode=="post-power-retired")publication=false;
+                            if(reads==2 && mode=="post-root-hidden")out.hidden.push_back(U2W(pad.baseContainerDeviceInstanceId));
+                            if(reads==2 && mode=="post-other-app")out.applications.clear();
+                            return mode!="query-failed" && !(mode=="post-query-failed" && reads==2);
+                        };
+                        g_msiNativeForegroundTestIo.visibility=[&](const std::wstring& target,bool hide){
+                            ++commands;checkLoss(!hide && target==path,"180140 only the exact MI05 leaf may be unhidden");
+                            if(mode=="write-failed")return false;
+                            if(mode!="still-hidden")std::erase(snapshot.hidden,target);
+                            return true;
+                        };
+                        const auto run=[&]{return repair::returnVisibility(token+(mode=="stale"),[&]{return publication && mode!="no-publication";});};
+                        const auto result=run();
+                        const bool mutates=mode=="write-failed" || mode=="still-hidden" || mode.starts_with("post-") || mode=="clear";
+                        const bool success=mode=="clear" || mode=="already-clear";
+                        cases.back()["rog180140"][mode]={{"reads",reads},{"commands",commands},{"result",result}};
+                        checkLoss(result.value("ok",false)==success && commands==unsigned(mutates),
+                            "180140 exact user intent plus positive readback: "+mode);
+                        if(!success)checkLoss(repair::visibleOffer()==token,"205051 no offer consumption on unproven result: "+mode);
+                        if(success)checkLoss(!repair::visibleOffer() && !run().value("ok",true) &&
+                            commands==unsigned(mutates) && snapshot.hidden==std::vector<std::wstring>{L"HID\\FOREIGN"} &&
+                            snapshot.cloaking && snapshot.applications==offer.state.applications,
+                            "180140 one-shot action preserves cloak and unrelated configuration: "+mode);
+                        if(mode=="post-query-failed" || mode=="post-other-app"){
+                            const auto kept=snapshot.applications;
+                            if(mode=="post-other-app"){
+                                snapshot.applications.clear();
+                                const auto retry=run();
+                                checkLoss(!retry.value("ok",true) && repair::visibleOffer()==token && commands==1,
+                                    "guard: incomplete readback must not turn green on an unrelated app-list change");
+                                snapshot.applications=kept;
+                            }
+                            const auto verified=run();
+                            checkLoss(verified.value("ok",false) && verified.value("reason","")=="already-clear" &&
+                                commands==1 && !repair::visibleOffer(),"guard: recheck an uncertain write without issuing it twice: "+mode);
+                        }
+                        g_msiNativeForegroundEdge=originalEdge;
+                        g_msiNativeForegroundLease.active=false;
+                    }
+                    g_msiNativeForegroundTestIo=savedIo;
+                    fixtureRog180140GameParent=savedParent;
+                    fixtureRogDeferredPortKind=0;repair::offeredEpoch=0;repair::offer={};
+                }
+                if(shape=="persistent" || shape=="late-persistent")checkLoss(!g_inputHostProcess&&!g_inputHostPrepared&&!g_hidHideVisibilityJournal.active&&g_inputHostFaultHoldsStart&&
+                    traced("stop:fault-stop:rog-physical-source-lost"),"unrecovered original target retires without rebuilding");
+                else checkLoss(!traced("stop:fault-stop:rog-physical-source-lost"),"no unrelated Stop: "+shape);
+                cases.back()["rog160318"].push_back({{"shape",shape},{"attempts",calls},{"writes",writes},
+                    {"trace",g_startEntrySeam.trace},{"stage",detail("input-host-rog-source-return")}});
+                g_rogSessionOpsFakeActive=savedFake;g_rogSessionOpsFake=savedOps;
+                g_rog.hasControl=savedControl;g_rog.identityMatched=savedIdentity;
+                g_rog.productId=savedPid;g_rog.controlPath=savedPath;
+                fixtureRog160318ControlParent.clear();g_inputHostPowerAdmissionRevoked=false;
+                if(g_inputHostProcess)inputHostStop("offline-owned-cleanup");
+            }
+            checkLoss(nativeLifecycleEventIsBase("input-host-rog-source-return"),"recovery receipt is exported by default");
+            repair::episode={};fixtureXinputSourceLive=savedLive;g_hardwareWriteGate=savedGate;
+            g_inputHostFallbackXinputRead=savedFallback;g_inputHostVirtualIntentRevision=savedIntent;
+            g_inputHostRequestedPersonaMatchesBound=savedMatch;g_xinputReconfirmPhysicalRoot=savedRoot;
+        }
         // Also consume the real production Start insertion, so deleting its
         // call while retaining the helper cannot leave this regression green.
         initialTicket=initialPrep();
@@ -1063,6 +1578,7 @@ static void msiLateHidePendingConsumerCases(){
         const auto previousInvalid=_set_invalid_parameter_handler(fixtureOffInvalidParameter);
         fixturePersistOffCheckpoints=true;fixtureOffCheckpoint("ROG-initial-Start-before");
         const bool completeStart=inputHostStart();
+        cases.back()["initialStartTrace"]=g_startEntrySeam.trace;
         fixtureOffCheckpoint("ROG-initial-Start-after");
 
         const auto hideAt=std::find(g_startEntrySeam.trace.begin(),g_startEntrySeam.trace.end(),"hidhide-apply");

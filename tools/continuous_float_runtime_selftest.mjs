@@ -39,12 +39,12 @@ const snapshotSignals=fs.existsSync('src/bridge/monitorSnapshotSignals.ts')
 const capability={ready:true,selected:true,minPL1:2,maxPL1:150};
 let deferredCapability=null,deferredPowerParams=null,daemonStarts=0;
 const yeman={PW:{YEMAN:'fixture'},readTdp:async()=>{if(savedTdp==='throw')throw Error('settings unavailable');return savedTdp},detectPowerMode:async()=>side,detectPowerModeReliable:async()=>{sideProbes++;return side},
- getActiveScheme:async()=> 'fixture',setActiveSchemeForPowerScope:async(_scheme,_scope,publication)=>{activationPublications.push(publication)},detectVendor:async()=>{if(deferVendorOnce){deferVendorOnce=false;return new Promise(resolve=>{releaseVendor=resolve})}return 'amd'},getTdpHardwareMinimum:()=>2,getTdpHardwareMaximum:()=>150,
+ getActiveScheme:async()=> 'fixture',setActiveSchemeForPowerScope:async(_scheme,_scope,publication,_refresh,id)=>{activationPublications.push(publication);lastPolicyId=id},detectVendor:async()=>{if(deferVendorOnce){deferVendorOnce=false;return new Promise(resolve=>{releaseVendor=resolve})}return 'amd'},getTdpHardwareMinimum:()=>2,getTdpHardwareMaximum:()=>150,
  getTdpExecutionCapability:async()=>deferredCapability ? deferredCapability() : capability,resolveTdpTarget:w=>({intentW:w,effectiveW:Math.max(2,Math.min(150,w))}),clampTdp:w=>w,
  readPowerParams:async()=>deferredPowerParams ? deferredPowerParams() : ({}),readRtssLimit:async current=>rtssRead ? rtssRead(current) : 60,setRtssLimit:async(target,current,_retired,scope,_reuse,publication)=>{
   assert.equal(current(),true);rtssWrites.push({target,scope:[...(scope??[])],publication});await rtssHeldWrite?.();return current();
  },ensureTdpDaemon:async()=>{daemonStarts++},
- applyFloatPowerParams:async(value,admission)=>{parameterWrites.push(structuredClone(value));if(holdCpu)await holdCpu(admission);return !cpuFailure},
+ applyFloatPowerParams:async(value,admission)=>{if(admission?.trace)admission.trace.cpuPolicyBatchId=345;parameterWrites.push(structuredClone(value));if(holdCpu)await holdCpu(admission);return !cpuFailure},
  setTdp:async(s,w,opts)=>{if(holdTdpDispatch)await new Promise(resolve=>{releaseTdpDispatch=resolve});if(opts.isCurrent&&!opts.isCurrent())return false;tdpWrites.push({side:s,requested:w,at:now});if(holdTdp)await new Promise((resolve,reject)=>{releaseTdp=resolve;rejectTdp=reject});if(tdpFailure==='throw'||tdpFailure==='rollback-throw'&&tdpWrites.length>1)throw Error('transport rejected');if(tdpFailure===true||tdpFailure==='rollback-false'&&tdpWrites.length>1)return false;if(tdpFailure==='no-receipt')return true;opts.onAccepted?.(Math.min(w,acceptedCeiling)-acceptedDelta);return true}};
 let settingsGeneration=1;
 const gameSource={read:()=>game},repository={getSettingsGeneration:()=>settingsGeneration,assertSettingsGeneration(){},readSettingsSection:async()=>({}),saveSettingsSection:async()=>{}};
@@ -111,6 +111,7 @@ const runtime=evaluate(runtimeSource,{
  readMonitorSnapshot:async()=>{monitorReads++;return monitorSample()},subscribeMonitorControlSnapshot:listener=>{monitorControlListeners.add(listener);const stop=controlChannel.subscribe(listener);return()=>{monitorControlListeners.delete(listener);stop()}}},
 },'export const __test={tick,drain:async()=>{if(tickWork)await tickWork},applyCtl,applyTdpLimit,rtssSettled:()=>rtssSyncQueue,corruptBank:value=>{if(continuousOwner)continuousOwner.bank.tdp=value},settled:async()=>{await peripheralInit},bank:()=>continuousOwner?.bank,state:()=>continuousOwner?.state,vendor:()=>tdpVendor,force:state=>{if(continuousOwner){Object.assign(continuousOwner.state,state);if(state.watts!==undefined)tdpLimit=state.watts}}};');
 const cases=[],notRun=[];let failed=false;
+let lastPolicyId;
 const filterIndex=process.argv.indexOf('--filter'),filter=filterIndex<0?null:process.argv[filterIndex+1];assert(filterIndex<0||filter,'--filter requires a case-name substring');
 async function check(name,run){if(failed||filter&&!name.includes(filter)){notRun.push(name);return;}try{await run();cases.push({name,pass:true})}catch(error){failed=true;cases.push({name,pass:false,error:error.stack})}}
 const step=async()=>{now+=1000;await runtime.__test.tick()};
@@ -701,6 +702,7 @@ await check('浮动CPU回执只记录真实写入，监控样本是写入前证�
  assert.equal(floatCpuReceipts.length,1);assert.equal(parameterWrites.length,1);assert.equal(sideProbes,0);
  const {event,detail}=floatCpuReceipts[0];
  assert.equal(event,'performance.float-cpu');assert.equal(detail.maxMHz,parameterWrites[0].acFreq);
+  assert.equal(lastPolicyId,345);assert.equal(detail.cpuPolicyBatchId,lastPolicyId);
  assert.equal(detail.observedCpuMHzBeforeWrite,5000);assert.equal(detail.cpuReceipt,'batch-ack');assert.equal(detail.activationReceipt,'command-ack');
  for(let n=0;n<3;n++)await step();assert.equal(floatCpuReceipts.length,1);
  await start(50,35,'large');floatCpuReceipts.length=0;cpuFailure=true;

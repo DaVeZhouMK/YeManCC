@@ -1,14 +1,13 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef, onMounted, onActivated, onDeactivated, onUnmounted, watch, nextTick } from 'vue';
 import MonitorSteamOs from './MonitorSteamOs.vue';
+import MonitorBatteryPlug from './MonitorBatteryPlug.vue';
 import MonitorRtssClassic from './MonitorRtssClassic.vue';
-import MonitorHoneycombFrame from './MonitorHoneycombFrame.vue';
-import MonitorHoneycombDigits from './MonitorHoneycombDigits.vue';
-import { honeycombOutline } from '@/bridge/monitorHoneycombStyle';
+import { instrumentCopy, instrumentPaths, instrumentReading, instrumentSections, instrumentSkin } from '@/bridge/monitorHudInstruments';
+import { monitorLocale } from '@/locale/render';
 import { createHudFpsVisibilityGate } from '@/bridge/monitorHudFpsVisibility';
-import { packedBarWidth } from '@/bridge/monitorBarPacking';
 import { coreTileLayout, coreTileUsage } from '@/bridge/monitorCoreTiles';
-import { HUD_METRICS, HUD_PERCENT_GRAPHS, hudBaseLayout, isVerticalHudLayout, hudFontFamily, hudPercentValue, hudTemperatureWarning, hudMetricDigitSlots, hudTextScale, HUD_VALUE_SCALE_MAX, hudValue, hudMetricAvailable, hudVisibleFields, sameHudFields, sameHudRenderData, percentBar, type HudMetricId, type HudAppearance, type HudMetricToggles, type HudData } from '@/bridge/monitorHudModel';
+import { HUD_METRICS, HUD_PERCENT_GRAPHS, hudBaseLayout, hudPlugVisible, hudFontFamily, hudPercentValue, hudTemperatureWarning, hudMetricDigitSlots, hudTextScale, HUD_VALUE_SCALE_MAX, hudMetricAvailable, hudVisibleFields, sameHudFields, sameHudRenderData, percentBar, type HudMetricId, type HudAppearance, type HudMetricToggles, type HudData } from '@/bridge/monitorHudModel';
 import { createFrameTimeCurveCache, isLosslessFpsSource } from '@/bridge/monitorFrameTime';
 import { HUD_TIFA_UNDERLAY } from '@/bridge/monitorHudUnderlayDemo';
 import { HUD_AC8_UNDERLAY } from '@/bridge/monitorHudUnderlayAc8';
@@ -30,7 +29,6 @@ const visibleFields = computed<HudMetricToggles>((previous) => {
 });
 const fpsValid = computed(() => fpsReady.value && hudMetricAvailable(props.data, 'fps'));
 const losslessFps = computed(() => fpsValid.value && isLosslessFpsSource(props.data.fpsSource));
-const fpsLabel = computed(() => losslessFps.value ? 'LS FPS' : 'FPS帧数');
 // Keep proof admission above live; only the render-read immutable view may stay stable.
 // Full signatures keep direct reactive previews and all appearance switches live.
 const renderAppearance = computed(() => JSON.stringify(props.appearance));
@@ -43,83 +41,73 @@ const cachedFrameCurve = createFrameTimeCurveCache();
 const classicFrameCurve = createFrameTimeCurveCache(true);
 const framePaths = computed(() => !visibleFields.value.frametimeGraph || !fpsValid.value || !(Number(renderData.value.values.fps) > 0) ? [] : (props.appearance.layout==='rtssClassic'?classicFrameCurve:cachedFrameCurve)(renderData.value.frameTimes));
 const graphVisible = computed(() => framePaths.value.length > 0);
+// Close each genuine polyline separately; missing samples must leave gaps.
+const curveFills=computed(()=>framePaths.value.map(points=>{
+  const start=points.slice(0,points.indexOf(','));
+  const end=points.slice(points.lastIndexOf(' ')+1,points.lastIndexOf(','));
+  return start+',40 '+points+' '+end+',40';
+}));
 const emptyHidden = computed(() => props.appearance.hideUnavailable === true && !groups.value.length);
-const groupNames = ['帧率', 'CPU', 'GPU', '内存', '读写', '电池', '附加'];
-const special = new Set<string>(['fps', 'cpuCores', 'frametimeGraph', ...HUD_PERCENT_GRAPHS.map(graph => graph.id)]);
-// Fixed metadata belongs to component setup, not repeated field projection.
-// A graph-only source such as cpuPeak must stay graph-only even with old fields.
-const vertical = computed(() => isVerticalHudLayout(props.appearance.layout));
+// The HUD language is pinned unless the player explicitly selects Follow.
+const language = computed(() => props.appearance.language==='follow' ? monitorLocale() : props.appearance.language ?? 'en');
+const copy = computed(() => instrumentCopy[language.value]);
+const skin = computed(() => instrumentSkin(props.appearance.layout));
 const baseLayout = computed(() => hudBaseLayout(props.appearance.layout));
 const singleRow = computed(() => baseLayout.value === 'singleRow');
-const transparent = computed(() => props.appearance.layout === 'transparent');
-const honeycomb = computed(() => props.appearance.layout === 'honeycomb');
-const honeycombSegments = computed(() => honeycomb.value && (!props.appearance.fpsFont || props.appearance.fpsFont === 'inherit')); 
-const groupDefinitions = groupNames.map(name => ({ name, key: name, label: name === '内存' ? 'MEM' : name === '读写' ? 'I/O' : name === '电池' ? 'BATT' : name === '附加' ? 'TIME' : name,
-  metrics: HUD_METRICS.filter(metric => metric.group === name && !special.has(metric.id)),
-  graphs: HUD_PERCENT_GRAPHS.filter(graph => HUD_METRICS.find(metric => metric.id === graph.id)?.group === name)
-    .map(graph => ({ graph, scalar: HUD_METRICS.find(metric => metric.id === (graph.value as string)) })),
-}));
-// Static projections share the existing metric/graph metadata and data leases.
-// Vertical compositions split RAM/VRAM into neighboring sections.
-const verticalGroupDefinitions = groupDefinitions.flatMap(group => group.name !== '内存' ? [group] :
-  ['ram', 'vram'].map(prefix => ({ ...group, key: prefix, label: prefix === 'ram' ? '内存' : '显存',
-    metrics: group.metrics.filter(metric => metric.id.startsWith(prefix)),
-    graphs: group.graphs.filter(({ graph }) => graph.id.startsWith(prefix)),
-  })));
-const groups = computed(() => {
-  const fields = visibleFields.value;
-  return (vertical.value ? verticalGroupDefinitions : groupDefinitions).map(group => ({ name: group.name, key: group.key, label: group.label,
-    metrics: group.metrics.filter(metric => fields[metric.id]),
-    graphs: group.graphs.filter(({ graph, scalar }) => fields[graph.id] && !(scalar && fields[scalar.id])).map(({ graph }) => graph),
-    extra: (group.name === '帧率' && (fields.fps || graphVisible.value)) ||
-      (group.name === 'CPU' && fields.cpuCores) || group.graphs.some(({ graph }) => fields[graph.id]),
-  })).filter(group => group.metrics.length || group.extra);
-});
-// All inline meter lookups share this field-owned index. A data-only snapshot
-// keeps the same visibleFields object, so it does not allocate/rebuild the map.
-const inlineGraphs = computed(() => Object.fromEntries(
-  HUD_PERCENT_GRAPHS.filter(graph => visibleFields.value[graph.id]).map(graph => [graph.value, graph]),
-) as Partial<Record<string, typeof HUD_PERCENT_GRAPHS[number]>>);
-// Layout depends on selected fields, never on each 1 Hz numeric update.
-const selectedCount = computed(() => HUD_METRICS.filter(metric => props.fields[metric.id]).length);
-const selectedGroups = computed(() => new Set(HUD_METRICS.filter(metric=>props.fields[metric.id]).map(metric=>metric.group)).size);
-const compact = computed(() => !singleRow.value && selectedGroups.value <= 2 && selectedCount.value <= 5 &&
-  !props.fields.cpuCores && !props.fields.frametimeGraph && !HUD_PERCENT_GRAPHS.some(graph=>props.fields[graph.id]));
-// Three-item presentation (and its partial/auto-hidden subsets) is display-only.
-const summary = computed(() => compact.value && selectedCount.value > 0 &&
-  HUD_METRICS.every(metric => !props.fields[metric.id] || ['fps', 'cpuPower', 'cpuTemp'].includes(metric.id)));
-const horizontal = computed(() => baseLayout.value === 'cinema');
-const full = computed(() => selectedCount.value > 30);
-const dense = computed(() => groups.value.length > 4 && !singleRow.value && !horizontal.value && !vertical.value && (full.value || baseLayout.value === 'capsule'));
-const underlaySource = computed(() => transparent.value ? '' : props.appearance.underlay === 'tifa' ? HUD_TIFA_UNDERLAY : props.appearance.underlay === 'ac8-pink' ? HUD_AC8_UNDERLAY : props.appearance.underlay === 'custom' ? props.appearance.underlayImage || '' : props.appearance.underlay === 'game-logo' ? renderData.value.gameLogo || '' : '');
+const vertical = computed(() => baseLayout.value === 'verticalLedger');
+const capsule = computed(() => baseLayout.value === 'capsule');
+const plugged = computed(() => hudPlugVisible(renderData.value,props.fields));
+const acFooter = computed(() => plugged.value && props.fields.batteryTime);
+const groups = computed(() => instrumentSections(props.appearance.layout, visibleFields.value, graphVisible.value, acFooter.value));
+const compact = computed(() => capsule.value && HUD_METRICS.filter(m=>props.fields[m.id]).length <= 6);
+const underlaySource = computed(() => props.appearance.underlay === 'tifa' ? HUD_TIFA_UNDERLAY :
+  props.appearance.underlay === 'ac8-pink' ? HUD_AC8_UNDERLAY :
+  props.appearance.underlay === 'custom' ? props.appearance.underlayImage || '' :
+  props.appearance.underlay === 'game-logo' ? renderData.value.gameLogo || '' : '');
 const fpsEmphasis = computed(() => props.appearance.fpsEmphasis !== false);
-const duetSummary = computed(() => summary.value && baseLayout.value === 'capsule' && !honeycomb.value);
-// Reserve three tabular digit slots. Numeric updates never change the font
-// size or rearm layout observers; only composition/appearance changes do.
-const fpsEmphasisSize = computed(() => {
-  const base = summary.value ? 5.2 : vertical.value ? 4.8 : horizontal.value ? 4.8 : full.value ? 7.4 : dense.value ? 8.2 : 6.8;
-  return base.toFixed(3) + 'em';
+const fpsLabel = computed(() => losslessFps.value ? copy.value.generated : copy.value.fps);
+const readings = computed(() => {
+  const values:Partial<Record<HudMetricId,ReturnType<typeof instrumentReading>>> = {};
+  for(const m of HUD_METRICS) {
+    if(visibleFields.value[m.id] && m.id!=='cpuCores' && m.id!=='frametimeGraph' && !m.id.endsWith('Bar') &&
+       (m.id!=='fps' || fpsValid.value))values[m.id]=instrumentReading(renderData.value,m.id,language.value);
+  }
+  return values;
 });
-const columns = computed(() => [
-  groups.value.filter(group => ['帧率', '附加'].includes(group.name)),
-  groups.value.filter(group => ['CPU', '内存'].includes(group.name)),
-  groups.value.filter(group => ['GPU', '读写', '电池'].includes(group.name)),
-].filter(column => column.length));
-const groupColumns = computed(() => honeycomb.value || compact.value ? [groups.value] : dense.value ? columns.value : [groups.value]);
-function groupStyle(group: typeof groups.value[number]) {
-  const count = group.metrics.length;
-  // Battery level occupies the left cell; power/time share the right column.
-  // Field switches determine the grid, never each numeric sensor update.
-  if (group.name === '电池') return { '--hud-value-cols': visibleFields.value.batteryPercent && count > 1 ? 2 : 1 };
-  if (vertical.value) return { '--hud-value-cols': group.name === '内存' ? 2 : group.name === '读写' ? Math.min(4, count) : group.name === '帧率' ? 1 : Math.min(3, count) };
-  const expandedBar = horizontal.value && selectedCount.value > 20;
-  const valueColumns = group.name === '内存' && count > 4 ? 4 : expandedBar && group.name === 'CPU' ? Math.min(4, count) :
-    (groups.value.length > 4 || expandedBar) && ['帧率', '电池'].includes(group.name) ? Math.min(3, count) : Math.min(count <= 4 ? 2 : 3, count);
-  return { '--hud-value-cols': Math.max(1, valueColumns) };
+// Exactly one plug per panel, even when both the number and meter are on.
+const inlinePlug = computed(() => !plugged.value || acFooter.value ? null :
+  visibleFields.value.batteryPercent || visibleFields.value.batteryBar ? 'batteryPercent' : 'batteryPower');
+function device(key:'cpu'|'gpu') {
+  const name = key==='cpu' ? props.appearance.showCpuName && renderData.value.cpuName :
+    props.appearance.showGpuName && renderData.value.gpuName;
+  return name || copy.value[key];
 }
-function inlineGraph(id: string) {
-  return inlineGraphs.value[id];
+function caption(id:HudMetricId) {
+  if(id==='batteryPower') {
+    const value=renderData.value.values.batteryPower;
+    if(typeof value==='number' && !renderData.value.stale && Number.isFinite(value) && value!==0)
+      return value>0 ? copy.value.charge : copy.value.drain;
+  }
+  return copy.value[id as keyof typeof copy.value];
 }
+function showCaption(id: HudMetricId, kind:string) {
+  if(kind==='gauge')return false;
+  if(kind==='head')return vertical.value;
+  if(id==='batteryPercent' || id==='frametime')return vertical.value;
+  if(id==='batteryPower')return !singleRow.value;
+  if(id==='batteryTime')return !(singleRow.value && skin.value==='blue');
+  return id!=='clock';
+}
+function isHot(id:HudMetricId){
+  return (id==='cpuTemp'||id==='gpuTemp') && hudTemperatureWarning(renderData.value,id);
+}
+function numberSlots(id:HudMetricId) {
+  if(id==='frametime')return language.value==='ja'?6:4;
+  if(id==='fpsLimit')return 3;
+  if(id==='batteryTime')return 5;
+  return hudMetricDigitSlots(id);
+}
+
 // A visible percentage is validated once per reactive data/field update.
 // Meter state, width, alerts and battery text share that same zero/null result.
 // Keep this lazy: a minimal FPS/power/temperature HUD computes no percentages.
@@ -132,10 +120,6 @@ const percentValues = computed<Record<string, number | null>>(() => {
   }
   return values;
 });
-const batteryText = computed(() => {
-  const value = percentValues.value.batteryPercent ?? null;
-  return value === null ? '—' : value.toFixed(0) + '%';
-});
 function percentGraphAlert(id: string) {
   if (id !== 'ramUsage' && id !== 'vramUsage' && id !== 'batteryPercent') return undefined;
   const value = percentValues.value[id] ?? null;
@@ -147,10 +131,7 @@ function percentGraphAlert(id: string) {
   if (value >= 95) return 'warning';
   return value >= 80 && value <= 85 ? 'caution' : undefined;
 }
-function hasContent(group: typeof groups.value[number]) {
-  return group.metrics.length > 0 || group.name !== '帧率';
-}
-const board = ref<HTMLElement | null>(null), barWidth = ref<number | null>(null);
+const board = ref<HTMLElement | null>(null);
 const singleRowScaleLimit = ref(Infinity);
 const fitSingleRow = computed(() => singleRow.value && props.fitSingleRow);
 const underlayBounds = ref<{width:number;height:number} | null>(null);
@@ -159,209 +140,113 @@ let underlayObserver: ResizeObserver | null = null;
 // transparent native surface after data auto-hide, packing or FPS resizing.
 function refreshUnderlayBounds() {
   const el=board.value, win=el?.ownerDocument.defaultView;
-  if (!el || !win || (!underlaySource.value && !honeycomb.value) || emptyHidden.value) return;
+  if (!el || !win || !underlaySource.value || emptyHidden.value) return;
   const style=win.getComputedStyle(el), width=parseFloat(style.width), height=parseFloat(style.height);
   if (!Number.isFinite(width) || !Number.isFinite(height) || width<=0 || height<=0) return;
   const old=underlayBounds.value;
   if (!old || Math.abs(old.width-width)>.01 || Math.abs(old.height-height)>.01) underlayBounds.value={width,height};
 }
-const underlayStyle = computed(() => underlayBounds.value ? {width:underlayBounds.value.width+'px',height:underlayBounds.value.height+'px',...(honeycomb.value ? {clipPath:`path('${honeycombOutline(underlayBounds.value.width,underlayBounds.value.height)}')`} : {})} : {});
+const underlayStyle = computed(() => underlayBounds.value ? {width:underlayBounds.value.width+'px',height:underlayBounds.value.height+'px'} : {});
 function reconnectUnderlay() {
   underlayObserver?.disconnect();underlayObserver=null;underlayBounds.value=null;
   const el=board.value,win=el?.ownerDocument.defaultView;
-  if (!el || !win || (!underlaySource.value && !honeycomb.value) || emptyHidden.value) return;
+  if (!el || !win || !underlaySource.value || emptyHidden.value) return;
   if (win.ResizeObserver) { underlayObserver=new win.ResizeObserver(refreshUnderlayBounds);underlayObserver.observe(el); }
   refreshUnderlayBounds();
 }
 onMounted(reconnectUnderlay);
-watch(() => [underlaySource.value,honeycomb.value,emptyHidden.value], () => {void nextTick(reconnectUnderlay);});
+watch(() => [underlaySource.value,emptyHidden.value], () => {void nextTick(reconnectUnderlay);});
 onUnmounted(() => {underlayObserver?.disconnect();underlayObserver=null;});
 
-let observer: ResizeObserver | null = null, frame: number | null = null, frameWindow: Window | null = null, parent: HTMLElement | null = null, disposed = false;
-function scheduleBarFit() {
-  if (disposed || (!horizontal.value && !fitSingleRow.value) || summary.value || frame !== null) return;
-  const win = board.value?.ownerDocument.defaultView; if (!win) return;
-  frameWindow = win; frame = win.requestAnimationFrame(() => { frame = null; frameWindow = null; fitBar(); });
+// Only non-native carriers without an explicit viewport need a local width fit.
+// Observe geometry changes, never install a polling loop on monitor readings.
+let fitObserver:ResizeObserver|null=null;
+let fitFrame:number|null=null, fitWindow:Window|null=null;
+function disconnectFit() {
+  fitObserver?.disconnect();fitObserver=null;
+  if(fitFrame!==null)fitWindow?.cancelAnimationFrame(fitFrame);
+  fitFrame=null;fitWindow=null;
 }
-function fitBar() {
-  const el = board.value;
-  if (!el || !parent || (!horizontal.value && !fitSingleRow.value) || summary.value) return;
-  const win = el.ownerDocument.defaultView; if (!win) return;
-  const style = win.getComputedStyle(el), outer = win.getComputedStyle(parent);
-  // client/offset widths are CSS-logical units, unlike zoomed DOM rectangles.
-  // The parent is outside the HUD zoom; pack in the board's base-size units.
-  const scale = props.appearance.scale;
-  const viewportWidth = parent.clientWidth - parseFloat(outer.paddingLeft) - parseFloat(outer.paddingRight);
-  if (fitSingleRow.value) {
-    // max-content gives the unzoomed width, including all selected fields.
-    const width = parseFloat(style.width);
-    // Reserve a small gutter for device-pixel rounding across inline tracks.
-    if (width > 0 && viewportWidth > 0) {
-      const next = Math.floor((viewportWidth - 8) / width * 1000) / 1000;
-      const current = singleRowScaleLimit.value;
-      if (next > 0 && (Math.abs(next - current) * width > 8 || (current > next && el.getBoundingClientRect().width > viewportWidth))) singleRowScaleLimit.value = next;
+function connectFit() {
+  disconnectFit();
+  singleRowScaleLimit.value=Infinity;
+  const el=board.value, win=el?.ownerDocument.defaultView;
+  let parent=el?.parentElement;
+  if(parent?.hasAttribute('data-hud-footprint'))parent=parent.parentElement;
+  if(!fitSingleRow.value || !parent || !win || !el)return;
+  fitWindow=win;
+  const fit=()=>{
+    fitFrame=null;
+    const outer=win.getComputedStyle(parent);
+    const available=parent.clientWidth-parseFloat(outer.paddingLeft)-parseFloat(outer.paddingRight)-8;
+    const width=parseFloat(win.getComputedStyle(el).width);
+    if(available<=0 || !(width>0))return;
+    const next=Math.floor(available/width*1000)/1000;
+    if(next>0 && (Math.abs(next-singleRowScaleLimit.value)*width>8 || el.getBoundingClientRect().width>available+8)){
+      singleRowScaleLimit.value=next;
+      void nextTick(()=>{if(board.value===el)emit('layout');});
     }
-    return;
+  };
+  if(win.ResizeObserver){
+    fitObserver=new win.ResizeObserver(()=>{if(fitFrame===null)fitFrame=win.requestAnimationFrame(fit);});
+    fitObserver.observe(el);fitObserver.observe(parent);
   }
-  const available = viewportWidth / scale;
-  const padding = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight);
-  const children = Array.from(el.querySelectorAll<HTMLElement>(':scope > .hud-column > .hud-group,:scope > .hud-empty'));
-  // offsetWidth rounds each group before summation; at 200% that can push
-  // an otherwise fitting final group onto a new row. CSS width keeps fractions
-  // in base units, including when the settings preview has its own 80% zoom.
-  const widths = children.map(child => parseFloat(win.getComputedStyle(child).width) || child.offsetWidth);
-  const width = packedBarWidth(widths, available, parseFloat(style.columnGap) || 0, padding);
-  if (width > 0 && (barWidth.value === null || Math.abs(barWidth.value - width) > 1)) {
-    barWidth.value = Math.ceil(width);
-    // Report only after the final packed width is applied, not an interim natural width.
-    void nextTick(() => { if (!disposed) emit('layout'); });
-  }
+  fit();
 }
-function reconnectBarFit() {
-  observer?.disconnect(); observer = null;
-  if (frame !== null) frameWindow?.cancelAnimationFrame(frame); frame = null; frameWindow = null;
-  barWidth.value = null; parent = board.value?.parentElement ?? null;
-  // Pack against the viewport, not the shrink-wrapped measurement box.
-  if (parent?.hasAttribute('data-hud-footprint')) parent = parent.parentElement;
-  if (disposed || (!horizontal.value && !fitSingleRow.value) || summary.value || !board.value || !parent) return;
-  const win = board.value.ownerDocument.defaultView;
-  if (fitSingleRow.value) {
-    if (win?.ResizeObserver) {
-      observer = new win.ResizeObserver(scheduleBarFit);
-      observer.observe(parent);
-      observer.observe(board.value);
-    }
-    fitBar();
-    return;
-  }
-  if (win?.ResizeObserver) {
-    // Event-driven only: no resident loop and no watcher on 1 Hz sensor values.
-    let parentWidth = parent.clientWidth;
-    observer = new win.ResizeObserver(entries => {
-      // A native game/monitor resize needs one natural-width baseline, otherwise
-      // a previously constrained group could stay narrow after the viewport grows.
-      if (entries.some(entry => entry.target === parent) && parent && parent.clientWidth !== parentWidth) {
-        parentWidth = parent.clientWidth; barWidth.value = null; void nextTick(scheduleBarFit);
-      } else scheduleBarFit();
-    });
-    observer.observe(parent);
-    for (const child of board.value.querySelectorAll(':scope > .hud-column > .hud-group')) observer.observe(child);
-  }
-  scheduleBarFit();
-}
-onMounted(reconnectBarFit);
-watch(fitSingleRow, () => { singleRowScaleLimit.value = Infinity; });
-// Subscribe to the names separately so new sensor packets with unchanged
-// names do not rebuild the group list and serialize the layout signature.
-const layoutCpuName = computed(() => props.data.cpuName);
-const layoutGpuName = computed(() => props.data.gpuName);
-// A primitive layout signature: data-only snapshots must not clear width/reconnect
-// observers every second merely because computed group arrays got a new identity.
-watch(() => JSON.stringify([props.appearance.layout, props.appearance.font, props.appearance.fpsFont, props.appearance.scale, props.appearance.textScale, props.appearance.valueScales, props.appearance.showCpuName, props.appearance.showGpuName, layoutCpuName.value, layoutGpuName.value, props.appearance.gap, fpsEmphasis.value,
-  fitSingleRow.value, groups.value.map(group => group.name + ':' + group.metrics.map(metric => metric.id).join(',') + ':' + group.extra + ':' + group.graphs.map(graph=>graph.id).join(',')).join('|'),
-  visibleFields.value.cpuCores, visibleFields.value.frametimeGraph, HUD_PERCENT_GRAPHS.map(graph => visibleFields.value[graph.id]), visibleFields.value.fps]),
-  () => { barWidth.value = null; void nextTick(reconnectBarFit); });
-onUnmounted(() => { disposed = true; observer?.disconnect(); if (frame !== null) frameWindow?.cancelAnimationFrame(frame); });
+onMounted(connectFit);
+watch([fitSingleRow,board],connectFit,{flush:'post'});
+onUnmounted(disconnectFit);
+
 const textScale = computed(()=>hudTextScale(props.appearance.textScale,1.2));
 function metricScale(id: string) { return hudTextScale(props.appearance.valueScales?.[id as HudMetricId],1,HUD_VALUE_SCALE_MAX); }
-const singleRowLabels: Partial<Record<HudMetricId, string>> = {
-  tdpLimit: 'TDP', vramUsage: 'VRAM', ramUsage: 'RAM', netDown: '下载', netUp: '上传', diskRead: '读取', diskWrite: '写入', batteryPercent: '电池',
-};
-function groupLabel(group: {name:string;label:string}) {
-  if(group.name==='CPU' && props.appearance.showCpuName && renderData.value.cpuName)return renderData.value.cpuName;
-  if(group.name==='GPU' && props.appearance.showGpuName && renderData.value.gpuName)return renderData.value.gpuName;
-  return group.label;
+type HudStyle = Record<string, string | number | undefined>;
+function splitHudStyle(input: HudStyle) {
+  const vars: HudStyle = {}, css: HudStyle = {};
+  for (const name in input) (name.startsWith('--') ? vars : css)[name] = input[name];
+  return { css, vars };
 }
-const boardStyle = computed(() => ({
-  ...(emptyHidden.value ? { width: '1px', height: '1px', padding: '0', visibility: 'hidden' as const, backgroundColor: 'transparent' } : {}),
-  width: emptyHidden.value ? '1px' : horizontal.value && summary.value ? 'max-content' :
-    horizontal.value && barWidth.value !== null ? barWidth.value + 'px' : undefined,
-  // Whole-board zoom remains independent from the glyph scale below.
-  fontSize: '13px', '--hud-text-scale':textScale.value, '--hud-type-ratio':textScale.value/1.2, '--hud-fps-value-scale':metricScale('fps'), fontFamily: hudFontFamily(props.appearance.font), '--hud-fps-font': props.appearance.fpsFont === 'inherit' || !props.appearance.fpsFont ? 'inherit' : hudFontFamily(props.appearance.fpsFont), zoom: fitSingleRow.value ? Math.min(props.appearance.scale,singleRowScaleLimit.value) : props.appearance.scale,
-  '--hud-fps-size': fpsEmphasis.value ? fpsEmphasisSize.value : '1.65em',
-  backgroundColor: emptyHidden.value || honeycomb.value || transparent.value ? 'transparent' : `rgba(16,22,31,${props.appearance.opacity})`, borderRadius: props.appearance.radius + 'px',
-  '--hud-opacity': props.appearance.opacity, '--hud-image-opacity': props.appearance.underlayOpacity ?? .28,
-  '--hud-gap': props.appearance.gap + 'px', '--hud-honeycomb-text':textScale.value/1.2, '--hud-honeycomb-fps-height':114*(textScale.value/1.2)*metricScale('fps')*(fpsEmphasis.value?1:.55)+'px', '--hud-accent': honeycomb.value ? `hsl(7 ${Math.round(100 * props.appearance.saturation)}% 60%)` : `hsl(195 ${Math.round(62 * props.appearance.saturation)}% 72%)`,
-  '--hud-secondary': honeycomb.value ? `hsl(10 ${Math.round(40 * props.appearance.saturation)}% 65%)` : `rgba(225,233,242,${.55 + .35 * props.appearance.saturation})`,
-}));
+function patchHudVars(el: HTMLElement, { value, oldValue }: { value: HudStyle; oldValue?: HudStyle | null }) {
+  if (value === oldValue) return;
+  if (oldValue) for (const name in oldValue) if (!(name in value)) el.style.removeProperty(name);
+  for (const name in value) {
+    if (value[name] === oldValue?.[name]) continue;
+    el.style.setProperty(name, String(value[name] ?? ''));
+  }
+}
+const vHudVars = { beforeMount: patchHudVars, beforeUpdate: patchHudVars };
+
+const boardStyle = computed(() => {
+  const a=props.appearance;
+  const system=!a.font || a.font==='system';
+  const family=system && language.value==='ja' ? '"Yu Gothic UI",Meiryo,"Microsoft YaHei",sans-serif' : hudFontFamily(a.font);
+  const digits=system ? 'Bahnschrift,'+family : family;
+  const customFps=a.fpsFont && a.fpsFont!=='inherit';
+  const seven=skin.value==='red' && !customFps && system;
+  const mincho=language.value==='ja'?'"YMCC HUD Mincho JP","YMCC Mincho JP","Yu Mincho"':'"YMCC HUD Mincho SC","YMCC Mincho SC","Microsoft YaHei"';
+  const labels=skin.value==='red' && system ? language.value==='en'?digits:mincho+',serif' : family;
+  return splitHudStyle({
+    ...(emptyHidden.value ? {width:'1px',minWidth:'0',minHeight:'0',height:'1px',padding:'0',visibility:'hidden'} : {}),
+    fontSize: '14px', fontFamily: family, zoom: fitSingleRow.value ? Math.min(a.scale,singleRowScaleLimit.value) : a.scale,
+    '--hud-digits': digits, '--hud-labels':labels,
+    '--hud-fps-font':customFps ? hudFontFamily(a.fpsFont) : seven ? '"YMCC Seven",'+digits : digits,
+    '--hud-fps-weight':seven?400:skin.value==='gold'?800:700,
+    '--hud-fps-factor':metricScale('fps')*(fpsEmphasis.value?1:.62),
+    '--hud-text-scale':textScale.value/1.2, '--hud-gap': a.gap + 'px', '--hud-radius': a.radius+'px',
+    '--hud-opacity':a.opacity, '--hud-image-opacity':a.underlayOpacity??.28,
+    filter:a.saturation===1?'none':'saturate('+a.saturation+')',
+  });
+});
+
 const coreValues = computed(() => !visibleFields.value.cpuCores ? [] : coreTileUsage(renderData.value.coreUsage, renderData.value.stale));
 const coreLayout = computed(() => coreTileLayout(coreValues.value.length));
 // # means array position only, not an invented physical-core identity.
 const coreLabel = (i: number) => renderData.value.coreLabels?.[i] || '#' + (i + 1);
 
-// Approved minimal B composition. Geometry changes are coalesced, event driven
-// and bounded; this consumes the same admitted YMCC snapshot as the full HUD.
-const duetHero=ref<HTMLElement|null>(null),duetReadouts=ref<HTMLElement|null>(null),duetLine=ref<HTMLElement|null>(null),duetNumber=ref<HTMLElement|null>(null);
-const duetMetrics=computed(()=>HUD_METRICS.filter(metric=>(metric.id==='cpuPower'||metric.id==='cpuTemp')&&visibleFields.value[metric.id]));
-function duetValue(id: HudMetricId): string {
-  const value=renderData.value.values[id];
-  if(hudValue(renderData.value,id)==='—'||typeof value!=='number'||!Number.isFinite(value))return '—';
-  // Presentation bounds only. The sole YMCC snapshot retains the real value.
-  return id==='cpuPower'?Math.min(999.9,Math.max(0,value)).toFixed(1):String(Math.min(999,Math.max(0,Math.round(value))));
-}
-const duetAlignment=shallowRef({fontSize:0,left:0,top:0,width:0,cell:0,captionLeft:0,height:0});
-const duetStyle=computed(()=>({
-  gridTemplateColumns:visibleFields.value.fps?'var(--duet-width) max-content':'max-content',
-  '--duet-width':duetAlignment.value.width?duetAlignment.value.width+'px':240*textScale.value/1.2+'px',
-  '--duet-font-size':duetAlignment.value.fontSize?duetAlignment.value.fontSize+'px':116*textScale.value+'px',
-  '--duet-left':duetAlignment.value.left+'px','--duet-top':duetAlignment.value.top+'px',
-  '--duet-cell':duetAlignment.value.cell?duetAlignment.value.cell+'px':'1ch',
-  '--duet-caption-left':duetAlignment.value.captionLeft+'px','--duet-height':(duetAlignment.value.height||134*textScale.value/1.2)+'px',
-}));
-let duetObserver:ResizeObserver|null=null,duetFrame:number|null=null,duetWin:Window|null=null,duetEnded=false,duetMeasuring=false;
-let duetContext:CanvasRenderingContext2D|null=null;
-async function alignDuet(){
-  duetFrame=null;if(duetEnded||duetMeasuring||!duetSummary.value||!visibleFields.value.fps)return;duetMeasuring=true;
-  try{
-    const right=duetReadouts.value,hero=duetHero.value,numeric=duetNumber.value,line=duetLine.value;
-    const win=right?.ownerDocument.defaultView;if(!right||!hero||!numeric||!line||!win)return;
-    duetContext??=right.ownerDocument.createElement('canvas').getContext('2d');const ctx=duetContext;if(!ctx)return;
-    const metrics=(el:HTMLElement,value:string,size?:number)=>{const style=win.getComputedStyle(el);ctx.font=style.fontWeight+' '+(size??parseFloat(style.fontSize))+'px '+style.fontFamily;return ctx.measureText(value);};
-    const readings=Array.from(right.querySelectorAll<HTMLElement>('.hud-duet-value'));
-    const first=readings[0],last=readings[readings.length-1],a=first?.querySelector<HTMLElement>('b'),b=last?.querySelector<HTMLElement>('b');
-    const ab=first?.querySelector<HTMLElement>('.hud-duet-baseline'),bb=last?.querySelector<HTMLElement>('.hud-duet-baseline');
-    if(!a||!b||!ab||!bb)return;
-    const am=metrics(a,'0123456789'),bm=metrics(b,'0123456789');
-    // Work in unzoomed CSS pixels, including the settings preview transform.
-    const rect=right.getBoundingClientRect(),cssHeight=parseFloat(win.getComputedStyle(right).height);
-    const factor=cssHeight>0&&rect.height>0?rect.height/cssHeight:1;
-    const top=(ab.getBoundingClientRect().top-am.actualBoundingBoxAscent*factor-hero.getBoundingClientRect().top)/factor;
-    const bottom=(bb.getBoundingClientRect().top+bm.actualBoundingBoxDescent*factor-hero.getBoundingClientRect().top)/factor;
-    const unit=metrics(numeric,'0123456789',100),canonicalSize=Math.max(12,(bottom-top)*100/(unit.actualBoundingBoxAscent+unit.actualBoundingBoxDescent));
-    let fontSize=canonicalSize*metricScale('fps')*(fpsEmphasis.value?1:.55);
-    // Canonical digit metrics keep the shell independent of the current reading
-    // and of a literal placeholder, including during missing/recovery cycles.
-    const reserved=metrics(numeric,'000',fontSize),width=Math.ceil(reserved.width+3),cell=reserved.width/3+1;
-    const numericValue=fpsValid.value?hudValue(props.data,'fps'):'FPS';
-    const actual=metrics(numeric,numericValue,numericValue==='FPS'?fontSize*.42:fontSize);
-    const leftInk=-actual.actualBoundingBoxLeft;
-    const rightInk=numericValue==='FPS'?actual.actualBoundingBoxRight:(numericValue.length-1)*cell+metrics(numeric,numericValue.slice(-1),fontSize).actualBoundingBoxRight;
-    const offset=(width-(rightInk-leftInk))/2-leftInk;
-    const caption=hero.querySelector<HTMLElement>('.hud-duet-caption'),captionHeight=caption?parseFloat(win.getComputedStyle(caption).lineHeight):14*textScale.value;
-    const digitBox=metrics(numeric,'0123456789',fontSize);
-    const height=Math.max(cssHeight,top+digitBox.actualBoundingBoxAscent+digitBox.actualBoundingBoxDescent+captionHeight+5);
-    if(Math.abs(duetAlignment.value.fontSize-fontSize)>.01)duetAlignment.value={...duetAlignment.value,fontSize};
-    await nextTick();if(duetEnded)return;
-    const baseline=line.querySelector<HTMLElement>('.hud-duet-baseline');if(!baseline)return;
-    const baselineOffset=(baseline.getBoundingClientRect().top-line.getBoundingClientRect().top)/factor;
-    // Center the smaller placeholder inside the exact numeric ink height.
-    const inkTop=numericValue==='FPS'?top+(digitBox.actualBoundingBoxAscent+digitBox.actualBoundingBoxDescent-actual.actualBoundingBoxAscent-actual.actualBoundingBoxDescent)/2:top;
-    const next={fontSize,left:offset,top:inkTop-baselineOffset+actual.actualBoundingBoxAscent,width,cell,captionLeft:offset+leftInk+3*textScale.value,height};
-    if(Object.keys(next).some(key=>Math.abs(next[key as keyof typeof next]-duetAlignment.value[key as keyof typeof next])>.01))duetAlignment.value=next;
-  }finally{duetMeasuring=false;}
-}
-function scheduleDuet(){if(duetEnded||!duetSummary.value||duetFrame!==null)return;duetWin=board.value?.ownerDocument.defaultView??null;if(duetWin)duetFrame=duetWin.requestAnimationFrame(()=>{void alignDuet();});}
-function connectDuet(){duetObserver?.disconnect();duetObserver=null;if(duetEnded||!duetSummary.value)return;const win=board.value?.ownerDocument.defaultView;if(win?.ResizeObserver&&duetReadouts.value){duetObserver=new win.ResizeObserver(scheduleDuet);duetObserver.observe(duetReadouts.value);}scheduleDuet();}
-onMounted(()=>{connectDuet();board.value?.ownerDocument.fonts?.ready.then(scheduleDuet);});
-watch(()=>duetSummary.value,()=>{void nextTick(connectDuet);});
-watch([()=>props.appearance.font,()=>props.appearance.fpsFont,()=>props.appearance.scale,()=>props.appearance.textScale,()=>JSON.stringify(props.appearance.valueScales),()=>props.appearance.fpsEmphasis,()=>fpsValid.value,()=>hudValue(props.data,'fps'),()=>hudValue(props.data,'cpuPower'),()=>hudValue(props.data,'cpuTemp'),()=>props.appearance.showCpuName,()=>props.data.cpuName],()=>{void nextTick(scheduleDuet);});
-onUnmounted(()=>{duetEnded=true;duetObserver?.disconnect();if(duetFrame!==null)duetWin?.cancelAnimationFrame(duetFrame);duetContext=null;});
-
 // Reserve the last genuine frame section footprint while its dependent values
 // disappear. A lost producer cannot collapse A's frame section or repack the HUD.
 const fpsShell=shallowRef({width:0,height:0});
-// The single row shares a text baseline. Reapplying the group's full measured
-// height below that baseline adds descent when the LOW reading disappears.
+// The bar already stretches to its tallest visible group. Reserve only the
+// width on that axis so a long reading cannot ratchet the height upward.
 const fpsShellStyle=computed(()=>props.fields.fps&&fpsShell.value.width>0?{
   minWidth:fpsShell.value.width+'px',
   minHeight:singleRow.value?undefined:fpsShell.value.height+'px',
@@ -370,445 +255,360 @@ let fpsShellObserver:ResizeObserver|null=null;
 function connectFpsShell(){
   fpsShellObserver?.disconnect();fpsShellObserver=null;
   const el=board.value?.querySelector<HTMLElement>('[data-hud-group="帧率"]'),win=el?.ownerDocument.defaultView;
-  if(!el||!win||summary.value||!props.fields.fps)return;
+  if(!el||!win||!props.fields.fps)return;
   const capture=()=>{if(!fpsValid.value)return;const style=win.getComputedStyle(el);const width=parseFloat(style.width),height=parseFloat(style.height);if(!Number.isFinite(width)||!Number.isFinite(height))return;const before=fpsShell.value;if(width>before.width+.1||height>before.height+.1)fpsShell.value={width:Math.max(before.width,width),height:Math.max(before.height,height)};};
   if(win.ResizeObserver){fpsShellObserver=new win.ResizeObserver(capture);fpsShellObserver.observe(el);}capture();
 }
 onMounted(connectFpsShell);
-watch(()=>JSON.stringify([props.appearance.layout,props.appearance.font,props.appearance.fpsFont,props.appearance.scale,props.appearance.textScale,props.appearance.valueScales,props.appearance.gap,props.appearance.fpsEmphasis,props.fields]),()=>{fpsShell.value={width:0,height:0};void nextTick(connectFpsShell);});
+watch(()=>JSON.stringify([language.value,props.appearance.layout,props.appearance.font,props.appearance.fpsFont,props.appearance.scale,props.appearance.textScale,props.appearance.valueScales,props.appearance.gap,props.appearance.fpsEmphasis,props.fields]),()=>{fpsShell.value={width:0,height:0};void nextTick(connectFpsShell);});
 watch(()=>fpsValid.value,()=>{void nextTick(connectFpsShell);});
 onUnmounted(()=>{fpsShellObserver?.disconnect();fpsShellObserver=null;});
 
 </script>
 <template>
-  <MonitorSteamOs v-if="appearance.layout==='steamOs'" :viewport-width="viewportWidth" :data="renderData" :fps-valid="fpsValid" :lossless-fps="losslessFps" :paths="framePaths" :scale="appearance.scale" />
-  <MonitorRtssClassic v-else-if="appearance.layout==='rtssClassic'" :data="renderData" :fps-valid="fpsValid" :lossless-fps="losslessFps" :paths="framePaths" :scale="appearance.scale" />
-  <div v-else v-memo="[sameHudRenderData(renderData,renderData,fields)?renderData:{},renderAppearance,renderFields,fpsValid,visibleFields,framePaths,boardStyle,duetAlignment,fpsShell,underlayBounds]" ref="board" class="ymcc-hud" :class="['ymcc-hud--' + baseLayout, { 'ymcc-hud--transparent':transparent, 'ymcc-hud--honeycomb':honeycomb, 'ymcc-hud--honeycomb-summary':honeycomb && summary, 'ymcc-hud--image-underlay': !!underlaySource && !emptyHidden, 'ymcc-hud--fps-emphasis': fpsEmphasis, 'ymcc-hud--fps-regular': !fpsEmphasis, 'ymcc-hud--dense': dense, 'ymcc-hud--horizontal': horizontal, 'ymcc-hud--vertical': vertical, 'ymcc-hud--full': full, 'ymcc-hud--compact': compact, 'ymcc-hud--summary': summary, 'ymcc-hud--duet-summary': duetSummary, 'ymcc-hud--summary-split': summary && visibleFields.fps && (visibleFields.cpuPower || visibleFields.cpuTemp) }]" :style="boardStyle" data-monitor-hud="ymcc" :data-hud-layout="appearance.layout">
-    <MonitorHoneycombFrame v-if="honeycomb && !emptyHidden" :width="underlayBounds?.width ?? 560" :height="underlayBounds?.height ?? 267" :opacity="appearance.opacity" />
-    <header v-if="honeycomb && !emptyHidden" class="hud-honeycomb-topline"><span class="hud-honeycomb-identity"><i aria-hidden="true"></i><b>运行监控</b><span>HEXA / 01</span></span><span class="hud-honeycomb-status">▪ YMCC</span></header>
-    <img v-if="underlaySource && !emptyHidden" class="hud-image-underlay" :src="underlaySource" :style="underlayStyle" @load="refreshUnderlayBounds" alt="" aria-hidden="true" draggable="false" decoding="async" />
-    <div v-if="!groups.length && !emptyHidden" class="hud-empty">所有数据项已关闭</div>
-    <div v-if="honeycomb && summary" class="hud-honeycomb-primary">
-      <section v-if="visibleFields.fps" class="hud-honeycomb-fps" data-hud-group="帧率" data-hud-metric="fps" :data-fps-state="fpsValid ? 'live' : 'unknown'">
-        <strong class="hud-honeycomb-fps-value" :class="{'hud-honeycomb-fps-value--missing':!fpsValid}"><template v-if="fpsValid"><span :class="{'hud-honeycomb-accessible-value':honeycombSegments}">{{hudValue(renderData,'fps')}}</span><MonitorHoneycombDigits v-if="honeycombSegments" :value="hudValue(renderData,'fps')" /></template><span v-else class="hud-honeycomb-placeholder">FPS</span></strong>
-        <span class="hud-honeycomb-fps-caption">{{ fpsLabel }}</span>
-      </section>
-      <section v-if="duetMetrics.length" class="hud-honeycomb-readouts" data-hud-group="CPU">
-        <div v-for="metric in duetMetrics" :key="metric.id" class="hud-honeycomb-reading" :data-hud-metric="metric.id">
-          <p class="hud-duet-value" :style="{'--duet-reading-size':29 * textScale / 1.2 * metricScale(metric.id)+'px'}"><span class="hud-duet-reserve" aria-hidden="true"><b>{{metric.id==='cpuPower'?'999.9':'999'}}</b><small>{{metric.unit}}</small><span v-if="metric.id==='cpuTemp'" class="hud-duet-warning">!</span></span><span class="hud-duet-live"><b class="hud-duet-number">{{duetValue(metric.id)}}</b><small>{{metric.unit}}</small><span v-if="metric.id==='cpuTemp'" class="hud-duet-warning" :class="{'hud-duet-warning--quiet':!hudTemperatureWarning(renderData,metric.id)}" :aria-hidden="!hudTemperatureWarning(renderData,metric.id)" :aria-label="hudTemperatureWarning(renderData,metric.id)?'温度超过90摄氏度':undefined">!</span></span></p>
-          <span class="hud-honeycomb-reading-caption">{{groupLabel({name:'CPU',label:'CPU'})}} {{metric.label}}</span>
+  <MonitorSteamOs :language="language" :backdrop="appearance.steamBackdrop" v-if="appearance.layout==='steamOs'" :viewport-width="viewportWidth" :data="renderData" :fps-valid="fpsValid" :lossless-fps="losslessFps" :paths="framePaths" :scale="appearance.scale" />
+  <MonitorRtssClassic :language="language" :backdrop="appearance.retroBackdrop" v-else-if="appearance.layout==='rtssClassic'" :data="renderData" :fps-valid="fpsValid" :lossless-fps="losslessFps" :paths="framePaths" :scale="appearance.scale" />
+  <div v-else ref="board" data-monitor-hud="ymcc" :data-hud-layout="appearance.layout"
+    v-memo="[sameHudRenderData(renderData,renderData,fields)?renderData:{},renderAppearance,renderFields,language,fpsValid,visibleFields,framePaths,boardStyle,fpsShell,underlayBounds]"
+    class="ymcc-hud" :class="['ymcc-hud--'+baseLayout, 'skin-'+skin, {
+      'hud-wide':singleRow, 'hud-tall':vertical, 'hud-pill':capsule, 'hud-compact':compact,
+      'hud-stacked':singleRow && skin!=='blue', 'hud-has-fps':visibleFields.fps,
+      'ymcc-hud--image-underlay':!!underlaySource && !emptyHidden
+    }]" :lang="language" :style="boardStyle.css" v-hud-vars="boardStyle.vars">
+    <div class="hud-plate" aria-hidden="true"></div>
+    <img v-if="underlaySource && !emptyHidden" class="hud-image-underlay" :src="underlaySource" :style="underlayStyle"
+      @load="refreshUnderlayBounds" alt="" aria-hidden="true" draggable="false" decoding="async" />
+    <div v-if="!groups.length && !emptyHidden" class="hud-empty" v-text="copy.empty"></div>
+    <section v-for="group in groups" :key="group.key" class="hud-group" :class="'hud-'+group.key"
+      :data-hud-group="group.group" :data-hud-section="group.key" :style="group.key==='frame'?fpsShellStyle:undefined">
+      <div v-for="row in group.rows" :key="row.kind+':'+(row.cells[0]?.id??'')" class="hud-row"
+        :class="'hud-row-'+row.kind" :style="row.kind==='head'?{'--hud-head-count':Math.max(1,row.cells.length)}:undefined" :data-pair="row.cells.length===2 || undefined">
+        <div v-if="row.kind==='hero'" class="hud-fps" data-hud-metric="fps" :data-fps-state="fpsValid?'live':'unknown'">
+          <svg v-if="!singleRow" class="hud-symbol" viewBox="0 0 24 24" aria-hidden="true"><path :d="instrumentPaths.pulse"/></svg>
+          <span class="hud-fps-label" v-text="fpsLabel"></span>
+          <strong :class="{'hud-fps-placeholder':!fpsValid}" v-text="fpsValid?readings.fps?.text:'—'"></strong>
         </div>
-      </section>
-    </div>
-    <div v-else-if="duetSummary" class="hud-duet" :class="{'hud-duet--unmeasured':!duetAlignment.fontSize}" :style="duetStyle">
-      <section v-if="visibleFields.fps" ref="duetHero" class="hud-duet-hero" data-hud-group="帧率">
-        <div class="hud-duet-fps" data-hud-metric="fps" :data-fps-state="fpsValid ? 'live' : 'unknown'">
-          <span class="hud-fps-label hud-duet-caption">{{ fpsLabel }}</span>
-          <div ref="duetLine" class="hud-duet-line"><strong ref="duetNumber" :class="{'hud-duet-number--missing': !fpsValid}"><template v-if="fpsValid"><span v-for="(digit,index) in hudValue(renderData,'fps')" :key="index" class="hud-duet-digit">{{digit}}</span></template><span v-else class="hud-duet-placeholder">FPS</span></strong><i class="hud-duet-baseline" aria-hidden="true"></i></div>
-        </div>
-      </section>
-      <section ref="duetReadouts" class="hud-duet-readouts" data-hud-group="CPU">
-        <div v-for="metric in duetMetrics" :key="metric.id" class="hud-duet-reading" :data-hud-metric="metric.id">
-          <span class="hud-metric-label">{{ groupLabel({name:'CPU',label:'CPU'}) }} {{metric.label}}</span>
-          <p class="hud-duet-value" :style="{'--duet-reading-size':27 * textScale * metricScale(metric.id)+'px'}">
-            <span class="hud-duet-reserve" aria-hidden="true"><b>{{metric.id==='cpuPower'?'999.9':'999'}}</b><small>{{metric.unit}}</small><span v-if="metric.id==='cpuTemp'" class="hud-duet-warning">!</span></span>
-            <span class="hud-duet-live"><b class="hud-duet-number">{{duetValue(metric.id)}}</b><small>{{metric.unit}}</small><span v-if="metric.id==='cpuTemp'" class="hud-duet-warning" :class="{'hud-duet-warning--quiet':!hudTemperatureWarning(renderData,metric.id)}" :aria-label="hudTemperatureWarning(renderData,metric.id)?'温度超过90摄氏度':undefined" :aria-hidden="!hudTemperatureWarning(renderData,metric.id)">!</span></span>
-            <i class="hud-duet-baseline" aria-hidden="true"></i>
-          </p>
-        </div>
-      </section>
-    </div>
-    <template v-else>
-    <div v-for="(column, index) in groupColumns" :key="index" class="hud-column">
-    <section v-for="group in column" :key="group.key" class="hud-group" :data-hud-group="group.name" :data-hud-section="group.key" :style="[groupStyle(group), group.name === '帧率' ? fpsShellStyle : undefined]">
-      <div v-if="group.name === '帧率' && (visibleFields.fps || graphVisible)" class="hud-fps-stack" :class="{ 'hud-fps-stack--graph-only': !visibleFields.fps }">
-      <div v-if="visibleFields.fps" class="hud-fps" :class="{ 'hud-fps--missing': !fpsValid }" data-hud-metric="fps" :data-fps-state="fpsValid ? 'live' : 'unknown'"><span class="hud-fps-label">{{ fpsLabel }}</span><strong :class="{'hud-honeycomb-fps-value':honeycombSegments}"><template v-if="fpsValid"><span :class="{'hud-honeycomb-accessible-value':honeycombSegments}">{{ hudValue(renderData, 'fps') }}</span><MonitorHoneycombDigits v-if="honeycombSegments" :value="hudValue(renderData,'fps')" /></template><span v-else class="hud-fps-placeholder">FPS</span></strong></div>
-        <div v-if="graphVisible" class="hud-chart hud-chart--fps" data-hud-metric="frametimeGraph">
-          <svg viewBox="0 0 240 40" preserveAspectRatio="none" role="img" aria-label="帧时间曲线，单位毫秒" data-curve-state="live"><polyline v-for="(path, i) in framePaths" :key="i" :points="path" fill="none" stroke="var(--hud-accent)" stroke-width="1.5" /></svg>
-        </div>
-      </div>
-      <div v-if="hasContent(group)" class="hud-group-content">
-        <div v-if="group.name !== '帧率' && !summary && (!singleRow || group.name === 'CPU' || group.name === 'GPU')" class="hud-group-label">{{ groupLabel(group) }}</div>
-        <div v-if="group.metrics.length" class="hud-values" :class="{ 'hud-values--battery': group.name === '电池', 'hud-values--battery-level': group.name === '电池' && visibleFields.batteryPercent, 'hud-values--battery-pair': group.name === '电池' && visibleFields.batteryPower && visibleFields.batteryTime }">
-          <div v-for="metric in group.metrics" :key="metric.id" class="hud-metric" :data-hud-metric="metric.id" :style="{ '--hud-value-scale':metricScale(metric.id), '--hud-battery-factor':textScale * metricScale(metric.id) }" :data-percent-alert="metric.id === 'batteryPercent' ? percentGraphAlert(metric.id) : undefined">
-            <span class="hud-metric-label">{{ singleRow ? (singleRowLabels[metric.id] ?? metric.label) : summary && group.name === 'CPU' ? groupLabel(group) + ' ' + metric.label : metric.label }}</span>
-            <template v-if="metric.id === 'batteryPercent' && inlineGraph(metric.id)">
-              <div class="hud-percent-graph hud-percent-graph--inline hud-percent-graph--battery" :data-percent-alert="percentGraphAlert(metric.id)" :data-hud-metric="inlineGraph(metric.id)!.id" :data-percent-state="percentValues[metric.id] === null ? 'unknown' : 'live'">
-                <div class="hud-battery-track" role="meter" aria-label="剩余电量" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="percentValues[metric.id] ?? undefined" :aria-valuetext="percentValues[metric.id] === null ? '未知' : undefined">
-                  <i v-if="percentValues[metric.id] !== null" :style="{ width: percentValues[metric.id] + '%' }"></i><span class="hud-battery-value" aria-hidden="true"><span class="hud-battery-digits" :style="{fontSize:metricScale('batteryPercent')+'em'}">{{ percentValues.batteryPercent === null ? '—' : Math.round(percentValues.batteryPercent ?? 0) }}</span><small v-if="percentValues.batteryPercent !== null">%</small></span>
-                </div>
-              </div>
-            </template>
-            <template v-else>
-              <span v-if="metric.id === 'batteryPower' || metric.id === 'batteryTime'" class="hud-number hud-number--attached-unit">
-                <span class="hud-number-reserve" aria-hidden="true"><span class="hud-value-digits" :style="{ fontSize:metricScale(metric.id)+'em' }">{{ metric.id === 'batteryTime' ? '999' : '999.9' }}</span><small>{{ metric.unit }}</small></span>
-                <span class="hud-number-live"><span class="hud-value-digits" :style="{ fontSize:metricScale(metric.id)+'em' }">{{ hudValue(renderData, metric.id) }}</span><small>{{ metric.unit }}</small></span>
-              </span>
-              <span v-else class="hud-number"><span class="hud-value-digits" :class="{ 'hud-fps-low-value': metric.id === 'fps1' }" :style="{ minWidth: hudMetricDigitSlots(metric.id) + 'ch', fontSize:metricScale(metric.id)+'em' }">{{ hudValue(renderData, metric.id) }}</span><small v-if="metric.unit" :class="{ 'hud-unit--hidden': metric.id === 'fpsLimit' && renderData.values.fpsLimit === 0 }">{{ metric.unit }}</small><span v-if="metric.id === 'cpuTemp' || metric.id === 'gpuTemp'" class="hud-temp-warning" :class="{ 'hud-temp-warning--inactive': !hudTemperatureWarning(renderData,metric.id) }" role="img" :aria-hidden="!hudTemperatureWarning(renderData,metric.id)" :aria-label="hudTemperatureWarning(renderData,metric.id) ? metric.group + ' 温度超过 90°C' : undefined" :title="hudTemperatureWarning(renderData,metric.id) ? '温度超过 90°C' : undefined">!</span></span>
-              <div v-if="inlineGraph(metric.id)" class="hud-percent-graph hud-percent-graph--inline" :class="{ 'hud-percent-graph--battery': inlineGraph(metric.id)!.id === 'batteryBar' }" :data-percent-alert="percentGraphAlert(metric.id)" :data-hud-metric="inlineGraph(metric.id)!.id" :data-percent-state="percentValues[metric.id] === null ? 'unknown' : 'live'">
-                <div :class="inlineGraph(metric.id)!.id === 'batteryBar' ? 'hud-battery-track' : 'hud-percent-track'" role="meter" :aria-label="metric.id === 'fanSpeed' ? 'YMCC 风扇期望转速' : metric.label" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="percentValues[metric.id] ?? undefined" :aria-valuetext="percentValues[metric.id] === null ? '未知' : undefined">
-                  <i v-if="percentValues[metric.id] !== null" :style="{ width: percentValues[metric.id] + '%' }"></i>
-                </div>
-              </div>
-            </template>
-          </div>
-        </div>
-        <div v-if="group.name === 'CPU' && visibleFields.cpuCores" class="hud-chart" data-hud-metric="cpuCores">
-          <div class="hud-core-bars" :style="{ '--hud-core-cols': coreLayout.columns }" role="img" :aria-label="coreValues.map((v,i) => coreLabel(i)+':'+(v===null?'未知':v+'%')).join('，')">
-            <div v-for="(usage, i) in coreValues" :key="i" class="hud-core-track hud-core-tile" :class="{ 'hud-core-tile--unknown': usage === null }" :data-core-index="i" :data-core-state="usage === null ? 'unknown' : 'live'">
-              <i v-if="usage !== null" :style="{ height: percentBar(usage) + '%' }"></i>
+        <div v-else-if="row.kind==='cores'" class="hud-chart" data-hud-metric="cpuCores">
+          <div class="hud-core-bars" :style="{'--hud-core-cols':coreLayout.columns}" role="img"
+            :aria-label="coreValues.map((v,i)=>coreLabel(i)+':'+(v===null?copy.unknown:v+'%')).join('，')">
+            <div v-for="(usage,i) in coreValues" :key="i" class="hud-core-track hud-core-tile"
+              :data-core-index="i" :data-core-state="usage===null?'unknown':'live'">
+              <i v-if="usage!==null" :style="{height:percentBar(usage)+'%'}"></i>
             </div>
           </div>
         </div>
-        <div v-if="group.graphs.length" class="hud-percent-graphs">
-          <div v-for="graph in group.graphs" :key="graph.id" class="hud-percent-graph" :class="{ 'hud-percent-graph--battery': graph.id === 'batteryBar' }" :data-percent-alert="percentGraphAlert(graph.value)" :data-hud-metric="graph.id" :data-percent-state="percentValues[graph.value] === null ? 'unknown' : 'live'">
-            <span class="hud-percent-label">{{ graph.label }}</span>
-            <div :class="graph.id === 'batteryBar' ? 'hud-battery-track' : 'hud-percent-track'" role="meter" :aria-label="graph.id === 'batteryBar' ? '剩余电量' : graph.id === 'fanSpeedBar' ? 'YMCC 风扇期望转速' : graph.label" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="percentValues[graph.value] ?? undefined" :aria-valuetext="percentValues[graph.value] === null ? '未知' : undefined">
-              <i v-if="percentValues[graph.value] !== null" :style="{ width: percentValues[graph.value] + '%' }"></i>
+        <template v-else>
+          <span v-if="row.kind==='head' && (group.key==='cpu'||group.key==='gpu')" class="hud-device">
+            <svg class="hud-symbol" viewBox="0 0 24 24" aria-hidden="true"><path :d="instrumentPaths[group.key]"/></svg>
+            <span class="hud-device-name" v-text="device(group.key)"></span>
+          </span>
+          <span v-if="row.kind==='bottom' && acFooter" class="hud-ac">
+            <svg class="hud-plug" viewBox="-16 -16 32 32" role="img" :aria-label="copy.plugged"><MonitorBatteryPlug/></svg>
+            <span v-if="vertical || (singleRow && skin!=='blue')" v-text="copy.plugged"></span>
+          </span>
+          <div v-for="item in row.cells" :key="item.id" class="hud-metric"
+            :class="['hud-slot-'+item.id,{'hud-meter-only':!item.number,'hud-meter-pair':item.meter && item.number}]"
+            :data-hud-metric="item.number?item.id:undefined" :data-percent-alert="percentGraphAlert(item.id)"
+            :data-hud-group="item.id==='clock'?'附加':undefined">
+            <svg v-if="inlinePlug===item.id" class="hud-plug" viewBox="-16 -16 32 32" role="img" :aria-label="copy.plugged">
+              <MonitorBatteryPlug/>
+            </svg>
+            <svg v-else-if="item.id==='batteryPercent' && item.number" class="hud-cell" viewBox="0 0 25 14" :aria-label="copy.batteryPercent">
+              <rect x=".8" y=".8" width="21" height="12.4" rx="2.5" stroke="currentColor" stroke-width="1.6" fill="none"/>
+              <rect x="23" y="4.1" width="2" height="5.8" rx="1" fill="currentColor"/>
+              <rect v-if="percentValues.batteryPercent!=null" x="3" y="3" :width="16.6*percentValues.batteryPercent/100" height="8" rx="1" fill="currentColor"/>
+            </svg>
+            <svg v-if="item.id==='clock' || (item.id==='batteryTime' && singleRow && skin==='blue')" class="hud-symbol" viewBox="0 0 24 24" aria-hidden="true">
+              <path :d="item.id==='clock'?instrumentPaths.clock:instrumentPaths.time"/>
+            </svg>
+            <span v-if="showCaption(item.id,row.kind)" class="hud-metric-label" v-text="caption(item.id)"></span>
+            <span v-if="item.number" class="hud-number">
+              <span class="hud-value-digits" :style="{fontSize:metricScale(item.id)+'em',minWidth:numberSlots(item.id)+'ch'}" v-text="readings[item.id]?.text"></span>
+              <small v-if="readings[item.id]?.unit" v-text="readings[item.id]?.unit"></small>
+              <span v-if="isHot(item.id)" class="hud-temp-warning" role="img" :aria-label="copy.hot" :title="copy.hot">!</span>
+            </span>
+            <div v-if="item.meter" class="hud-percent-graph" :class="{'hud-percent-graph--inline':item.number,'hud-percent-graph--battery':item.id==='batteryPercent'}"
+              :data-hud-metric="item.meter" :data-percent-alert="percentGraphAlert(item.id)" :data-percent-state="percentValues[item.id]===null?'unknown':'live'">
+              <div :class="item.id==='batteryPercent'?'hud-battery-track':'hud-percent-track'" role="meter"
+                :aria-label="caption(item.id)" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="percentValues[item.id]??undefined"
+                :aria-valuetext="percentValues[item.id]===null?copy.unknown:undefined">
+                <i v-if="percentValues[item.id]!=null" :style="{width:percentValues[item.id]+'%'}"></i>
+              </div>
             </div>
           </div>
-        </div>
+          <div v-if="row.kind==='trend' && graphVisible" class="hud-chart hud-chart--fps" data-hud-metric="frametimeGraph">
+            <svg viewBox="0 0 240 40" preserveAspectRatio="none" role="img" :aria-label="copy.frametimeGraph" data-curve-state="live">
+              <g v-for="(path,i) in framePaths" :key="i">
+                <polygon :points="curveFills[i]" fill="currentColor" opacity=".16"/>
+                <polyline :points="path" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
+              </g>
+            </svg>
+          </div>
+        </template>
       </div>
     </section>
-    </div>
-    </template>
-    <footer v-if="honeycomb && !emptyHidden" class="hud-honeycomb-bottomline"><span class="hud-honeycomb-stripes" aria-hidden="true"><i v-for="i in 7" :key="i"></i></span><span>PERFORMANCE MONITOR</span><span aria-hidden="true">⬡</span></footer>
   </div>
 </template>
+
 <style scoped>
 /* Unispace Bold 5.000, Typodermic Fonts, CC0. HUD glyph subset from https://typodermicfonts.com/assets/downloads/cc0-fonts/unispace.zip */
 @font-face{font-family:'YMCC Unispace';font-weight:700;font-display:swap;src:url(data:font/woff2;base64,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) format('woff2')}
 @font-face{font-family:'YMCC Terminal';font-weight:700;font-display:swap;src:url(data:font/woff;base64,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) format('woff');}
-.ymcc-hud { position:relative;isolation:isolate;contain:layout paint;color:#f1f5fa;padding:.8em 1em;width:max-content;max-width:none;box-sizing:border-box;font-family:'Segoe UI','Microsoft YaHei UI',sans-serif;line-height:1.35;font-variant-numeric:tabular-nums;pointer-events:none;opacity:1; }
-.hud-column { display:contents; }
-.hud-group { display:flex;gap:var(--hud-gap);padding:.5em 0;min-width:0;align-self:start; }
-.hud-group-content { min-width:0; }.hud-group-label { color:var(--hud-accent);font-size:calc(.9em * var(--hud-text-scale,1));font-weight:600;letter-spacing:.06em;margin-bottom:.4em; }
-/* Intrinsic tracks replace the old fixed 22em board and stretching FPS cell. */
-.hud-values { display:grid;grid-template-columns:repeat(var(--hud-value-cols),minmax(4em,max-content));gap:.5em .8em; }
-.hud-metric { display:flex;flex-direction:column;min-width:0; }.hud-metric-label { font-size:calc(.85em * var(--hud-text-scale,1));color:var(--hud-secondary);white-space:nowrap; }.hud-number { font-size:calc(1em * var(--hud-text-scale,1));white-space:nowrap; }.hud-number small { font-size:.8em;margin-left:.25em;color:var(--hud-secondary); }
-.hud-value-digits { display:inline-block;text-align:left;font-variant-numeric:tabular-nums; }
-/* Reserve 999.9 W / 999 min as a group; attach the unit to the live digits, not padded digits. */
-.hud-number--attached-unit { display:inline-grid;align-items:baseline; }
-.hud-number-reserve,.hud-number-live { grid-area:1/1;justify-self:center;display:flex;align-items:baseline;gap:.16em;white-space:nowrap; }
-.hud-number-reserve { visibility:hidden;pointer-events:none; }
-.hud-number--attached-unit small { margin-left:0; }
-.hud-unit--hidden,.hud-temp-warning--inactive { visibility:hidden; }
-.hud-fps-low-value { display:inline-block;min-width:3ch;text-align:left;font-variant-numeric:tabular-nums; }
-.hud-fps { display:flex;flex-direction:column;min-width:0;flex:none; }.hud-fps-label { font-size:calc(.8em * var(--hud-text-scale,1));color:var(--hud-accent); }.hud-fps strong { font-size:calc(3.8em * var(--hud-text-scale,1) * var(--hud-fps-value-scale,1));line-height:1.04;font-weight:600;letter-spacing:-.03em;min-width:2ch; }
-.hud-fps-stack { display:flex;flex-direction:column;align-items:stretch;align-self:start;min-width:0;flex:none; }
-.hud-fps-stack--graph-only { width:10em; }
-.hud-fps-stack > .hud-chart--fps { width:0;min-width:100%;margin-top:.28em; }
-.hud-fps-stack > .hud-chart--fps svg { height:1.8em; }
-.hud-chart { contain:layout paint;margin-top:.55em; }.hud-chart-label { display:flex;justify-content:space-between;gap:.6em;color:var(--hud-secondary);font-size:calc(.72em * var(--hud-text-scale,1));margin-bottom:.35em;white-space:nowrap; }.hud-core-bars { display:grid;grid-template-columns:repeat(var(--hud-core-cols),minmax(0,1fr));gap:.16em;min-width:8em;--hud-core-row-height:1.2em;grid-auto-rows:var(--hud-core-row-height); }
-.hud-core-track { position:relative;min-width:0;background:rgba(232,242,252,.065);border:1px solid rgba(232,242,252,.08);border-radius:3px;overflow:hidden;contain:layout paint; }
-.hud-core-track i { position:absolute;inset:auto 0 0;display:block;width:100%;background:var(--hud-accent);opacity:.78; }.hud-core-tile--unknown { border-style:dashed;opacity:.5; }
-.hud-chart svg { display:block;width:100%;height:2.6em; }.hud-unavailable,.hud-empty { font-size:calc(.8em * var(--hud-text-scale,1));color:var(--hud-secondary); }
-/* Focus mode: hero FPS, CPU/GPU peers, then secondary groups. */
-.ymcc-hud--compact { display:flex;gap:1.2em;align-items:center; }
-.ymcc-hud--compact .hud-group { padding:0;border:0;align-items:center; }
-.ymcc-hud--compact .hud-group+.hud-group { padding-left:1.2em;border-left:1px solid rgba(232,242,252,.1); }
-.ymcc-hud--compact .hud-values { grid-template-columns:repeat(var(--hud-value-cols),max-content); }
-/* Detailed mode: three independent stacks, with memory below CPU and battery below GPU/I/O. */
-.ymcc-hud--dense { display:flex;gap:1.2em;align-items:start; }
-.ymcc-hud--dense .hud-column { display:flex;flex-direction:column;gap:.35em; }
-.ymcc-hud--dense [data-hud-group="帧率"] { flex-direction:column;align-items:stretch; }
-.ymcc-hud--dense .hud-group { padding:.35em 0; }
-.ymcc-hud--horizontal { width:max-content;max-width:100%;display:flex;flex-wrap:wrap;gap:.5em 1.2em;align-items:center; }
-.ymcc-hud--horizontal .hud-group { flex:0 1 auto;max-width:100%;box-sizing:border-box;border-top:0;padding:0; }
-.ymcc-hud--horizontal .hud-group+.hud-group { border-left:1px solid rgba(232,242,252,.1);padding-left:1em; }
-.ymcc-hud--capsule { padding:.6em .85em;display:grid;grid-template-columns:repeat(2,max-content);gap:.35em 1em; }
-.ymcc-hud--capsule [data-hud-group="帧率"] { grid-column:1/-1; }
-.ymcc-hud--capsule .hud-metric { flex-direction:row;align-items:baseline;gap:.3em; }
-.ymcc-hud--capsule .hud-values { gap:.4em .7em; }
-.ymcc-hud--capsule .hud-fps strong { font-size:calc(2.5em * var(--hud-text-scale,1) * var(--hud-fps-value-scale,1)); }
-.ymcc-hud--capsule.ymcc-hud--compact { display:flex; }
-.ymcc-hud--capsule.ymcc-hud--dense { display:flex; }
-.ymcc-hud--capsule.ymcc-hud--dense .hud-metric { flex-direction:column;align-items:stretch;gap:0; }
-/* Compact preset: shared title and value rows. Flatten only this three-field
-   presentation, so CSS baseline alignment is typographic, not font-box bottom
-   alignment. The intrinsic summary bar needs no packing/layout observer. */
-.ymcc-hud--summary.ymcc-hud--compact { display:grid;grid-template-columns:none;grid-auto-columns:max-content;grid-template-rows:auto auto;gap:.5em .8em;align-items:baseline;max-width:none; }
-.ymcc-hud--summary .hud-group,.ymcc-hud--summary .hud-fps,.ymcc-hud--summary .hud-group-content,.ymcc-hud--summary .hud-values,.ymcc-hud--summary .hud-metric { display:contents; }
-.ymcc-hud--summary .hud-fps-label,.ymcc-hud--summary .hud-metric-label { grid-row:1;font-size:calc(.8em * var(--hud-text-scale,1));line-height:1.35;font-weight:500;letter-spacing:.04em;color:var(--hud-accent); }
-.ymcc-hud--summary .hud-fps strong,.ymcc-hud--summary .hud-number { grid-row:2;align-self:baseline; }
-.ymcc-hud--summary .hud-number { font-size:calc(1.2em * var(--hud-text-scale,1));line-height:1.04; }
-.ymcc-hud--summary-split [data-hud-group="CPU"]::before { content:'';grid-column:2;grid-row:1/span 2;align-self:stretch;width:1px;background:rgba(232,242,252,.1); }
-/* Eight memory switches: two compact rows, preserving the overall board zoom. */
-.ymcc-hud [data-hud-group="内存"] .hud-values { grid-template-columns:repeat(var(--hud-value-cols),minmax(0,max-content)); }
-.ymcc-hud--dense [data-hud-group="内存"] .hud-values { font-size:1em; }
-/* Battery scalars use short inline captions. The level spans their two rows;
-   without a level, power/time become a single stack with no reserved blank cell.
-   These selectors apply to all base layouts and their line styles, including inline capsules. */
-.ymcc-hud .hud-values--battery { grid-template-columns:repeat(var(--hud-value-cols),max-content);gap:.3em .8em;align-items:center; }
-.ymcc-hud .hud-values--battery [data-hud-metric="batteryPower"],.ymcc-hud .hud-values--battery [data-hud-metric="batteryTime"] { flex-direction:row;align-items:baseline;gap:.35em; }
-.ymcc-hud .hud-values--battery-level.hud-values--battery-pair [data-hud-metric="batteryPercent"] { grid-column:1;grid-row:1/span 2;align-self:center; }
-.ymcc-hud .hud-values--battery-level.hud-values--battery-pair [data-hud-metric="batteryPower"] { grid-column:2;grid-row:1; }
-.ymcc-hud .hud-values--battery-level.hud-values--battery-pair [data-hud-metric="batteryTime"] { grid-column:2;grid-row:2; }
-/* All scalar percentages have independent, static graphic counterparts. */
-.hud-percent-graphs { display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.45em .7em;margin-top:.55em; }
-.hud-percent-graph { min-width:0; }
-.hud-percent-label { display:block;font-size:calc(.7em * var(--hud-text-scale,1));line-height:1.35;color:var(--hud-secondary);white-space:nowrap;margin-bottom:.2em; }
-.hud-percent-track { height:.36em;min-width:5em;background:rgba(232,242,252,.09);border-radius:2px;overflow:hidden; }
-.hud-percent-track i { display:block;height:100%;background:var(--hud-percent-color,var(--hud-accent)); }
-[data-percent-alert="caution"] { --hud-percent-color:#f2c35a; }
-[data-percent-alert="warning"] { --hud-percent-color:#ff5b63; }
-.hud-metric[data-percent-alert] > .hud-number { color:var(--hud-percent-color); }
-.hud-percent-graph[data-percent-state="unknown"] .hud-percent-track { outline:1px dashed rgba(232,242,252,.2);outline-offset:0; }
-.hud-battery-track { position:relative;display:flex;align-items:center;justify-content:center;width:3.5em;height:1.35em;min-height:1.35em;border:1px solid var(--hud-percent-color,var(--hud-accent));border-radius:.18em;box-sizing:border-box;overflow:visible; }
-.hud-battery-track::after { content:'';position:absolute;left:100%;top:25%;width:.18em;height:50%;border-radius:0 .1em .1em 0;background:var(--hud-percent-color,var(--hud-accent)); }
-.hud-battery-track i { position:absolute;left:0;top:0;display:block;height:100%;background:var(--hud-percent-color,var(--hud-accent));opacity:.24;border-radius:.1em;z-index:0; }
-.hud-battery-value { position:relative;z-index:1;display:block;color:#f1f5fa;font-size:calc(1em * var(--hud-text-scale,1));font-weight:700;line-height:1;text-shadow:0 1px 2px rgba(0,0,0,.72);pointer-events:none; }
-.hud-percent-graph[data-percent-state="unknown"] .hud-battery-track { border-style:dashed;opacity:.5; }
-.hud-percent-graph--battery { grid-column:1/-1; }
-.hud-temp-warning { display:inline-flex;align-items:center;justify-content:center;width:.85em;height:.85em;margin-left:.3em;border:1px solid #ff5b63;border-radius:50%;color:#ff5b63;font-size:.8em;line-height:1;font-weight:800;vertical-align:baseline; }
-.hud-percent-graph--inline { margin-top:.25em; }
-.hud-percent-graph--battery.hud-percent-graph--inline { margin-top:0; }
-.hud-percent-graph--inline .hud-percent-track { min-width:0; }
-.ymcc-hud--capsule .hud-metric:has(> .hud-percent-graph--inline) { flex-direction:column;align-items:stretch;gap:0; }
+/* The output page allows data: fonts only. Label glyphs subset from the
+   product Mincho SC/JP faces, OFL (src/assets/mincho/LICENSE.txt). */
+@font-face{font-family:"YMCC HUD Mincho SC";src:url(data:font/woff;base64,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) format("woff");font-weight:100 900;font-display:swap;unicode-range:U+5185,U+5361,U+5668,U+5904,U+5B58,U+5E27,U+663E,U+7387,U+7406}
+@font-face{font-family:"YMCC HUD Mincho JP";src:url(data:font/woff;base64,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) format("woff");font-weight:100 900;font-display:swap;unicode-range:U+4E2D,U+4E3B,U+50CF,U+51E6,U+592E,U+61B6,U+63CF,U+7406,U+753B,U+79D2,U+88DC,U+8A18,U+9593}
+/* Original seven-segment numerals only. Inline the 1 KiB WOFF so the
+   instrument readouts require no system font, file lookup or network request. */
+@font-face {
+  font-family:"YMCC Seven";
+  src:url("data:font/woff;base64,d09GRgABAAAAAAQMAAoAAAAAB6gAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAABPUy8yAAABZAAAADgAAABgSERHEWNtYXAAAAG0AAAALgAAADQADACMZ2x5ZgAAAfwAAAFbAAAEZtRmRsNoZWFkAAAA9AAAADYAAAA2IK4++GhoZWEAAAEsAAAAIAAAACQFcAGpaG10eAAAAZwAAAAYAAAAGAKPAh1sb2NhAAAB5AAAABgAAAAYBUcGQG1heHAAAAFMAAAAGAAAACAAEwAsbmFtZQAAA1gAAACoAAABMjIQcNlwb3N0AAAEAAAAAAwAAAAgAAMAAAABAAAAAQAAq/X8618PPPUAAwPoAAAAAN/WfYAAAAAA39Z9gAAh/+QByQM0AAAAAwACAAAAAAAAeJxjYGRgYG75P4eBgfEVgyKDIuNJBkYGVMAIAGviBB14nGNgZGBg4GbQYmBnAAEmMIkEAAZFAEB4nGNgZnzFOIGBlYGFgTBgRObY29vbMzAwGDBYMrf8n8PAwNzCkAKTY+piNmFgYFBgYAAADq0G3wHqAAAAIQFvACEANgAhACEAIQA2ACEAIXicHcdBDcAwDAQwtwmEASiEfccfQRHdpLwsY6PwKGtsB63nX4I3yZ37AVHLBpUAAAAAAAAAQwBdAJcA0wEBATsBfQGiAe8CM3icjVPNSsNAEJ7pGiNKA6HUUMGti0jw1hBNPBVy6a2HhiI+gjfPvoXgW/gSevCSQ9/Bg/e+gN2WTPOza5Y0l2UyhPn+ZuAYxPYXM3YHFpyBCx5cwjXAIBaeLdD272PPpRfzhs9ib2j7Lr0Rx2Q8lRt8HCXzfn+ejOQHsulYfvJh2WHnnCdyzWerhbO5charGZfrhHNMqdX7oRb08AUczNgpsQANNytn4bc6BiwDc403Um0TVyr/MZavIWIYyu0y/0oL6ipj+RYEkxMq/YRzAAuiLphF3YaJS82wBqr8qs0COAKh+JPjwoB0eYR3o/gl8rmiQinN6/3RvIcgmDxrNrb56CsYJk2pjtVU5Fegup7WrVNR1fT2Ko3YWoL4Xm1ejV+neFHoZhCRpyUHw843N9ywzwC2Uc1ttyvy6J8ut1SK7XZTueh2n/e8xIGMi719OhR1QcgY+A7Kqf2DAHicbcs9CoNAEIbh198QE4SApArEOqAo5AbbpLFRECwtFhFEYUXPkBPkvEHZoEWmGB6++QY488FgGQNv3cuYHPC0LXwu2vau43Diru3i8cDCsI8YBDy1TXxe2hY3Sm1713G4orRdAt5VJkRYyFn2uWymrlZbEKZxUko1tsPK5RCtByoyBIKQAsmMpCdH0jDRUaP+NkJSYhJKJIqRlmGX/j6i7eML0k4ma3icY2BmwAsAAH0ABA==") format("woff");
+  font-style:normal;
+  font-weight:400;
+  font-display:swap;
+  unicode-range:U+0030-0039;
+}
 
-/* Display-only compositions. No effects that sample/repaint the game
-   backdrop: glass is a static tint, not a per-frame backdrop-filter. All panels
-   derive alpha from the user's opacity, so 0% has no leftover opaque tiles. */
+/* Shared geometry is content-sized: a disabled sensor costs no space. */
+.ymcc-hud {
+  --ink:#f1f7ff; --low:#afc8de; --line:#90c2ef3b; --hot:#6fc5ff; --track:#8cbfe332; --teal:#71ebcf;
+  --num:var(--ink); --wave:#6bceff; --accent-meter:var(--hot); --hud-accent:var(--hot);
+  --back:linear-gradient(150deg,#162b43,#0c1929 54%,#09131e); --edge:#75bdf883; --footer:#26415ca6;
+  --outer:calc(9px + var(--hud-gap) * .5); --space:calc(4px + var(--hud-gap) * .6);
+  --small:calc(12px * var(--hud-text-scale)); --normal:calc(14px * var(--hud-text-scale));
+  --reading:calc(17px * var(--hud-text-scale)); --hero:29px; --meter:var(--accent-meter);
+  position:relative;display:flex;width:max-content;align-items:center;isolation:isolate;contain:layout paint;
+  box-sizing:border-box;overflow:hidden;color:var(--ink);line-height:1.15;white-space:nowrap;font-weight:600;
+  font-variant-numeric:tabular-nums;pointer-events:none;user-select:none;text-align:left;letter-spacing:normal;
+  border-radius:calc(var(--hud-radius) * 1.3);text-rendering:geometricPrecision;
+}
+.ymcc-hud * {box-sizing:border-box;}
+.skin-red {
+  --ink:#fff3e3; --low:#ffaf81; --line:#c03526; --hot:#ff6c32; --track:#532020; --teal:#62f9b1;
+  --wave:var(--teal); --accent-meter:var(--teal); --num:#fff13e; --edge:#ff453c; --footer:#50161aa6;
+  --back:linear-gradient(150deg,#2e0909,#160608 44%,#0f0606);
+}
+.skin-gold {
+  --ink:#f7f8ef; --low:#c0cdd4; --line:#4e5e66; --hot:#ffe739; --track:#405057; --teal:#65ebf4;
+  --wave:var(--teal); --accent-meter:var(--teal); --edge:var(--hot); --footer:#28373da6;
+  --back:linear-gradient(150deg,#20292d,#101519 60%,#0e1318);
+}
+.hud-plate,.hud-image-underlay {position:absolute;inset:0;pointer-events:none;border-radius:inherit;}
+.hud-plate {background:var(--back);opacity:var(--hud-opacity);box-shadow:inset 0 0 0 1px var(--edge);z-index:-2;}
+.hud-image-underlay {width:100%;height:100%;object-fit:contain;object-position:right bottom;opacity:var(--hud-image-opacity);z-index:-1;}
+:is(.skin-red,.skin-gold) {
+  --cut:calc(5px + var(--hud-radius) * .55);border-radius:0;
+  clip-path:polygon(var(--cut) 0,calc(100% - var(--cut)) 0,100% var(--cut),100% calc(100% - var(--cut)),calc(100% - var(--cut)) 100%,var(--cut) 100%,0 calc(100% - var(--cut)),0 var(--cut));
+}
+.skin-red .hud-plate {
+  --tape:repeating-linear-gradient(120deg,#ff453c 0 5px,transparent 5px 10px);
+  --corner:var(--edge) var(--cut),transparent calc(var(--cut) + 1px);
+  background:var(--tape) 16% top / 74px 4px no-repeat,var(--tape) 84% bottom / 74px 4px no-repeat,
+    linear-gradient(135deg,var(--corner)),linear-gradient(-45deg,var(--corner)),
+    linear-gradient(45deg,var(--corner)),linear-gradient(-135deg,var(--corner)),var(--back);
+  box-shadow:inset 0 0 0 1.5px var(--edge);
+}
+.skin-red .hud-plate::before,.skin-red .hud-plate::after {
+  content:"";position:absolute;left:1px;top:10px;width:5px;height:min(42px,52%);background:var(--edge);transform:skewY(-45deg);
+}
+.skin-red .hud-plate::after {left:auto;top:auto;bottom:10px;right:1px;}
+.skin-gold {
+  clip-path:polygon(var(--cut) 0,36% 0,calc(36% + 6px) 4px,76% 4px,calc(76% + 6px) 0,calc(100% - var(--cut)) 0,100% var(--cut),100% calc(100% - var(--cut)),calc(100% - var(--cut)) 100%,0 100%,0 var(--cut));
+}
+.skin-gold .hud-plate {
+  background:linear-gradient(var(--teal),var(--teal)) 63% 4px/18% 2px no-repeat,
+    linear-gradient(var(--hot),var(--hot)) 80% bottom/17% 4px no-repeat,
+    linear-gradient(-135deg,var(--hot) var(--cut),transparent calc(var(--cut) + 1px)),
+    linear-gradient(-45deg,var(--hot) var(--cut),transparent calc(var(--cut) + 1px)),var(--back);
+}
+.skin-gold .hud-frame {background:radial-gradient(#b5eaff33 .7px,transparent 1px) 0 0/5px 5px;}
+.hud-empty {padding:12px 16px;color:var(--low);font-size:var(--normal);}
+.hud-group,.hud-row,.hud-device,.hud-metric,.hud-fps,.hud-ac {display:flex;align-items:center;}
+.hud-group {position:relative;column-gap:var(--space);row-gap:4px;}
+.hud-row {gap:var(--space);}
+.hud-device,.hud-fps-label {color:var(--hot);font:800 var(--normal)/1.12 var(--hud-labels);}
+.hud-device {gap:6px;flex:none;}
+.hud-device-name {max-width:18em;overflow:hidden;text-overflow:ellipsis;}
+.hud-symbol {width:19px;height:19px;flex:none;stroke:currentColor;stroke-width:1.85;stroke-linecap:round;stroke-linejoin:round;fill:none;}
+.hud-metric,.hud-ac {gap:4px;color:var(--low);font-size:var(--small);}
+.hud-metric-label {font-size:var(--small);color:var(--low);}
+.hud-number {display:inline-flex;align-items:baseline;gap:2px;color:var(--num);font:600 var(--reading)/1.1 var(--hud-digits);font-variant-numeric:tabular-nums;}
+.hud-value-digits {text-align:right;}
+.hud-number small {font-size:var(--small);font-weight:600;color:var(--low);}
+.hud-temp-warning {font:bold .88em/1 "Segoe UI",sans-serif;color:#ff5843;}
+.hud-fps {color:var(--hot);gap:6px;align-self:stretch;justify-content:center;}
+.hud-fps strong {
+  min-width:3ch;text-align:right;color:var(--num);font-family:var(--hud-fps-font);font-synthesis:none;
+  font-size:calc(var(--hero) * var(--hud-text-scale) * var(--hud-fps-factor));line-height:1.05;font-weight:var(--hud-fps-weight);
+}
+.skin-red .hud-fps strong {letter-spacing:.015em;}
+.skin-gold .hud-fps strong {letter-spacing:-.04em;}
+.hud-fps strong.hud-fps-placeholder {text-align:center;}
+.hud-chart--fps {position:relative;color:var(--wave);width:68px;height:25px;}
+.hud-chart--fps svg {position:absolute;inset:0;display:block;width:100%;height:100%;overflow:visible;}
+:is(.hud-tall,.skin-red) .hud-chart--fps {
+  background:linear-gradient(90deg,color-mix(in srgb,var(--line) 50%,transparent) 1px,transparent 1px) 0 0/11.11% 100%,
+             linear-gradient(color-mix(in srgb,var(--line) 50%,transparent) 1px,transparent 1px) 0 0/100% 33.33%;
+}
+.hud-core-bars {display:grid;grid-template-columns:repeat(var(--hud-core-cols),minmax(4px,1fr));gap:2px;height:18px;}
+.hud-core-track {display:flex;align-items:flex-end;background:var(--track);border-radius:1px;overflow:hidden;}
+.hud-core-track i {width:100%;background:var(--meter);}
+.hud-percent-graph {min-width:36px;flex:auto;color:var(--meter);}
+.hud-percent-track,.hud-battery-track {height:5px;overflow:hidden;border-radius:4px;background:var(--track);}
+.hud-percent-graph i {display:block;height:100%;background:currentColor;border-radius:inherit;}
+:is(.skin-red,.skin-gold) .hud-percent-graph {mask-image:repeating-linear-gradient(90deg,black 0 8px,transparent 8px 10px);}
+.skin-red .hud-percent-graph {transform:skewX(-14deg);mask-image:repeating-linear-gradient(90deg,black 0 5px,transparent 5px 7px);}
+:is(.skin-red,.skin-gold) :is(.hud-percent-track,.hud-battery-track) {border-radius:0;height:7px;}
+.hud-meter-pair {position:relative;}
+.hud-row-memory .hud-metric-label {color:var(--hot);font:700 calc(13px * var(--hud-text-scale))/1.1 var(--hud-labels);}
+.skin-blue .hud-memory {--meter:#80b6ea;}
+.skin-red .hud-memory {--meter:#ff794b;}
+.hud-battery {--meter:var(--teal);}
+.hud-cell {color:var(--meter);width:25px;height:14px;overflow:visible;flex:none;}
+.hud-ac {color:var(--teal);}
+.hud-plug {display:block;width:22px;height:22px;flex:none;}
+.hud-metric .hud-plug {width:25px;}
+.hud-row-bottom .hud-symbol {width:16px;height:16px;}
+.hud-slot-clock .hud-number,.hud-slot-batteryTime .hud-number {color:var(--ink);}
+[data-percent-alert="warning"] {--meter:#ff5645;--num:#ff7868;}
+[data-percent-alert="caution"] {--meter:#ffb044;--num:#ffbf53;}
 
-.ymcc-hud--cinema { padding:.45em .9em;outline:1px solid rgb(225 233 242 / calc(var(--hud-opacity) * .16)); }
-.ymcc-hud--cinema .hud-fps strong { font-size:calc(2.7em * var(--hud-text-scale,1) * var(--hud-fps-value-scale,1)); }
-.ymcc-hud--cinema .hud-metric-label { font-size:calc(.85em * var(--hud-text-scale,1)); }
-.ymcc-hud--cinema .hud-group-label { font-size:calc(.85em * var(--hud-text-scale,1));letter-spacing:.14em; }
-.ymcc-hud--cinema .hud-chart svg { height:1.6em; }
-.ymcc-hud--cinema .hud-core-bars { --hud-core-row-height:.85em; }
+/* Wide plates. Whole groups can wrap at the carrier's minimum legible scale. */
+.hud-wide {min-height:46px;align-items:stretch;}
+:is(.hud-wide,.hud-pill) .hud-group {padding:6px var(--outer);}
+:is(.hud-wide,.hud-pill) .hud-group + .hud-group::before {
+  content:"";position:absolute;left:0;top:22%;width:1px;height:56%;background:var(--line);
+}
+.hud-wide .hud-group:first-of-type.hud-frame:has(.hud-fps) {padding-left:0;}
+.hud-wide .hud-row-hero {align-self:stretch;}
+.hud-wide .hud-fps {min-width:128px;padding:2px var(--outer);}
+.hud-wide .hud-fps-label {font-size:calc(16px * var(--hud-text-scale));}
+.hud-wide:lang(ja) .hud-fps-label {font-size:calc(13px * var(--hud-text-scale));}
+.hud-wide.skin-blue .hud-fps {margin:-5px 0;background:rgb(33 131 200 / calc(.2 * var(--hud-opacity)));border-radius:calc(var(--hud-radius) * 1.2);}
+.hud-wide.skin-blue .hud-slot-batteryPower .hud-number {font-size:calc(16px * var(--hud-text-scale));}
+:is(.hud-wide.skin-blue,.hud-pill) .hud-meter-pair .hud-percent-graph {
+  position:absolute;right:0;bottom:-4px;width:38px;
+}
+:is(.hud-wide.skin-blue,.hud-pill) .hud-meter-pair :is(.hud-battery-track,.hud-percent-track) {height:3px;}
+.hud-stacked {--hero:38px;min-height:62px;}
+.hud-stacked .hud-group {display:grid;grid-auto-flow:column;grid-template-rows:auto auto;align-content:center;row-gap:5px;padding-block:9px;}
+.hud-stacked .hud-group + .hud-group::after {content:"";position:absolute;width:4px;height:4px;left:-1px;top:10px;background:var(--hot);}
+.hud-stacked .hud-row-hero,.hud-stacked .hud-row:only-child {grid-row:span 2;}
+.hud-stacked .hud-fps {min-width:148px;margin-block:-8px;padding-inline:18px;}
+.skin-red.hud-stacked .hud-fps {border-right:1px solid var(--line);}
+.skin-gold .hud-fps {color:#10171c;background:var(--hot);clip-path:polygon(0 0,100% 0,100% calc(100% - 16px),calc(100% - 16px) 100%,0 100%);}
+.skin-gold .hud-fps :is(strong,.hud-fps-label) {color:inherit;}
+.skin-gold.hud-stacked .hud-row-hero::after {
+  content:"";align-self:end;width:14px;height:14px;transform:skew(-40deg);margin-left:-14px;
+  background:repeating-linear-gradient(90deg,var(--hot) 0 4px,transparent 4px 7px);
+}
+.hud-stacked .hud-chart--fps {width:126px;height:21px;flex:auto;}
+.hud-stacked .hud-row-trend {flex-direction:row-reverse;}
+.hud-stacked .hud-row-trend .hud-number {color:var(--teal);font-size:calc(14px * var(--hud-text-scale));}
+.hud-stacked .hud-row-stats {justify-content:space-between;--reading:calc(15px * var(--hud-text-scale));}
+.hud-stacked :is(.hud-row-head,.hud-row-gauge,.hud-row-charge,.hud-row-bottom) {justify-content:space-between;}
+.hud-stacked .hud-row-head {min-width:148px;}
+.hud-stacked .hud-row-head .hud-number,.hud-tall .hud-row-head .hud-number {font-size:calc(22px * var(--hud-text-scale));}
+.hud-stacked .hud-row-head :is(.hud-slot-cpuTemp,.hud-slot-gpuTemp) .hud-number {font-size:calc(19px * var(--hud-text-scale));}
+.hud-stacked .hud-row-gauge .hud-number {color:var(--ink);font-size:calc(16px * var(--hud-text-scale));}
+.hud-row-gauge .hud-meter-only {flex:1;min-width:86px;}
+.skin-red .hud-device {
+  color:var(--ink);background:#ad271c;min-width:96px;justify-content:center;padding:2px 15px 2px 5px;
+  clip-path:polygon(0 0,100% 0,calc(100% - 9px) 100%,0 100%);
+}
+.hud-stacked .hud-row-memory {grid-row:span 2;display:grid;grid-template-columns:auto auto auto;gap:7px var(--space);}
+.hud-stacked .hud-row-memory .hud-metric {display:contents;}
+.hud-stacked .hud-row-memory .hud-percent-graph {grid-column:2;min-width:65px;}
+.hud-stacked .hud-row-memory .hud-number {grid-column:3;}
+.hud-stacked .hud-row-memory .hud-metric:first-child > * {grid-row:1;}
+.hud-stacked .hud-row-memory .hud-metric:nth-child(2) > * {grid-row:2;}
+.hud-stacked .hud-slot-batteryPercent {flex:1;gap:8px;}
+.hud-stacked .hud-slot-batteryPercent .hud-number {font-size:calc(20px * var(--hud-text-scale));}
+.hud-stacked .hud-row-bottom {--reading:calc(15px * var(--hud-text-scale));}
+.hud-stacked .hud-row-extra .hud-metric {gap:2px;}
 
-/* Static technology treatments. Inner light stays within the measured board,
-   follows opacity and never requires timers, animation or backdrop sampling. */
-/* Three luminous columns: hero, processor/memory, graphics/battery. */
-/* Side-mounted section titles and narrow circuit traces form two modules. */
-/* Slanted corner markers, full-width hero, three independent lower modules. */
-/* Horizontal twin light rails, compact FPS and aligned instrument groups. */
-/* Paired instrument stacks with corner brackets, no crosshair over the game. */
-/* Full-data rectangular stacks keep their existing column arrangement.
-   Only gutters change; selected data and the 13px base type remain intact. */
-/* Sparse new templates retain intrinsic compact geometry. */
-/* Full data does not grow into a tall 720p-clipped grid: use three independent
-   stacks without shrinking font/zoom or dropping any selected metric. */
-/* The minimal preset retains the same typographic title/value baselines in all
-   available templates, even those that flatten/reorder full-data groups differently. */
-.ymcc-hud--summary .hud-column { display:contents; }
-/* Raster is preprocessed once at import. No filters, blend modes or animation. */
-.hud-image-underlay { position:absolute;inset:0;z-index:0;width:100%;height:100%;object-fit:contain;object-position:right bottom;opacity:var(--hud-image-opacity);pointer-events:none;user-select:none;border-radius:inherit; }
-.ymcc-hud--image-underlay > :not(.hud-image-underlay) { position:relative;z-index:1; }
-/* Emphasized digits are one weight step lighter; neon keeps its softer face. */
-/* Shared FPS emphasis overrides template-specific headline sizes. A tight
-   line box fills the existing cell rather than creating a padded hero card. */
-.ymcc-hud--fps-emphasis .hud-fps { gap:.05em; }
-.ymcc-hud--fps-emphasis .hud-fps-label { font-weight:700;line-height:1.1; }
-.ymcc-hud--fps-emphasis .hud-fps strong { font-size:calc(var(--hud-fps-size) * var(--hud-text-scale,1) * var(--hud-fps-value-scale,1));font-weight:700;line-height:.94;letter-spacing:-.055em;min-width:0; }
-.ymcc-hud--fps-regular .hud-fps strong { font-size:calc(var(--hud-fps-size) * var(--hud-text-scale,1) * var(--hud-fps-value-scale,1));font-weight:600;line-height:1.05;letter-spacing:-.02em;min-width:0; }
-/* Same three-digit footprint for 0 / 1 / 99 / 999, with no leading zeroes. */
-.ymcc-hud .hud-fps strong { display:block;width:3ch;min-width:3ch;max-width:3ch;flex:none;font-variant-numeric:tabular-nums;text-align:center; }
-/* Missing FPS occupies a normal value line at every board scale/template. */
-.ymcc-hud .hud-fps strong { height:1.05em; }
-.hud-fps-placeholder { display:inline-block;font-size:.42em;letter-spacing:.03em;line-height:1;vertical-align:middle; }
+/* Vertical ledger: the frame summary sits above two independent device rails. */
+.hud-tall {
+  --hero:42px;--outer:calc(12px + var(--hud-gap) * .5);
+  flex-direction:column;min-width:282px;align-items:stretch;padding:6px var(--outer);
+  border-radius:calc(var(--hud-radius) * 1.9);
+}
+.hud-tall:not(.skin-blue) {border-radius:0;}
+.hud-tall .hud-group {flex-direction:column;align-items:stretch;gap:6px;padding:calc(4px + var(--hud-gap) * .4) 1px;}
+.hud-tall .hud-group + .hud-group {border-top:1px solid var(--line);}
+.hud-tall .hud-cpu + .hud-gpu {border:0;}
+.hud-tall .hud-row,.hud-tall .hud-metric {justify-content:space-between;}
+.hud-tall .hud-row .hud-metric {flex:auto;}
+.hud-tall .hud-frame {display:grid;grid-template-columns:auto;gap:8px 14px;}
+.hud-tall.hud-has-fps .hud-frame:has(.hud-row-trend) {grid-template-columns:max-content auto;}
+.hud-tall .hud-row-stats {grid-column:1/-1;}
+.hud-tall .hud-row-trend {flex-direction:column;align-items:stretch;gap:5px;justify-content:center;}
+.hud-tall .hud-chart--fps {height:33px;width:100%;min-width:118px;}
+.hud-tall .hud-fps {
+  display:grid;grid-template-columns:max-content max-content;gap:0 5px;
+  min-width:90px;justify-content:start;
+}
+.hud-tall .hud-fps strong {grid-column:1/-1;min-width:3ch;text-align:left;}
+.skin-red.hud-tall .hud-row-hero {padding-right:6px;border-right:3px solid #932315;}
+.skin-gold.hud-tall .hud-fps {margin:-15px 0 -5px -17px;padding:15px 14px 5px 17px;}
+.hud-tall .hud-device-name {max-width:12em;}
+.skin-gold.hud-tall .hud-device .hud-symbol {
+  width:27px;height:24px;padding:2px 4px;color:#0c1214;background:var(--hot);clip-path:polygon(0 0,100% 0,100% 62%,77% 100%,0 100%);
+}
+.hud-tall.skin-blue .hud-gpu {--hot:var(--teal);--meter:var(--teal);}
+.hud-tall .hud-row-head .hud-metric {justify-content:flex-end;gap:5px;}
+.hud-tall .hud-row-gauge .hud-percent-graph {width:100%;}
+.hud-tall .hud-core-bars {height:20px;}
+.hud-tall :is(.hud-row-stats,.hud-row-memory,.hud-row-details,.hud-row-extra,.hud-row-charge,.hud-row-bottom) {
+  display:grid;grid-template-columns:auto;gap:calc(6px + var(--hud-gap));justify-content:stretch;
+}
+.hud-tall .hud-row[data-pair] {grid-template-columns:repeat(2,minmax(max-content,1fr));}
+.hud-tall .hud-row-details .hud-metric + .hud-metric {position:relative;}
+.hud-tall .hud-row-details .hud-metric + .hud-metric::before {
+  content:"";position:absolute;left:calc(-4px - var(--hud-gap) * .5);width:1px;height:14px;background:var(--line);
+}
+.hud-tall .hud-row-memory .hud-metric {display:grid;grid-template-columns:auto auto;gap:5px;align-items:baseline;}
+.hud-tall .hud-row-memory .hud-percent-graph {grid-column:1/-1;}
+.hud-tall .hud-memory {padding-block:10px;}
+.hud-tall.skin-blue .hud-row-memory .hud-metric-label {color:var(--ink);}
+.hud-tall .hud-battery {gap:9px;}
+.hud-tall .hud-row-cores .hud-chart {width:100%;}
+.hud-tall .hud-slot-batteryPercent.hud-meter-pair {position:relative;}
+.hud-tall .hud-slot-batteryPercent.hud-meter-pair .hud-percent-graph {position:absolute;bottom:-5px;left:0;right:0;}
+.hud-tall .hud-slot-batteryPercent.hud-meter-pair .hud-battery-track {height:3px;}
+.hud-tall .hud-row-bottom {
+  display:flex;justify-content:space-between;min-height:27px;color:var(--ink);padding:4px 8px;margin-inline:-4px;
+  background:var(--footer);--reading:calc(16px * var(--hud-text-scale));
+}
+.hud-tall.skin-blue .hud-row-bottom {border-radius:calc(var(--hud-radius) * .8);}
+.hud-tall .hud-row-bottom .hud-metric {flex:none;gap:7px;}
+.hud-tall .hud-row-bottom .hud-slot-clock {margin-left:auto;}
+.hud-tall:not(.skin-blue) :is(.hud-frame + .hud-group,.hud-battery)::before {
+  position:absolute;content:"";inset:-2px 0 auto;height:3px;
+  background:linear-gradient(90deg,var(--hot) 0 16%,transparent 16% 90%,var(--teal) 90%);
+}
 
-/* Selected vertical layouts use the same admitted fields, charts and meters.
-   Width is in em so the existing whole-board zoom remains proportional. */
-.ymcc-hud--vertical:not(.ymcc-hud--compact) { width:28em;display:block;padding:1em;outline:1px solid rgb(225 233 242 / calc(var(--hud-opacity) * .18)); }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) .hud-column { display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.65em; }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) .hud-group { display:block;grid-column:1/-1;width:100%;padding:.65em .75em;border-radius:.5em;background:rgb(225 233 242 / calc(var(--hud-opacity) * .045));box-sizing:border-box; }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) .hud-group-content { width:100%; }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) .hud-group-label { margin-bottom:.6em;letter-spacing:.08em; }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) .hud-values { grid-template-columns:repeat(var(--hud-value-cols),minmax(0,1fr));gap:.65em .7em; }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) .hud-metric { flex-direction:column;align-items:stretch;gap:.1em; }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) .hud-metric-label { font-size:calc(.85em * var(--hud-text-scale,1)); }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) .hud-number { font-size:calc(1.13em * var(--hud-text-scale,1));line-height:1.2; }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) .hud-number small { font-size:.8em; }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) [data-hud-group="帧率"] { display:grid;grid-template-columns:9em minmax(0,1fr);gap:.4em 1em;padding:.25em .25em .55em;background:none;border-radius:0; }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) [data-hud-group="帧率"] .hud-group-content { display:contents; }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) [data-hud-group="帧率"] .hud-values { grid-column:2;display:flex;flex-direction:column;gap:.5em;justify-content:center; }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) [data-hud-group="帧率"] .hud-metric { flex-direction:row;align-items:baseline;justify-content:space-between;gap:.4em; }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) [data-hud-group="帧率"] .hud-chart { grid-column:1/-1;margin-top:.2em; }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) [data-hud-group="帧率"] .hud-chart svg { height:2em; }
-.ymcc-hud--vertical.ymcc-hud--fps-emphasis .hud-fps strong { font-weight:550;letter-spacing:-.04em; }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) :is([data-hud-metric="cpuUsage"],[data-hud-metric="gpuUsage"]) { grid-column:1/-1;order:2;display:grid;grid-template-columns:1fr auto;align-items:baseline;gap:.2em; }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) :is([data-hud-metric="cpuUsage"],[data-hud-metric="gpuUsage"]) .hud-percent-graph { grid-column:1/-1;margin-top:.1em; }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) .hud-percent-graph--inline .hud-percent-track { height:.3em;min-width:0; }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) .hud-core-bars { --hud-core-row-height:1.25em;gap:.2em;min-width:0; }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) :is([data-hud-section="ram"],[data-hud-section="vram"]) { grid-column:auto; }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) [data-hud-group="内存"] .hud-values { font-size:1em;grid-template-columns:repeat(2,minmax(0,1fr));gap:.65em .35em; }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) [data-hud-group="内存"] .hud-metric-label { font-size:calc(.85em * var(--hud-text-scale,1)); }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) [data-hud-group="内存"] .hud-number { font-size:calc(1.1em * var(--hud-text-scale,1)); }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) [data-hud-group="内存"] :is([data-hud-metric="ramUsage"],[data-hud-metric="vramUsage"]) { grid-column:1/-1;display:grid;grid-template-columns:1fr auto;gap:.1em;align-items:baseline; }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) [data-hud-group="内存"] .hud-percent-graph--inline { grid-column:1/-1; }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) [data-hud-group="读写"] .hud-number { font-size:calc(1.05em * var(--hud-text-scale,1)); }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) [data-hud-group="读写"] .hud-number small { display:block;margin:.15em 0 0; }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) .hud-values--battery { grid-template-columns:4.8em minmax(0,1fr); }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) .hud-values--battery :is([data-hud-metric="batteryPower"],[data-hud-metric="batteryTime"]) { flex-direction:row;align-items:baseline;justify-content:space-between;gap:.4em; }
+/* The light capsule expands into a wrapped instrument strip for custom banks. */
+.hud-pill {--hero:25px;min-height:56px;flex-wrap:wrap;padding:5px;border-radius:calc(var(--hud-radius) * 1.8);}
+.hud-pill .hud-group {flex-wrap:wrap;padding-block:4px;row-gap:9px;}
+.hud-pill.hud-compact {border-radius:calc(var(--hud-radius) * 2.8);max-width:none;}
+.hud-pill .hud-frame:has(.hud-fps) {padding-left:0;}
+.hud-pill .hud-fps {
+  display:grid;grid-template-columns:auto auto;gap:0 6px;min-height:46px;
+  min-width:101px;padding:3px 10px;border-radius:99px;background:rgb(24 77 123 / calc(.75 * var(--hud-opacity)));
+}
+.hud-pill .hud-row-hero {margin-block:-4px;}
+.hud-pill .hud-fps .hud-symbol {grid-row:1/3;width:21px;height:21px;}
+.hud-pill .hud-fps strong {grid-row:1;grid-column:2;text-align:center;}
+.hud-pill .hud-fps-label {grid-row:2;grid-column:2;text-align:center;font-size:calc(11px * var(--hud-text-scale));}
+.hud-pill .hud-row-head {display:grid;grid-template-columns:repeat(var(--hud-head-count,1),auto);grid-auto-flow:column;justify-items:center;row-gap:3px;min-width:52px;}
+.hud-pill .hud-device {grid-row:1;grid-column:1/-1;justify-content:center;font-size:calc(13px * var(--hud-text-scale));color:var(--low);}
+.hud-pill .hud-device .hud-symbol {display:none;}
+.hud-pill .hud-row-head .hud-metric {grid-row:2;}
+.hud-pill .hud-row-head .hud-number {font-size:calc(19px * var(--hud-text-scale));}
+.hud-pill:not(.hud-compact) {max-width:730px;min-width:min-content;}
+.hud-pill:not(.hud-compact) .hud-group {max-width:100%;}
+.hud-pill:not(.hud-compact) .hud-device-name {max-width:12em;}
+.hud-pill .hud-slot-batteryPercent {gap:6px;}
 
-/* Full-detail verticals compact gutters, never font size or selected fields. */
-.ymcc-hud--vertical.ymcc-hud--full .hud-column { gap:.5em; }
-.ymcc-hud--vertical.ymcc-hud--full .hud-group { padding:.45em .6em; }
-.ymcc-hud--vertical.ymcc-hud--full .hud-group-label { margin-bottom:.4em; }
-.ymcc-hud--vertical.ymcc-hud--full .hud-values { gap:.45em .6em; }
-.ymcc-hud--vertical.ymcc-hud--full [data-hud-group="GPU"] .hud-values { grid-template-columns:repeat(4,minmax(0,1fr)); }
-.ymcc-hud--vertical.ymcc-hud--full [data-hud-group="内存"] :is([data-hud-metric="ramUsage"],[data-hud-metric="vramUsage"]) { grid-column:auto;display:flex;flex-direction:column;align-items:stretch;gap:.1em; }
-.ymcc-hud--vertical.ymcc-hud--full .hud-core-bars { --hud-core-row-height:1.1em; }
-.ymcc-hud--vertical.ymcc-hud--full .hud-chart { margin-top:.4em; }
-
-/* Fonts are local stacks. The large FPS numeral has an independent family;
-   all other text, digits and units inherit the selected body family. */
-.ymcc-hud .hud-fps strong { font-family:var(--hud-fps-font,inherit); }
-/* Vertical 02: a borderless numerical ledger, readings on a common baseline. */
-.ymcc-hud--verticalLedger:not(.ymcc-hud--compact) { padding:.9em 1em;border-radius:0 !important;outline:0;border-top:2px solid rgb(225 233 242 / calc(var(--hud-opacity) * .55)); }
-.ymcc-hud--verticalLedger:not(.ymcc-hud--compact) .hud-group { background:none;border-radius:0;padding:.35em 0 .6em;border-bottom:1px solid rgb(225 233 242 / calc(var(--hud-opacity) * .18)); }
-.ymcc-hud--verticalLedger:not(.ymcc-hud--compact) .hud-column { gap:.3em .9em; }
-.ymcc-hud--verticalLedger:not(.ymcc-hud--compact) .hud-group-label { font-size:calc(.85em * var(--hud-text-scale,1));letter-spacing:.18em;margin-bottom:.6em; }
-.ymcc-hud--verticalLedger:not(.ymcc-hud--compact) :is([data-hud-group="CPU"],[data-hud-group="GPU"],[data-hud-group="读写"]) .hud-values { grid-template-columns:repeat(2,minmax(0,1fr));gap:.5em .8em; }
-.ymcc-hud--verticalLedger:not(.ymcc-hud--compact) .hud-metric { flex-direction:row;align-items:baseline;justify-content:space-between;gap:.3em; }
-.ymcc-hud--verticalLedger:not(.ymcc-hud--compact) .hud-number { font-size:calc(.96em * var(--hud-text-scale,1)); }
-.ymcc-hud--verticalLedger:not(.ymcc-hud--compact) .hud-number small { display:inline;margin-left:.2em; }
-.ymcc-hud--verticalLedger:not(.ymcc-hud--compact) .hud-metric:has(> .hud-percent-graph) { flex-wrap:wrap; }
-.ymcc-hud--verticalLedger:not(.ymcc-hud--compact) .hud-percent-graph--inline { width:100%; }
-.ymcc-hud--verticalLedger:not(.ymcc-hud--compact) .hud-core-track { border-radius:0;border:0; }
-
-.ymcc-hud--verticalLedger:not(.ymcc-hud--compact) [data-hud-group="内存"] .hud-metric { flex-direction:column;align-items:stretch;gap:.15em; }
-.ymcc-hud--verticalLedger:not(.ymcc-hud--compact) [data-hud-group="内存"] .hud-metric-label { font-size:calc(.85em * var(--hud-text-scale,1)); }
-
-/* The FPS-family table has one numerical edge and one unit start in every
-   vertical layout. Per-metric reservation slots must not left-align readings. */
-.ymcc-hud--vertical:not(.ymcc-hud--compact) { width:28em;padding:1em; }
-.ymcc-hud--verticalLedger:not(.ymcc-hud--compact) { border-top:0; }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) [data-hud-group="帧率"] { display:grid;grid-template-columns:9em minmax(0,1fr);gap:.4em 1em;padding:0 0 .55em;border:0;background:none;align-items:center; }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) [data-hud-group="帧率"] .hud-values { display:flex;flex-direction:column;gap:.5em; }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) [data-hud-group="帧率"] .hud-metric { display:grid;grid-template-columns:minmax(0,1fr) max-content;align-items:baseline;gap:.4em; }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) [data-hud-group="帧率"] .hud-number { display:grid;grid-template-columns:7ch 2.6em;column-gap:.5em;align-items:baseline;font-size:calc(1.13em * var(--hud-text-scale,1)); }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) [data-hud-group="帧率"] .hud-value-digits { width:auto;text-align:right;justify-self:end; }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) [data-hud-group="帧率"] .hud-number small { display:block;margin:0;text-align:left;font-size:.8em; }
-/* Keep the common FPS grid stronger than each vertical's body layout. */
-.ymcc-hud.ymcc-hud--vertical:not(.ymcc-hud--compact) [data-hud-group="帧率"] { display:grid;grid-template-columns:9em minmax(0,1fr);padding:0 0 .55em;gap:.4em 1em;align-items:center;border:0; }
-
-/* Glyph layout, not a board transform: values enlarge without enlarging their labels/units. */
-.hud-group-label { max-width:30em;white-space:normal;overflow-wrap:anywhere;letter-spacing:.03em; }
-.hud-battery-value { display:flex;align-items:baseline;justify-content:center;gap:.08em; }
-.hud-battery-value small { font-size:.72em; }
-.hud-battery-track:has(> .hud-battery-value) { width:max(3.5em,calc(3.5em * var(--hud-battery-factor,1)));height:max(1.35em,calc(1.35em * var(--hud-battery-factor,1))); }
-.ymcc-hud--summary .hud-metric-label { white-space:normal;max-width:24em; }
-
-/* Content determines the column width, including independently enlarged numbers. */
-.ymcc-hud--vertical:not(.ymcc-hud--compact) { width:max-content;min-width:28em; }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) .hud-column { grid-template-columns:repeat(2,minmax(max-content,1fr)); }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) .hud-values { grid-template-columns:repeat(var(--hud-value-cols),minmax(max-content,1fr)); }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) .hud-metric { min-width:max-content; }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) [data-hud-group="内存"] .hud-values { grid-template-columns:repeat(2,minmax(max-content,1fr)); }
-.ymcc-hud--vertical.ymcc-hud--full [data-hud-group="GPU"] .hud-values { grid-template-columns:repeat(4,minmax(max-content,1fr)); }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) .hud-values--battery { grid-template-columns:max-content minmax(max-content,1fr); }
-.ymcc-hud.ymcc-hud--vertical:not(.ymcc-hud--compact) [data-hud-group="帧率"] { grid-template-columns:max-content minmax(max-content,1fr); }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) [data-hud-group="帧率"] .hud-metric { grid-template-columns:max-content max-content; }
-.ymcc-hud--vertical:not(.ymcc-hud--compact) [data-hud-group="帧率"] .hud-number { grid-template-columns:max-content 2.6em; }
-/* Approved template B: centered FPS and two stacked CPU readings. */
-.ymcc-hud.ymcc-hud--duet-summary { display:block;padding:25px 20px;max-width:none; }
-.hud-duet { display:grid;column-gap:10px;align-items:stretch; }
-.ymcc-hud--duet-summary .hud-duet-hero { grid-column:1;grid-row:1;position:relative;min-width:0;min-height:var(--duet-height); }
-.hud-duet-fps { display:block; }
-.hud-duet-caption { position:absolute;left:50%;bottom:0;transform:translateX(-50%);white-space:nowrap; }
-.hud-duet .hud-duet-caption,.hud-duet-reading .hud-metric-label { color:rgb(227 237 249 / .85);font-size:calc(12px * var(--hud-text-scale));font-weight:450;line-height:1.4;letter-spacing:0; }
-.hud-duet-line { position:absolute;display:flex;align-items:baseline;left:var(--duet-left);top:var(--duet-top);width:max-content; }
-.hud-duet-line strong { display:flex;align-items:baseline;flex:none;font-family:var(--hud-fps-font);font-size:var(--duet-font-size);font-weight:500;line-height:1.05;letter-spacing:0;color:#f0f4fa;font-variant-numeric:normal; }
-.hud-duet-digit { display:inline-block;flex:none;width:var(--duet-cell);text-align:left;letter-spacing:0; }
-.hud-duet-placeholder { font-size:.42em;line-height:1.05;letter-spacing:0; }
-.hud-duet-baseline { display:inline-block;width:0;height:0;flex:none;align-self:baseline; }
-.hud-duet .hud-duet-readouts { grid-column:2;grid-row:1;display:grid;align-self:start;align-content:start;row-gap:calc(21px * var(--hud-type-ratio));border-left:1px solid rgb(225 239 253 / .16);padding-left:18px; }
-.hud-duet:not(:has(.hud-duet-hero)) .hud-duet-readouts { grid-column:1;border-left:0;padding-left:0; }
-.ymcc-hud--duet-summary .hud-duet-readouts::before { display:none;content:none; }
-.hud-duet-reading { display:flex;flex-direction:column;min-width:max-content; }
-.hud-duet-reading .hud-metric-label { order:2;margin-top:calc(5px * var(--hud-type-ratio));text-align:center; }
-.hud-duet-value { position:relative;display:flex;justify-content:center;align-items:baseline;white-space:nowrap;margin:0; }
-.hud-duet-value b { display:inline-block;flex:none;font-size:var(--duet-reading-size);font-weight:550;line-height:1.1;letter-spacing:0;font-variant-numeric:tabular-nums;color:#f0f4fa; }
-.hud-duet-reserve { display:flex;align-items:baseline;gap:5px;visibility:hidden;pointer-events:none; }
-.hud-duet-live { position:absolute;left:50%;top:0;transform:translateX(-50%);display:flex;align-items:baseline;gap:5px;white-space:nowrap; }
-.hud-duet-live>.hud-duet-warning { position:absolute;left:calc(100% + 5px);bottom:0; }
-.hud-duet-number { white-space:nowrap; }
-.hud-duet-warning--quiet { visibility:hidden; }
-.hud-duet-value small { font-size:calc(13px * var(--hud-text-scale));font-weight:450;color:rgb(232 241 253 / .88);line-height:1.3; }
-.hud-duet--unmeasured .hud-duet-line { left:50%;top:4px;transform:translateX(-50%); }
-.hud-duet--unmeasured .hud-duet-caption { left:50%; }
-.hud-duet-warning { color:#ff6575;font-size:calc(12px * var(--hud-text-scale));font-weight:750; }
-
-
-/* 蜂窝监控: static decoration over the existing data/visibility pipeline. */
-.ymcc-hud--honeycomb { contain:layout;display:grid;grid-template-columns:repeat(2,minmax(max-content,1fr));gap:16px 25px;padding:calc(25px * var(--hud-honeycomb-text)) calc(33px * var(--hud-honeycomb-text)) calc(19px * var(--hud-honeycomb-text)) calc(37px * var(--hud-honeycomb-text));border-radius:0!important;outline:0;color:var(--hud-accent);--hud-secondary:color-mix(in srgb,var(--hud-accent) 48%,#b09c92); }
-.ymcc-hud.ymcc-hud--honeycomb:not(.ymcc-hud--honeycomb-summary) { display:grid; }
-.ymcc-hud--honeycomb:has(.hud-honeycomb-topline) { min-width:calc(560px * var(--hud-honeycomb-text)); }
-.ymcc-hud--honeycomb .hud-column { display:contents; }
-.ymcc-hud--honeycomb .hud-group { padding:0 0 10px;border:0;border-bottom:1px solid color-mix(in srgb,var(--hud-accent) 20%,transparent);background:none;align-items:start; }
-.ymcc-hud--honeycomb [data-hud-group="帧率"].hud-group { grid-column:1/-1;display:flex;flex-direction:row;align-items:center;gap:24px; }
-.ymcc-hud--honeycomb .hud-fps { display:flex;flex-direction:column;align-items:center;gap:9px; }
-.ymcc-hud--honeycomb .hud-fps-label { order:2;font-weight:450;line-height:1.4;color:var(--hud-secondary); }
-.ymcc-hud--honeycomb .hud-values { gap:9px 16px; }
-.ymcc-hud--honeycomb .hud-number,.ymcc-hud--honeycomb .hud-duet-value b { color:var(--hud-accent); }
-.hud-honeycomb-topline { grid-column:1/-1;display:flex;justify-content:space-between;align-items:center;gap:12px;padding-bottom:calc(13px * var(--hud-honeycomb-text));border-bottom:1px solid color-mix(in srgb,var(--hud-accent) 23%,transparent); }
-.hud-honeycomb-identity { display:flex;align-items:center;gap:calc(10px * var(--hud-honeycomb-text)); }
-.hud-honeycomb-identity i { width:12px;height:14px;background:var(--hud-accent);clip-path:polygon(25% 0,75% 0,100% 50%,75% 100%,25% 100%,0 50%); }
-.hud-honeycomb-identity b { font-size:calc(17px * var(--hud-honeycomb-text));font-weight:650;line-height:1.2;letter-spacing:.06em; }
-.hud-honeycomb-identity>span,.hud-honeycomb-status { color:var(--hud-secondary);font-size:calc(9px * var(--hud-honeycomb-text));letter-spacing:.11em;white-space:nowrap; }
-.hud-honeycomb-status { color:var(--hud-accent); }
-.ymcc-hud--honeycomb.ymcc-hud--honeycomb-summary { display:block; }
-.hud-honeycomb-primary { display:grid;grid-template-columns:calc(280px * var(--hud-honeycomb-text) * var(--hud-fps-value-scale)) max-content;column-gap:calc(22px * var(--hud-honeycomb-text));align-items:stretch;margin-top:calc(18px * var(--hud-honeycomb-text)); }
-.ymcc-hud--honeycomb .hud-honeycomb-fps { grid-column:1;grid-row:1;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:calc(143px * var(--hud-honeycomb-text));min-width:0;padding-right:calc(12px * var(--hud-honeycomb-text)); }
-.hud-honeycomb-fps-value { position:relative;display:flex;align-items:center;justify-content:center;flex:none;width:calc(210px * var(--hud-honeycomb-text) * var(--hud-fps-value-scale));min-width:calc(210px * var(--hud-honeycomb-text) * var(--hud-fps-value-scale));height:var(--hud-honeycomb-fps-height);font-family:var(--hud-fps-font);font-size:calc(var(--hud-honeycomb-fps-height) * .9);line-height:1;font-weight:500;letter-spacing:0;color:var(--hud-accent); }
-.ymcc-hud--honeycomb .hud-fps strong.hud-honeycomb-fps-value { font-size:calc(var(--hud-honeycomb-fps-height) * .9);line-height:1;letter-spacing:0; }
-.hud-honeycomb-accessible-value { position:absolute;width:1px;height:1px;clip-path:inset(50%);overflow:hidden;white-space:nowrap; }
-.hud-honeycomb-placeholder,.ymcc-hud--honeycomb .hud-fps-placeholder { font-size:.48em;line-height:1;letter-spacing:.055em; }
-.hud-honeycomb-fps-caption { font-size:calc(14px * var(--hud-honeycomb-text));line-height:1.4;letter-spacing:.055em;color:var(--hud-secondary);margin-top:calc(9px * var(--hud-honeycomb-text)); }
-.hud-honeycomb-readouts { grid-column:2;grid-row:1;display:grid;gap:calc(14px * var(--hud-honeycomb-text));border-left:1px solid color-mix(in srgb,var(--hud-accent) 26%,transparent);padding-left:calc(21px * var(--hud-honeycomb-text));align-content:center;min-width:calc(188px * var(--hud-honeycomb-text)); }
-.hud-honeycomb-primary:not(:has(.hud-honeycomb-fps)) { grid-template-columns:max-content; }
-.hud-honeycomb-primary:not(:has(.hud-honeycomb-fps)) .hud-honeycomb-readouts { grid-column:1;border-left:0;padding-left:0; }
-.ymcc-hud--honeycomb .hud-honeycomb-readouts::before { display:none;content:none; }
-.hud-honeycomb-reading { text-align:center;min-width:0; }
-.hud-honeycomb-reading .hud-duet-value b { font-weight:500; }
-.hud-honeycomb-reading .hud-duet-value small { font-size:calc(15px * var(--hud-honeycomb-text));color:var(--hud-secondary); }
-.hud-honeycomb-reading-caption { display:block;margin-top:calc(4px * var(--hud-honeycomb-text));font-size:calc(14px * var(--hud-honeycomb-text));line-height:1.4;color:var(--hud-secondary); }
-.hud-honeycomb-bottomline { grid-column:1/-1;display:flex;align-items:center;gap:12px;margin-top:calc(18px * var(--hud-honeycomb-text));font:500 calc(8px * var(--hud-honeycomb-text))/1 Consolas,monospace;letter-spacing:.15em;color:var(--hud-secondary); }
-.hud-honeycomb-bottomline>span:nth-child(2) { margin-left:auto; }
-.hud-honeycomb-bottomline>span:last-child { font-size:18px;line-height:10px; }
-.hud-honeycomb-stripes { display:flex;gap:3px; }
-.hud-honeycomb-stripes i { display:block;width:14px;height:4px;background:var(--hud-accent);transform:skewX(-28deg); }
-
-/* One baseline for text and readings; optional meters sit beside, not below, their readings. */
-.ymcc-hud--singleRow { display:flex;flex-wrap:nowrap;align-items:baseline;gap:0;padding:.52em .8em;white-space:nowrap; }
-.ymcc-hud--singleRow .hud-group { flex:none;align-self:baseline;align-items:baseline;gap:.48em;padding:0; }
-.ymcc-hud--singleRow .hud-group+.hud-group { margin-left:.62em;padding-left:.62em;border-left:1px solid rgb(225 233 242 / 20%); }
-.ymcc-hud--singleRow :is(.hud-group-content,.hud-values,.hud-metric,.hud-fps-stack,.hud-fps,.hud-percent-graphs) { display:flex;flex-direction:row;flex-wrap:nowrap;align-items:baseline;gap:.48em; }
-.ymcc-hud--singleRow :is(.hud-metric,.hud-fps) { gap:.3em; }
-.ymcc-hud--singleRow .hud-values--battery-level.hud-values--battery-pair [data-hud-metric="batteryPercent"] { align-self:baseline; }
-.ymcc-hud--singleRow .hud-group-label { margin:0;max-width:none;color:var(--hud-accent); }
-.ymcc-hud--singleRow [data-hud-group="GPU"] .hud-group-label { color:#b1e5b2; }
-.ymcc-hud--singleRow [data-hud-metric="tdpLimit"] .hud-metric-label { color:#f1c880; }
-.ymcc-hud--singleRow .hud-fps-label { color:#ffbaa8; }
-.ymcc-hud--singleRow :is(.hud-group-label,.hud-metric-label,.hud-fps-label,.hud-percent-label) { font-size:calc(1.22em * var(--hud-text-scale));font-weight:600;letter-spacing:0;white-space:nowrap; }
-.ymcc-hud--singleRow .hud-number { font-size:calc(1.42em * var(--hud-text-scale));font-weight:620; }
-.ymcc-hud--singleRow .hud-number small,.ymcc-hud--singleRow .hud-battery-value small { font-size:.88em; }
-.ymcc-hud--singleRow .hud-value-digits { text-align:center; }
-.ymcc-hud--singleRow .hud-fps strong { height:auto;line-height:1.15;font-weight:650;letter-spacing:0;font-size:calc(1.78em * var(--hud-text-scale) * var(--hud-fps-value-scale)); }
-.ymcc-hud--singleRow.ymcc-hud--fps-regular .hud-fps strong { font-size:calc(1.42em * var(--hud-text-scale) * var(--hud-fps-value-scale)); }
-.ymcc-hud--singleRow .hud-fps-placeholder { font-size:.72em;vertical-align:baseline;letter-spacing:0; }
-.ymcc-hud--singleRow .hud-fps-stack { align-self:baseline; }
-.ymcc-hud--singleRow .hud-fps-stack--graph-only { width:auto; }
-.ymcc-hud--singleRow .hud-chart,.ymcc-hud--singleRow .hud-percent-graphs,.ymcc-hud--singleRow .hud-percent-graph--inline { margin:0;align-self:center; }
-.ymcc-hud--singleRow .hud-fps-stack > .hud-chart--fps { width:4em;min-width:4em; }
-.ymcc-hud--singleRow .hud-fps-stack > .hud-chart--fps svg { height:1.25em; }
-.ymcc-hud--singleRow .hud-core-bars { display:flex;gap:.1em;min-width:0; }
-.ymcc-hud--singleRow .hud-core-track { width:.28em;height:1em;border:0; }
-.ymcc-hud--singleRow .hud-percent-graph { display:inline-flex;gap:.3em;align-items:baseline; }
-.ymcc-hud--singleRow .hud-percent-label { margin:0; }
-.ymcc-hud--singleRow .hud-percent-track { min-width:2.4em;align-self:center; }
-.ymcc-hud--singleRow .hud-percent-graph--battery.hud-percent-graph--inline { align-self:baseline; }
-.ymcc-hud--singleRow .hud-battery-value { font-size:1em; }
-.ymcc-hud--singleRow .hud-battery-track:has(> .hud-battery-value) { font-size:calc(1.36em * var(--hud-text-scale));height:1.35em;width:max(3.2em,calc(3.2em * var(--hud-value-scale,1))); }
-
-/* Preserve capsule geometry while drawing only instrumentation over the game. */
-.ymcc-hud--transparent { outline:0;box-shadow:none;text-shadow:0 1px 3px #000,0 0 2px #000; }
-.ymcc-hud--transparent .hud-group,.ymcc-hud--transparent .hud-group+.hud-group { border-color:transparent; }
-.ymcc-hud--transparent.ymcc-hud--summary-split [data-hud-group="CPU"]::before { background:none; }
-.hud-honeycomb-stripes i:nth-last-child(-n+3) { opacity:.35; }
-.ymcc-hud--honeycomb .hud-image-underlay { border-radius:0; }
-
-.ymcc-hud :is([data-hud-metric="batteryPower"],[data-hud-metric="batteryTime"]) .hud-number--attached-unit small { margin-left:0; }
 </style>

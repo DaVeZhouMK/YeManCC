@@ -53,7 +53,7 @@ export interface DynamicBackgroundTarget {
 
 export const BACKGROUND_OPACITY_MIN = 0.2;
 export const BACKGROUND_OPACITY_MAX = 1;
-export const BACKGROUND_OPACITY_DEFAULT = 1;
+export const BACKGROUND_OPACITY_DEFAULT = 0.8;
 export const BACKGROUND_BLUR_MIN = 0;
 export const BACKGROUND_BLUR_MAX = 24;
 export const BACKGROUND_BLUR_DEFAULT = 0;

@@ -1465,6 +1465,7 @@ def bind_write_gate(c,p,f,h,checks):
     inc=(root/'sleep_static_wake_schedule_native.inc').read_text(encoding='utf-8-sig')
     # Cancellation now owns its revision and reason in one critical section.
     scan_names=('g_sgStaticScanCancelMutex','g_sgStaticScanPowerCancelRevision',
+                'g_sgStaticScanKernelCancelRevision',
                 'kStaticWakeCancelCoordinator','kStaticWakeCancelKernelEntry','kStaticWakeCancelSettingOff')
     scan_declarations=[line for line in inc.splitlines() if line.startswith('static ') and
                        any(re.search(r'\b'+name+r'\b',line) for name in scan_names)]

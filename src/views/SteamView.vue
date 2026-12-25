@@ -101,6 +101,38 @@ async function changeMenuGameIdRepair(enabled:boolean, accepted:()=>void){
 async function changeControllerCursorHide(enabled:boolean, accepted:()=>void){
   await changeSteamIntegrationPreference('steamControllerCursorHide', enabled, accepted);
 }
+// This menu issues a single Steam action, never a synced YMCC preference.
+import { steamSettings } from '@/bridge/steamSettings';
+const controllerToastBusy=ref(false);
+const controllerToastOptions=[
+  {value:'hide',label:'隐藏弹窗'},
+  {value:'show',label:'显示弹窗'},
+];
+async function changeControllerToast(value:string|number,accepted:()=>void){
+  if(controllerToastBusy.value||!steamActive||!isUiVisible()||steamSettingsSection!=='library'||
+     (value!=='hide'&&value!=='show'))return;
+  const state=steamUiState.value;
+  if(steamStateStale.value||!state?.known||!state.running||!state.pid||state.birth==='0'||!state.observedAccount){
+    showNotice('请先登录 Steam，待账号确认后重试。');return;
+  }
+  const permit=captureSharedPowerPublicationPermit();
+  if(!permit){showNotice('电源状态尚未就绪，请稍后重试。');return;}
+  const epoch=steamSectionFeedbackEpoch;
+  const current=()=>permit.current()&&epoch===steamSectionFeedbackEpoch&&steamActive&&isUiVisible()&&
+    steamUiState.value?.pid===state.pid&&steamUiState.value.birth===state.birth&&
+    steamUiState.value.observedAccount===state.observedAccount&&!steamStateStale.value;
+  controllerToastBusy.value=true;
+  try{
+    const enabled=value==='show';
+    const reply=await steamSettings.setControllerToast({enabled,pid:state.pid,birth:state.birth,account:state.observedAccount},permit.wire);
+    if(!current())return;
+    if(reply?.ok!==true||reply.via!=='live'||reply.enabled!==enabled)throw Error('unconfirmed');
+    accepted();
+    showNotice(enabled?'Steam 已确认显示控制器连接和断开弹窗。':'Steam 已确认隐藏控制器连接和断开弹窗。');
+  }catch{
+    if(current())showNotice('未确认更改，请在 Steam 通知设置中核对。');
+  }finally{controllerToastBusy.value=false;}
+}
 const downloadCpuOptions=[10,15,20,30,50].map(value=>({value,label:value+'%'}));
 async function changeDownloadCpuThreshold(value:string|number, accepted:()=>void){
   if(downloadCpuBusy.value||!canUseWallpaperDownloadPreferences())return;
@@ -1141,6 +1173,11 @@ onBeforeUnmount(() => {
       <Toggle data-steam-setting="controller-cursor-hide" :model-value="controllerCursorHide" :disabled="controllerCursorBusy"
         label="手柄模式隐藏鼠标" gp-row="6" gp-col="0" :commit="changeControllerCursorHide" />
       <p v-if="controllerCursorError" class="steam-section-note" role="alert">{{controllerCursorError}}</p>
+      <div class="controller-toast-row" data-steam-setting="controller-toast">
+        <div><strong>控制器连接通知</strong><small>连接与断开弹窗 · 仅本次设置，不改音效</small></div>
+        <Dropdown model-value="" placeholder="不接管" :options="controllerToastOptions" :disabled="controllerToastBusy"
+          gp-row="7" gp-col="0" width="118px" aria-label="控制器连接通知" :commit="changeControllerToast" />
+      </div>
     </section>
     </template>
     <template #theme="{ active: themeVisible }">
@@ -1492,6 +1529,8 @@ onBeforeUnmount(() => {
 .steam-console :deep(.settings-section-panel:not([hidden]):has(.custom-library-entry-card)){background:none;border:none;display:grid;gap:10px}
 .link-options{background:var(--console-surface,#0c1520e8);padding:0 16px;border-radius:13px;border:1px solid #28384b}
 .link-options :deep(.toggle-row){min-height:49px}
+.controller-toast-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:11px 0;border-top:1px solid #233143;font-size:14px}
+.controller-toast-row small{display:block;font-size:12px;line-height:1.35;margin-top:2px;color:var(--console-muted,#98a9bf)}
 .link-options :deep(.toggle-row+.toggle-row){border-top:1px solid #233143}
 .link-options :deep(.toggle-desc){font-size:12px;line-height:1.35;margin-top:2px}
 .link-options :deep(.toggle-label){font-size:14px}

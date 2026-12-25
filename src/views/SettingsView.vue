@@ -18,6 +18,7 @@ import PcieLinkSavingsSettings from '@/components/PcieLinkSavingsSettings.vue';
 import BackgroundEffectPreview from '@/components/BackgroundEffectPreview.vue';
 import Slider from '@/components/Slider.vue';
 import KeyFeedbackSettings from '@/components/KeyFeedbackSettings.vue';
+import { updateGameNotice } from '@/bridge/updateActivityNotice';
 import { updatePredownloadState, setUpdatePredownloadEnabled } from '@/bridge/updatePredownload';
 import IntegratedPage from '@/components/IntegratedPage.vue';
 import {useRoute} from 'vue-router';
@@ -75,7 +76,8 @@ import {
 } from '@/bridge/inputDiagnosticsUi';
 import {
   ensureUpdateManager,
-  checkForUpdate,
+  backgroundChecking, transferCheck,
+  checkFromUpdatePage,
   downloadAndInstall,
   updateInfo,
   updateSnapshot,
@@ -104,7 +106,7 @@ async function onRadialTestingChange(enabled: boolean, accepted: () => void): Pr
   finally { radialTestingBusy.value = false; }
 }
 import SwitchControl from '@/components/SwitchControl.vue';
-import { modes, wallMode, profile, fixedMedia, customMedia, receiveFixed, updateProfile, gameImage, wallSeconds, pauseImage, previewOpen } from '@/bridge/wallpaperModes';
+import { type ShadeKey, shadeDraft, wallpaperShade, modes, wallMode, profile, fixedMedia, customMedia, receiveFixed, updateProfile, gameImage, wallSeconds, pauseImage, previewOpen } from '@/bridge/wallpaperModes';
 const wallChoices=['Steam 壁纸','动态视频','图片壁纸'];
 const wallSpeeds=[30,15,10,0];
 function editWall(change:Parameters<typeof updateProfile>[0], accepted?:()=>void) {
@@ -335,7 +337,22 @@ function createBackgroundTuning(channel: 'opacity', read: () => number, publish:
 const opacityTuning = createBackgroundTuning(
   'opacity', () => Math.round(getBackgroundOpacity() * 100), value => previewBackgroundOpacity(value / 100), '背景可见度');
 const { value: bgOpacity, busy: opacitySaving } = opacityTuning;
-function cancelBackgroundTuning() { opacityTuning.cancel(); }
+const shadeControls = [
+  {key:'veil',label:'底板遮蔽'}, {key:'railShade',label:'侧栏遮蔽'}, {key:'cardShade',label:'气泡遮蔽'},
+] as const;
+function previewShade(key:ShadeKey,value:number) {
+  if (previewOpen.value && !bgBusy.value && isUiVisible())
+    shadeDraft.value={key,value};
+}
+function commitShade(key:ShadeKey,value:number) {
+  if (shadeDraft.value?.key!==key) return;
+  shadeDraft.value=null;
+  if (value!==profile.value[key]) editWall({[key]:value});
+}
+function cancelShade() { shadeDraft.value=null; }
+watch(theme,cancelShade);
+onBeforeUnmount(cancelShade);
+function cancelBackgroundTuning() { opacityTuning.cancel(); cancelShade(); }
 let backgroundTuningNeedsRead = false, backgroundTuningReading = false;
 function reconcileBackgroundTuning() {
   opacityTuning.observePower();
@@ -1048,9 +1065,22 @@ function updateActionFeedback(event: MouseEvent, anchor?: HTMLElement | null, se
         topGamepadModal(document) === modal) sendKeyFeedback('DefaultOk', target, power);
   };
 }
+const updateGameToast = ref('');
+let gameToastTimer: ReturnType<typeof setTimeout> | undefined;
+function showUpdateGameNotice(action: 'check' | 'install') {
+  clearTimeout(gameToastTimer);
+  updateGameToast.value = updateGameNotice(action);
+  if (updateGameToast.value) gameToastTimer = setTimeout(() => { updateGameToast.value = ''; }, 4500);
+}
+onBeforeUnmount(() => clearTimeout(gameToastTimer));
+const manualCheckBusy = computed(() => transferCheck.busy || updateCacheState.busy || updateSnapshot.installerActive ||
+  updateSnapshot.phase === 'installing' || (updateSnapshot.phase === 'checking' && !backgroundChecking.value) ||
+  (!updateSnapshot.background && ['downloading', 'validating'].includes(updateSnapshot.phase)));
 async function onCheckUpdate(event: MouseEvent) {
   const accepted = updateActionFeedback(event);
-  if (await checkForUpdate(appVersion) === true) accepted();
+  const result = checkFromUpdatePage(appVersion);
+  showUpdateGameNotice('check');
+  if (await result === true) accepted();
 }
 const cacheCleared = ref(false);
 let cacheNoticeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1072,14 +1102,16 @@ async function onClearUpdateCache(event: MouseEvent) {
 }
 function onInstallUpdate(event: MouseEvent) {
   // The install button is removed while progress is shown; the card still owns the request.
-  return downloadAndInstall(updateActionFeedback(event, (event.currentTarget as HTMLElement).closest<HTMLElement>('.update-card')));
+  const result = downloadAndInstall(updateActionFeedback(event, (event.currentTarget as HTMLElement).closest<HTMLElement>('.update-card')));
+  showUpdateGameNotice('install');
+  return result;
 }
 const updateProgressPercent = computed(() => {
   const n = Number(updateSnapshot.percent);
   return Number.isFinite(n) ? Math.max(0, Math.min(100, n)) : 0;
 });
 const updateStatusText = computed(() => {
-  if (updateSnapshot.phase === 'checking') return '正在检查更新';
+  if (updateSnapshot.phase === 'checking') return backgroundChecking.value ? '正在后台检查，可手动检查' : '正在检查更新，连接不畅时会自动切换线路';
   if (updateSnapshot.phase === 'available') return `发现新版本 ${updateSnapshot.version || updateInfo.value?.version || ''}`;
   if (updateSnapshot.phase === 'downloading') return updateSnapshot.message || '正在下载更新包';
   if (updateSnapshot.phase === 'validating') return '正在校验更新包';
@@ -1605,9 +1637,9 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
 <SettingsSections :sections="settingsSections" :initial-section="settingsRoute.query.section === 'device' ? 'appearance' : settingsRoute.query.section === 'wallpaper' ? 'wallpaper' : undefined" label="设置" class="settings-layout settings-layout-b settings-console" @section-change="settingsSection = $event">
 <template #appearance="{ active }"><div class="appearance-flow"><div class="type-card">
 <h3 class="card-title"><b>Aa</b>外观</h3>
-<div class="type-row"><strong>界面语言</strong><SegButton full v-model="prefs.lang" :options="[{value:'zh-CN',lang:'zh-CN',label:'简体中文'},{value:'en',lang:'en',label:'English'}]"/></div>
+<div class="type-row"><strong>界面语言</strong><SegButton full v-model="prefs.lang" :options="[{value:'zh-CN',lang:'zh-CN',label:'简体中文'},{value:'en',lang:'en',label:'English'},{value:'ja',lang:'ja',label:'日本語'}]"/></div>
 <div class="type-row"><strong>字体大小</strong><SegButton full v-model="prefs.size" :options="[{value:90,label:'小'},{value:100,label:'标准'},{value:110,label:'大'}]"/></div>
-<div class="type-row"><strong>界面字体</strong><SegButton full v-model="prefs.font" :options="[{value:0,label:'默认'},{value:1,label:'等线'},{value:2,label:'宋体'}]"/></div>
+<div class="type-row"><strong>界面字体</strong><SegButton full v-model="prefs.font" :options="[{value:0,label:'默认'},{value:1,label:'等线'},{value:2,label:'明朝体'}]"/></div>
 </div>
 <div class="type-card">
 <h3 class="card-title"><InlineIcon name="target"/>窗口与配色</h3>
@@ -1692,6 +1724,11 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
 <Slider v-if="wallMode!=='steam'" :model-value="Math.round(bgPosition.x)" label="水平位置" unit="%" :min="0" :max="100" :step="1" :disabled="bgPositionSaving" require-edit-start
  @update:model-value="x=>previewPosition({x,y:bgPosition.y})" @commit="x=>savePosition({x,y:bgPosition.y})" @gp:slider-edit-cancel="cancelPositionEdit"/>
 </div>
+<div class="ranges shade-controls" data-gp-slider-draft @gp:slider-edit-cancel="cancelShade">
+  <Slider v-for="item in shadeControls" :key="item.key" :label="item.label" :model-value="wallpaperShade(item.key)"
+    unit="%" :min="0" :max="100" :step="1" :accelerate="false" require-edit-start commit-unchanged :disabled="bgBusy"
+    @update:model-value="value=>previewShade(item.key,value)" @commit="value=>commitShade(item.key,value)" />
+</div>
 <div class="options" v-if="wallMode==='video'||wallSeconds">
 <div class="row"><span>离电暂停</span>
 <SwitchControl v-if="wallMode==='video'" label="离电暂停视频" :disabled="videoBatteryPauseBusy" :model-value="videoBatteryPause" :commit="onVideoBatteryPauseChange"/>
@@ -1728,10 +1765,12 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
  <template #updates><div class="updates-flow"><section class="card update-card release-box" aria-label="版本和更新">
       <div class="version-strip">
         <div><strong>v{{appVersion}}</strong><span role="status">{{ updateSnapshot.phase === 'latest' ? '已是最新' : updateStatusText }}</span></div>
-        <button class="action-btn outline update-check-btn" :disabled="updateBusy" data-key-feedback-own-cue @click="onCheckUpdate">
-          <InlineIcon name="refresh" /> {{ updateSnapshot.phase === 'checking' ? '检查中' : '检查更新' }}
+        <button class="action-btn outline update-check-btn" :disabled="manualCheckBusy" data-key-feedback-own-cue @click="onCheckUpdate">
+          <InlineIcon name="refresh" /> {{ transferCheck.busy || (updateSnapshot.phase === 'checking' && !backgroundChecking) ? '检查中' : '检查更新' }}
         </button>
       </div>
+      <div v-if="updateGameToast" class="update-game-toast" role="status" aria-live="polite">{{ updateGameToast }}</div>
+      <p v-if="transferCheck.message" class="muted body" role="status">{{ transferCheck.message }}</p>
       <p v-if="updateSnapshot.phase === 'interrupted' && updateSnapshot.stage === 'install' && updateSnapshot.error" class="muted body upd-notes update-recovery-error" role="status">{{ updateSnapshot.error }}</p>
       <div v-if="(['available', 'failed', 'interrupted'].includes(updateSnapshot.phase) || updateSnapshot.phase === 'downloaded') && updateInfo" class="update-available">
         <div class="update-available-head">
@@ -2674,6 +2713,11 @@ body .app-root .appearance-flow .type-row :is(.seg-btn,button){height:36px;min-w
 .local .rate,.local .ranges,.local .options{grid-column:1/-1}
 .local .files button{font-size:14px}
 .local .files{gap:4px}
+.wall-ui :deep(.wallpaper-preview-frame:not([data-expanded=true])){aspect-ratio:1.54}
+.wall-ui:has(.files) :deep(.wallpaper-preview-frame:not([data-expanded=true])){aspect-ratio:1.85}
+.wall-ui .shade-controls{gap:14px}
+.shade-controls :deep(.slider){min-width:0}
+.shade-controls :deep(.slider-head){white-space:nowrap}
 .local .source{grid-template-columns: .9fr 1.3fr}
 .usbip-settings-card:not(:has(.usbip-upgrade-status)){display:none!important}
 .device-flow{margin-top:12px}
@@ -2688,6 +2732,7 @@ body .app-root .appearance-flow .type-row :is(.seg-btn,button){height:36px;min-w
 .modern-settings-page .release-box .version-strip>button{width:auto!important;flex:none!important;white-space:nowrap;gap:6px;padding-inline:16px!important}
 .version-strip>div{flex:auto;min-width:0;flex-wrap:wrap;gap:5px 10px}.version-strip span{overflow-wrap:anywhere}
 .release-box .action-btn{gap:6px}
+.update-game-toast{position:fixed;z-index:1000;bottom:24px;left:50%;transform:translateX(-50%);width:max-content;max-width:85%;overflow-wrap:anywhere;pointer-events:none;padding:12px 18px;border-radius:12px;background:#202534;color:#fff;box-shadow:0 4px 18px #0004}
 
 .modern-settings-page .settings-layout .maintain-box{padding:12px!important;border-radius:12px!important;background:#0d1621e6!important;border:1px solid #2a3542!important}
 

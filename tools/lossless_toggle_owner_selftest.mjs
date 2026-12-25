@@ -93,6 +93,7 @@ static ymcc::sleeppower::RevocationMirrors::Registration observeSharedPowerRevoc
 static std::wstring U2W(const std::string& s){return std::wstring(s.begin(),s.end());}
 static std::string W2U(const std::wstring& s){return std::string(s.begin(),s.end());}
 static void gamepadSerialPostOwnedEvent(const char*,const json&){}
+static ymcc::lossless::ScaleInvoke losslessHandoffFromMenu(const ymcc::lossless::Identity&,const std::function<bool()>&){return {};}
 static std::vector<std::pair<std::string,json>> diagnostics;
 static void deckySidebarDiagnostic(const char* event,const json& detail,bool){diagnostics.emplace_back(event,ymcc::deckydiag::record(event,detail));}
 `+powerTypes+'\n'+admissionHelpers+`
@@ -110,6 +111,25 @@ int main(){
   handlers[name]=[name](const json& args){return bindLosslessRuntimeRead(std::string_view(name)=="lossless.detect")(args);};
  const auto telemetry=ymcc::deckydiag::frontendRecord(json{{"event","lossless-action-finished"},{"completed",true},{"applied",false},{"pending",true},{"ok",false},{"stage","partial"},{"rawStatus","private"}});
  const auto retained=ymcc::deckydiag::record("lossless-action-finished",telemetry);
+ for(const auto* action:{"lossless-action-start","lossless-action-finished","lossless-action-timeout","lossless-read-start"}){
+  json args={{"event",action},{"actionTraceV1",json::array({1234567890u,1u})}};
+  const auto clean=ymcc::deckydiag::record(action,ymcc::deckydiag::frontendRecord(args));
+  if(std::string(action)=="lossless-read-start"){if(clean.contains("actionTraceV1"))return 83;}
+  else if(clean.at("actionTraceV1")!=args.at("actionTraceV1"))return 84;
+  for(const auto& bad:json::array({json::array({0u,1u}),json::array({1u,true}),json::array({1u,9007199254740992ull}),json::array({1u}),"private"})){
+   args["actionTraceV1"]=bad;
+   if(ymcc::deckydiag::frontendRecord(args).contains("actionTraceV1")||ymcc::deckydiag::record(action,args).contains("actionTraceV1"))return 85;
+  }
+ }
+ for(const auto* action:{"lossless-action-finished","lossless-action-timeout"}){
+  for(const auto* phase:{"power-entry","read","admission","power-before-owner","owner","power-after-owner"}){
+   json args={{"event",action},{"ok",false},{"actionPhaseV1",phase},{"requestedOnV1",false},{"rawError","private"}};
+   const auto clean=ymcc::deckydiag::record(action,ymcc::deckydiag::frontendRecord(args));
+   if(clean.at("actionPhaseV1")!=phase||clean.at("requestedOnV1")!=false||clean.contains("rawError"))return 81;
+   args["actionPhaseV1"]="private";args["requestedOnV1"]=1;
+   if(ymcc::deckydiag::frontendRecord(args).contains("actionPhaseV1")||ymcc::deckydiag::record(action,args).contains("requestedOnV1"))return 82;
+  }
+ }
  if(retained.at("completed")!=true||retained.at("applied")!=false||retained.at("pending")!=true||retained.contains("rawStatus"))return 11;
  for(const auto& entry:handlers){try{entry.second(json{{"exe","x"},{"extra",1}});return 2;}catch(const std::exception&){} }
  const auto launch=handlers.at("lossless.ensureRunning")(json{{"exe","C:/Fixture/LosslessScaling.exe"}});

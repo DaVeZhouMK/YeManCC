@@ -1,5 +1,6 @@
 """Pack one completed Decky wake scratch tree, with original paths and byte readback."""
 from pathlib import Path
+from contextlib import ExitStack, contextmanager
 import hashlib
 import io
 import json
@@ -132,15 +133,34 @@ class SnapshotBuffer(io.BytesIO):
         return super().write(data)
 
 
+@contextmanager
 def publish(target, buffer):
-    with buffer.getbuffer() as data, target.open('xb') as stream:
-        require(stream.write(data) == len(data), 'short archive write')
-        stream.flush()
-        os.fsync(stream.fileno())
-        expected = hashlib.sha256(data).hexdigest()
-    saved = ordinary(target)
-    require(sha(target) == expected, 'archive changed after publishing')
-    return saved, expected
+    # Keep both CreateNew handles until the pair has passed readback. Never
+    # reopen a pathname to discard data, or truncate after retirement starts.
+    with buffer.getbuffer() as data, target.open('x+b', buffering=0) as stream:
+        written = None
+        try:
+            written = stream.write(data)
+            require(written == len(data), 'short archive write')
+            os.fsync(stream.fileno())
+            expected = hashlib.sha256(data).hexdigest()
+            saved = ordinary(target)
+            require(os.path.samestat(saved, os.fstat(stream.fileno())) and sha(target) == expected,
+                    'archive changed after publishing')
+            yield saved, expected
+        except Exception:
+            info = os.fstat(stream.fileno())
+            # A different writer can shorten a valid ZIP to an exact prefix.
+            # Compare the length to our own write, not just the buffer limit.
+            owned_size = stream.tell() if written is None else written
+            if (0 < info.st_size == owned_size <= len(data) and info.st_nlink == 1
+                    and os.path.samestat(info, ordinary(target))):
+                stream.seek(0)
+                if (hashlib.file_digest(stream,'sha256').digest() == hashlib.sha256(data[:info.st_size]).digest()
+                        and os.fstat(stream.fileno()).st_size == info.st_size):
+                    stream.truncate(0)
+                    os.fsync(stream.fileno())
+            raise
 
 
 def pack_compilers(result,raw):
@@ -164,9 +184,9 @@ def pack_compilers(result,raw):
     with zipfile.ZipFile(buffer,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=4) as archive:
         for file in inputs:
             archive.write(file,file.relative_to(owner).as_posix())
-    def commit():
+    def commit(pair):
         nonlocal saved, digest
-        saved, digest = publish(target,buffer)
+        saved, digest = pair.enter_context(publish(target,buffer))
         with zipfile.ZipFile(target) as archive:
             require(len(archive.infolist())==len(inputs),'compiler member count')
             for file,info in inputs.items():
@@ -176,6 +196,9 @@ def pack_compilers(result,raw):
     def unchanged(file):
         current=ordinary(file)
         return inputs[file]==(current.st_ino,current.st_size,current.st_mtime_ns,sha(file))
+    def preflight():
+        require(not os.path.lexists(target),'compiler archive already exists')
+        require(all(unchanged(file) for file in inputs),'compiler output changed before publication')
     def retire():
         # Neither set of loose inputs may be retired until both archives
         # have closed and passed independent readback.
@@ -186,14 +209,14 @@ def pack_compilers(result,raw):
             file.unlink()
         return dict(archive=str(target),sha256=digest,originalBytes=sum(i[1] for i in inputs.values()),
                     bytes=saved.st_size,files=len(inputs))
-    return buffer.getbuffer().nbytes, commit, retire
+    return buffer.getbuffer().nbytes, preflight, commit, retire
 
 
 def pack(key):
     source, result, raw = completed(key)
     require(shutil.disk_usage(ROOT).free > 21*1024**3,'scratch space')
     files,dirs = catalog(source)
-    compiler_bytes, commit_compilers, retire_compilers = pack_compilers(result,raw)
+    compiler_bytes, check_compilers, commit_compilers, retire_compilers = pack_compilers(result,raw)
     paths = {p.relative_to(source).as_posix():p for p in files}
     for p in dirs:
         if p!=source:
@@ -205,15 +228,21 @@ def pack(key):
         for name, path in sorted(paths.items()):
             ordinary(path,name.endswith('/'))
             archive.write(path,name)
+    # A changed input or a late space shortage must not leave either ZIP
+    # alongside the loose evidence. Keep all post-write checks as well.
+    require(catalog(source)==(files,dirs),'native inputs changed before publication')
+    check_compilers()
     require(completed(key)==(source,result,raw),'completion receipt changed')
-    saved, digest = publish(target,buffer)
-    commit_compilers()
-    with zipfile.ZipFile(target) as archive:
-        require(archive.namelist()==sorted(paths),'archive members changed')
-        for name, path in paths.items():
-            if path in files:
-                with archive.open(name) as stream:
-                    require(hashlib.file_digest(stream,'sha256').hexdigest()==files[path][-1], 'archive readback failed')
+    require(shutil.disk_usage(ROOT).free > 21*1024**3,'scratch space before publication')
+    with ExitStack() as pair:
+        saved, digest = pair.enter_context(publish(target,buffer))
+        commit_compilers(pair)
+        with zipfile.ZipFile(target) as archive:
+            require(archive.namelist()==sorted(paths),'archive members changed')
+            for name, path in paths.items():
+                if path in files:
+                    with archive.open(name) as stream:
+                        require(hashlib.file_digest(stream,'sha256').hexdigest()==files[path][-1], 'archive readback failed')
     require(catalog(source,target)==(files,dirs) and result.read_bytes()==raw,'run changed during packing')
     require(os.path.samestat(saved,ordinary(target)) and sha(target)==digest, 'archive replaced')
     require(completed(key)==(source,result,raw),'completion receipt changed')

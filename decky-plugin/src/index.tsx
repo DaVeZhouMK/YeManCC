@@ -1,3 +1,5 @@
+/** @jsx localizedElement */
+import { localizedElement, uiText, useDeckyLanguage, setDeckyLanguage } from './language';
 // 野蛮系统控制台: one passive mirror. No Python/main.py or own settings.
 import { MirrorClient, type Bootstrap, type ClientState, type Choice, type MirrorSnapshot, type MirrorCommand, type MirrorField, type MirrorPerformanceIntentView } from './mirrorClient';
 import { DECKY_GYRO_CHOICES, DECKY_GYRO_CONTROLS, gyroControlEnabled } from '../../src/bridge/deckyInputOptions';
@@ -46,7 +48,7 @@ const fallbackFocus=DFL.Focusable?undefined:React.forwardRef?.((props:any,ref:an
 if (typeof useQuickAccessVisible !== 'function') throw new Error('YMCC QAM 可见性需要 Decky API 2；未启动镜像连接');
 if (!SliderField || !DropdownItem || !ToggleField) throw new Error('YMCC 需要 Steam 原生调节控件；未启动镜像连接');
 let dismounted=false;
-const client = new MirrorClient({ bootstrap: () => window.__YMCC_DECKY_MIRROR__, socket: url => new WebSocket(url),
+const client = new MirrorClient({ languageChanged:setDeckyLanguage, bootstrap: () => window.__YMCC_DECKY_MIRROR__, socket: url => new WebSocket(url),
   connectionCheckCompleted:()=>{
     if(!dismounted&&window.__YMCC_DECKY_FRONTEND__===frontendReceipt)
       window.dispatchEvent(new Event('ymcc-decky-connection-result'));
@@ -201,6 +203,7 @@ function sameMenuSource(a:MirrorSnapshot,b:MirrorSnapshot,key:string):boolean {
   return JSON.stringify(menuField(a,key))===JSON.stringify(menuField(b,key));
 }
 function Content({qamVisibility,gear=false,controller=false,nativeOrder}:{gear?:boolean;controller?:boolean;nativeOrder?:any;qamVisibility?:{read():boolean;reconcile(observed:boolean):void}}={}) {
+  useDeckyLanguage();
   const intentsRef=React.useRef(null) as {current:ContentIntents|null};
   if(!intentsRef.current)intentsRef.current=createContentIntents();
   const intents=intentsRef.current;
@@ -238,7 +241,7 @@ function Content({qamVisibility,gear=false,controller=false,nativeOrder}:{gear?:
   },[performancePageToken]);
   const [toggleEpoch,setToggleEpoch]=React.useState({}) as [Record<string,number>,(update:(value:Record<string,number>)=>Record<string,number>)=>void];
   const rollbackFocus=React.useRef(null) as {current:string|null};
-  React.useEffect(()=>{const key=rollbackFocus.current;rollbackFocus.current=null;if(!key||!visible||typeof document==='undefined')return;const label=key==='fan'?'风扇控制':fieldLabels[key];const node=Array.from(document.querySelectorAll(controller?'.ymcc-controller-panel [role=checkbox]':'.ymcc-decky-sidebar [role=checkbox]')).find(e=>document.getElementById(e.getAttribute('aria-labelledby')??'')?.innerText===label) as HTMLElement|undefined;node?.focus();},[toggleEpoch,visible]);
+  React.useEffect(()=>{const key=rollbackFocus.current;rollbackFocus.current=null;if(!key||!visible||typeof document==='undefined')return;const label=uiText(key==='fan'?'风扇控制':fieldLabels[key]);const node=Array.from(document.querySelectorAll(controller?'.ymcc-controller-panel [role=checkbox]':'.ymcc-decky-sidebar [role=checkbox]')).find(e=>document.getElementById(e.getAttribute('aria-labelledby')??'')?.innerText===label) as HTMLElement|undefined;node?.focus();},[toggleEpoch,visible]);
   const toggleKey=(field:string)=>`${field}:${state.snapshot?.runId??''}:${field==='fan'?'':state.snapshot?.game?.identity??''}:${toggleEpoch[field]??0}`;
   const [menuActive, setMenuActive] = React.useState(false);
   const menu = React.useRef(null) as { current: null | { snapshot: MirrorSnapshot; field: string; selecting: boolean; timer: ReturnType<typeof setTimeout> | null } };
@@ -360,7 +363,7 @@ function Content({qamVisibility,gear=false,controller=false,nativeOrder}:{gear?:
     performanceChoice.cancel(); fanChoice.cancel();
     void client.mutate(command, args, snapshot).catch(() => {
       if(!ownsPerformanceInteraction() || !control || client.snapshot().snapshot?.runId!==snapshot.runId)return;
-      if(typeof document!=='undefined'){const e=document.activeElement,label=control==='fan'?'风扇控制':fieldLabels[control];if(e?.getAttribute('role')==='checkbox'&&document.getElementById(e.getAttribute('aria-labelledby')??'')?.innerText===label)rollbackFocus.current=control;}
+      if(typeof document!=='undefined'){const e=document.activeElement,label=uiText(control==='fan'?'风扇控制':fieldLabels[control]);if(e?.getAttribute('role')==='checkbox'&&document.getElementById(e.getAttribute('aria-labelledby')??'')?.innerText===label)rollbackFocus.current=control;}
       // Steam ToggleField owns an optimistic internal value. A rejected action may leave the checked prop unchanged; recreate ONLY this control from confirmed state, never resend.
       setToggleEpoch(value=>({...value,[control]:(value[control]??0)+1}));
     });

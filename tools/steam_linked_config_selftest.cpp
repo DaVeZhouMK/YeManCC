@@ -101,6 +101,15 @@ int wmain(int argc, wchar_t** argv) try {
             store.edit(toggle(id, token, false), ready)["status"] != "applied", "startup holds selection through dispatch");
     }
     require(!library(exe), "an enabled custom owner supersedes a library request");
+    for (const auto alias : {R"(c:/fixture/./example.exe)", R"(C:\fixture\old\..\EXAMPLE.exe)", R"(C:\fixture\\example.exe)"}) {
+        require(!library(alias) && !matches(alias,token), "alias cannot bypass or inherit a custom grant");
+        require(store.edit(add(alias),ready)["status"] == "conflict", "alias cannot create a duplicate");
+        const auto shadow = store.path("shadow",false);
+        write(shadow,std::string(alias)+"\r\n");
+        require(!matches(exe,token), "disabled alias blocks dispatch");
+        fs::remove(shadow);
+    }
+    require(matches(exe,token) && library(R"(C:\other\example.exe)"), "different directories remain independent");
     {
         std::vector<File> heldLibrary;
         const std::string other = R"(C:\fixture\library.exe)";

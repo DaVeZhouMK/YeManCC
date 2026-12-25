@@ -173,6 +173,26 @@ static void virtualAdaptationFrameReceipt(const ymcc::virtualAdaptation::FrameSt
                 {"readCompletedTick",current->readCompletedTick},{"readPowerGeneration",current->readPowerGeneration},{"readTopologyGeneration",current->readTopologyGeneration},
                 {"readContinuityGeneration",current->readContinuityGeneration},{"primarySlot",current->primarySlot},{"live",current->live},{"readContextStable",current->readContextStable},
                 {"pad",{{"buttons",pad.wButtons},{"ltByte",pad.bLeftTrigger},{"rtByte",pad.bRightTrigger},{"lxShort",pad.sThumbLX},{"lyShort",pad.sThumbLY},{"rxShort",pad.sThumbRX},{"ryShort",pad.sThumbRY}}}});}
+        // The periodic frame lane need not retain this read. Reuse the selected
+        // SDK carrier's BUS snapshot only; never attach it to the uniqueness key.
+        if(sdkWitness && receipt["sdkFirstWitnesses"].is_array() && !receipt["sdkFirstWitnesses"].empty()){
+            const auto* deck=t_commonFrameSource;
+            if(deck && deck->live && deck->readContextStable &&
+               deck->inputSource=="neptune-hid" && deck->readPowerGeneration==stamp.power &&
+               stamp.power && deck->readAttemptSequence && deck->readTopologyGeneration &&
+               deck->readTopologyGeneration==stamp.topology && deck->readContinuityGeneration==stamp.sourceGeneration &&
+               deck->readStartedTick && deck->readStartedTick<=deck->readCompletedTick &&
+               deck->readCompletedTick<=stamp.wireTick){
+                // Only explain omissions not inferable from the existing carrier fields.
+                // First failed condition, not an input failure or a motion decision.
+                const char* omitted=deck->connectedMask?"connected-mask":
+                    !deck->neptuneRevision?"no-revision":!deck->neptuneMotion.observed?"motion-unobserved":
+                    !deck->neptuneTick?"no-tick":deck->neptuneTick>stamp.wireTick?"after-wire":nullptr;
+                if(omitted)source["sdkNeptuneOmissionV1"]=omitted;
+                else source["sdkNeptuneReadV1"]=json::array({deck->neptuneRawGeneration,deck->neptuneTick,
+                    deck->neptuneRevision,deck->neptuneMotion.sequence});
+            }
+        }
         json sample={{"source",std::move(source)},{"requestId",requestId},{"commandSequence",stamp.commandSequence},{"wireSampleSequence",stamp.wireSample},{"wireMonotonicTick",stamp.wireTick},
             {"replayRequest",std::move(replay)},{"preparedTextAvailable",!wireText.empty()},{"requestJsonDecoded",actual.is_object()},
             {"transportSecretsRetained",false},{"requestFields","allowlisted-controls-and-tuple;startupNonce-and-transport-auth-omitted"},

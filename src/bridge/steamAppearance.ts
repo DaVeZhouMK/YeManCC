@@ -6,8 +6,8 @@ import { assertBootPreferenceOwner, captureBootPreferenceWrite, rememberOrdinary
 
 export const STEAM_APPEARANCE_THEMES = [
   { name: 'Art Hero', label: '首页布局', description: '保留宽幅背景与轮播比例，取消附加特效', group: '首页' },
-  { name: 'Centered Game Text', label: '文字居中', description: '让游戏标题保持居中', group: '首页' },
-  { name: 'Darken Unfocused Games', label: '焦点突出', description: '保留静态焦点提示，关闭封面滤镜与装饰动画', group: '首页' },
+  { name: 'Centered Game Text', label: '文字居中', description: '首页标题居中，配半透明底色和冰蓝时长，选中封面无边框', group: '首页' },
+  { name: 'Darken Unfocused Games', label: '焦点突出', description: '首页封面均显示倒影，选中时更明显', group: '首页' },
   { name: 'Mini Carousel', label: '紧凑轮播', description: '使用你设定的迷你轮播尺寸', group: '首页' },
   { name: 'NEX-85 Keyboard', label: '定制键盘', description: '平面键盘配色，保留按键比例与焦点提示', group: '界面' },
   { name: 'Round', label: '界面圆角', description: '保留圆角与静态描边，取消阴影和呼吸动画', group: '界面' },

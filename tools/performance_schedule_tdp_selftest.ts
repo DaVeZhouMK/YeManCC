@@ -888,6 +888,12 @@ async function main(): Promise<void> {
     await yeman.setTdp('dc', 120, { apply: true, save: false });
     assert(oemCalls.at(-1).watts === 120 && runtime.tdpRuntimeStore.get().watts === 65, 'same OEM channel may accept above the former 35W software policy');
     firmwareAcceptedCeiling = 35;
+    oemCapability = { ...validOemCapability, cpuFamily: 'intel-arc-g3', cpuVendorIdentity: 'GenuineIntel' };
+    yeman.setPowerControlDir(dir);
+    circuit.resetTdpCapabilityState();
+    const beforeBaseG3 = oemCalls.length;
+    assert(await yeman.setTdp('dc', 20, { apply: true, save: false, source: 'schedule', vendor: 'amd' }), 'MS-1T91 plain G3 accepts scheduled 20W request');
+    assert(oemCalls.length === beforeBaseG3 + 1 && oemCalls.at(-1).watts === 20 && nonOemCalls.length === 0, 'plain G3 uses only MSI OEM transport');
     for (const invalidCapability of [
       { ...validOemCapability, generation: 2 }, // current native lifecycle is generation 1
       { ...validOemCapability, deadlineTick: -1 },

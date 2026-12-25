@@ -249,6 +249,9 @@ RadeonSoftware.exe
 # Intel Graphics Command Center
 IGCC.exe
 IGCCTray.exe
+DSX.exe
+DSX.Steam.exe
+DSX.Engine.Tray.Windows.exe
 iCUE.exe
 ArmouryCrate.UserSessionHelper.exe
 SignalRgb.exe

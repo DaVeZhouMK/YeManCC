@@ -116,7 +116,7 @@ static std::atomic<bool> g_fullHeight{false};
 static bool overlayActive=false;
 static int overlayChecks=0,overlayStops=0;
 static struct {bool active()const{return overlayActive;} void requestCheck(){++overlayChecks;}} g_gameOverlay;
-static struct {ULONGLONG readContinuityGeneration=1;} g_inputCaptureGamepadSnapshot;
+static struct {ULONGLONG readContinuityGeneration=1,summonPress=0;} g_inputCaptureGamepadSnapshot;
 static ULONGLONG g_summonGeneration=0,fixturePower=1;
 static std::atomic<ULONGLONG> g_summonRegistrationGeneration{0};
 static ULONGLONG currentPowerGeneration(){return fixturePower;}

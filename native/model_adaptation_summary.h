@@ -88,7 +88,7 @@ inline nlohmann::json handheldEvidenceIndex(const nlohmann::json& files){
     };
     domain("oemKeysAndRear",{"model-adaptation-session.jsonl","model-adaptation-signals-session.jsonl","keyboard-device-origins.json","focus-trace.log"});
     domain("physicalInput",{"input-capture.jsonl","controller-axis-calibration-evidence.json","external-controller-priority-return-v1.json","controller-pnp-veto-evidence.json"});
-    domain("virtualOutput",{"virtual-adaptation-session.jsonl","virtual-gamepad.log","virtual-gamepad-samples.log","input-host-signal.log","input-host-rejects.log"});
+    domain("virtualOutput",{"virtual-adaptation-session.jsonl","virtual-gamepad.log","virtual-gamepad-samples.log","virtual-gamepad-frames.log","input-host-signal.log","input-host-rejects.log"});
     domain("lightingAndVibration",{"native-lifecycle.log","native-detail.log"});
     domain("motion",{"gyro-motion.log","gyro-motion-samples.log","controller-motion-evidence.json","controller-sensor-banks-evidence.json","windows-sensor-devices.json","windows-sensor-evidence.json"});
     domain("touch",{"screen-touchpads-export-state.json","steam-touchpad-consumer.json"});

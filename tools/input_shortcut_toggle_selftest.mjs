@@ -217,7 +217,7 @@ if(cases==='onex-consumption')assert(hasOneXBindingConsumer,'Selected OneX group
 for (const name of ['nativeKeyboardShortcutAllInputs','nativeKeyboardShortcutClickMatches',
   'oemVendorTaskNamesForFamily','oemVendorProcessNamesForFamily','onexX2HomeDisplayMask','nativeOnexX2HomeDispatch',
   'nativeShortcutFeedback','nativeShortcutUnixMs','nativeShortcutUiDispatch','nativeShortcutTdpEvent','nativeShortcutTdpJob',
-  'deckySidebarSteamMenuCompleted','nativeSteamMenuButton','nativeFrontendButtonNoVirtual','nativeFrontendButtonSendCtrl1','nativeSteamShortcutEmit']) {
+  'deckySidebarSteamMenuCompleted','nativeSteamMenuButton','nativeFrontendButtonNoVirtual','nativeFrontendButtonSendCtrl1','nativeSteamShortcutEmit','neptuneMenuAllowed','neptuneDefaultMenu']) {
   if (new RegExp('^static [^\\n]*\\b' + name + '\\(', 'm').test(source)) functions.push(name);
 }
 // Exact production types and final output expressions, consumed by this original fixture.
@@ -984,6 +984,7 @@ struct FixtureSteamIdentity {
     bool currentRegistryAccountKnown() const { return false; }
 };
 static struct {
+    int steamPresence() const {return 1;}
     std::shared_ptr<const FixtureSteamIdentity> identitySnapshot() const { return std::make_shared<FixtureSteamIdentity>(FixtureSteamIdentity{fixtureSteamSession}); }
     ymcc::steamsession::Session sessionSnapshot() const { return fixtureSteamSession; }
 } g_steamSettingsObserver;
@@ -1000,6 +1001,7 @@ static json steamLiveRequest(DWORD,const json& request,const std::function<bool(
 // sender's new routing dependency inert and forward its original admission
 // callback through the same counted transport port.
 #include "steam_qam_origin.h"
+static NativeSteamQamOrigin neptuneQamOrigin() noexcept { return {}; }
 static NativeSteamQamOrigin nativeSteamQamOrigin() noexcept { return {}; } // No foreground access in this fixture.
 static json nativeSteamMenuGameRequest(DWORD account,json request,const std::function<bool()>& allowed,ULONGLONG=0,unsigned long long=0,const NativeSteamQamOrigin* =nullptr) {
     return steamLiveRequest(account,request,allowed);
@@ -1043,7 +1045,7 @@ static ULONGLONG gpLastBPress=0,gpKbHoldStart=0,gpKxHoldStart=0,gpKyHoldStart=0,
 static ymcc::DefaultSummonHold g_defaultSummonHold;
 ${hasWindowKeyFeedback ? `static InputCaptureGamepadSnapshot g_inputCaptureGamepadSnapshot{};
 static bool g_webviewRecoveryInProgress=false;
-${extract('nativeDefaultSummonTry')}` : `static struct { ULONGLONG readContinuityGeneration=1; } g_inputCaptureGamepadSnapshot;
+${extract('nativeDefaultSummonTry')}` : `static struct { ULONGLONG readContinuityGeneration=1,summonPress=0; } g_inputCaptureGamepadSnapshot;
 static bool nativeDefaultSummonTry(const FocusTargetSnapshot& target) { return nativeYmccShortcutSummon(target); }`}
 ${hasMouseDenial ? `static ULONGLONG gpKyFirstThresholdGateDeniedTick=0;
 static const char* gpKyFirstThresholdGateDeniedReason=nullptr;` : ''}

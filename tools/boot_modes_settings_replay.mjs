@@ -60,6 +60,13 @@ for(const id of ['global','xbox','steam','xbox-steam'])for(const filesPresent of
  resetPorts(p)
  let stop=await p.startAppPowerWatch()
  let stopReceipts
+ const timer=globalThis.setTimeout
+ let fireDelay
+ const launch=config?.global?.softwareLaunch
+ const audio=config?.global?.audioOptimization?.enabled===true
+ const delay=launch?.delay
+ // Only capture the configured scene timer. Leave IPC timeouts and unrelated timers real.
+ const deferredAudio=audio&&launch?.timing==='scene'&&Number.isInteger(delay)&&delay>0&&delay<=30
  try{
   if(deck)p.settings.input=structuredClone(settings.input)
   p.settings.gamepad=structuredClone(settings.gamepad)
@@ -96,8 +103,45 @@ for(const id of ['global','xbox','steam','xbox-steam'])for(const filesPresent of
   p.state.earlyService={known:true,installed:true,automatic:true,running:true,filesPresent:availableAtBoot}
   stop=await p.startAppPowerWatch()
   p.hooks.bootIdentity=()=> 'fixture-windows-boot-2'
-  p.settings.input.startupObservedBoot='fixture-windows-boot-2'
+  // Model only the cross-boot marker handoff of initializeBootModeInputStartup.
+  // This is a new process and an unclaimed Windows boot, not a same-boot restart.
+  // Leave the exported output and mappings in place for the renderer to reconcile.
+  const nextBoot=p.hooks.bootIdentity()
+  assert.notEqual(p.settings.extensions.bootModesAppliedBoot,nextBoot)
+  assert.notEqual(p.settings.input.startupAppliedBoot,nextBoot)
+  delete p.settings.input.startupRuntimeOff
+  p.settings.input.startupAppliedBoot=nextBoot
+  p.settings.input.startupObservedBoot=nextBoot
+  if(deferredAudio)globalThis.setTimeout=(fn,ms,...args)=>{
+   if(ms!==delay*1000)return timer(fn,ms,...args)
+   assert.equal(fireDelay,undefined,'duplicate scene timer')
+   fireDelay=()=>fn(...args)
+   return {}
+  }
   await a.boot.restoreSelectedBootMode()
+  globalThis.setTimeout=timer
+  const completed=a.boot.getBootModeStartupEvidence()
+  const wait=deferredAudio?'快捷应用：将在 '+delay+' 秒后启动':
+   audio&&launch?.timing==='steam'&&!delay?'快捷应用：等待 Steam 连接':null
+  if(wait){
+   const result=()=>p.settings.extensions.bootModesStartupResult
+   const fx=()=>p.calls.filter(c=>c.op==='ipc.fxsound.setEnabled').length
+   assert.equal(result().modules.audioOptimization.state,'waiting')
+   assert.ok(result().pending.includes(wait),id+' missing scheduled startup')
+   assert.equal(fx(),0,'FxSound must not start early')
+   if(deferredAudio){
+    assert.equal(typeof fireDelay,'function')
+    fireDelay()
+   }else{
+    p.state.steamUi={known:true,running:true,mode:'bigpicture',pid:4321,birth:'12345',reason:'fixture-connected'}
+    await p.emitMemoryIpc('steam.uiStateChanged',{})
+    await p.emitMemoryIpc('steam.uiStateChanged',{})
+   }
+   await settle()
+   assert.equal(fx(),1,id+' expected one delayed audio request')
+   assert.equal(result().modules.audioOptimization.state,'active')
+   assert.deepEqual(a.boot.getBootModeStartupEvidence(),completed,'late dispatch must not rewrite boot diagnostics')
+  }
   stopReceipts=a.boot.observeBootModeRuntimeReceipts()
   await settle()
   const proof=evidence(a)
@@ -215,6 +259,7 @@ for(const id of ['global','xbox','steam','xbox-steam'])for(const filesPresent of
   rows.push({id,filesPresent,availableAtBoot,step,status:r.status,skipped:r.skipped.length,pending:r.pending.length,
    skippedModules,hudTiming,monitorDispatches,panel,deckyWrites,deckSelfOutputBlocked:deck&&expected.input.persona==='steamdeck'})
  }finally{
+  globalThis.setTimeout=timer
   stopReceipts?.()
   a.boot.cancelBootModeLaunches()
   a.boot.cancelBootModeDeferredMouse()

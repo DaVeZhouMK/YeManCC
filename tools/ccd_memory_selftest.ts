@@ -308,6 +308,10 @@ async function main() {
           reason: 'partial_verified_process_targets' })),
       { affected: { ...counts, attempted: 0, verified: 0 } },
       { ok: 'false' }, { ok: 1 }, { ok: null }, { ok: undefined },
+      ...['not_verified', '', false, null].flatMap(verification => [
+        { verification, affected: counts },
+        { verification, affected: partial, applicationState: 'pending', applied: false, reason: 'partial_verified_process_targets' },
+      ]),
       ...['openFailed','setFailed','verifyFailed','captureFailed','staleAborted','ownerChanged']
         .map(key => ({ affected: { ...counts, [key]: 1 } })),
       { affected: { ...counts, verified: 1 } },

@@ -2,14 +2,24 @@ import {applyMonitorHudChoice,monitorEditorContext,normalizeMonitorOutput,switch
 import type {MonitorEditorChange} from '@/bridge/monitorOutput';
 import {createMonitorOutputCoordinator} from '@/bridge/monitorOutputCoordinator';
 let preferences=normalizeMonitorOutput({enabled:true,output:'ymcc'});let applied='ymcc';const listeners=new Set<(p:any)=>void>();
-export const readMonitorOutputPreferences=async()=>structuredClone(preferences);
+let osdBlocked=true;
+export const readMonitorOutputPreferences=async(_?:unknown,observeOsd?:(blocked:boolean)=>void)=>{
+ observeOsd?.(osdBlocked);
+ return structuredClone(preferences);
+};
+export async function saveRtssOsdBlock(blocked:boolean,current:()=>boolean){
+ if(preferences.enabled||!current())throw Error('monitor edit retired');
+ return osdBlocked=blocked;
+}
 const writeFixture:{nextSave?:()=>Promise<void>;nextApply?:()=>Promise<void>;mismatch?:boolean;writes:string[];applies:string[]}={writes:[],applies:[]};
 async function save(resolve:()=>any,record=preferences){
  writeFixture.writes.push(record.output+':'+record.rtssTemplate);
  const next=writeFixture.nextSave;
  if(next){delete writeFixture.nextSave;await next();}
  if(writeFixture.mismatch){writeFixture.mismatch=false;return structuredClone(preferences);}
- preferences=normalizeMonitorOutput(resolve());for(const fn of listeners)fn(structuredClone(preferences));(window as any).__monitorPreview={preferences:structuredClone(preferences),applied};return structuredClone(preferences);
+ const saved=normalizeMonitorOutput(resolve());
+ if(saved.enabled!==preferences.enabled)osdBlocked=true;
+ preferences=saved;for(const fn of listeners)fn(structuredClone(preferences));(window as any).__monitorPreview={preferences:structuredClone(preferences),applied};return structuredClone(preferences);
 }
 export const saveMonitorOutputPreferences=(raw:any)=>save(()=>raw,raw);
 export async function saveMonitorEditorChanges(changes: ReadonlyMap<string,MonitorEditorChange>) {

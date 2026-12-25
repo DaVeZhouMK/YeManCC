@@ -104,6 +104,21 @@ static_assert(kOemFrontendIndex.second==kOemFrontendIndex.first.size());
 inline bool isOemFrontend(std::wstring_view name){
  return std::binary_search(kOemFrontendIndex.first.begin(),kOemFrontendIndex.first.end(),name);
 }
+// DSX is a controller utility, not a library surface. A saved Steam
+// membership or an older wildcard must not turn it back into a game.
+inline bool isDualUtility(std::wstring_view stem) {
+ return stem==L"dsx" || stem==L"dsx.steam" || stem==L"dsx.engine.tray.windows";
+}
+// A legacy game whitelist may contain a tray process. Never treat a vendor
+// prefix as a rule: e.g. 360Tray-Racing remains eligible for normal selection.
+inline bool isNonGameUtility(std::wstring_view stem) {
+ return isDualUtility(stem) || stem==L"360tray" ||
+  stem==L"红果短剧" || stem==L"红果免费短剧" || stem==L"hongguo" ||
+  stem==L"hongguoduanju" || stem==L"hongguo-desktop" || stem==L"hongguo-player";
+}
+inline bool cannotBeGame(std::wstring_view stem) {
+ return isOemFrontend(stem) || isNonGameUtility(stem);
+}
 inline bool matchesGameLibraryName(std::wstring_view name){
  // Preserve the original first-entry fast path for the common Steam case.
  constexpr auto first=kGameLibraryRules.front();

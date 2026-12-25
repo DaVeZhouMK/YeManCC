@@ -83,6 +83,7 @@ function dispatch(cmd,args){
   if(!fixture.nativeSetActiveScheme)throw Error('unknown command: power.setActiveScheme');
   const keys=args.powerPublicationRevision!==undefined?['scheme','powerScope','powerPublicationRevision']:args.powerScope?['scheme','powerScope']:['scheme'];
   if(args.refreshCurrentOnly===true)keys.push('refreshCurrentOnly');
+  if(fixture.expectedCpuTrace)keys.push('cpuPolicyBatchId');
   assert.deepEqual(Object.keys(args),keys);
   if(fixture.expectedScope)assert.deepEqual(args.powerScope,fixture.expectedScope);
   if(args.powerPublicationRevision!==undefined&&args.powerPublicationRevision!==fixture.power.publicationRevision)
@@ -838,6 +839,45 @@ for(const writing of [false,true])await wakeCase(writing?'automatic wake preserv
   assert.deepEqual(activations(),[['/setactive',YM]],arm+' must activate only once');
  }finally{if(held)deliver(held.id,held.result);await Promise.all([old,next]);}
 });
+{
+ const controls=await import('./src/bridge/performanceControls.ts');
+ const scope=[4,2,8],f=resetFixture({expectedScope:scope});
+ const power={scope,publication:f.power.publicationRevision};
+ let stable=0;
+ for(const side of ['ac','dc']){
+  const bank=controls.defaultContinuousBank(side);
+  const send=async(freq,aggr,turbo,minimum)=>{
+   const p={acFreq:freq,dcFreq:freq,acAggr:aggr,dcAggr:aggr,acTurbo:turbo,dcTurbo:turbo,acMinState:minimum,dcMinState:minimum,sides:[side]};
+   const count=f.ipc.length;
+   assert.equal(await yeman.applyManualPowerParams(p,{power}),true);
+   assert.equal(f.ipc.length,count+1);
+   const {cmd,args}=f.ipc.at(-1);
+   assert.equal(cmd,'registry.writePowerBatch');assert.equal(args.scheme,YM);assert.equal(args.cpuLatencyHints,true);
+   assert.equal(args.valueName,side==='ac'?'ACSettingIndex':'DCSettingIndex');
+   const values=new Map(args.entries.map(e=>[e.setting,e.value]));
+   assert.equal(values.size,11);assert.equal(values.get(yeman.PW.G_SCHED1),100-aggr);
+   for(const min of [yeman.PW.G_MIN1,yeman.PW.G_MIN2,yeman.PW.G_MIN3])assert.equal(values.get(min),minimum);
+   assert.equal(await yeman.applyFloatPowerParams(p,{power}),true);
+   assert.equal(f.ipc.length,count+2);
+   const floating=f.ipc.at(-1).args;
+   assert(!Object.hasOwn(floating,'cpuLatencyHints'));assert.deepEqual(floating.entries,args.entries);
+   ++stable;
+  };
+  for(const [saving,min] of Object.entries({none:100,small:30,medium:20,large:10,aggressive:0}))for(let bias=0;bias<=100;bias+=5){
+   const cpu=controls.automaticCpuControls(controls.patchContinuousBank(bank,{auto:{bias,saving}},side));
+   assert.equal(cpu.minState,min);
+   await send(cpu.maxMHz,cpu.aggressiveness,cpu.turbo,cpu.minState);
+  }
+  for(let n=0;n<=65;++n){
+   const manual=controls.patchContinuousBank(bank,{mode:'manual',manual:n===65?{unlimited:true}:{frequencyMHz:800+100*n}},side);
+   const min=controls.manualCpuMinimum(manual);
+   assert.equal(min,n===65?100:Math.min(100,16+n*2));
+   await send(n===65?0:manual.manual.frequencyMHz,manual.manual.aggressiveness,manual.manual.turbo,min);
+  }
+ }
+ assert.equal(stable,342);
+ tests.push({name:'YeMan stable AC/DC: 105 auto and 66 manual per side, identical legacy minima and no hint flag in float',stable,pass:true});
+}
 for(const side of ['ac','dc']){
  const expectedScope=[4,2,8],f=resetFixture({nativeSetActiveScheme:true,expectedScope});
  const revision=f.power.publicationRevision;
@@ -847,6 +887,7 @@ for(const side of ['ac','dc']){
  const batch=f.ipc[0].args;
  assert.equal(batch.scheme,YM);assert.equal(batch.subGroup,yeman.PW.SUB);
  assert.equal(batch.verifyPowerReadback,true);
+ assert(!Object.hasOwn(batch,'cpuLatencyHints'),'core refresh is not a stable CPU policy');
  assert.equal(batch.valueName,side==='ac'?'ACSettingIndex':'DCSettingIndex');
  assert.deepEqual(batch.entries,[{setting:yeman.PW.G_CORE,value:2},{setting:yeman.PW.G_HETERO,value:3},{setting:yeman.PW.G_SHORT,value:3}]);
  assert.deepEqual(f.ipc.map(row=>row.args.powerScope),[expectedScope,expectedScope]);
@@ -865,6 +906,24 @@ for(const side of ['ac','dc']){
   assert.deepEqual(f.ipc.slice(start).map(row=>row.cmd),['registry.writePowerBatch']);
  }
  tests.push({name:'Scoped delayed core refresh wire '+side,action:'setCoreModeForPowerScope',pass:true,ipc:f.ipc});
+ const tq=resetFixture({nativeSetActiveScheme:true,expectedScope}),traceRevision=tq.power.publicationRevision;
+ tq.expectedCpuTrace=true;tq.coreBatchReceipt={ok:true,verified:true,written:3,failed:[],cpuPolicyBatchId:247};
+ const batchId=await yeman.setCoreModeForPowerScope(side,'only-small',expectedScope,traceRevision);
+ await yeman.setActiveSchemeForPowerScope(YM,expectedScope,traceRevision,true,batchId);
+ assert.equal(tq.ipc[1].args.cpuPolicyBatchId,247);
+ const policy={acFreq:4000,dcFreq:2900,acAggr:78,dcAggr:55,acTurbo:true,dcTurbo:true,sides:[side]};
+ for(const id of [248,undefined,-1,0,'248',1.5]){
+  const trace={};tq.expectedCpuTrace=id===248;
+  tq.coreBatchReceipt={ok:true,written:11,failed:[],cpuPolicyBatchId:id,...(id===248?{latencyStatus:'partial'}:{})};
+  assert.equal(await yeman.applyManualPowerParams(policy,{power:{scope:expectedScope,publication:traceRevision},trace}),true);
+  const cpu=tq.ipc.at(-1).args;
+  assert.equal(cpu.cpuLatencyHints,true);
+  assert.equal(cpu.scheme,YM);assert.equal(cpu.subGroup,yeman.PW.SUB);
+  assert.equal(cpu.entries.length,11);assert.equal(cpu.entries.find(e=>e.setting===yeman.PW.G_SCHED1).value,side==='ac'?22:45);
+  assert.equal(trace.latencyStatus,id===248?'partial':'unconfirmed');
+  await yeman.setActiveSchemeForPowerScope(YM,expectedScope,traceRevision,false,trace.cpuPolicyBatchId);
+  assert.equal(tq.ipc.at(-1).args.cpuPolicyBatchId,tq.expectedCpuTrace?248:undefined);
+ }
 }
 {
  const scope=[4,2,8],f=resetFixture({expectedScope:scope});
@@ -872,6 +931,7 @@ for(const side of ['ac','dc']){
  const params={acFreq:1800,dcFreq:1800,acAggr:50,dcAggr:50,acTurbo:false,dcTurbo:false};
  assert.equal(await yeman.applyManualPowerParams(params,{power:{scope,publication}}),true);
  assert(f.ipc.every(row=>!Object.hasOwn(row.args,'verifyPowerReadback')),'ordinary CPU batches do not request readback');
+ assert(f.ipc.every(row=>!Object.hasOwn(row.args,'cpuLatencyHints')),'two-side compatibility packets never opt in');
  assert.deepEqual(f.ipc.map(row=>[row.cmd,row.args.valueName,row.args.powerScope,row.args.powerPublicationRevision]),
   [['registry.writePowerBatch','ACSettingIndex',scope,publication],['registry.writePowerBatch','DCSettingIndex',scope,publication]]);
  f.power.publicationRevision++;
@@ -892,6 +952,7 @@ for(const side of ['ac','dc']){
   f.coreBatchReceipt=undefined;
   assert.equal(await submit(),true);
   const packet=f.ipc.at(-1).args.entries,n=packet.length;
+  assert.equal(f.ipc.at(-1).args.cpuLatencyHints,side==='ac'?true:undefined,'float trials cannot retune latency hints');
   assert(third.every(k=>packet.some(entry=>entry.setting===k)));
   for(const code of [2,50,1168]){
    f.coreBatchReceipt={ok:false,written:n-3,failed:failed(code)};

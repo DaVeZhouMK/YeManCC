@@ -36,7 +36,7 @@ function fixture(version,xml=before,mode=''){
   }});
  const launchOne=vm.runInNewContext(code+'\nlaunchOne',{
   require:name=>{assert.equal(name,'./quickapp');return f.owner},
-  applicationKey:path=>path,startupApps:new WeakMap(),readOnce:fn=>fn(),
+  startupCollisionKey:path=>path,startupApps:new WeakMap(),readOnce:fn=>fn(),
   fs:{exists:async()=>true},proc:{findExact:async()=>({found:mode==='running'})},
   shell:{execute:async(path,args,context,power,grant)=>{
    assert.equal(path,local);assert.equal(grant.token,'valid');dispatches++;

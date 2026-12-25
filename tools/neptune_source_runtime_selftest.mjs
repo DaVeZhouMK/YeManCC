@@ -19,12 +19,24 @@ function load(file){
   return bytes;
 }
 const src=load('native/main.cpp').toString('utf8').replaceAll('\r\n','\n');
-function fragment(from,until){
-  const i=src.indexOf(from),end=src.indexOf(until,i+from.length);
-  assert(i>=0&&i===src.lastIndexOf(from)&&end>i,'Missing/ambiguous production span: '+from);
-  return src.slice(i,end);
+function fragment(from,until,source=src){
+  const i=source.indexOf(from),end=source.indexOf(until,i+from.length);
+  assert(i>=0&&i===source.lastIndexOf(from)&&end>i,'Missing/ambiguous production span: '+from);
+  return source.slice(i,end);
 }
+const start=load('native/virtual_controller_start_runtime.h').toString('utf8');
+const stop=load('native/virtual_controller_stop_runtime.h').toString('utf8');
+const handoff=start.indexOf('neptuneVisibility::beforeTarget(');
+assert(handoff>start.indexOf('hidHideApplyPhysicalTransaction(g_inputHostRunId)') &&
+  handoff<start.indexOf('inputHostRequestLocked("PREPARE_TARGET"'));
+assert(stop.includes('neptuneVisibility::stop()') && stop.includes('neptune-post-hide-source-unproven'));
+assert(src.includes('neptuneVisibility::pump();') && src.includes('if (!neptuneVisibility::stop()) debts|=Debt::OemIo;'));
 const spans={
+  DECK_TARGET:fragment('    if(hello && !dualCandidate && neptuneVisibility::supportedTarget(requestedPersona) && physicalSourceOnlineAtStart &&','    // OneX capability adapter',start),
+  RETURN:fragment('    if(!inputHostStopHoldsPhysicalVisibility(reason))neptuneVisibility::stop();',
+    '    if (transportUsable && targetMayExist) {',stop),
+  OEM:fragment('struct OemHidReadSession {','struct RogOemKeySession : OemHidReadSession'),
+  INGRESS:fragment('namespace neptuneIngress {','#include "sony_dual_ui.h"'),
   START:fragment('static bool inputHostAdmitSelectedPhysicalSource() {','    // HC parity: ControllerManager keeps'),
   WAKE:fragment('static bool inputHostWakePhysicalHandshakeReady() {','    // GP-MSIG3E-3-R1'),
   EMPTY:fragment('static bool inputHostCanCreateTargetWithoutPhysicalSource() {','    // Keep the existing XInput mask'),
@@ -36,6 +48,7 @@ const spans={
   MOTOR:fragment('    const bool deckManual=!game','else if(source){\n        const auto& record=*source;')
 };
 for(const file of ['native/sleep_power_state.h','native/sleep_power_observation.h','native/legion_motion_message_clock.h',
+  'native/neptune_visibility_reader.h','native/neptune_visibility_start.h','native/neptune_digital_table.h',
   'native/neptune_source_runtime.h','native/neptune_shortcut_source.h','native/neptune_gamepad.h','native/neptune_input_protocol.h',
   'native/touch_haptic_dispatch.h','native/virtual_output_status.h','capabilities/SteamDeckCapability.h',
   'capabilities/HcControllerFeedbackCapabilityCatalog.h','capabilities/HcControllerFeedbackCapabilityCatalog.generated.h']){

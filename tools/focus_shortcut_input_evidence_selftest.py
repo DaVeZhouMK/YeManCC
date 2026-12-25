@@ -45,9 +45,9 @@ RETIREMENT_FUNCTIONS=['static bool focusLightNoGameQualified(', 'static bool foc
 MUTATIONS=[
  ('game-before-show-lifecycle','const bool gameOpen = observation && observation->game.pid;','const bool gameOpen = false;','game state was not queried before changing foreground'),
  ('game-before-show-lifecycle','!g_focusIsolationGameOpen.load(std::memory_order_acquire) && observation && !observation->game.pid &&','observation && !observation->game.pid &&','foreground handoff downgraded the known-game channel'),
- ('game-before-show-lifecycle','focusLightVirtualIdle() && (expectedPower ?','(expectedPower ?','enabled or unknown virtual output entered the no-game light route'),
+ ('game-before-show-lifecycle','focusLightVirtualIdle(hostBusy) && (expectedPower ?','(expectedPower ?','enabled or unknown virtual output entered the no-game light route'),
  ('light-foreground-game-transition','    if (presentationEdge || g_msiNativeForegroundDesiredUi.load(std::memory_order_acquire) != msiNativeForegroundUiEligible())\n        msiNativeForegroundUiEvent();\n','    if (presentationEdge) msiNativeForegroundUiEvent();\n','game transition left original physical isolation owner stale'),
- ('light-foreground-entry','} else if (const auto lightTicketSerial = focusLightIsolationCurrent() ? 0 : focusLightIsolationBegin()) {','} else if (const auto lightTicketSerial = 0ULL) {','foreground-only entry requested physical isolation'),
+ ('light-foreground-entry','} else if (const auto lightTicketSerial = (focusLightIsolationCurrent(&deferRelease) || deferRelease) ? 0 : focusLightIsolationBegin()) {','} else if (const auto lightTicketSerial = 0ULL) {','foreground-only entry requested physical isolation'),
  ('light-foreground-entry','if (w) focusLightRecheckOnUi(true);','if (w) msiNativeForegroundUiEvent();','window show routed physical isolation before light admission'),
  ('light-foreground-entry','if (LOWORD(w) == WA_INACTIVE) focusLightForegroundChanged();\n        focusLightRecheckOnUi(true);','if (LOWORD(w) == WA_INACTIVE) focusLightForegroundChanged();\n        msiNativeForegroundUiEvent();','window activation routed physical isolation before light admission'),
  ('light-foreground-entry','if(event==EVENT_SYSTEM_FOREGROUND && g_msiNativeForegroundObserverActive.load(std::memory_order_acquire)) {\n        focusLightForegroundChanged();\n        focusLightRecheckOnUi(true);','if(event==EVENT_SYSTEM_FOREGROUND && g_msiNativeForegroundObserverActive.load(std::memory_order_acquire)) {\n        focusLightForegroundChanged();\n        msiNativeForegroundUiEvent();','foreground observer routed physical isolation before light admission'),
@@ -75,7 +75,7 @@ MUTATIONS=[
  ('native-ui-eligibility','request.requestId && request.persona != "disabled" &&','request.requestId == 0 && request.persona != "disabled" &&','pending'),
  ('native-ui-eligibility','!snapshot.available || !snapshot.stopped','!snapshot.stopped','pipe-unknown'),
  ('native-ui-eligibility','ticket->intent == InputHostVirtualIntentMutation::lightRevision.load(std::memory_order_acquire) &&','true &&','virtual intent ABA revived an old light ticket'),
- ('native-ui-eligibility','focusLightNoGameQualified(GetTickCount64(), &ticket->sharedPower) &&','focusLightNoGameQualified(GetTickCount64()) &&','shared power revocation retained light authority'),
+ ('native-ui-eligibility','focusLightNoGameQualified(GetTickCount64(), &ticket->sharedPower, nullptr, &hostBusy) ||','focusLightNoGameQualified(GetTickCount64()) ||','shared power revocation retained light authority'),
  ('old-return-timer-new-session','if (!g_focusSession.active || !g_focusSession.returning) return 0;','','old return timer cancelled new non-returning light session'),
  ('old-return-timer-new-session','if (g_focusSession.lightNoGame && (!g_focusSession.active || g_focusSession.returning ||\n                g_focusSession.lightForegroundAcquired)) {\n                KillTimer(g_hwnd, SUMMON_FOCUS_TIMER_ID);\n                return 0;\n            }','','old summon timer cancelled current return'),
  ('late-ready','if (g_focusSession.lightNoGame) g_deferFirstShow = false;','if (g_focusSession.lightNoGame && !g_focusSession.lightForegroundAcquired) g_deferFirstShow = false;','acquired cancellation retained deferred first show'),
@@ -104,7 +104,7 @@ MUTATIONS=[
  ('game-before-show-lifecycle','if (error != ERROR_INVALID_PARAMETER && error != ERROR_NOT_FOUND) livenessKnown = false;','if (error != ERROR_INVALID_PARAMETER && error != ERROR_NOT_FOUND) livenessKnown = true;','legacy unknown rows completed an empty game observation'),
  ('light-wrapper','const bool lightNoGame = !g_focusIsolationGameOpen.load(std::memory_order_acquire) &&\n        focusLightIsolationCurrent() &&\n        (selectedLightNoGame || g_focusSession.lightNoGame);','const bool lightNoGame = !g_focusIsolationGameOpen.load(std::memory_order_acquire) &&\n        (selectedLightNoGame || g_focusSession.lightNoGame);','revoked show published light skip-registration'),
  ('light-foreground-entry','presentationEdge || g_msiNativeForegroundDesiredUi.load(std::memory_order_acquire) != msiNativeForegroundUiEligible()','g_msiNativeForegroundDesiredUi.load(std::memory_order_acquire) != msiNativeForegroundUiEligible() || presentationEdge','ordinary presentation repeated isolation eligibility'),
- ('native-ui-eligibility','focusLightNoGameQualified(GetTickCount64(), &ticket->sharedPower) &&','focusLightNoGameQualified(GetTickCount64()) && sharedPowerLifecycleCurrent(ticket->sharedPower) &&','light ticket or attempt repeated the current power read'),
+ ('native-ui-eligibility','focusLightNoGameQualified(GetTickCount64(), &ticket->sharedPower, nullptr, &hostBusy) ||','focusLightNoGameQualified(GetTickCount64()) && sharedPowerLifecycleCurrent(ticket->sharedPower) ||','light ticket or attempt repeated the current power read'),
  ('native-ui-eligibility','focusLightNoGameQualified(GetTickCount64(), &lease->proof->sharedPower) &&','focusLightNoGameQualified(GetTickCount64()) && sharedPowerLifecycleCurrent(lease->proof->sharedPower) &&','light ticket or attempt repeated the current power read'),
  ('native-ui-eligibility','demand && proofQualified && proof == checkedProof','demand && proofQualified','retired proof published a Steam ON intent'),
  ('native-ui-eligibility','!radialHasInputOwner() && !customSteamLibraryInputSuppressed() &&\n        g_focusLightIsolationTicket.load(std::memory_order_acquire) == intent->proof &&\n        g_steamLightGamepadIntent.load(std::memory_order_acquire) == intent;','!radialHasInputOwner() && !customSteamLibraryInputSuppressed();','retired proof reached Steam from the worker gate'),
@@ -122,7 +122,7 @@ MUTATIONS=[
  ('light-wrapper','constexpr UINT firstRetryMs = 64;','constexpr UINT firstRetryMs = 80;','first light retry was not scheduled at 64ms'),
  ('light-wrapper','} else if (g_focusSession.lightNoGame && g_summonFocusRetries == 1) {\n                    SetTimer(g_hwnd, SUMMON_FOCUS_TIMER_ID, 80, nullptr);','} else if (g_focusSession.lightNoGame && g_summonFocusRetries == 1) {','failed MoveFocus lost bounded light timer'),
  ('native-ui-eligibility','observation->qualificationObservedAt > g_focusLightSuspendProofAfter.load(std::memory_order_acquire);','true;','same-generation Ready before UI projection reused pre-suspend no-game proof'),
- ('native-ui-eligibility',('        focusLightVirtualIdle() && (expectedPower ?', ' : sharedPower)) &&\n        observation->qualificationObservedAt > g_focusLightSuspendProofAfter.load(std::memory_order_acquire);'),('        observation->qualificationObservedAt > g_focusLightSuspendProofAfter.load(std::memory_order_acquire) &&\n        focusLightVirtualIdle() && (expectedPower ?', ' : sharedPower));'),'sleep crossing the shared power read retained pre-suspend no-game proof'),
+ ('native-ui-eligibility',('        focusLightVirtualIdle(hostBusy) && (expectedPower ?', ' : sharedPower)) &&\n        observation->qualificationObservedAt > g_focusLightSuspendProofAfter.load(std::memory_order_acquire);'),('        observation->qualificationObservedAt > g_focusLightSuspendProofAfter.load(std::memory_order_acquire) &&\n        focusLightVirtualIdle(hostBusy) && (expectedPower ?', ' : sharedPower));'),'sleep crossing the shared power read retained pre-suspend no-game proof'),
  ('light-handoff','SetTimer(g_hwnd, SUMMON_FOCUS_TIMER_ID, delay, nullptr);','(void)delay; SetTimer(g_hwnd, SUMMON_FOCUS_TIMER_ID, 80, nullptr);','failed handoff postponed the first light retry'),
  ('light-handoff','} else if (g_focusSessionSequence == sequence && focusLightMayRefocus(GetTickCount64())) {\n            rearmRetry();','} else if (g_focusSessionSequence == sequence && focusLightMayRefocus(GetTickCount64())) {\n            SetTimer(g_hwnd, SUMMON_FOCUS_TIMER_ID, 80, nullptr);','keyboard recovery postponed the first light retry'),
 ]
@@ -146,7 +146,8 @@ def diagnostic_main(args):
          'rendererPort':'inert callback; no browser execution or pixel proof'}
  files=['native/controller_isolation_evidence_runtime.h','tools/focus_shortcut_input_evidence_selftest.cpp',
         'tools/focus_shortcut_input_evidence_selftest.py','tools/virtual_sample_tree_perf_selftest.py',
-        'native/sleep_power_state.h','deps/json/json.hpp','native/game_overlay_surface.h','native/msi_native_foreground_isolation_runtime.h','native/virtual_output_status.h','native/sleep_power_observation.h']
+        'native/sleep_power_state.h','deps/json/json.hpp','native/game_overlay_surface.h','native/msi_native_foreground_isolation_runtime.h','native/virtual_output_status.h','native/sleep_power_observation.h',
+        'native/controller_hid_source_lane.h','native/neptune_gamepad.h','native/neptune_input_protocol.h']
  inputs={file:(REPO/file).read_bytes() for file in files}
  raw=(REPO/'native/main.cpp').read_bytes();source=raw.decode('utf-8-sig').replace('\r\n','\n')
  def process(label,command,limit,env):
@@ -197,7 +198,9 @@ def diagnostic_main(args):
   work=take(runtime,'static void msiNativeForegroundHandleWork(')
   restore=take(runtime,'static bool msiNativeForegroundRestoreLocked(')
   if not all(name+'(' in records for name in ['controllerIsolationPresentationEvidence','controllerIsolationPhysicalEvidence']):raise AssertionError('surface record diagnostic wiring missing')
-  if show.count('controllerIsolationOverlayRendererProbe();')!=1 or 'if(begun)controllerIsolationOverlayRendererProbe();' not in show:raise AssertionError('renderer probe must be once after successful begin')
+  probe='controllerIsolationOverlayRendererProbe();'
+  compact_show=re.sub(r'\s+','',show)
+  if compact_show.count(probe)!=1 or not any(pattern in compact_show for pattern in ('if(begun)'+probe,'if(begun){'+probe+'}')):raise AssertionError('renderer probe must be once after successful begin')
   if 'controllerIsolationPhysicalEvidence()' not in receipt:raise AssertionError('native receipt canonical evidence missing')
   for body,phase in [(work,'before-hide'),(restore,'before-return')]:
    marker='msiNativeForegroundReceipt("'+phase+'"'

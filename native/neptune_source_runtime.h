@@ -2,9 +2,27 @@
 #include "neptune_gamepad.h"
 #include "virtual_output_status.h"
 
-// Existing Raw Input sink owns delivery. No polling, watchdog, button remap,
+// Raw Input owns normal delivery. The cloaked Deck reader reuses this state.
+// No standalone polling, watchdog, button remap,
 // Steam desktop profile or trackpad configuration commands.
 namespace ymcc::neptune_source {
+// At virtual attach a trigger can already be held (JUPITER 02:54: RT=255).
+// Do not publish that old DOWN or block unrelated keys waiting for its UP.
+// Only canonical zero from this trigger arms it. Source samples remain raw.
+struct AttachTriggers {
+    std::uint64_t epoch{},power{},revision{};
+    bool left{},right{};
+    void apply(std::uint64_t host,std::uint64_t currentPower,std::uint64_t source,
+               std::uint8_t& lt,std::uint8_t& rt) noexcept {
+        if(!host || !source || !currentPower)return;
+        if(epoch!=host || power!=currentPower || revision!=source)
+            *this={host,currentPower,source,true,true};
+        left=left && lt!=0;
+        right=right && rt!=0;
+        if(left)lt=0;
+        if(right)rt=0;
+    }
+};
 inline bool chassis() {
     return g_machineIdentity.resolved && g_machineIdentity.family == YmccFamily::ValveSteamDeck &&
         capabilities::deck::nativeSixAxis(capabilities::deck::identify(

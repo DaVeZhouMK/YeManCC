@@ -19,7 +19,17 @@ internal sealed partial class RealHcBackend
     {
         var board=assembly!.GetType("HandheldCompanion.MotherboardInfo",true)!;
         string? Read(string name)=>board.GetProperty(name,BindingFlags.Public|BindingFlags.Static)?.GetValue(null) as string;
-        return SelectPinnedSourceFanIdentity(Read("Manufacturer"),Read("Product"));
+        if(!SelectPinnedSourceFanIdentity(Read("Manufacturer"),Read("Product")))return false;
+        if(pinnedFanSource?.DeviceId=="ymcc.device.OneXPlayer3")
+            SelectOp3FanProfile(Read("SystemModel"),Read("ProcessorName"));
+        return true;
+    }
+    private bool op3G3eFanGate;
+    private void SelectOp3FanProfile(string? model,string? processor)
+    {
+        op3G3eFanGate=pinnedFanSource?.DeviceId=="ymcc.device.OneXPlayer3" &&
+            string.Equals(model?.Trim(),"ONEXPLAYER 3",StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(processor?.Trim(),"INTEL(R) ARC(TM) G3 EXTREME",StringComparison.OrdinalIgnoreCase);
     }
     private bool SelectPinnedSourceFanIdentity(string? manufacturer,string? product)
     {

@@ -117,16 +117,26 @@ function Compress-DesktopMouseSnapshot([string]$Directory,$ExpectedObjects=$null
         foreach($row in $pins){
             if((Get-FileHash -LiteralPath $row.Path).Hash -ine $row.Hash){throw "Snapshot mismatch: $($row.Path)"}
         }
-        $stream=[IO.File]::Open($pending,[IO.FileMode]::CreateNew,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+        # Validate before creating a disk file. Non-expandable: 96 MiB of
+        # source plus at most 4 MiB for ZIP metadata and deflate overhead.
+        $stream=[IO.MemoryStream]::new([byte[]]::new([int]($bytes+4MB)),$true)
+        $stream.SetLength(0)
         try{
             $zip=[IO.Compression.ZipArchive]::new($stream,'Create',$true)
             try{
                 foreach($row in $pins){
                     $relative=[IO.Path]::GetRelativePath($folder,$row.Path).Replace('\','/')
-                    [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,$row.Path,$relative,'Fastest')
+                    # Keep the measured byte budget valid through compression.
+                    # The read lease denies writes and replacement while the ZIP helper reads.
+                    Check-Plain $row.Path
+                    $lease=[IO.File]::OpenRead($row.Path)
+                    try{
+                        if($lease.Length -ne $files[$row.Path]){throw 'Snapshot size changed before compression'}
+                        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,$row.Path,$relative,'Optimal')
+                    }finally{$lease.Dispose()}
                 }
             }finally{$zip.Dispose()}
-            $stream.Flush($true)
+            $stream.Flush()
             $stream.Position=0
             $zip=[IO.Compression.ZipArchive]::new($stream,'Read',$true)
             try{
@@ -143,6 +153,29 @@ function Compress-DesktopMouseSnapshot([string]$Directory,$ExpectedObjects=$null
             if((Get-FileHash -LiteralPath $receipt).Hash -ne $control[0] -or (Get-FileHash -LiteralPath $manifest).Hash -ne $control[1]){throw 'Snapshot receipt changed'}
             $stream.Position=0
             $archiveHash=(Get-FileHash -InputStream $stream -Algorithm SHA256).Hash
+            if((Get-PSDrive G).Free -lt (20GB+$stream.Length+1MB)){throw 'Snapshot insufficient space before publication'}
+            $disk=[IO.File]::Open($pending,'CreateNew','ReadWrite','None')
+            try{
+                $stream.WriteTo($disk)
+                $disk.Flush($true)
+                $disk.Position=0
+                if($disk.Length -ne $stream.Length -or
+                   (Get-FileHash -InputStream $disk -Algorithm SHA256).Hash -cne $archiveHash){
+                    throw 'Pending snapshot changed'
+                }
+            }catch{
+                # Discard only bytes owned by this exclusive CreateNew handle.
+                # Keep a zero-length marker for inspection; never reopen a path
+                # for cleanup after releasing the handle.
+                $failure=$_
+                try{
+                    $disk.SetLength(0)
+                    $disk.Flush($true)
+                }catch{
+                    throw "Snapshot write failed: $($failure.Exception.Message); pending rollback failed: $($_.Exception.Message)"
+                }
+                throw
+            }finally{$disk.Dispose()}
         }finally{$stream.Dispose()}
         [IO.File]::Move($pending,$target)
         $published=[IO.File]::OpenRead($target)
@@ -238,6 +271,26 @@ function Copy-DesktopMouseSourcePlan($Plan,[string]$Destination) {
         }
     }
     Check-PathChain $dest
+    # Accept only the launcher's empty directory skeleton. Never traverse
+    # unknown paths or merge a partial run into a fresh source snapshot.
+    $pending=[Collections.Generic.Stack[string]]::new()
+    $pending.Push($dest)
+    while($pending.Count){
+        $folder=$pending.Pop()
+        Check-PathChain $folder
+        foreach($entry in [IO.Directory]::EnumerateFileSystemEntries($folder)){
+            $relative=[IO.Path]::GetRelativePath($dest,$entry)
+            if($relative -cnotin 'native','tools','deps','deps\json' -or
+               ![IO.Directory]::Exists($entry) -or
+               ([IO.File]::GetAttributes($entry) -band [IO.FileAttributes]::ReparsePoint)){
+                throw 'Unexpected snapshot contents'
+            }
+            $pending.Push($entry)
+        }
+    }
+    # Toolchain setup can outlive the original plan. Reject a stale set
+    # before writing any prefix; retain per-handle checks for later races.
+    Assert-DesktopMousePlanCurrent $Plan
     foreach($item in $Plan.files){
         Check-PathChain $item.FullName
         $rel=[IO.Path]::GetRelativePath($Plan.root,$item.FullName)
@@ -270,6 +323,7 @@ function Assert-DesktopMousePlanCurrent($Plan) {
     $paths=@{}
     foreach($item in $Plan.files){$paths.Add($item.FullName,$item.Length)}
     if($current.files.Count -ne $paths.Count){throw 'Snapshot source set changed'}
+    if($Plan.bytes -isnot [long] -or $current.bytes -ne $Plan.bytes){throw 'Snapshot total changed'}
     foreach($item in $current.files){
         if(!$paths.ContainsKey($item.FullName) -or $paths[$item.FullName] -ne $item.Length){
             throw 'Snapshot source set changed'

@@ -536,7 +536,16 @@ static int bindingRepairProbe(const fs::path& base){
   check(!store.identity(mainPath).value("verified",false),"Display fallback must not grant the actual EXE identity authority");
   const auto local=[&](const auto& edit,const char* reason){auto d=stableMedia;edit(d["entries"][fixedMain]);atomicWrite(path,d);reportStatic(reason);atomicWrite(path,stableMedia);};
   local([](Json& e){e["manualSlots"]["static"]=true;},"Fallback bypassed a manual static image");
-  local([](Json& e){e["modeExplicit"]=true;e["wallpaperMode"]="static";},"Fallback ignored explicit static mode");
+  {
+    auto preview=stableMedia;
+    preview["entries"][fixedMain]["modeExplicit"]=true;
+    preview["entries"][fixedMain]["wallpaperMode"]="static";
+    atomicWrite(path,preview);
+    const auto resolved=readCurrent();
+    check(resolved.value("currentGameWallpaperFallback",false)&&stringField(resolved["asset"],"id")=="fixture-video"&&read(path)==preview,
+          "Static editor tab blocked the verified launcher video or rewrote the index");
+    atomicWrite(path,stableMedia);
+  }
   local([](Json& e){e["deletedSlots"]["dynamic"]=true;},"Fallback resurrected a deleted dynamic slot");
   local([](Json& e){e["invalidSlots"]["dynamic"]="invalid-video";},"Fallback hid an explicitly rejected video");
   local([](Json& e){e["selectedVideo"]={{"candidateId","manual"}};},"Fallback overrode an explicit pending selection");

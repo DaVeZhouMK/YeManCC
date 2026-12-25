@@ -105,8 +105,21 @@ def checked_scratch_prefix(prefix):
 
 class _FixtureTemporaryDirectory:
     """Keep the normal context-manager/name/cleanup API, but bind cleanup to the owner."""
-    def __init__(self, boundary, workspace, scratch, prefix):
-        owned = Path(tempfile.mkdtemp(prefix=prefix, dir=scratch))
+    def __init__(self, boundary, workspace, scratch, prefix, *, single_slot=False):
+        if single_slot:
+            # A crash leaves at most one slot. Never adopt, empty or retry
+            # an existing directory, even if it appears to be unused.
+            owned = checked_output(boundary, workspace, scratch/(prefix+'slot'), allow_leaf=True)
+            # Windows may report access denied instead of already exists
+            # for a file occupying the directory name. Never open its data.
+            if os.path.lexists(owned):
+                raise RuntimeError('FIXTURE_STORAGE_PENDING_SCRATCH: '+str(owned))
+            try:
+                owned.mkdir(mode=0o700, exist_ok=False)
+            except FileExistsError as error:
+                raise RuntimeError('FIXTURE_STORAGE_PENDING_SCRATCH: '+str(owned)) from error
+        else:
+            owned = Path(tempfile.mkdtemp(prefix=prefix, dir=scratch))
         self.name = str(owned)
         self._cleanup = weakref.finalize(self, self._remove, boundary, workspace, scratch, owned, owned.lstat())
 
@@ -132,14 +145,14 @@ class _FixtureTemporaryDirectory:
         self._cleanup()
 
 
-def fixture_temporary_directory(project, *, prefix):
+def fixture_temporary_directory(project, *, prefix, single_slot=False):
     prefix = checked_scratch_prefix(prefix)
     workspace = project_workspace(project)
     class Boundary:
         @staticmethod
         def error(message):
             raise ValueError(message)
-    return _FixtureTemporaryDirectory(Boundary, workspace, scratch_parent(Boundary, workspace), prefix)
+    return _FixtureTemporaryDirectory(Boundary, workspace, scratch_parent(Boundary, workspace), prefix, single_slot=single_slot)
 
 
 def run_ephemeral(parser,workspace,args,script,prefix,*,output_flag='--output-dir'):

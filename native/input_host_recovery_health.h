@@ -12,11 +12,12 @@ struct Context {
     bool operator==(const Context&) const = default;
 };
 // Cached reader identity is health evidence, never device-write authority.
-enum class Route : unsigned { Unspecified, XInput, MsiDinput, Neptune };
+enum class Route : unsigned { Unspecified, XInput, MsiDinput, Neptune, SonyDual };
 inline const char* routeName(Route route) noexcept {
     switch (route) {
     case Route::XInput: return "xinput";
     case Route::MsiDinput: return "msi-dinput";
+    case Route::SonyDual: return "sony-dual-hid";
     case Route::Neptune: return "neptune-hid";
     case Route::Unspecified: return "unspecified";
     }
@@ -35,6 +36,7 @@ inline bool sameSource(const Source& a, const Source& b) noexcept {
 }
 // Reuse the canonical source-window age, not an ACK interval or packet change.
 inline bool fresh(const Source& s, Tick now, Tick power, unsigned topology) noexcept {
+    if (s.route == Route::SonyDual && !sonydual::virtualCurrent(s.incarnation,s.started,now)) return false;
     if (s.route == Route::Neptune && !neptune_source::currentReport(s.incarnation,s.started,now)) return false;
     return ymcc::virtualOutputSourceCurrent({s.sequence,s.started,s.completed,s.power,s.topology,s.stable},
         now,power,topology);

@@ -14,7 +14,7 @@ import struct
 import pathlib
 import re
 import zipfile
-from ai_log_reader import (COMMON_FRAME_COPIES_MARKER, _reader_manifest_export_operation,
+from ai_log_reader import (VIRTUAL_FRAME_FILES, VIRTUAL_EVENT_FILES, frame_explicit_failure, dedicated_periodic_frame, COMMON_FRAME_COPIES_MARKER, _reader_manifest_export_operation,
                            common_frame_copies_projection, evidence_json_loads, idle_empty_channels_projection)
 
 FILES = re.compile(r"^(?:virtual-gamepad(?:-samples)?|input-host-signal)\.log(?:\.(?:\d+|prev))?$", re.I)
@@ -92,6 +92,8 @@ def frame_check(row):
         if 'frameProof' in restored:
             ack = {**ack, **restored['frameProof']['hostReceipt']}
     issues = []
+    if frame_explicit_failure(row):
+        issues.append("explicit-frame-failure")
     if type(row.get("formatVersion")) is not int or row.get("formatVersion") != 2:
         issues.append("unsupported-frame-schema")
     if row.get("hostSubmission") != "frame-accepted" or ack.get("hostAckAccepted") is not True:
@@ -612,12 +614,19 @@ def read_archive(archive):
         if operation:
             coverage["exportWriter"] = {"pid": operation["writerPid"],
                                         "processCreation100ns": operation["writerProcessCreation100ns"]}
+        aliases = collections.Counter(name.casefold() for name in bundle.namelist())
         for info in sorted(bundle.infolist(), key=lambda x: x.filename):
             occurrence = member_counts[info.filename]
             member_counts[info.filename] += 1
             base = info.filename.replace("\\", "/").rsplit("/", 1)[-1]
             focus = FOCUS_FILES.fullmatch(base) is not None
-            if not focus and not FILES.fullmatch(base) and not NATIVE_FILES.fullmatch(base):
+            dedicated = info.filename in VIRTUAL_FRAME_FILES
+            folded = info.filename.casefold()
+            if folded in VIRTUAL_FRAME_FILES + VIRTUAL_EVENT_FILES and (
+                    info.filename != folded or aliases[folded] != 1):
+                coverage['skippedFiles'].append(info.filename)
+                continue
+            if not dedicated and info.filename not in VIRTUAL_EVENT_FILES and not focus and not FILES.fullmatch(base) and not NATIVE_FILES.fullmatch(base):
                 continue
             if info.file_size > MAX_FILE_BYTES:
                 coverage["skippedFiles"].append(info.filename)
@@ -643,6 +652,8 @@ def read_archive(archive):
                     if isinstance(row, dict) and base.lower().startswith("input-host-signal.log") and row.get("kind") == "host-virtual-signal":
                         row["event"] = "input-host-signal"
                     if not isinstance(row, dict) or not isinstance(row.get("event"), str) or row.get("event") not in EVENTS:
+                        continue
+                    if dedicated and not dedicated_periodic_frame(row):
                         continue
                     activity = row["event"] == "input-signal-activity"
                     if focus and not activity:

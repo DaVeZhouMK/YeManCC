@@ -202,7 +202,12 @@ assert.match(extract(main,'mousePolicyStart').code,/mouseFseChanged\.store\(desk
 assert.match(extract(main,'mousePolicyJoinForExit').code,/mouseFseChanged\.store\(nullptr,[^;]+;\s*g_mousePolicy\.stop/);
 fs.writeFileSync(path.join(shared,'mouse_fse_edge.inc'),extract(main,'desktopMouseFseChanged').code);
 fs.writeFileSync(path.join(shared,'desktop_mouse_loan_dispatch.inc'),loanDispatch);
-fs.writeFileSync(path.join(shared,'desktop_mouse_virtual_handoff_consumer.inc'),consumer);
+// focusEndIsolationOnUi also withdraws the Sony foreground demand. Bind
+// the actual atomic withdrawal without importing its device worker.
+const sonyForeground=fs.readFileSync(path.join(root,'native/sony_dual_foreground.h'),'utf8');
+const sonyWithdrawal=sonyForeground.match(/namespace ymcc::sonydual::foreground \{[\s\S]*?inline void withdraw\(\) noexcept \{[^}]*\}/)?.[0];
+assert.ok(sonyWithdrawal,'Expected Sony foreground withdrawal');
+fs.writeFileSync(path.join(shared,'desktop_mouse_virtual_handoff_consumer.inc'),sonyWithdrawal+'\n}\n'+consumer);
 fs.writeFileSync(path.join(shared,'desktop_mouse_physical_return.inc'),physicalReturn);
 fs.writeFileSync(path.join(shared,'desktop_mouse_stale_enable.inc'),withdrawal);
 fs.writeFileSync(path.join(shared,'desktop_mouse_focus_identity_type.inc'),identity);

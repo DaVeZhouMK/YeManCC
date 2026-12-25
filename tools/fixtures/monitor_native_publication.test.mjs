@@ -16,6 +16,68 @@ import {withHudModule} from './monitor_hud_module.mjs';
 import {pinBaselineBuild,pinMonitorBuild,motionCompiler} from './baseline_build_storage.mjs';
 import {verifyBootProjection} from './log_snapshot_boot.mjs';
 
+test('GPU memory slot retains unconfirmed generator and blocks retries',async t=>{
+ const {syncBuiltinESMExports}=await import('node:module');
+ const {runGpuMemoryEvidence}=await import('../monitor_gpu_memory_evidence_selftest.mjs');
+ const {reclaimOwnedFixtureScratch}=await import('./hc_reviewed_calibration/toolchain.mjs');
+ preserve(t,'YMCC_SIM_MANAGED_RUN');
+ const original=childProcess.spawnSync;
+ let dir,identity,calls=0;
+ const stub=t.mock.method(childProcess,'spawnSync',(program,args,options)=>{
+   if(!args.includes('--emit-source'))return original(program,args,options);
+   ++calls;
+   dir=path.resolve(options.env.TEMP);
+   identity=fs.lstatSync(dir,{bigint:true});
+   return {status:null,signal:'SIGTERM',error:Error('injected GPU generator timeout')};
+ });
+ try{
+   syncBuiltinESMExports();
+   assert.throws(()=>runGpuMemoryEvidence(),/injected GPU generator timeout/);
+   assert(fs.existsSync(dir),'Unconfirmed GPU scratch removed');
+   assert.equal(path.basename(dir),'hwinfo-gpu-memory-evidence-single');
+   assert.throws(()=>runGpuMemoryEvidence(),/FIXTURE_STORAGE_PENDING_SCRATCH/);
+   assert.equal(calls,1);
+ }finally{
+   stub.mock.restore();syncBuiltinESMExports();
+   if(identity&&fs.existsSync(dir))reclaimOwnedFixtureScratch(path.resolve('../../..'),dir,identity);
+ }
+});
+
+test('fixed monitor slots isolate pressure and parser jobs under one reservation',async()=>{
+ await withHwinfoFixtureOutput(null,'detail-backpressure',async outer=>{
+  assert.equal(path.basename(outer),'hwinfo-detail-backpressure-single');
+  for(const prefix of ['top-payload','gpu-active-copy','sensor-classification','fps1-proof','session-cleanup']){
+   let owned;
+   await withHwinfoFixtureOutput(null,prefix,dir=>{
+    owned=dir;
+    assert.equal(path.basename(dir),'hwinfo-'+prefix+'-single');
+    assert.throws(()=>withHwinfoFixtureOutput(null,prefix,()=>assert.fail()),/FIXTURE_STORAGE_PENDING_SCRATCH/);
+    assert(fs.existsSync(outer));
+   });
+   assert(!fs.existsSync(owned));
+  }
+ });
+});
+
+test('fixed detail bounds slot refuses overlap and reuses its path after cleanup',async()=>{
+  const run=fn=>withHwinfoFixtureOutput(null,'detail-bounds',fn);
+  let first;
+  await run(dir=>{
+    first=dir;
+    assert.equal(path.basename(dir),'hwinfo-detail-bounds-single');
+    const marker=path.join(dir,'control.txt');
+    fs.writeFileSync(marker,'owned',{flag:'wx'});
+    assert.throws(()=>run(()=>assert.fail('nested scratch admitted')),/FIXTURE_STORAGE_PENDING_SCRATCH/);
+    assert.equal(fs.readFileSync(marker,'utf8'),'owned');
+  });
+  assert(!fs.existsSync(first));
+  await run(dir=>{
+    assert.equal(dir,first);
+    assert.deepEqual(fs.readdirSync(dir),[]);
+  });
+  assert(!fs.existsSync(first));
+});
+
 const control={
   variable:'YMCC_PARSER_CONTROL_OUT',name:'parser-control',receipt:'rows.json',recordedRows:true,
   buildSource(){assert.fail('Rejected input reached source generation');},

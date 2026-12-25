@@ -508,6 +508,29 @@ static json steamMonitorApplyOwned(const json& patch,const std::function<bool()>
         {"via","live"},{"liveConfirmed",true},{"applicationConfirmed",true}});
     return values;
 }
+// Manual Steam notification preference. Never enters the durable monitor
+// intent, offline VDF fallback, boot queue or session-change replay.
+static json steamControllerToastOnce(const json& action,const std::function<bool()>& power){
+    if(!action.is_object()||action.size()!=4||!action.contains("enabled")||!action["enabled"].is_boolean()||
+       !action.contains("pid")||!action["pid"].is_number_integer()||
+       !action.contains("account")||!action["account"].is_number_integer()||
+       !action.contains("birth")||!action["birth"].is_string())return steamMonitorUnknown("invalid-steam-settings");
+    if(!power||!power())return steamMonitorUnknown("steam-settings-power-expired");
+    const auto identity=g_steamSettingsObserver.identitySnapshot();
+    if(!identity||identity->presence!=1||identity->accountReadError!=ERROR_SUCCESS||
+       !identity->session.pid||!identity->session.created||!identity->session.account||identity->session.root.empty()||
+       action["pid"]!=identity->session.pid||action["birth"]!=std::to_string(identity->session.created)||
+       action["account"]!=identity->session.account)return steamMonitorUnknown("steam-session-changed");
+    const auto current=[&]{return power()&&g_steamSettingsObserver.sameIdentityEpoch(identity);};
+    std::lock_guard<std::mutex> lock(g_steamSettingsMx);
+    if(!current())return steamMonitorUnknown("steam-session-changed");
+    const json values={{"controllerconnect_notification_toast",action["enabled"]}};
+    const auto reply=steamLiveRequest(identity->session.account,{{"operation","settings.set"},{"values",values}},current,current);
+    if(!current()||!steamMonitorSetReceiptValid(reply,values)||reply["ok"]!=true||
+       reply.value("runtimeAccepted",json())!=true||reply.value("via",json())!="live")
+        return steamMonitorUnknown("live-readback-failed");
+    return {{"ok",true},{"via","live"},{"enabled",action["enabled"]}};
+}
 static json steamSettingsSet(const json& args,const std::function<bool()>& current={},const std::function<bool()>& power=steamMonitorCapturePower()){
     if(!args.is_object())return steamMonitorUnknown("invalid-steam-settings");
     if(current){
@@ -515,6 +538,7 @@ static json steamSettingsSet(const json& args,const std::function<bool()>& curre
            args.value("origin",json())!="boot-mode"||!args.contains("bootContext"))return steamMonitorUnknown("invalid-steam-settings");
         return steamMonitorApplyOwned(args.at("monitor"),[&]{return power&&power()&&current();});
     }
+    if(args.size()==1&&args.contains("controllerToast"))return steamControllerToastOnce(args["controllerToast"],power);
     const bool awaited=args.contains("awaitApplied");
     if(awaited&&(!args.contains("monitor")||args.size()!=2||!args["awaitApplied"].is_boolean()))return {{"ok",false},{"reason","invalid-steam-settings"}};
     if(!awaited&&args.size()!=1&&!(args.size()==2&&args.contains("mousePercent")&&args.contains("powerScope")))return {{"ok",false},{"reason","invalid-steam-settings"}};

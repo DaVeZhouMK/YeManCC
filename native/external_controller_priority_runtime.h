@@ -20,7 +20,8 @@ struct ExternalPriorityRuntime {
     ymcc::externalpad::VisibilityDebt debt;
     ymcc::externalpad::Arbitration arbitration;
     ymcc::externalpad::Arbitration uiArbitration;
-    ULONGLONG nextTick=0, retryAt=0, auditAt=0, discoveryAt=0;
+    alignas(std::atomic_ref<ULONGLONG>::required_alignment) ULONGLONG nextTick=0;
+    ULONGLONG retryAt=0, auditAt=0, discoveryAt=0;
     ULONGLONG ledgerReadRetryAt=0;
     DWORD ledgerReadRetryDelayMs=1000;
     unsigned discoveryTopology=0;
@@ -31,6 +32,11 @@ struct ExternalPriorityRuntime {
     uint64_t power=0;
     HANDLE cycleProcess=nullptr;
     ULONGLONG cycleStarted=0;
+    // Win5: a terminal builtin refresh can race XInput re-enumeration.
+    ULONGLONG verifyExternalUntil=0;
+    uint64_t cycleSuspend=0;
+    unsigned verifyExternalReads=0;
+    bool retryAfterTopologyRace=false, topologyRetrySpent=false;
     bool cycleRestoring=false, cycleReturnVerified=false;
     unsigned returnCycleAttempts=0;
     uint64_t lastEnabledRevision=0;
@@ -456,6 +462,7 @@ static void externalPriorityEnd(const char* reason,bool keepVerifiedSource=false
     externalPriorityRevokeDesktopMouseLoan();
     auto& r=g_externalPriority;r.returning=true;r.active=false;r.takingOver=false;
     r.pausedLoan.reset();
+    r.verifyExternalUntil=0;
     r.auditReadDeferred=false;
     if(!keepVerifiedSource){g_externalPrioritySourceMask=0;g_externalPrioritySourceDeadline=0;}
     externalPriorityStatus("returning",reason);
@@ -607,8 +614,14 @@ static unsigned externalPriorityUiSlot(DWORD physicalMask,ULONGLONG now){
     return path && _stricmp(path->c_str(),input.path.c_str())==0 ? input.slot : 4;
 }
 static void externalControllerPriorityMaintenanceImpl(){
+    // The capture owner wakes much faster than this maintenance lane. Only
+    // inspect the deadline outside the mutex; never reuse any device facts.
+    std::atomic_ref<ULONGLONG> due(g_externalPriority.nextTick);
+    if(GetTickCount64()<due.load(std::memory_order_acquire))return;
     std::unique_lock<std::mutex> lock(g_externalPriorityMx,std::try_to_lock);if(!lock.owns_lock())return;
-    auto& r=g_externalPriority;const auto now=GetTickCount64();if(now<r.nextTick)return;r.nextTick=now+500;
+    auto& r=g_externalPriority;const auto now=GetTickCount64();
+    if(now<due.load(std::memory_order_acquire))return;
+    due.store(now+500,std::memory_order_release);
     const bool quietInactive=r.loaded && !r.storeInvalid && !r.enabled && !r.active &&
         !r.returning && !r.takingOver && !r.releasePending && !r.builtinHidden &&
         !r.cycleProcess && !externalPriorityHasDebt(r.debt) &&
@@ -627,6 +640,8 @@ static void externalControllerPriorityMaintenanceImpl(){
         if(!r.auditReadDeferred)r.auditAt=0;
         r.lastAttemptRoot.clear();r.lastAttemptLocation.clear();
     }
+    if(r.lastAttemptRoot.empty() && (r.topologyRetrySpent || r.retryAfterTopologyRace))
+        r.topologyRetrySpent=r.retryAfterTopologyRace=false;
     if(r.storeInvalid)return; // Invalid ownership records are never repaired or cleared here.
     if(!r.loaded){
         if(now<r.ledgerReadRetryAt)return;
@@ -734,11 +749,50 @@ static void externalControllerPriorityMaintenanceImpl(){
         }
         else if(!r.cycleRestoring && code!=0)externalPriorityEnd(("builtin-port-refresh-failed:"+std::to_string(code)).c_str());
         else if(!r.cycleRestoring){
-            if(r.returning || !r.enabled || !externalPriorityFreshCandidate(r.admittedExternal))externalPriorityEnd("external-unavailable-after-builtin-refresh");
+            if(!r.returning && preferNativeExternal && externalPriorityWin5DesktopMouse() &&
+               r.admittedExternal.root.starts_with("USB\\") && r.builtinHidden){
+                // Never unhide/re-cycle on the first inconclusive read. Keep the
+                // original duty, but no input or mouse grant until revalidated.
+                r.verifyExternalUntil=GetTickCount64()+2000;
+                r.verifyExternalReads=0;
+            }else if(r.returning || !r.enabled || !externalPriorityFreshCandidate(r.admittedExternal))externalPriorityEnd("external-unavailable-after-builtin-refresh");
             else {r.active=true;r.auditAt=0;externalPriorityStatus("active","external-ready-builtin-hidden-virtual-removed");}
         }
         else if(code!=0)externalPriorityStatus("degraded","return-port-refresh-failed:"+std::to_string(code));
         else r.cycleReturnVerified=true;
+    }
+    if(r.verifyExternalUntil){
+        const auto& original=r.admittedExternal;
+        const auto same=[&](const auto& c){
+            return c.root==original.root && c.location==original.location &&
+                c.slot==original.slot && c.power==original.power;
+        };
+        const auto current=[&]{
+            return !r.returning && preferNativeExternal && externalPriorityNativeInputOnly() &&
+                r.builtinHidden && r.debt.refreshPending && !r.debt.hiddenPaths.empty() &&
+                !inputHostExitFenceRaised() && hardwareWriteAllowed() && g_inputReady.load() &&
+                original.power==currentPowerGeneration() && r.cycleSuspend==g_sharedPowerSuspendSerial.load() &&
+                GetTickCount64()<r.verifyExternalUntil;
+        };
+        const auto candidate=std::find_if(externals.begin(),externals.end(),same);
+        const bool eligible=current() && candidate!=externals.end();
+        if(eligible && externalPriorityCandidateContextCurrent(*candidate) &&
+           externalPriorityFreshCandidate(*candidate) && externalPriorityCandidateContextCurrent(*candidate) && current()){
+            r.verifyExternalUntil=0;
+            r.active=true;r.auditAt=0; // normal owned-hide audit still gates the loan
+            externalPriorityStatus("active","external-ready-builtin-hidden-virtual-removed");
+        }else if(current() && (eligible || externals.empty()) && ++r.verifyExternalReads<3){
+            g_externalPrioritySourceMask=0;
+            g_externalPrioritySourceDeadline=0;
+            externalPriorityStatus("holding","win5-builtin-refresh-rechecking-external");
+            return; // existing 500 ms maintenance only; no new refresh or timer
+        }else{
+            // Only a witnessed generation race (not a missing controller or a
+            // stable visibility failure) can re-arm after a proven return.
+            r.retryAfterTopologyRace=eligible && !r.topologyRetrySpent && current() &&
+                candidate->topology!=g_xinputTopologyEpoch.load(std::memory_order_acquire);
+            externalPriorityEnd("external-unavailable-after-builtin-refresh");
+        }
     }
     if(r.returning){
         if(r.releasePending){
@@ -946,7 +1000,12 @@ static void externalControllerPriorityMaintenanceImpl(){
             externalPriorityStatus("waiting","native-isolation-return-pending");return;
         }
         if(now<r.retryAt)return;
-        if(r.lastAttemptRoot==decision.selected.root && r.lastAttemptLocation==decision.selected.location){
+        const bool sameAttempt=r.lastAttemptRoot==decision.selected.root && r.lastAttemptLocation==decision.selected.location;
+        if(sameAttempt && !(r.retryAfterTopologyRace && !r.topologyRetrySpent &&
+            preferNativeExternal && externalPriorityWin5DesktopMouse() && g_desktopMouseBackendSelected.load() &&
+            g_mousePolicyMode.load()!=0 && r.cycleSuspend==suspend && r.cycleReturnVerified &&
+            !r.builtinHidden && !externalPriorityHasDebt(r.debt) && builtins.size()==1 &&
+            builtins.front().baseContainerDeviceInstanceId==r.builtinRoot)){
             externalPriorityStatus("degraded","takeover-attempt-held-until-reconnect-policy-toggle-or-power");return;
         }
         if(builtins.size()!=1){
@@ -957,10 +1016,21 @@ static void externalControllerPriorityMaintenanceImpl(){
         const auto selectedBuiltin=builtins.front();
         const auto locations=msiForegroundIsolationLocations(selectedBuiltin.baseContainerDeviceInstanceId);
         if(locations.empty() || msiForegroundIsolationBorrowBusy()){externalPriorityStatus("waiting","builtin-visibility-owner-busy");return;}
+        if(sameAttempt){
+            // Spend before any additional visibility query or write. A failed
+            // retry retains the ordinary hold until a real policy/source edge.
+            r.topologyRetrySpent=true;
+            r.retryAfterTopologyRace=false;
+            if(W2U(locations.front())!=r.builtinLocation ||
+               suspend!=g_sharedPowerSuspendSerial.load(std::memory_order_acquire))return;
+            externalPriorityStatus("taking-over","win5-mouse-retry-after-verified-return");
+        }
         if(preferNativeExternal){
             const bool visible=externalPriorityFreshCandidate(decision.selected);
             // The visibility check can outlast the slot or power generation.
-            if(!visible || !externalPriorityCandidateContextCurrent(decision.selected)){
+            if(!visible || !externalPriorityCandidateContextCurrent(decision.selected) ||
+               (sameAttempt && (suspend!=g_sharedPowerSuspendSerial.load(std::memory_order_acquire) ||
+                !externalPriorityNativeInputOnly() || !externalPriorityDesired() || !hardwareWriteAllowed()))){
                 externalPriorityRetireStaleReadOnlyNativeSource();
                 externalPriorityStatus("waiting",visible?"external-context-changed-no-takeover":
                     "external-visibility-unverified-no-takeover");
@@ -968,6 +1038,7 @@ static void externalControllerPriorityMaintenanceImpl(){
             }
         }
         r.builtinRoot=selectedBuiltin.baseContainerDeviceInstanceId;r.builtinLocation=W2U(locations.front());
+        if(!sameAttempt)r.topologyRetrySpent=r.retryAfterTopologyRace=false;
         r.lastAttemptRoot=decision.selected.root;r.lastAttemptLocation=decision.selected.location;
         r.takingOver=true;r.takeoverSince=now;
         g_externalPriorityVirtualSuspended=true;externalPriorityStatus("taking-over","verified-external-takeover");
@@ -998,11 +1069,12 @@ static void externalControllerPriorityMaintenanceImpl(){
         (preferNativeExternal && !externalPriorityCandidateContextCurrent(decision.selected))){
         externalPriorityEnd("takeover-failed-returning-own-paths");return;
     }
+    r.cycleSuspend=suspend;
     if(!externalPriorityHide(builtins.front(),decision.selected,preferNativeExternal)){
         externalPriorityEnd("takeover-failed-returning-own-paths",
             preferNativeExternal && externalPriorityCandidateContextCurrent(decision.selected));return;
     }
-    r.nextTick=0;externalPriorityStatus("taking-over","waiting-builtin-port-refresh");
+    due.store(0,std::memory_order_release);externalPriorityStatus("taking-over","waiting-builtin-port-refresh");
 }
 static void externalControllerPriorityMaintenance() noexcept {
     try { externalControllerPriorityMaintenanceImpl(); }
@@ -1011,7 +1083,8 @@ static void externalControllerPriorityMaintenance() noexcept {
         // capture worker, especially with the external policy disabled.
         try {
             std::lock_guard<std::mutex> lock(g_externalPriorityMx);
-            auto& r=g_externalPriority;r.nextTick=GetTickCount64()+3000;
+            auto& r=g_externalPriority;
+            std::atomic_ref<ULONGLONG>(r.nextTick).store(GetTickCount64()+3000,std::memory_order_release);
             {std::lock_guard<std::mutex> sampleLock(g_gamepadReadMx);g_externalPriorityUiInput={};}
             g_externalPrioritySourceDeadline=0;
             const auto loan=g_externalPriorityDesktopMouseLoan.load(std::memory_order_acquire);

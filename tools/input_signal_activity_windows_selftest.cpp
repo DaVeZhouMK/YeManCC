@@ -53,6 +53,7 @@ static BOOL keyboardState(BYTE* keys){++queueReads;error=7013;std::copy(queueKey
 static std::uint64_t currentPowerGeneration(){fake::error=7004;return 8;}
 static json periodicIdleRow;
 static void appendDomainLog(const char* domain,const char* name,const json& value){if(std::string(name)=="input-idle-window"&&std::string(domain)=="virtual"){periodicIdleRow=value;return;}if(std::string(name)!="input-signal-activity")throw std::runtime_error("unexpected log target");if(fake::throwLog)throw std::runtime_error("synthetic sink failure");fake::domains.emplace_back(domain);fake::rows.push_back(value);}
+static void appendDomainLogRecord(const char* domain,const char* name,json& row){appendDomainLog(domain,name,row);}
 static bool g_oemMouseLeft=false,g_oemMouseX2=false;
 static std::atomic<bool>g_oemKeyHooksActive{false};static std::atomic<uint32_t>g_oemShortcutEdgeEpoch{1},g_gpdBackIfaceGen{2};static std::atomic<uint64_t>g_oemKeyMask{0};
 static struct {unsigned replayCount=0;}g_oemMouseConsume;

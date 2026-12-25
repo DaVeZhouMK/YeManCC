@@ -36,8 +36,6 @@ if ($FastRelease -and ($FullAcceptance -or $TestExport)) { throw 'FastRelease is
 if ($LocalKeyFeedbackAudio -and (-not $TestExport -or $FastRelease -or $FullAcceptance)) {
   throw 'LocalKeyFeedbackAudio requires explicit TestExport and is not a public release option.'
 }
-# Keep local-only media out of implicit and formal release invocations.
-$includeLocalKeyFeedbackAudio = [bool]$TestExport
 $TestExport = -not [bool]$FullAcceptance
 $env:YEMAN_TEST_EXPORT = if ($FullAcceptance) { '0' } else { '1' }
 $fixtureValidation = if ($FullAcceptance) { 'EXPLICIT_FULL_ACCEPTANCE_REQUESTED' } else { 'NOT_RUN' }
@@ -125,7 +123,8 @@ function Get-LatestDirectoryFileTimeUtc([string]$Dir, [string[]]$ExcludeRelative
 # matching source, so an un-rebuilt source can never enter a release package.
 function Assert-ExportIsFresh([string]$ProjectRoot, [string]$WorkspaceRoot) {
   $tolerance = [TimeSpan]::FromSeconds(120)
-  $nativeLatest = Get-LatestDirectoryFileTimeUtc (Join-Path $ProjectRoot 'native') @()
+  # BatteryHost publishes after the C++ build; only its generated build outputs are not native inputs.
+  $nativeLatest = Get-LatestDirectoryFileTimeUtc (Join-Path $ProjectRoot 'native') @('BatteryHost\bin', 'BatteryHost\obj')
   $inputHostLatest = Get-LatestDirectoryFileTimeUtc (Join-Path $ProjectRoot 'InputHost') @('obj', 'bin')
   $srcLatest = Get-LatestDirectoryFileTimeUtc (Join-Path $ProjectRoot 'src') @()
   $configLatest = Get-LatestFileTimeUtc @(
@@ -715,9 +714,7 @@ if (Test-Path -LiteralPath $UpdateRoot) { Remove-Item -LiteralPath $UpdateRoot -
 New-Item -ItemType Directory -Force -Path $StagingYeManCC, $StagingPowerControl, $UpdateRoot | Out-Null
 
 Copy-DirectoryContents $BuildWeb $StagingYeManCC
-if ($includeLocalKeyFeedbackAudio) {
-  & (Join-Path $packageProductTools 'stage-local-key-feedback.ps1') -ProgramDirectory $StagingYeManCC
-}
+& (Join-Path $packageProductTools 'stage-local-key-feedback.ps1') -ProgramDirectory $StagingYeManCC
 Copy-Item -LiteralPath (Join-Path $BuildNative 'YeManCC.exe') -Destination (Join-Path $StagingYeManCC 'YeManCC.exe') -Force
 Copy-Item -LiteralPath (Join-Path $BuildNative 'native-build-identity.json') -Destination (Join-Path $StagingYeManCC 'native-build-identity.json') -Force
 Copy-Item -LiteralPath (Join-Path $BuildNative 'YeManRecoveryService.exe') -Destination (Join-Path $StagingYeManCC 'YeManRecoveryService.exe') -Force
@@ -1249,6 +1246,7 @@ Write-Output "Complete package:    $packagePath"
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $zipArchive = [IO.Compression.ZipFile]::OpenRead($packagePath)
 try {
+  & (Join-Path $packageProductTools 'stage-local-key-feedback.ps1') -Archive $zipArchive
   Assert-YmccSharedRuntimeArchive $ProjectRoot $zipArchive
   # Final archive-level HC-SLIM-01 gate: staging checks are not enough if a
   # future archive assembly path changes. The two fallback DLLs must be absent

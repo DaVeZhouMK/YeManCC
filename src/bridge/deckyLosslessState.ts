@@ -1,7 +1,8 @@
 // Decky observation/confirmation budgets only. No process, settings or hardware ownership.
 export const DECKY_LOSSLESS_READ_MS = 6000;
 export const DECKY_LOSSLESS_ACTION_MS = 40000;
-export type DeckyLosslessDiagnostic = (event: string, detail: {elapsedMs?:number;ok?:boolean;stage?:string;completed?:boolean;applied?:boolean;pending?:boolean}) => void;
+export type LosslessActionPhase = 'power-entry'|'read'|'admission'|'power-before-owner'|'owner'|'power-after-owner';
+export type DeckyLosslessDiagnostic = (event: string, detail: {actionPhaseV1?:LosslessActionPhase;actionTraceV1?:readonly [number,number];requestedOnV1?:boolean;elapsedMs?:number;ok?:boolean;stage?:string;completed?:boolean;applied?:boolean;pending?:boolean}) => void;
 export function deckyLosslessText(value: string): string { return value.replace(/小黄鸭/g,'LosslessScaling'); }
 // One timed-out reader may be bypassed by an explicit refresh. Keep at most
 // two unresolved reads, and never turn snapshot traffic into background polling.

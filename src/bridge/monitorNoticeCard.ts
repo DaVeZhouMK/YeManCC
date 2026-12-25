@@ -2,6 +2,7 @@ import { confirmedNoticeRange, type NoticeRange } from './monitorShortcutNotice'
 import type { ShortcutActionFeedback } from './shortcutActionFeedback';
 import '../styles/monitorShortcutNotice.css';
 
+const englishStates = { applied:'Applied', saved:'Saved', pending:'Pending', failed:'Failed' };
 const labels = { applied: '已应用', saved: '已保存', pending: '等待确认', failed: '操作失败' };
 const icons = {
   applied: 'm5 12 4 4L19 6',
@@ -48,9 +49,12 @@ export function createMonitorNoticeCard(feedback: ShortcutActionFeedback, opacit
   const range = confirmedNoticeRange(feedback);
   const compact = feedback.actionId === 'monitor.template' && feedback.state === 'applied';
   const label = feedback.value?.text ?? '';
-  const status = feedback.actionId === 'app.updateReady' ? '下载完成' : labels[feedback.state];
+  const ja = document.documentElement.lang === 'ja';
+  const en = document.documentElement.lang === 'en';
+  const japaneseStates = {applied:'適用済', saved:'保存済', pending:'確認待ち', failed:'操作失敗'};
+  const status = feedback.actionId === 'app.updateReady' ? (ja ? '取得完了' : en ? 'Downloaded' : '下载完成') : (ja ? japaneseStates : en ? englishStates : labels)[feedback.state];
   const result = feedback.state === 'applied'
-    ? feedback.actionId === 'display.frameRateControl' ? '已下发' : label || status
+    ? feedback.actionId === 'display.frameRateControl' ? (ja ? '送信済' : en ? 'Sent' : '已下发') : label || status
     : status;
   const detail = range || compact ? '' : feedback.message;
 

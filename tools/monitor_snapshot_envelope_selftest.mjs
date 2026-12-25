@@ -3,16 +3,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import {trackChild} from './fixtures/monitor_native_publication.mjs';
+import {pinMonitorBuild} from './fixtures/baseline_build_storage.mjs';
 
 const root = process.cwd().replaceAll('\\', '/');
 const sourceRoot = path.resolve(process.env.YMCC_SNAPSHOT_ENVELOPE_SOURCE || root).replaceAll('\\', '/');
 import {withHwinfoFixtureOutput,resolveHwinfoInput} from './fixtures/hwinfo_fixture_output.mjs';
-import {bootFixtureChildEnvironment} from './boot_modes_fixture/harness.mjs';
-import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+import {monitorWorkspaceMsvc} from './fixtures/monitor_workspace_msvc.mjs';
+const tracker=trackChild();
 await withHwinfoFixtureOutput(process.env.YMCC_SNAPSHOT_ENVELOPE_OUT,'snapshot-envelope',(out)=>{
  if(fs.readdirSync(out).length||/[%"\r\n]/.test(out))throw Error('Fresh ordinary fixture output required');
- const env=bootFixtureChildEnvironment(out);
+ const {vc,env}=monitorWorkspaceMsvc(out);
 const baseline = path.resolve(process.env.YMCC_SNAPSHOT_ENVELOPE_BEFORE || root + '/tools/fixtures/monitor_snapshot_envelope_before_20261017.inc');
 
 const main = fs.readFileSync(resolveHwinfoInput(sourceRoot + '/native/main.cpp'), 'utf8');
@@ -346,21 +347,22 @@ int main(int argc, char** argv) {
 `;
 fs.writeFileSync(out + '/snapshot-envelope.cpp', code);
 if(/[%\x22\r\n]/.test(process.env.YMCC_SNAPSHOT_ENVELOPE_REPLAY||''))throw Error('Invalid replay path');
-const batch = out + '/compile-run.bat';
-fs.writeFileSync(batch, [
-    '@echo off',
-    calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat'),
-    'if errorlevel 1 exit /b %ERRORLEVEL%',
-    `cl /nologo /std:c++20 /utf-8 /EHsc /W4 /MT /O2 "${out}/snapshot-envelope.cpp" /Fo"${out}/snapshot-envelope.obj" /Fe"${out}/snapshot-envelope.exe"`,
-    'if errorlevel 1 exit /b %ERRORLEVEL%',
-    `"${out}/snapshot-envelope.exe" "${out}/RESULT.json"${process.env.YMCC_SNAPSHOT_ENVELOPE_REPLAY ? ' "' + resolveHwinfoInput(process.env.YMCC_SNAPSHOT_ENVELOPE_REPLAY).replaceAll('\\', '/') + '"' : ''}`,
-    'exit /b %ERRORLEVEL%', ''
-].join('\r\n'));
-const run = spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', '""' + batch + '""'], {
-    cwd:out,env,windowsHide: true, windowsVerbatimArguments: true, encoding: 'utf8', timeout: 60000, maxBuffer: 4e6
-});
-fs.writeFileSync(out + '/COMPILE-RUN.log', (run.stdout || '') + (run.stderr || ''));
-assert.equal(run.status, 0, (run.stdout || '') + (run.stderr || ''));
+const replayArgs=process.env.YMCC_SNAPSHOT_ENVELOPE_REPLAY?[resolveHwinfoInput(process.env.YMCC_SNAPSHOT_ENVELOPE_REPLAY)]:[];
+const deadline=performance.now()+60000;
+function invoke(command,args){
+    const timeout=Math.floor(deadline-performance.now());
+    assert(timeout>0,'Snapshot envelope native budget exhausted');
+    const run=tracker.run(command,args,{cwd:out,env,windowsHide:true,encoding:'utf8',timeout,maxBuffer:4e6});
+    const log=(run.stdout||'')+(run.stderr||'');
+    fs.appendFileSync(path.join(out,'COMPILE-RUN.log'),log);
+    assert.equal(run.status,0,log.slice(-3200));
+}
+invoke(vc,['/nologo','/std:c++20','/utf-8','/EHsc','/W4','/MT','/O2','snapshot-envelope.cpp',
+           '/Fosnapshot-envelope.obj','/Fesnapshot-envelope.exe']);
+const linked=pinMonitorBuild(out,'snapshot-envelope');
+linked.releaseObject();
+invoke(path.join(out,'snapshot-envelope.exe'),[path.join(out,'RESULT.json'),...replayArgs]);
+linked.retire(false);
 const sha = value => crypto.createHash('sha256').update(value).digest('hex');
 fs.writeFileSync(out + '/SOURCE-PINS.json', JSON.stringify({
     root: sourceRoot, baseline, before: sha(before), after: sha(after), state: sha(state), pulse: sha(pulse),
@@ -370,4 +372,4 @@ fs.writeFileSync(out + '/SOURCE-PINS.json', JSON.stringify({
 const result = JSON.parse(fs.readFileSync(out + '/RESULT.json', 'utf8'));
 assert(result.ok);
 console.log(JSON.stringify({ ok: result.ok, assertions: result.assertions, serveComparisons: result.serveComparisons, pulseComparisons: result.pulseComparisons, replay: result.replay, operations: result.operations }, null, 2));
-});
+},{retainScratch:tracker.pending});

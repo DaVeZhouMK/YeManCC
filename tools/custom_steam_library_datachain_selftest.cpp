@@ -3602,6 +3602,58 @@ int wmain(int argc,wchar_t** argv) {
             const auto repaired=steamNativeGameInfoForDirectory(common/L"Owned Game");
             check(has(observe(),778801)&&repaired&&repaired->appId==778801,"Removing the conflicting manifest did not restore identity");
         });
+        run("discovery-producer-scan-native-unity",[&](const fs::path& p){
+            DiscoveryProducerFixture f(p);
+            const auto dir=f.steam/L"steamapps"/L"common"/L"残秽的我们", exe=dir/L"game.exe";
+            const auto data=dir/L"game_Data";
+            auto config=defaultLibraryConfig();
+            const auto scan=[&](int id=1788170){return scanOneGameDirectory(dir,5,config,{},id);};
+            textFile(exe,std::string(653824,'x'));
+            textFile(dir/L"UnityCrashHandler64.exe","inert");
+            check(scan()["primaryExecutable"].is_null(),"Crash handler alone is not Unity layout evidence");
+            textFile(dir/L"UnityPlayer.dll","inert");
+            check(scan()["primaryExecutable"].is_null(),"Missing matching data tree");
+            textFile(data/L"globalgamemanagers","inert");
+            const auto chosen=scan();
+            check(chosen["status"]=="ready"&&chosen["primaryExecutable"]==toUtf8(exe.wstring())&&
+                chosen["selectionSource"]=="native-steam-unity-layout"&&
+                chosen["candidates"][0]["pidCoordination"]["whitelistSuggested"]==false,"Native Unity player not resolved safely");
+            check(scan(0)["primaryExecutable"].is_null(),"Layout changed ordinary custom scanning");
+            textFile(data/L"StreamingAssets"/L"GSDK"/L"Worker.exe","inert");
+            check(scan()["primaryExecutable"]==toUtf8(exe.wstring()),"Embedded helper blocked Unity player");
+            textFile(dir/L"Other.exe","inert");
+            check(scan()["primaryExecutable"].is_null(),"Competing root ignored");
+            fs::remove(dir/L"Other.exe");
+            config["manualPrimary"][canonicalPathKey(dir)]={{"exe",toUtf8((dir/L"Missing.exe").wstring())}};
+            check(scan()["status"]=="manual-primary-missing","Manual lock bypassed");
+            const auto a1=dir.parent_path()/L"A1", world=a1/L"WorldApart.exe", tree=a1/L"WorldApart_Data";
+            textFile(world,std::string(653824,'x'));
+            textFile(tree/L"Plugins"/L"x86_64"/L"cefsubprocess.exe",std::string(653824,'x'));
+            textFile(tree/L"StreamingAssets"/L"ffmpeg~"/L"ffmpeg.exe",std::string(653824,'x'));
+            const auto observe=[&]{return scanOneGameDirectory(a1,5,config,{},4209920);};
+            textFile(tree/L"Plugins"/L"x86_64"/L"parfait_crash_handler.exe","inert");
+            textFile(tree/L"StreamingAssets"/L"ffmpeg~"/L"ffprobe.exe","inert");
+            textFile(tree/L"StreamingAssets"/L"GSDK"/L"A1HangCaptureWorker.exe","inert");
+            const auto ranked=observe();
+            check(ranked["primaryExecutable"]==toUtf8(world.wstring())&&ranked["candidates"].size()==6,
+                "Only genuine main candidate should win after helper demotion");
+            textFile(a1/L"UnityPlayer.dll","inert");
+            textFile(tree/L"globalgamemanagers","inert");
+            const auto resolved=observe();
+            check(resolved["primaryExecutable"]==toUtf8(world.wstring()),"Embedded helpers displaced WorldApart");
+            for(const auto* name:{L"ffmpeg",L"ffprobe",L"cefsubprocess",L"CrashUploader.Publish",L"parfait_crash_handler",
+                    L"bootstrapperCrashHandler",L"A1HangCaptureWorker",L"CrashLogsGenerator",L"codCrashHandler"}) {
+                const auto folder=p/L"utilities"/name, utility=folder/(std::wstring(name)+L".exe");
+                textFile(utility,std::string(653824,'x'));
+                const auto only=scanOneGameDirectory(folder,1,config,{});
+                check(only["primaryExecutable"].is_null()&&only["candidates"].size()==1&&
+                    only["candidates"][0]["score"]<=-70&&only["candidates"][0]["role"]!="main-game",
+                    ("Same-name utility folder promoted a helper: "+toUtf8(name)).c_str());
+            }
+            const auto title=p/L"utilities"/L"Crash Bandicoot";
+            textFile(title/L"Crash Bandicoot.exe",std::string(653824,'x'));
+            check(scanOneGameDirectory(title,1,config,{})["status"]=="ready","Ordinary title containing Crash blocked");
+        });
         if(GetEnvironmentVariableW(L"YMCC_DISCOVERY_NATIVE_ROOT_CONTROL",nullptr,0))
         run("discovery-producer-scan-native-installation-coverage",[&](const fs::path& p){
             DiscoveryProducerFixture f(p);

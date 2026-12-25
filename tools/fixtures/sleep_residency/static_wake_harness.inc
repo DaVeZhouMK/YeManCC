@@ -317,6 +317,36 @@ inline unsigned armedParserTests() {
             names==std::set<std::string>{"known device (001)"},"real numbered labels retain their exact identity");
     }
     {
+        DeviceObservation snapshot;
+        auto& inventory=snapshot.inventory;
+        inventory=inv;
+        inventory.nodes.front().labels.insert(L"unique alias");
+        Node other;other.id=L"USB\\other";other.dn=2;other.labels={L"other"};
+        inventory.nodes.push_back(other);
+        Node sibling;sibling.id=L"USB\\sibling";sibling.dn=3;sibling.labels={L"known device (002)"};
+        inventory.nodes.push_back(sibling);
+        std::vector<std::string> ordered;
+        std::vector<const Node*> resolved;
+        std::string error;
+        const auto parse=[&](const std::string& text){
+            return parseArmed(text,inventory,snapshot.armedNames,error,&ordered,&resolved,&inventory.unresolvedBases);
+        };
+        expect(parse("Unique Alias\nOTHER\nKnown Device (001)\nKnown Device\nKnown Device (002)")&&
+            resolved==std::vector<const Node*>{nullptr,&inventory.nodes[1],nullptr,nullptr,nullptr}&&
+            inventory.unresolvedBases==std::set<std::wstring>{L"known device"},"numbered ambiguity quarantines all aliases in either order");
+        bool armed=false;
+        expect(readDeviceArmedState(snapshot,"other","USB\\other",armed,error)&&armed,"unrelated unique armed identity survives");
+        expect(!readDeviceArmedState(snapshot,"unique alias","USB\\physical",armed,error)&&armed&&
+               error=="wake-armed-numbered-label-base-known","alias cannot prove a state or admit a write");
+        expect(!parse("Known Device (001)\nunknown")&&ordered.size()==5&&inventory.unresolvedBases.size()==1,
+               "unrelated unknown line still rejects atomically");
+        expect(parse("Known Device (001)")&&snapshot.armedNames.empty()&&resolved.size()==1&&!resolved.front()&&
+               !readDeviceArmedState(snapshot,"known device","USB\\physical",armed,error),
+               "numbered-only list cannot become false proof of disarm");
+        expect(readDeviceArmedState(snapshot,"other","USB\\other",armed,error)&&!armed,"unrelated disarm can still be confirmed");
+        expect(parse("NONE")&&inventory.unresolvedBases.empty()&&ordered.empty(),"next valid empty snapshot clears quarantine");
+    }
+    {
         Inventory aliases=inv;
         aliases.nodes.front().labels.insert(L"unique alias");
         aliases.nodes.push_back(node);

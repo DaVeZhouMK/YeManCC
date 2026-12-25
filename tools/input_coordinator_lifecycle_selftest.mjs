@@ -980,6 +980,15 @@ for(const [name,body]of [
  const changed=original.replace(anchor,()=>body+anchor);inert=replaceActualTransportSource(inert,original,changed,'actual-pipe-wire-observer');
  substitutions.push({symbol:'inputHostPipeIo',scope:'Original real owned-child pipe read/write, optional one captured ACK replay or one wire field corruption only. Production parser/classifier/HostSession untouched.',beforeSha256:sha(original),afterSha256:sha(changed)});
 }
+// Opt-in ROG Start receipt: supply PnP detail to the existing fake pipe,
+// not a successful Xbox verdict. The real slot/path/index verifier still runs.
+if(['late-hide-pending','late-hide-current','worker-cost','recovery-cost'].includes(suite)||reuseSuite==='late-hide-pending'){
+ const symbol='ymStartPipeSeamServe',original=extract(inert,symbol).code;
+ const before='    return true;',after='    if(responseOut && fixtureRogInitialPipeReceipt)fixtureRogInitialPipeReceipt(cmd,*responseOut);\n'+before;
+ const changed=replaceUniqueSourceText(original,before,after,'ROG initial fake pipe ACK');
+ inert=replaceActualTransportSource(inert,original,changed,'ROG initial fake pipe ACK');
+ substitutions.push({symbol,scope:'Existing fake pipe ACK only; opt-in ROG initial HELLO/PREPARE observations and inert Elite PnP detail.',beforeSha256:sha(original),afterSha256:sha(changed)});
+}
 // Adapt only the already-explicit successful hide seam. No journal is seeded
 // on failure or without the opt-in flag and actual TLS deferred debt.
 {

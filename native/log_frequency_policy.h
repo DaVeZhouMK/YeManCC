@@ -144,6 +144,61 @@ constexpr bool explicitLogFlag(std::string_view value) noexcept {
     return true;
 }
 
+// Only a fully marked stable frame may leave the virtual event history.
+// Failures are filtered by the caller before this policy is considered.
+template<class Json>
+bool virtualPeriodicFrame(const Json& row) {
+    const auto eq = [&](const char* key, int expected) {
+        const auto value=row.find(key);
+        return value!=row.end() && value->is_number_integer() && *value==expected;
+    };
+    return eq("formatVersion",2) && eq("frameScopeSchema",1) &&
+        row.contains("diagnosticOnly") && row["diagnosticOnly"]==true &&
+        row.contains("diagnosticRecoveryReoffer") && row["diagnosticRecoveryReoffer"]==false &&
+        !row.contains("frameTopologyOnlyV1") &&
+        row.contains("snapshotReason") && row["snapshotReason"]=="periodic";
+}
+
+// Repeated quarantine observations are detailed revisits, not a timer.
+// The caller keeps urgent failures in the event file. Never infer a repeat
+// from the event name, owner, or matching payload alone.
+template<class Json>
+bool virtualQuarantineRepeat(std::string_view event, const Json& row) {
+    if (event != "input-host-quarantine-endpoint-probe" &&
+        event != "input-host-quarantine-restore-held") return false;
+    const auto marker = row.find("quarantineRepeatSample");
+    if (marker == row.end() || !marker->is_boolean() || *marker != true) return false;
+    for (const auto* key : {"ok", "success"}) {
+        const auto value = row.find(key);
+        if (value != row.end() && (!value->is_boolean() || *value != true)) return false;
+    }
+    return true;
+}
+
+// Only a repeat already selected by the Native wait classifier. Keep
+// results and unfamiliar shapes in event history, even with a stale marker.
+template<class Json>
+bool virtualSwitchWaitRepeat(std::string_view event, const Json& row) {
+    const bool audit = event == "input-host-switch-audit";
+    const bool settle = event == "input-host-switch-settle";
+    const bool player = event == "input-host-player-start-work";
+    if (!audit && !settle && !player) return false;
+    const auto marker = row.find("switchWaitSample");
+    if (marker == row.end() || !marker->is_boolean() || *marker != true) return false;
+    for (const auto* key : {"ok", "success", "terminal", "outcome", "error", "errorCode", "result"})
+        if (row.contains(key)) return false;
+    const auto counter = [&](const char* key) {
+        const auto v = row.find(key);
+        return v != row.end() && (v->is_number_unsigned() ||
+            (v->is_number_integer() && v->template get<long long>() >= 0));
+    };
+    if (settle) return counter("deferMs") && counter("settleMs");
+    if (player) return row.contains("action") && row["action"] == "consuming";
+    const auto beat = row.find("beat");
+    return beat != row.end() && (*beat == "enqueue" || *beat == "throttled" ||
+        (*beat == "dequeue" && counter("waitedMs") && counter("deferCount")));
+}
+
 constexpr bool virtualPeriodicSample(std::string_view event) noexcept {
     return event == "input-idle-window" || event == "input-capture-tick-cost" ||
            event == "input-capture-ui-cost" || event == "system-xinput-heartbeat";

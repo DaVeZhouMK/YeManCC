@@ -994,7 +994,7 @@ def complete_fixture(out,run,fixture):
   opening=text.index('bool replaceExisting = true) {',flags)
   storage=[text[flags:opening]+extract(text[opening:],'bool replaceExisting = true) {')]
   storage+=[extract(text,s) for s in ['static bool sgWriteFileAtomic(', 'static bool startupParseJson(', 'static bool startupReadJsonFile(', 'static bool tdpRuntimeIdentityDocumentValid(', 'static bool publishTdpRuntimeIdentitySnapshot(']]
- storage.extend(['static ymcc::logging::BufferedDomainLog g_domainLogStreams[5];',extract(text,'static int domainLogStreamIndex(')])
+ storage.extend(['static ymcc::logging::BufferedDomainLog g_domainLogStreams[6];',extract(text,'static int domainLogStreamIndex(')])
  funcs=storage+[extract(text,s) for s in signatures];daemon=daemon_body(text);observe=extract(text,'ipc_on("tdp.observe",[](const json& a)->json {');start=text.index('const auto runShell = [](')
  stop=text.index('g_scopedShellRun=runShell;',start)
  public=extract(text,'ipc_on("shell.run", [runShell](const json& a){')

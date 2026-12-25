@@ -42,7 +42,7 @@ def main():
  check('all-21-current-PawnIO-assets-match-release-lock',sum(row['component']=='PawnIO' for row in lock['files'])==21 and all(digest(ROOT/row['fallbackPath'])==row['sha256'].lower() for row in lock['files'] if row['component']=='PawnIO'))
  # Compile the actual native descriptor and its pure CPU/board predicates with inert identity ports.
  source=(ROOT/'native/main.cpp').read_text(encoding='utf-8-sig')
- signatures=['static std::string ymccDmiNormalize(std::string value) {','static constexpr bool tdpCpuTokenEquals(std::string_view token, std::string_view expected) {','static constexpr std::string_view tdpRegistryIdentityText(std::string_view value) {','static constexpr bool tdpIsG3eCpu(std::string_view vendor, std::string_view processor) {','static constexpr bool tdpG3eOemRecipeBoard(std::string_view board) {','static json tdpExecutionCapability() {']
+ signatures=['static std::string ymccDmiNormalize(std::string value) {','static constexpr bool tdpCpuTokenEquals(std::string_view token, std::string_view expected) {','static constexpr std::string_view tdpRegistryIdentityText(std::string_view value) {','static constexpr bool tdpIsStandardArcG3(std::string_view processor) {','static constexpr bool tdpIsG3eCpu(std::string_view vendor, std::string_view processor) {','static constexpr bool tdpG3eOemRecipeBoard(std::string_view board) {','static json tdpExecutionCapability() {']
  slices={name:extract(source,name) for name in signatures}
  prelude=r'''#include <algorithm>
 #include <cctype>
@@ -73,6 +73,18 @@ static constexpr int tdpIntelDefaultPl2Offset=ymcc::capabilities::tdp::intelPl2O
   g_machineIdentity.deviceClass="unknown-device";cap=tdpExecutionCapability();check("unknown-model-never-invents-identity-or-watt-maximum",cap["capabilityCatalog"]["modelRegistered"]==false&&cap["capabilityCatalog"]["modelId"]==""&&cap["machineMaximumKnown"]==false&&cap["minPL1"]==2&&cap["maxPL1"]==200);
   g_machineIdentity.product="ms-1t91";g_machineIdentity.processor="Intel(R) Arc(TM) G3 Extreme";vendor="GenuineIntel";cap=tdpExecutionCapability();check("existing-precise-board-and-CPU-provider-ready-contract-retained",cap["selected"]==true&&cap["ready"]==true&&cap["provider"]=="msi-g3e-wmi"&&cap["minPL1"]==8&&cap["maxPL1"]==200&&cap["generation"]==7&&cap["deadlineTick"]==9000&&cap["pl2Offset"]==1);
   vendor.push_back('\0');cap=tdpExecutionCapability();check("existing-vendor-terminal-NUL-normalization-retained",cap["ready"]==true);
+  g_machineIdentity.processor="INTEL(R) ARC(TM) G3";cap=tdpExecutionCapability();
+  check("MS-1T91-1126-ordinary-G3-admits-existing-OEM-without-Extreme-label",cap["ready"]==true&&cap["selected"]==true&&cap["cpuFamily"]=="intel-arc-g3"&&cap["provider"]=="msi-g3e-wmi"&&cap["minPL1"]==8&&cap["pl2Offset"]==1&&cap["machineMaximumKnown"]==false);
+  g_machineIdentity.product="ONEXPLAYER 3";cap=tdpExecutionCapability();
+  check("G3-other-board-retains-default",cap["selected"]==false&&cap["provider"]=="default"&&cap["cpuFamily"]=="intel-arc-g3");
+  g_machineIdentity.product="MS-1T91";vendor="AuthenticAMD";cap=tdpExecutionCapability();
+  check("MS-1T91-ordinary-G3-wrong-vendor-denied",cap["selected"]==true&&cap["ready"]==false);
+  vendor="GenuineIntel";
+  for(const auto* bad:{"Intel Arc G30","Intel Arc G3 Pro","G3","Intel Core Ultra 7 258V",""}){
+    g_machineIdentity.processor=bad;cap=tdpExecutionCapability();
+    check("MS-1T91-lookalike-refused-without-fallback",cap["selected"]==true&&cap["ready"]==false&&cap["provider"]=="msi-g3e-wmi");
+  }
+  g_machineIdentity.processor="Intel(R) Arc(TM) G3 Extreme";
   vendor="AuthenticAMD";cap=tdpExecutionCapability();check("wrong-CPU-on-selected-board-is-not-ready-and-not-default-fallback",cap["selected"]==true&&cap["ready"]==false&&cap["provider"]=="msi-g3e-wmi");
   vendor="GenuineIntel";g_machineIdentity.product="OTHER-BRAND";cap=tdpExecutionCapability();check("same-CPU-other-board-keeps-default-transport",cap["selected"]==false&&cap["provider"]=="default"&&cap["minPL1"]==2&&cap["cpuFamily"]=="intel-arc-g3-extreme");
   check("registration-does-not-activate-other-capabilities-or-claim-hardware",!ymcc::capabilities::tdp::coreSwitchActive&&!ymcc::capabilities::tdp::voltageSchedulingActive&&!ymcc::capabilities::tdp::applyHcDeclaredLimits&&cap["capabilityCatalog"]["sourceLimitsApplied"]==false&&cap["capabilityCatalog"]["hardwareAcceptance"]==false);

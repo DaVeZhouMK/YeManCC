@@ -363,6 +363,8 @@ namespace ymcc::processEfficiency { inline constexpr auto createProcess = &offli
 static std::atomic<bool> g_externalPriorityPolicyEnabled{false};
 static std::atomic<std::uint64_t> g_sharedPowerSuspendSerial{0};
 static std::atomic<std::shared_ptr<const ymcc::externalpad::DesktopMouseLoan>> g_externalPriorityDesktopMouseLoan;
+static std::atomic<int> g_mousePolicyMode{1};
+static std::atomic<bool> g_desktopMouseBackendSelected{true};
 static bool nativeDesktopMouseSupported() { return g_machineIdentity.deviceClass=="HandheldCompanion.Devices.GPDWin5"; }
 struct OfflineMouseRequest {std::shared_ptr<const ymcc::externalpad::DesktopMouseLoan> externalLoan;};
 static std::atomic<std::shared_ptr<const OfflineMouseRequest>> g_nativeDesktopMouseRequest;
@@ -472,6 +474,28 @@ void run(const char* name, const std::function<void()>& test) {
 }
 int main() {
     using namespace offline;
+    run("maintenance deadline stays live across early reads, contention and immediate rearm", [] {
+        reset(false);
+        step(1000);
+        CHECK(g_externalPriority.nextTick==1500);
+        const auto reads=w.settingsReads;
+        for(ULONGLONG t=1008;t<1500;t+=8)step(t);
+        step(1499);
+        CHECK(g_externalPriority.nextTick==1500 && w.settingsReads==reads);
+        {
+            std::lock_guard<std::mutex> held(g_externalPriorityMx);
+            std::thread contender([] { step(1500); });
+            contender.join();
+        }
+        CHECK(g_externalPriority.nextTick==1500 && w.settingsReads==reads);
+        step(1500);
+        CHECK(g_externalPriority.nextTick==2000);
+        reset();
+        step(1000);step(1500);step(2000);
+        CHECK(g_externalPriority.cycleProcess && g_externalPriority.nextTick==0);
+        complete();step(2008);
+        CHECK(g_externalPriority.active && g_externalPriority.nextTick==2508);
+    });
     const auto ble=[](unsigned slot){
         const std::string id="HID\\{00001812-0000-1000-8000-00805F9B34FB}&DEV&VID_045E&PID_0B20&REV_0523&TEST&IG_00\\A&ABCD&0&0000";
         auto d=device(id,"",-1,slot);
@@ -1172,14 +1196,85 @@ int main() {
             step(2500);
             CHECK(g_externalPriority.active==!advanceDuringVerification);
             if(advanceDuringVerification){
+                CHECK(!g_externalPriority.returning && g_externalPrioritySourceMask.load()==0);
+                CHECK(g_externalPriorityVirtualSuspended.load() && w.durable.refreshPending);
+                CHECK(!g_externalPriorityDesktopMouseLoan.load() && w.launches==1);
+                const auto reads=w.snapshots;
+                step(2999);CHECK(w.snapshots==reads);
+                w.onSnapshot=[] { ++g_xinputTopologyEpoch; };step(3000);
+                CHECK(!g_externalPriority.active && !g_externalPriorityDesktopMouseLoan.load());
+                w.onSnapshot=[] { ++g_xinputTopologyEpoch; };step(3500);
                 CHECK(g_externalPriority.returning && g_externalPrioritySourceMask.load()==0);
                 CHECK(g_externalPriorityVirtualSuspended.load() && w.durable.refreshPending);
-                complete(); step(5500);
+                complete(); step(6500);
                 CHECK(!g_externalPriorityVirtualSuspended.load());
                 CHECK(std::count(w.events.begin(),w.events.end(),"mouse-reoffer")==1);
             } else {
                 CHECK(g_externalPrioritySourceMask.load()==2 &&
                     g_externalPrioritySourceTopology.load()==g_xinputTopologyEpoch.load());
+            }
+        }
+    });
+    run("Win5 203352 external mouse recovers from builtin topology race without another cycle", [] {
+        for(int scenario=0;scenario<8;++scenario){
+            reset();w.persona="disabled";w.host=false;
+            g_machineIdentity.deviceClass="HandheldCompanion.Devices.GPDWin5";
+            step(1000);step(1500);step(2000);complete();
+            const auto hidden=w.durable.hiddenPaths;
+            const auto saves=w.saves;
+            ++g_xinputTopologyEpoch;
+            w.onSnapshot=[] {++g_xinputTopologyEpoch;};
+            step(2500);
+            CHECK(g_externalPriority.reason=="win5-builtin-refresh-rechecking-external");
+            CHECK(!g_externalPriorityDesktopMouseLoan.load() && !g_externalPrioritySourceMask.load());
+            CHECK(g_externalPriorityVirtualSuspended.load() && !hidden.empty());
+            if(scenario==1)++g_sharedPowerSuspendSerial;
+            if(scenario==2)++w.power;
+            if(scenario==3)w.settings["ownership"]["externalControllerPriority"]=false;
+            if(scenario==4){w.devices.back().location="OTHER";++g_xinputTopologyEpoch;}
+            if(scenario==5)w.persona="elite";
+            if(scenario==6)w.snapshotOk=false;
+            step(scenario==7?4500:3000);
+            if(!scenario){
+                const auto loan=g_externalPriorityDesktopMouseLoan.load();
+                CHECK(g_externalPriority.active && loan && loan->root==externalRoot && !loan->externalOnly);
+                CHECK(g_externalPrioritySourceMask.load()==1 && g_externalPrioritySourceTopology.load()==g_xinputTopologyEpoch.load());
+                CHECK(w.launches==1 && w.saves==saves && w.durable.hiddenPaths==hidden);
+                CHECK(std::count(w.events.begin(),w.events.end(),"mouse-reoffer")==1);
+                step(3500);CHECK(g_externalPriorityDesktopMouseLoan.load()==loan && w.launches==1);
+            }else{
+                if(scenario==6){step(3500);w.snapshotOk=true;}
+                CHECK(!g_externalPriority.active && !g_externalPriorityDesktopMouseLoan.load());
+                CHECK(g_externalPriority.returning && g_externalPrioritySourceMask.load()==0);
+            }
+        }
+    });
+    run("Win5 exhausted topology race allows only one post-return retry", [] {
+        for(bool repeat:{false,true}){
+            reset();w.persona="disabled";w.host=false;
+            g_machineIdentity.deviceClass="HandheldCompanion.Devices.GPDWin5";
+            step(1000);step(1500);step(2000);
+            const auto race=[](ULONGLONG start){
+                complete();
+                for(unsigned j=1;j<=3;++j){
+                    w.onSnapshot=[] {++g_xinputTopologyEpoch;};
+                    step(start+j*500);
+                    CHECK(!g_externalPriorityDesktopMouseLoan.load());
+                }
+                CHECK(g_externalPriority.returning && !g_externalPriority.active);
+                complete();step(start+4500);
+                CHECK(!g_externalPriorityVirtualSuspended.load() && !externalPriorityHasDebt(w.durable));
+                for(unsigned j=1;j<=6;++j)step(start+4500+j*500);
+            };
+            race(2000);
+            CHECK(w.launches==3 && g_externalPriority.builtinHidden && g_externalPriority.topologyRetrySpent);
+            if(repeat){
+                race(9500);step(24000);
+                CHECK(w.launches==4 && !g_externalPriorityDesktopMouseLoan.load());
+                CHECK(g_externalPriority.state=="degraded");
+            }else{
+                complete();step(10000);
+                CHECK(g_externalPriority.active && g_externalPriorityDesktopMouseLoan.load() && w.launches==3);
             }
         }
     });

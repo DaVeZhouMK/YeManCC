@@ -1,6 +1,5 @@
 import { reactive, watch } from 'vue'
-import english from './en.json'
-import { englishStatus } from './status'
+import { presentationText } from './status'
 
 const key = 'ymcc.appearance.v1'
 function read(raw: string | null) {
@@ -10,20 +9,33 @@ function read(raw: string | null) {
     // Keep the retired XL preference at the largest available size.
     size: data?.size === 120 ? 110 : [90, 110].includes(data?.size) ? data.size : 100,
     font: [1, 2].includes(data?.font) ? data.font : 0,
-    lang: data?.lang === 'en' ? 'en' : 'zh-CN',
+    lang: data?.lang === 'ja' ? 'ja' : data?.lang === 'en' ? 'en' : 'zh-CN',
   }
 }
 function stored() {
   try { return localStorage.getItem(key) } catch { return null }
 }
 export const prefs = reactive(read(stored()))
+export function monitorLocale() {
+  return prefs.lang === 'ja' ? 'ja' : prefs.lang === 'en' ? 'en' : 'zh-CN'
+}
+// The dedicated HUD is a read-only peer. Do not start the settings writer there.
+export function followMonitorLocale() {
+  const sync = (event: StorageEvent) => {
+    if (event.key === key || event.key === null) prefs.lang = read(stored()).lang
+  }
+  window.addEventListener('storage', sync)
+  prefs.lang = read(stored()).lang
+  return () => window.removeEventListener('storage', sync)
+}
 export function applyAppearance() {
   const root = document.documentElement
   watch(prefs, ({size, font, lang}) => {
     root.lang = lang
     root.style.setProperty('--text-factor', String(size / 100))
     root.toggleAttribute('data-face', !!font)
-    root.style.setProperty('--face', font === 1 ? 'DengXian, Arial, sans-serif' : 'Georgia, SimSun, serif')
+    const mincho=lang==='ja' ? '"YMCC Mincho JP","Yu Mincho","YMCC Mincho SC"' : '"YMCC Mincho SC","YMCC Mincho JP","Yu Mincho"'
+    root.style.setProperty('--face', font === 1 ? 'DengXian, "Yu Gothic UI", Arial, sans-serif' : mincho+', "Noto Serif CJK SC", serif')
   }, {immediate: true})
   // A peer editor must not recreate a reset key or echo stale preferences.
   let syncing = false
@@ -45,13 +57,6 @@ export function applyAppearance() {
 }
 
 // Only displayed text passes here. Never change the model, IDs or IPC payloads.
-const labels: Record<string,string> = english
 export function uiText<T>(value: T): T | string {
-  if (typeof value !== 'string' || !/[\u3400-\u9fff]/.test(value) || prefs.lang !== 'en') return value
-  const clean = value.trim()
-  if (labels[clean]) return value.replace(clean, () => labels[clean])
-  if (/[/\\].*\.[a-z0-9]{2,5}$/i.test(clean)) return value
-  const status = englishStatus(clean)
-  if (status !== undefined) return value.replace(clean, () => status)
-  return value.replace(/[\u3400-\u9fff]+/g, word => labels[word] || word)
+  return presentationText(value, prefs.lang === 'ja' ? 'ja' : prefs.lang === 'en')
 }

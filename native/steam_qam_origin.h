@@ -4,7 +4,7 @@
 
 // The admitted gesture's window, not the foreground at worker dispatch.
 struct NativeSteamQamOrigin {
-    enum class Source { Foreground, SteamMain, YmccGame, YmccIdle, YmccUnknown };
+    enum class Source { Foreground, SteamMain, YmccGame, YmccIdle, YmccUnknown, NeptuneIdle };
     HWND window=nullptr;
     DWORD windowPid=0, windowThread=0, gamePid=0;
     ULONGLONG edgeTime=0, edgeTick=0, steamBirth=0, gameBirth=0, selection=0;
@@ -19,6 +19,7 @@ struct NativeSteamQamOrigin {
 
     const char* sourceName() const noexcept {
         switch(source){
+        case Source::NeptuneIdle:return "neptune-confirmed-idle";
         case Source::SteamMain:return "steam-foreground-main";
         case Source::YmccGame:return "ymcc-selected-game";
         case Source::YmccIdle:return "ymcc-confirmed-idle";

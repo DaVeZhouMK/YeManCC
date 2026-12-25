@@ -16,7 +16,9 @@ import { ensurePcieLinkSavings, pcieWriteAdmission, type PcieWriteAdmission } fr
 // 通用任务旧路径仍看是否存在；两个 SYSTEM 登录任务由 Native 核对固定定义。
 import { fs, shell, registry, proc, rtss, tdpDaemon, powerLifecycle, systemHibernate, type RunResult, type ShellIntentAdmission, type HibernateState, type PowerLifecycleState } from './api';
 import { invoke, on, isNativeRuntime } from './ipc';
-import { NATIVE_DEFAULT_SHORTCUTS, readControllerShortcutRules } from './controllerShortcutRules';
+import { DEFAULT_GAMEPAD_SETTINGS, NATIVE_DEFAULT_SHORTCUTS, type GamepadSettings } from './controllerDefaultTable';
+export type { GamepadSettings } from './controllerDefaultTable';
+export { syncSummonShortcutRules, oemKeysGet } from './controllerShortcutEditorApi';
 import { rtssIniValue, setRtssIniValue } from './rtssOverlay';
 import { getSettingsGeneration, assertSettingsGeneration, getSettingsRecoveryState, readSettingsSection, saveSettingsSection, setSettingsDirectory, updateSettings, loadSettings, loadScopedSettings, cachedSleepPowerPlanOptimizationEnabled } from './settingsRepository';
 import { captureBootPreferenceWrite, assertBootPreferenceOwner, type BootPreferenceContext, type BootPreferenceWrite } from './bootModeGlobalPreferences';
@@ -24,7 +26,6 @@ import { runTdpHardwareWrite, reconcileTdpPowerReady, reconcileTdpCapabilityRead
 import { tdpRuntimeStore } from './tdpRuntimeState';
 import { readPowerSourceMode, powerSourceBatteryPresent, refreshPowerSourceSnapshot } from './powerSource';
 import { beginTdpObservation, tdpErrorText, type TdpObservationContext, type TdpRequestSource } from './tdpStaticDiagnostics';
-import { OEM_EMPTY_SNAPSHOT, normalizeOemKeysSnapshot, type OemKeysSnapshot } from './controllerShortcutRules';
 import { readGamingHomeState, setGamingHomeStartup, type GamingHomeState, type GamingHomeRegistryPort, type GamingHomeSelection } from './gamingHomePolicy';
 
 // ── 可配置根目录（自测时可指向临时目录） ──
@@ -1114,31 +1115,6 @@ export async function restoreAllYemanTasks(submitted = captureTaskBatchPower()):
   return { imported, failed };
 }
 
-// 手柄/快捷键设置（后台手柄 LB+RB 呼出、双击B最小化、Start+D-pad 快捷调节）
-export interface GamepadSettings {
-  enabled: boolean;          // LB+RB 呼出窗口
-  bDoubleMinimize: boolean;  // 双击 B 最小化到托盘
-  startDoubleF7: boolean;    // 旧双击 Start → F7 兼容字段（默认预设已移除）
-  tdpShortcut: boolean;      // Start + 上/下 调节 TDP ±1W
-  fpsShortcut: boolean;      // Start + 左右 调节野蛮系统电源亮度 ±5，AC/DC 跟随当前供电
-  killGame: boolean;         // 选择 + B 长按 0.5s → 精确关闭实际识别的游戏进程
-  openKeyboard: boolean;      // 选择 + X 长按 0.5s → 打开 Windows 触摸键盘
-  returnDesktop: boolean;     // 选择 + A 组合按下瞬间 → 返回桌面
-  mouseToggle: boolean;       // 选择 + Y 长按 0.5s → 模拟鼠标开/关
-  mouseBackend: 'ymcc' | 'joyxoff'; // 设置页选择的模拟鼠标方案
-}
-const DEFAULT_GAMEPAD_SETTINGS: GamepadSettings = {
-  enabled: true,
-  bDoubleMinimize: true,
-  startDoubleF7: false,
-  tdpShortcut: true,
-  fpsShortcut: true,
-  killGame: true,
-  openKeyboard: true,
-  returnDesktop: true,
-  mouseToggle: true,
-  mouseBackend: 'ymcc',
-};
 export async function summonGet(permit = captureSharedPowerPublicationPermit()): Promise<GamepadSettings> {
   const native = isNativeRuntime === true;
   const retired = () => new Error('电源状态已变化，快捷设置读取已取消');
@@ -1160,25 +1136,6 @@ export async function summonGet(permit = captureSharedPowerPublicationPermit()):
     return { ...DEFAULT_GAMEPAD_SETTINGS };
   }
 }
-export async function syncSummonShortcutRules(container: { shortcutRules?: unknown },
-  permit = captureSharedPowerPublicationPermit()): Promise<GamepadSettings> {
-  if (!Array.isArray(container.shortcutRules)) throw new Error('已保存的快捷规则未能读取');
-  const retired = () => new Error('电源状态已变化，请重新同步快捷开关');
-  const current = () => permit ? permit.current() : isNativeRuntime !== true;
-  if (!current()) throw retired();
-  const reply = await invoke<{ ok: boolean; reason?: string; settings?: Partial<GamepadSettings> }>(
-    'summon.syncShortcutRules', { expectedRules: container.shortcutRules, ...permit?.wire });
-  if (!current() || reply?.reason === 'power-transition') throw retired();
-  if (reply?.ok !== true) throw new Error(reply?.reason === 'rule-conflict' ? '快捷规则已变更，请重试' : '原生快捷开关未能同步');
-  const settings = reply.settings;
-  const effective = readControllerShortcutRules(container);
-  if (!settings || !NATIVE_DEFAULT_SHORTCUTS.every(({ defaultKey }) =>
-    settings[defaultKey] === effective.some(rule => rule.origin === 'native-default' && rule.defaultKey === defaultKey && rule.enabled))) {
-    throw new Error('快捷开关回执不匹配');
-  }
-  return { ...DEFAULT_GAMEPAD_SETTINGS, ...settings };
-}
-
 export interface ShortcutRecordingState {
   active: boolean;
   reason: string;
@@ -1198,18 +1155,6 @@ export function setShortcutRecording(active: boolean, session: string, permit?: 
 /** Read only while the editor is recording; suppression is best-effort. */
 export function getShortcutRecordingState(session: string): Promise<ShortcutRecordingState> {
   return invoke<ShortcutRecordingState>('shortcut.recording.get', { session }, { timeoutMs: 1500 });
-}
-
-// ── 掌机专用键机型库（背部/专用按键清单）──
-// native oem.keys.get 由机器身份单源（familyId）+ 机型库提供；未实现/无适配时
-// fail-closed 返回空清单（supported=false），编辑器显示"不支持"，不伪造数据。
-export async function oemKeysGet(): Promise<OemKeysSnapshot> {
-  try {
-    const r = await invoke<OemKeysSnapshot>('oem.keys.get', {});
-    return normalizeOemKeysSnapshot(r);
-  } catch {
-    return OEM_EMPTY_SNAPSHOT;
-  }
 }
 
 // ── 冲突软件自动关闭：可编辑进程名列表 + 总开关 ──
@@ -1679,7 +1624,7 @@ export interface TdpExecutionCapability {
   provider: 'default' | 'msi-g3e-wmi';
   cpuVendorIdentity?: string;
   capabilityCatalog?: { libraryId: string; version: string; policySha256: string; modelId: string; modelRegistered: boolean; sourceLimitsApplied: boolean; hardwareAcceptance: false };
-  cpuFamily?: 'intel-arc-g3-extreme' | 'other-or-unverified';
+  cpuFamily?: 'intel-arc-g3' | 'intel-arc-g3-extreme' | 'other-or-unverified';
   selected: boolean;
   ready: boolean;
   minPL1: number;
@@ -2403,7 +2348,7 @@ async function setTdpObservedCore(
       } else {
         const nativeVendor = cpuVendorIdentity(capability.cpuVendorIdentity);
         const vendor = nativeVendor !== 'unknown' ? nativeVendor :
-          capability.cpuFamily === 'intel-arc-g3-extreme' ? 'intel' :
+          (capability.cpuFamily === 'intel-arc-g3' || capability.cpuFamily === 'intel-arc-g3-extreme') ? 'intel' :
           opts.vendor && opts.vendor !== 'unknown' ? opts.vendor : await detectVendor();
         // vendor 检测失败（AMD.txt/intel.txt 缺失且注册表读不到）时不能静默跳过：
         // 用户以为 TDP 已下发实际没动，且 YeManTdpCtl 也需要 vendor 才能选对 SMU 通道。
@@ -2635,10 +2580,11 @@ export async function setActiveScheme(guid: string = PW.YEMAN, isCurrent?: () =>
   await assertPowerWriteOwner(submitted);
   if (result.exitCode !== 0) throw new Error(`powercfg /setactive ${guid} 失败：${(result.stderr || result.stdout).trim() || 'exit ' + result.exitCode}`);
 }
-export async function setActiveSchemeForPowerScope(guid: string, powerScope: SharedPowerWriteScope, powerPublicationRevision?: number, refreshCurrentOnly = false): Promise<void> {
+export async function setActiveSchemeForPowerScope(guid: string, powerScope: SharedPowerWriteScope, powerPublicationRevision?: number, refreshCurrentOnly = false, cpuPolicyBatchId?: number): Promise<void> {
   const result = await invoke<{ ok: boolean; code: number; verified?: boolean }>('power.setActiveScheme', { scheme: guid, powerScope,
     ...(powerPublicationRevision === undefined ? {} : { powerPublicationRevision }),
     ...(refreshCurrentOnly ? { refreshCurrentOnly } : {}),
+    ...(validPolicyBatchId(cpuPolicyBatchId) ? { cpuPolicyBatchId } : {}),
   }, { timeoutMs: 5000 });
   if (result?.ok !== true || result.code !== 0 || (refreshCurrentOnly && result.verified !== true)) {
     throw new Error('电源方案激活失败或回执无效');
@@ -3088,7 +3034,12 @@ const OPTIONAL_CPU_PROFILE_SETTINGS = new Set<string>([
   PW.G_THROT,
 ]);
 
-async function applyPowerValueBatchStrict(ac: boolean, entries: Array<[string, number]>, power?: CpuPowerAdmission['power']): Promise<void> {
+// A Native diagnostic reference never grants a power write or changes its result.
+export type CpuPolicyTrace = { cpuPolicyBatchId?: number; latencyStatus?: string };
+function validPolicyBatchId(id: unknown): id is number {
+  return typeof id === 'number' && Number.isSafeInteger(id) && id > 0;
+}
+async function applyPowerValueBatchStrict(ac: boolean, entries: Array<[string, number]>, power?: CpuPowerAdmission['power'], trace?: CpuPolicyTrace, latencyHints = false): Promise<void> {
   if (entries.length === 0) return;
   const result = await registry.writePowerBatch(
     PW.YEMAN,
@@ -3097,7 +3048,14 @@ async function applyPowerValueBatchStrict(ac: boolean, entries: Array<[string, n
     entries.map(([setting, value]) => ({ setting, value: Math.trunc(value) })),
     power?.scope,
     power?.publication,
+    false,
+    latencyHints,
   );
+  if (latencyHints && trace) {
+    const status = result?.latencyStatus;
+    trace.latencyStatus = typeof status === 'string' && /^[a-z-]{1,40}$/.test(status) ? status : 'unconfirmed';
+  }
+  if (trace && validPolicyBatchId(result?.cpuPolicyBatchId)) trace.cpuPolicyBatchId = result.cpuPolicyBatchId;
   const failed = result?.failed;
   if (result?.ok === true && result.written === entries.length && Array.isArray(failed) && !failed.length) return;
   const prefix = `CPU 挡位参数写入失败（${ac ? 'AC' : 'DC'}）：`;
@@ -3275,6 +3233,8 @@ export async function applyPowerParams(p: PowerParams): Promise<boolean> {
 // Manual CPU controls and CPU floating share the native batch path. It performs
 // the same per-setting writes while also unlocking hidden processor settings.
 export interface CpuPowerAdmission {
+  /** Caller-local only: never reuse a different side's or request's trace. */
+  trace?: CpuPolicyTrace;
   /** Original publication for all CPU batches in this request. */
   power?: { scope: SharedPowerWriteScope; publication: number };
   /** Synchronous cached ownership, not a filesystem/device verification. */
@@ -3283,9 +3243,11 @@ export interface CpuPowerAdmission {
   maxMHz?: number;
 }
 export function applyManualPowerParams(p: PowerParams, admission?: CpuPowerAdmission): Promise<boolean> {
-  return applyCpuPowerParams(p, admission);
+  // The stable auto and manual sliders share this entry point. Native derives
+  // both hint targets from the same primary EPP; float trials never opt in.
+  return applyCpuPowerParams(p, admission, true);
 }
-async function applyCpuPowerParams(p: PowerParams, admission: CpuPowerAdmission = {}): Promise<boolean> {
+async function applyCpuPowerParams(p: PowerParams, admission: CpuPowerAdmission = {}, stablePolicy = false): Promise<boolean> {
   p = { ...p, ...(p.sides ? { sides: [...p.sides] } : {}) };
   const sides = p.sides ?? ['ac', 'dc'];
   if (!sides.length || sides.some(side => side !== 'ac' && side !== 'dc') || new Set(sides).size !== sides.length)
@@ -3314,7 +3276,9 @@ async function applyCpuPowerParams(p: PowerParams, admission: CpuPowerAdmission 
   const schedulers = [PW.G_SCHED1, PW.G_SCHED2, PW.G_SCHED3];
 
   async function writeSide(ac: boolean, entries: Array<[string, number]>): Promise<void> {
-    await applyPowerValueBatchStrict(ac, entries, admission.power);
+    const singleSide = sides.length === 1;
+    await applyPowerValueBatchStrict(ac, entries, admission.power, singleSide ? admission.trace : undefined,
+      stablePolicy && singleSide && !!admission.power);
   }
 
   if (applyAc) {
@@ -3396,7 +3360,7 @@ export async function setCoreModeDc(mode: CoreMode): Promise<void> {
   await setPowerValueIndexBestEffort(false, S, PW.G_HETERO, String(hetero));
   await setPowerValueIndexBestEffort(false, S, PW.G_SHORT, String(shortRun));
 }
-export async function setCoreModeForPowerScope(side: 'ac' | 'dc', mode: CoreMode, powerScope: SharedPowerWriteScope, powerPublicationRevision?: number): Promise<void> {
+export async function setCoreModeForPowerScope(side: 'ac' | 'dc', mode: CoreMode, powerScope: SharedPowerWriteScope, powerPublicationRevision?: number): Promise<number | undefined> {
   const [core, hetero, shortRun] = CORE_MAP[mode];
   const entries = [
     { setting: PW.G_CORE, value: core },
@@ -3409,6 +3373,7 @@ export async function setCoreModeForPowerScope(side: 'ac' | 'dc', mode: CoreMode
       !Array.isArray(result.failed) || result.failed.length !== 0) {
     throw new Error(`大小核调度参数未完整写入或未通过读回（${side.toUpperCase()}）`);
   }
+  return validPolicyBatchId(result.cpuPolicyBatchId) ? result.cpuPolicyBatchId : undefined;
 }
 // 读取当前大小核心调度模式（AC 或 DC）；读取不到/非标准组合返回 null
 export async function readCoreMode(ac: boolean): Promise<CoreMode | null> {

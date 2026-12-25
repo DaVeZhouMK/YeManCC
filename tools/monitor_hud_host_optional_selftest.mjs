@@ -49,6 +49,7 @@ mocks['src/bridge/settingsRepository.ts']+=`
  export function updateMonitorUnderlayWithReceipt(edit,select,confirm){return writeChecked(edit,select,confirm,MonitorUnderlayWriteConflict)}`;
 const startupOnly=args.includes('--startup-only'),withStartup=args.includes('--with-startup');
 const editedVisibilityWakeNames=['visibility-edit-wake-running','visibility-edit-wake-focused','visibility-edit-wake-always'];
+editedVisibilityWakeNames.push('visibility-edit-wake-bank-a-running','visibility-edit-wake-bank-a-focused','visibility-edit-wake-bank-a-always');
 const selectionArgs=args.filter(v=>v.startsWith('--startup-case=')),selectedStartup=selectionArgs[0]?.slice('--startup-case='.length);
 if(args.some(v=>v!=='--startup-only'&&v!=='--with-startup'&&!v.startsWith('--startup-case='))||new Set(args).size!==args.length||selectionArgs.length>1||startupOnly&&withStartup||selectionArgs.length&&(!selectedStartup||!startupOnly&&!withStartup)||withStartup&&!selectedStartup)throw Error('Unknown HUD fixture selection');
 const visibilityNames=['visibility-terminal','visibility-frame-rejection','visibility-frame-reply-before-suspend-notice','visibility-frame-error-before-suspend-notice','visibility-cadence','visibility-missing','visibility-hidden','visibility-repair-missed-suspend','visibility-transient','visibility-policy-hold','visibility-sleep','visibility-late-off','visibility-budget','visibility-healthy-reset','visibility-status-failure','visibility-foreign'];
@@ -87,7 +88,7 @@ if((startupOnly||withStartup)&&(!startupSelection||startupSelection.some(name=>g
  mocks['src/bridge/gamePolicyTarget.ts']=`export const getPolicyGame=()=>globalThis.__hudHostTest.policyGame??null;export const isPolicyGameCurrent=()=>globalThis.__hudHostTest.policyGameCurrent===true;`;
 }
 const compiledInputs={};
-const b=await build({metafile:true,stdin:{contents:"export {startMonitorHudHost} from './src/bridge/monitorHudHost.ts';export {normalizeMonitorOutput,monitorHudChoiceContext} from './src/bridge/monitorHudModel.ts';export {monitorOutputCoordinator,saveMonitorOutputPreferences,saveMonitorHudChoice} from './src/bridge/monitorOutput.ts';export {onSharedPowerLifecycle,getSharedPowerLifecycle,captureSharedPowerPublicationPermit} from './src/bridge/powerLifecycleState.ts';",resolveDir:root,loader:'ts'},bundle:true,platform:'node',format:'esm',write:false,plugins:[{name:'inert-host-io',setup(build){build.onLoad({filter:/\.ts$/},args=>{const key=path.relative(root,args.path).replaceAll('\\','/');const sourcePath=key==='src/bridge/desktopHudOwner.ts'&&process.env.YMCC_HUD_DESKTOP_SOURCE||key==='src/bridge/monitorOutput.ts'&&process.env.YMCC_HUD_OUTPUT_SOURCE||key==='src/bridge/monitorOutputCoordinator.ts'&&process.env.YMCC_HUD_COORDINATOR_SOURCE||key==='src/bridge/monitorHudHost.ts'&&process.env.YMCC_HUD_HOST_SOURCE||key==='src/bridge/monitorHudClock.ts'&&process.env.YMCC_HUD_CLOCK_SOURCE||args.path;const contents=mocks[key]??fs.readFileSync(sourcePath,'utf8');compiledInputs[args.path]={kind:mocks[key]?'synthetic-port':'production',sourcePath:mocks[key]?undefined:sourcePath,sha256:crypto.createHash('sha256').update(contents).digest('hex')};return {contents,loader:'ts',resolveDir:path.dirname(args.path)}})}}]});
+const b=await build({metafile:true,stdin:{contents:"export {startMonitorHudHost} from './src/bridge/monitorHudHost.ts';export {normalizeMonitorOutput,monitorHudChoiceContext} from './src/bridge/monitorHudModel.ts';export {monitorOutputCoordinator,saveMonitorOutputPreferences,saveMonitorHudChoice,saveMonitorHudTemplate} from './src/bridge/monitorOutput.ts';export {onSharedPowerLifecycle,getSharedPowerLifecycle,captureSharedPowerPublicationPermit} from './src/bridge/powerLifecycleState.ts';",resolveDir:root,loader:'ts'},bundle:true,platform:'node',format:'esm',write:false,plugins:[{name:'inert-host-io',setup(build){build.onLoad({filter:/\.ts$/},args=>{const key=path.relative(root,args.path).replaceAll('\\','/');const sourcePath=key==='src/bridge/desktopHudOwner.ts'&&process.env.YMCC_HUD_DESKTOP_SOURCE||key==='src/bridge/monitorOutput.ts'&&process.env.YMCC_HUD_OUTPUT_SOURCE||key==='src/bridge/monitorOutputCoordinator.ts'&&process.env.YMCC_HUD_COORDINATOR_SOURCE||key==='src/bridge/monitorHudHost.ts'&&process.env.YMCC_HUD_HOST_SOURCE||key==='src/bridge/monitorHudClock.ts'&&process.env.YMCC_HUD_CLOCK_SOURCE||args.path;const contents=mocks[key]??fs.readFileSync(sourcePath,'utf8');compiledInputs[args.path]={kind:mocks[key]?'synthetic-port':'production',sourcePath:mocks[key]?undefined:sourcePath,sha256:crypto.createHash('sha256').update(contents).digest('hex')};return {contents,loader:'ts',resolveDir:path.dirname(args.path)}})}}]});
 for(const input of Object.keys(b.metafile.inputs)){const resolved=path.resolve(root,input);if(!compiledInputs[resolved]&&fs.existsSync(resolved))compiledInputs[resolved]={kind:'production',sha256:crypto.createHash('sha256').update(fs.readFileSync(resolved)).digest('hex')};}emitArtifact('HOST-COMPILED-INPUTS.json',JSON.stringify(compiledInputs,null,2));
 const cases=[];let host;
 const now=Date.now(),runId='a'.repeat(32),peer={connection:'1',runId,connected:true};
@@ -273,6 +274,15 @@ try{
     assert.equal(saved.ymccVisibility,target);
     assert.equal(f.settings.rtss.monitorOutput.ymcc.visibility,target);
     assert.equal(creates(),1,'a presentation edit must not rebuild the window');
+    const bank=name.includes('-bank-a-')?'A':'B';
+    if(bank==='A'){
+     const switched=await m.saveMonitorHudTemplate('A',(saved.ymccTemplateRevision??0)+1,current=>current.ymccTemplate==='B');
+     assert.equal(switched?.ymccTemplate,'A');
+     assert.equal(switched.ymccVisibility,target);
+     assert.equal(switched.ymcc.visibility,target);
+     await flush(64);
+     assert.equal(creates(),1,'template change must not recreate the HUD');
+    }
     const hold={...f.power,phase:'suspended',hardwareWritesAllowed:false,generation:2,suspendSerial:2,publicationRevision:2,observedNotificationSequence:2};
     await publish(hold);
     f.native=null;f.emit('desktopHud.closed',first);await flush(48);
@@ -284,6 +294,7 @@ try{
     assert(frames.length>0);
     for(const frame of frames){
      assert.equal(frame.hudId,f.native.id);
+     assert.equal(f.settings.rtss.monitorOutput.ymccTemplate,bank);
      assert.equal(frame.frame.preferences.ymcc.visibility,target,'recreated HUD used a stale presentation policy');
      assert.equal(frame.frame.policyGame,target==='always'?undefined:null);
     }

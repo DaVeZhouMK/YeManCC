@@ -683,7 +683,11 @@ await check('读取新配置不启用、不写硬件；默认掌机55/30与AC120
  const isolated=clone(await schedule.getContinuousPerformanceSnapshot('effective',undefined,()=>{throws++;throw Error('PRIVATE diagnostic unavailable');}));
  assert.equal(throws,8);assert.deepEqual(isolated,plain);assert.equal(JSON.stringify(settings),before);assert.equal(writes.length,0);
 });
-await check('手动/自动共用当前侧TDP；当前侧CPU写入不污染DC',async()=>{const s=await schedule.getContinuousPerformanceSnapshot();const result=await schedule.updateContinuousPerformanceControls(s.identity,{mode:'manual',tdp:28,manual:{frequencyMHz:3100,aggressiveness:63,turbo:false}});assert.equal(result.bank.tdp,28);assert.equal(result.bank.manual.frequencyMHz,3100);assert.equal(result.controls.dc.tdp,30);const cpu=writes.filter(w=>w.kind==='cpu').at(-1);assert.deepEqual(Array.from(cpu.sides),['ac']);assert.equal(cpu.acMinState,62);assert.equal(cpu.acTurbo,false);const r=await schedule.updateContinuousPerformanceControls(result.identity,{mode:'auto'});assert.equal(r.bank.tdp,28);assert.equal(r.bank.manual.frequencyMHz,3100)});
+await check('手动/自动共用当前侧TDP；当前侧CPU写入不污染DC',async()=>{const s=await schedule.getContinuousPerformanceSnapshot();const result=await schedule.updateContinuousPerformanceControls(s.identity,{mode:'manual',tdp:28,manual:{frequencyMHz:3100,aggressiveness:63,turbo:false}});assert.equal(result.bank.tdp,28);assert.equal(result.bank.manual.frequencyMHz,3100);assert.equal(result.controls.dc.tdp,30);const cpu=writes.filter(w=>w.kind==='cpu').at(-1);assert.deepEqual(Array.from(cpu.sides),['ac']);assert.equal(cpu.acMinState,62);assert.equal(cpu.acTurbo,false);
+ const manual=performanceReceipts.findLast(row=>row.event==='performance.manual-cpu').detail;
+ assert.equal(manual.requestedMode,'ac');assert.equal(manual.maxMHz,3100);assert.equal(manual.minState,62);
+ assert.equal(manual.eppIndex,37);assert.equal(manual.turboIndex,0);assert.equal(manual.activationReceipt,'command-ack');
+ const r=await schedule.updateContinuousPerformanceControls(result.identity,{mode:'auto'});assert.equal(r.bank.tdp,28);assert.equal(r.bank.manual.frequencyMHz,3100)});
 await check('无游戏/无GPU/无帧率时手动倾向照常写CPU，最右限制最左放开且不改另一侧',async()=>{
  const before=await schedule.getContinuousPerformanceSnapshot(),prior=clone(before.bank),dc=clone(before.controls.dc);
  for(const [bias,freq,aggr,turbo] of [[100,1200,10,false],[0,0,100,true],[50,2900,55,true]]){

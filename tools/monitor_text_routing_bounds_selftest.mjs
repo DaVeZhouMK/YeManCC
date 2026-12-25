@@ -1,6 +1,6 @@
 // Actual folded view versus the frozen view, including unterminated bounded
 // bytes, embedded zeros, non-ASCII bytes, large offsets and lvalue mutation.
-import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {spawnSync} from 'node:child_process';import crypto from 'node:crypto';
+import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {trackChild} from './fixtures/monitor_native_publication.mjs';import crypto from 'node:crypto';
 import {withHwinfoFixtureOutput,retireMonitorScratch,withFinalCheck,monitorReportJson,resolveHwinfoInput} from './fixtures/hwinfo_fixture_output.mjs';
 import {monitorWorkspaceMsvc} from './fixtures/monitor_workspace_msvc.mjs';
 import {createFixtureCaseScratch} from './boot_modes_fixture/harness.mjs';
@@ -46,12 +46,13 @@ int main(int argc,char**argv){if(argc!=2)return 2;json checks=json::array();auto
  std::ofstream(argv[1])<<json({{"ok",true},{"checks",checks.size()},{"cases",checks},{"hardwareReads",false}}).dump(2);std::cout<<"TEXT_ROUTING_BOUNDS "<<checks.size()<<" checks\n";
 }
 `;
+const child=trackChild();
 withHwinfoFixtureOutput(explicit,'text-routing-bounds',(owner,_env,measure)=>{
  const scratch=createFixtureCaseScratch(owner);
  return withFinalCheck(()=>{
   const dir=scratch.root,{vc,env}=monitorWorkspaceMsvc(dir);
   const run=(exe,args)=>{
-   const result=spawnSync(exe,args,{cwd:dir,env,encoding:'utf8',windowsHide:true,timeout:45000,maxBuffer:2097152});
+   const result=child.run(exe,args,{cwd:dir,env,encoding:'utf8',windowsHide:true,timeout:45000,maxBuffer:2097152});
    assert.ifError(result.error);
    assert.equal(result.status,0,(result.stdout+result.stderr).slice(-1600));
   };
@@ -64,5 +65,5 @@ withHwinfoFixtureOutput(explicit,'text-routing-bounds',(owner,_env,measure)=>{
   Object.assign(result,{referenceOnly:reference,beforeSha256:pins[0],headerSha256:pins[1]});
   if(explicit)fs.writeFileSync(path.join(owner,'TEXT-BOUNDS-RESULT.json'),monitorReportJson(result),{flag:'wx'});
   console.log(JSON.stringify({checks:result.checks,referenceOnly:reference,headerSha256:pins[1]}));
- },()=>retireMonitorScratch(scratch,measure));
-});
+ },()=>{if(!child.pending())retireMonitorScratch(scratch,measure);});
+},{retainScratch:child.pending});

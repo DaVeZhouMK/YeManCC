@@ -5304,12 +5304,14 @@
       const s = window.settingsStore;
       if (!s || typeof s.GetClientSetting !== 'function' || typeof SteamClient?.Settings?.SetSetting !== 'function') fail('live-api-unavailable');
       const specs = {
+        controllerconnect_notification_toast: ['boolean'],
         enable_overlay: ['boolean'], overlay_fps_counter_corner: ['number',0,6,true],
         overlay_fps_counter_detail_level: ['number',1,4,true], overlay_fps_counter_scale_factor: ['number',.2,1.4],
         overlay_fps_counter_saturation_factor: ['number',0,1], overlay_fps_counter_bgopacity: ['number',0,1],
       };
       const keys = request.operation === 'settings.get' ? request.keys : Object.keys(request.values || {});
       if (!Array.isArray(keys) || !keys.length || keys.length>6 || new Set(keys).size!==keys.length) fail('invalid-steam-settings');
+      if(keys.includes('controllerconnect_notification_toast') && keys.length!==1) fail('invalid-steam-settings');
       const before = {}, desired = {};
       for (const key of keys) {
         const spec=specs[key];if(!spec)fail('invalid-steam-settings');

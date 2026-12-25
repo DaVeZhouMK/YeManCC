@@ -26,10 +26,14 @@ const reset=section(refresh,'    if (targetChanged || virtualTargetChanged || ta
 const imu=match(/ymcc::controllerPersona::motionTouchOutput\(inputHostPersona\(\)\) && gyroSubmitAllowed &&[\s\S]*?std::isfinite\(orientationZ\)\)\)/g,main);
 const fields=section(main,'    frameContent.imuAdmitted = imuAdmitted;','    // 背键屏蔽同样经生产函数');
 const ack=section(main,'                    const bool sensorCurrent=','                        ((frameSubmission.controllerMotion')+'true;';
+const triggerCall=section(main,'    const char* motionTriggerGate = nullptr;','    const ULONGLONG now =');
+const admission=section(main,'    if (g_realStickTest.enabled && !g_realStickTestAdmissionLogged) {','    if (!controllerMotionRoute && g_gm &&');
+const ownerWire=section(admission,'            {"targetGyroEnabled",','            {"targetStick",');
+const triggerWire=section(main,'                {"motionTriggered", motionTriggered},','                {"motionEnabled",');
 const types=['RealStickTestConfig','MotionSensorFrame','MotionContribution','MergedVirtualPadFrame'].map(n=>extract(main,n,'struct'));
 const funcs=['ascii_lower','trim_ascii','inputCaptureSteamControlsMotion','inputCaptureMotionTriggerPressed','inputCaptureMotionTriggered','inputHostClampShort','inputCaptureHcSteering','inputCaptureHcSteeringAxisResolvesYaw','inputCaptureApplyCustomSensitivity','inputCaptureProcessMotionContribution','inputHostApplyAxisModifiers','inputHostNormalizeAxis'].map(n=>extract(main,n));
 const blends=['FocusStickBlend','FocusFrameContent'].map(n=>extract(virtual,n,'struct')).concat(['focusIsolationBlendStick','focusIsolationAssembleFrame'].map(n=>extract(virtual,n)));
-let cpp=harness.replace('// PRODUCTION_CONFIG',types.map(x=>x.code).join('\n')).replace('// PRODUCTION_FUNCTIONS',funcs.map(x=>x.code).join('\n')).replace('// PRODUCTION_BLEND',blends.map(x=>x.code).join('\n')).replace('// PRODUCTION_READ_STRING',readString).replace('// PRODUCTION_ACTION',action).replace('// PRODUCTION_RESET',reset).replace('// PRODUCTION_IMU_ADMISSION',imu).replace('// PRODUCTION_ACK',ack).replace('// PRODUCTION_IMU_FIELDS',fields);
+let cpp=harness.replace('// PRODUCTION_OWNER_WIRE',ownerWire).replace('// PRODUCTION_TRIGGER_CALL',triggerCall).replace('// PRODUCTION_TRIGGER_WIRE',triggerWire).replace('// PRODUCTION_CONFIG',types.map(x=>x.code).join('\n')).replace('// PRODUCTION_FUNCTIONS',funcs.map(x=>x.code).join('\n')).replace('// PRODUCTION_BLEND',blends.map(x=>x.code).join('\n')).replace('// PRODUCTION_READ_STRING',readString).replace('// PRODUCTION_ACTION',action).replace('// PRODUCTION_RESET',reset).replace('// PRODUCTION_IMU_ADMISSION',imu).replace('// PRODUCTION_ACK',ack).replace('// PRODUCTION_IMU_FIELDS',fields);
 assert(!cpp.includes('// PRODUCTION_'));
 receipt.extracted=types.concat(funcs,blends).map(({code,...x})=>x);save();
 const envCmd=path.join(out,'compiler-env.cmd');fs.writeFileSync(envCmd,'@call "C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat" >nul\r\n@set\r\n');
@@ -43,7 +47,9 @@ function execute(name,text,expectedFailure=''){
 function once(s,a,b){assert.equal(s.split(a).length,2,'mutation must be unique');return s.replace(a,b);}
 try{
  execute('current',cpp);
- execute('legacy-local-trigger',once(cpp,'g_realStickTest.steamControlled || !g_realStickTest.motionActionEnabled','!g_realStickTest.motionActionEnabled'),'Steam bypasses all local trigger modes');
+ execute('legacy-local-trigger',once(cpp,'if (g_realStickTest.steamControlled) {','if (false) {'),'Steam bypasses all local trigger modes');
+ execute('wrong-trigger-log',once(cpp,'*gate = "steam-controlled";','*gate = "hold";'),'Steam trigger receipt');
+ execute('wrong-admission-owner',once(cpp,'g_realStickTest.steamControlled ? "steam" : "ymcc"','"ymcc"'),'Steam admission owner');
  execute('legacy-local-contribution',once(cpp,'!g_realStickTest.steamControlled && g_realStickTest.motionActionEnabled','g_realStickTest.motionActionEnabled'),'Steam cannot produce a local motion contribution');
  for(const s of sources)assert.equal(hash(fs.readFileSync(s.path)),s.sha256,'source drift: '+s.path);
  receipt.status='PASS';receipt.finishedAt=new Date().toISOString();save();console.log('Evidence: '+out);

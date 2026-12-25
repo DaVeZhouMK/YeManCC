@@ -2,12 +2,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
-import {spawnSync} from 'node:child_process';
+import {trackChild} from './fixtures/monitor_native_publication.mjs';
+import {pinMonitorBuild} from './fixtures/baseline_build_storage.mjs';
 import {extract} from './fixtures/legion_motion_consumer/extract_main.mjs';
 import {monitorWorkspaceMsvc} from './fixtures/monitor_workspace_msvc.mjs';
 import {withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
 
 assert.equal(process.argv.length,2);
+const tracker=trackChild();
 await withHwinfoFixtureOutput(null,'session-cleanup',out=>{
   const mainPath='native/main.cpp',fixturePath='tools/fixtures/virtual_target_return_cold_execution/fixture.cpp';
   const main=fs.readFileSync(mainPath,'utf8'),fixture=fs.readFileSync(fixturePath,'utf8');
@@ -77,7 +79,7 @@ namespace markerCheck {
 }
 int main(){
     markerCheck::verify();
-    const std::vector<std::string> query{"pads-release","cancel-game-recovery","resume-owned","sg-query"};
+    const std::vector<std::string> query{"debug-retire","pads-release","cancel-game-recovery","resume-owned","sg-query"};
     const std::vector<std::string> end{"decky-fence","input-exit-seal","pads-close","existing-exit-worker","flush"};
     for(int variant=0;variant<4;variant++){
         sessionCalls.clear();g_sgCleanupDone=false;
@@ -133,14 +135,17 @@ int main(){
 `);
   const {vc,env}=monitorWorkspaceMsvc(out);
   const run=(command,args,timeout)=>{
-    const child=spawnSync(command,args,{cwd:out,env,windowsHide:true,encoding:'utf8',timeout,maxBuffer:2e6});
+    const child=tracker.run(command,args,{cwd:out,env,windowsHide:true,encoding:'utf8',timeout,maxBuffer:2e6});
     assert.ifError(child.error);
     if(child.status!==0)throw Error((child.stdout+child.stderr).slice(-2500));
     return child.stdout;
   };
   run(vc,['/nologo','/std:c++20','/utf-8','/EHsc','/W4','/I'+path.resolve('deps/json'),'control.cpp','/Focontrol.obj','/Fecontrol.exe'],45000);
+  const linked=pinMonitorBuild(out,'control');
+  linked.releaseObject();
   const result=run(path.join(out,'control.exe'),[],10000);
+  linked.retire(false);
   assert(result.startsWith('PASS session end, 32 concurrent pairs:'));
   assert(fs.readFileSync(mainPath,'utf8')===main&&fs.readFileSync(fixturePath,'utf8')===fixture,'Source changed');
   console.log(result);
-});
+},{retainScratch:tracker.pending});

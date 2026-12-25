@@ -41,6 +41,17 @@
         "Controllers/Steam/NeptuneController.cs"
       ],
       "origin": "valve-neptune-physical-hid"
+    },
+    {
+      "id": "controller.input.sony-dual.standard",
+      "kind": "SonyDual",
+      "sourceAliases": ["sony-dual-hid"],
+      "requiresConnectedMask": false,
+      "frozenReferences": [
+        "Controllers/IController.cs",
+        "Controllers/SDL/DualSenseController.cs"
+      ],
+      "origin": "sony-dualsense-physical-hid"
     }
   ],
   "scope": [

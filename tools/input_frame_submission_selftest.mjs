@@ -93,12 +93,12 @@ function publishLatest(receipt){
 const identity=p=>({path:fs.realpathSync(p),bytes:fs.statSync(p).size,sha256:sha(fs.readFileSync(p))});
 let phase='freeze';
 try{
-const headerNames=['native/neptune_gamepad.h','native/neptune_input_protocol.h','native/input_frame_submission.h','native/touch_haptic_dispatch.h','native/game_feedback_receipt.h','native/controller_hid_source_lane.h',
+const headerNames=['native/sony_dual_surface.h','native/sony_dual_motion.h','native/neptune_gamepad.h','native/neptune_input_protocol.h','native/input_frame_submission.h','native/touch_haptic_dispatch.h','native/game_feedback_receipt.h','native/controller_hid_source_lane.h',
   'native/input_host_recovery_health.h','native/controller_axis_calibration.h','native/win5_menu_shortcut_policy.h',
   'native/windows_motion_submission.h','native/legion_motion_source.h','native/virtual_output_status.h',
   'native/controller_persona.h','native/canonical_frame_fingerprint_memo.h','native/msi_virtual_report_diagnostic.h','native/input_host_shared_power.h','native/input_host_compact_frame_reply.h','native/sleep_power_state.h','native/sleep_power_observation.h','native/sleep_power_revocation.h','deps/json/json.hpp'];
 const names=['tools/fixtures/unified_controller_input/before.json','tools/fixtures/unified_controller_input/fixture.inc',
-  ...controllerInputFixtureInputs,...headerNames,'native/screen_touchpads.h','native/main.cpp','tools/fixtures/input_frame_submission_fixture.cpp',
+  ...controllerInputFixtureInputs,...headerNames,'native/sony_dual_virtual.h','native/sony_dual_feedback.h','native/virtual_switch_verification_runtime.h','native/screen_touchpads.h','native/main.cpp','tools/fixtures/input_frame_submission_fixture.cpp',
   'tools/input_frame_submission_selftest.mjs','tools/fixtures/msi_owned_return_retired_io/source-binding.mjs'];
 const bytes=new Map(names.map(n=>[n,fs.readFileSync(sourcePath(n))]));
 const main=bytes.get('native/main.cpp').toString('utf8').replace(/\r\n/g,'\n');
@@ -140,7 +140,22 @@ assert(screenSource.includes(screenJson),'EXACT_ACTUAL_SCREEN_JSON');
 bindings.push({symbol:'actual inline snapshotJson',file:'native/screen_touchpads.h',sha256:sha(screenJson),exact:true});
 const compactControlDeclarations=['static std::string g_inputHostFrameReplyBinding;','static bool g_inputHostCompactFrameRequest = false;'];
 assert(compactControlDeclarations.every(value=>main.includes(value)),'ACTUAL_COMPACT_CONTROL_DECLARATIONS');
+const dualVirtual=bytes.get('native/sony_dual_virtual.h').toString('utf8').replace(/\r\n/g,'\n');
+const dualFeedback=bytes.get('native/sony_dual_feedback.h').toString('utf8').replace(/\r\n/g,'\n');
+const switchRuntime=bytes.get('native/virtual_switch_verification_runtime.h').toString('utf8').replace(/\r\n/g,'\n');
 const parts={
+  ACCEPTED_SOURCE:block(switchRuntime,'switch accepted source type','struct AcceptedSource {','// VC-ROG-OFF-BASELINE-'),
+  ACCEPTED_GUARD:block(switchRuntime,'actual switch ticket and current-source acceptance','static bool readCurrent(','static bool acceptedSourceCurrentLocked('),
+  HEALTH_DURATION:main.match(/^static constexpr ULONGLONG kRecoveryHealthyCompleteMs = \d+;$/m)?.[0],
+  DUAL_GATES:block(dualVirtual,'actual Sony trigger and surface ownership','struct TriggerGate {','inline void retire()'),
+  DUAL_EFFECTS:block(dualFeedback,'actual Sony effects eligibility','inline bool currentFrame(const InputFrameSubmission& f)','inline void accepted('),
+  DUAL_PROOF:block(submit,'actual Sony motion proof','    bool dualMotion=false;','    bool accepted = false;'),
+  TRANSPORT_TYPES:[block(screenSource,'original touch transport reasons','enum class NativeTransportReason :','inline const char* nativeTransportReasonName'),
+    extract(screenSource,'struct','NativeTransportObservation','native/screen_touchpads.h',bindings)].join('\n'),
+  TOUCH_READY:block(submit,'transport before device merge','        const ymcc::screenpads::NativeTransportObservation touchTransport{','        frameContent.touchpads=ymcc::screenpads::snapshot('),
+  DUAL_MERGE:block(submit,'actual Sony pre-serialization merge','        if(frameSubmission.sample.sonyRevision) {\n            const auto* dualPersona=', '        effectiveContent.touchpads=frameContent.touchpads;'),
+  HEALTH_SOURCE:fn('inputHostRecoveryHealthSource'),
+  UI_NEUTRAL:block(submit,'actual foreground neutral proof','                bool expectedUiNeutral = false;', '                const bool currentSourceAccepted='),
   SCREENPAD_TYPES:[screenContact,screenSnapshot,screenJson].join(String.fromCharCode(10)),
   FAST_RECEIPT:struct('InputHostFastReceipt'),
   COMPACT_GLOBALS:compactControlDeclarations.join(String.fromCharCode(10)),
@@ -159,7 +174,7 @@ const parts={
     fn('c6aAppendUInt'),fn('c6aAppendInt'),fn('c6aAppendJsonValue'),fn('focusIsolationBuildTypedSubmitText')].join('\n'),
   HASH:[fn('inputHostCryptoProvider'),fn('inputHostSha256'),fn('inputHostCanonicalFrameHash')].join('\n'),
   NORMALIZE_AXIS:fn('inputHostNormalizeAxis'),
-  SNAPSHOT_GUIDE:block(readState,'actual physical snapshot and Guide capture','        g_inputCaptureGamepadSnapshot = {live, pad, g_xinputPrimarySlot, admittedMask, std::string(inputSource)};','        g_inputCaptureGamepadSnapshot.readAttemptSequence='),
+  SNAPSHOT_GUIDE:block(readState,'actual physical snapshot and Guide capture','        g_inputCaptureGamepadSnapshot = {live, pad, dualVirtual?4u:g_xinputPrimarySlot, admittedMask, std::string(inputSource)};','        g_inputCaptureGamepadSnapshot.readAttemptSequence='),
   GUIDE_ASSEMBLY:block(submit,'actual Guide composition before final frame','    XINPUT_GAMEPAD outputPad = pad;','    // G19/HC parity:'),
   TRIGGER_FALLBACK:block(submit,'actual combined trigger projection before fresh neutral','    XINPUT_GAMEPAD calibrationPad = rawPad;','    // HC does not publish a non-neutral target'),
   OPENING_CHECK:[main.match(/^static constexpr int kInputHostFreshNeutralFramesRequired = \d+;$/m)[0],
@@ -196,7 +211,7 @@ const parts={
     '    if(publicPowerOfferHeader){','    // GP-XBOX-2（裁决 §4）'): '/* No public offer in selected request. */',
   COMPACT_REPLY_SUFFIX:block(request,'actual compact reply token envelope suffix and pre-pipe refusal',
     '    const std::string* requestedReplyBinding = nullptr;','    if (std::strcmp(command, "SUBMIT_FRAME") != 0) recoverySnapNoteCommand(command);'),
-  DISPATCH:block(submit,'actual prepared/legacy dispatch','            accepted = frameTextReady','\n#ifdef YMCC_MSI_REPORT_CHAIN_DIAGNOSTIC'),
+  DISPATCH:block(submit,'actual prepared/legacy dispatch',"            if(dualEffects && frameTextReady && !frameRequestText.empty()",'\n#ifdef YMCC_MSI_REPORT_CHAIN_DIAGNOSTIC'),
   RESULT_NEUTRAL:submit.match(/^    result\["focusIsolationSemanticNeutral"\] = semanticNeutral;$/m)?.[0],
   REPORT_NEUTRAL:main.match(/^    publishedSemanticNeutral=hostFrame\.value\("focusIsolationSemanticNeutral",submitNeutral\);$/m)?.[0],
   NOFAULT:block(submit,'context retirement response branch','                // Context retirement is not a Host fault.','            } else {\n                // 跳过原因计数'),
@@ -211,6 +226,7 @@ assert(!/lock_guard|unique_lock|Snapshot\(/.test(current),'Current frame gates m
 for(const n of headerNames)fs.writeFileSync(path.join(inc,path.basename(n)),bytes.get(n));
 let fixture=bytes.get('tools/fixtures/input_frame_submission_fixture.cpp').toString('utf8');
 const controllerFixture=snapshotControllerInputFixture(repo,path.join(run,'controller-input'));fixture=controllerFixture.preamble+fixture;
+parts.DECK_GUIDE_CHECK=parts.GUIDE_ASSEMBLY;
 for(const[k,v]of Object.entries(parts)){assert(v,'Missing '+k);assert.equal(fixture.split('@@'+k+'@@').length,2,k);fixture=fixture.replace('@@'+k+'@@',()=>v);}
 assert(!/@@\w+@@/.test(fixture));fs.writeFileSync(path.join(run,'fixture.cpp'),fixture);
 save('source-binding.json',{repo,sourceHashes:Object.fromEntries([...bytes].map(([n,b])=>[n,sha(b)])),extracted:bindings,
@@ -270,6 +286,8 @@ for(const profile of ['Release','Checked'])for(const diag of [false,true]){
   const issuedPath=path.join(dir,'issued-submit-frames.jsonl');
   fs.writeFileSync(issuedPath,j.issuedCommands.map(row=>JSON.stringify(row)+'\n').join(''));
   results[label]={passed:true,cases:j.cases.length,assertions:j.assertions,exe:identity(exe),issued:identity(issuedPath),issuedCount:j.issuedCommands.length};
+  const sony=j.cases.filter(row=>row.name.startsWith('sony-dual/'));
+  results[label].sony={cases:sony.length,assertions:sony.reduce((n,row)=>n+row.assertions,0)};
   console.log(label+': '+JSON.stringify(results[label]));
 }
 save('tool-identities.json',[...tools.values()]);
@@ -294,6 +312,7 @@ const summary={passed:true,status:'PASS_SELECTED_SCOPE',run,results,sourceChange
   currentMainlineSubmitRequestFunctionsSha256:sha(submit+request),relatedDefinitionsStable:true,
   fullPhysicalToConsumerAcceptance:false,elapsedMs:performance.now()-started};
 save('RESULT.json',summary);publishLatest(summary);
+if(!commonHidOnly)console.log(JSON.stringify({sourceMainSha256:summary.sourceMainSha256,fixtureSha256:sha(fixture),relatedDefinitionsStable:true,elapsedMs:summary.elapsedMs}));
 console.log(evidenceRetained?'Evidence: '+run:'Temporary evidence removed on exit');
 }catch(error){
   const receipt={passed:false,status:'FAIL',run,phase,error:String(error.stack??error),elapsedMs:performance.now()-started};

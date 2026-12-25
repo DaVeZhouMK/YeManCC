@@ -328,7 +328,7 @@ export function runTopPayload(kind,baselineHash,script){
 
 // A timeout or missing exit status is not a receipt. Keep the scratch and
 // never read a potentially live child's output as a completed result.
-function trackChild(){
+export function trackChild(){
   let pending=false;
   return {pending:()=>pending,run(...args){
     assert(!pending,'Previous monitor child still unconfirmed');

@@ -43,7 +43,7 @@ try{session=await launchBootBrowser(workspaceChromium,{executablePath:process.en
  fpsText:fpsNode?.textContent,fpsState:fpsNode?.getAttribute('data-fps-state'),unit:[...cap?.querySelectorAll('small')??[]].find(node=>getComputedStyle(node).visibility==='visible')?.textContent??null,fps:root.querySelector('.hud-fps')?.textContent,roots:root.querySelectorAll('[data-monitor-hud]').length,text:root.textContent}]})));
  const layouts=await page.evaluate(()=>window.__layouts);
  assert.equal(layouts.length,new Set(layouts).size);
- for(const id of ['cinema','singleRow','rtssClassic','verticalLedger','capsule','transparent','honeycomb'])assert(layouts.includes(id),id);
+ for(const id of ['singleRow','rtssClassic','verticalLedger','capsule','evaWide','evaTall','cyberWide','cyberTall'])assert(layouts.includes(id),id);
  // FPS admission requires a second observation after 3 s, not a timer alone.
  await page.evaluate(()=>window.__apply('integral','rtssClassic'));
  for(const [name,v] of Object.entries(await read())){
@@ -72,10 +72,10 @@ try{session=await launchBootBrowser(workspaceChromium,{executablePath:process.en
    assert.equal(v.cap,'120',context);
  }
  assert.equal(v.roots,1);assert(!/NaN|Infinity|undefined/.test(v.text));cases.push(name+': '+area.width+' '+layout+' '+scale+' cap/one-root');}}}
- await page.evaluate(()=>window.__apply('explicit-unlimited'));for(const [name,v]of Object.entries(await read())){assert.equal(v.cap,'不限');assert.equal(v.unit,null);cases.push(name+': valid zero without stray FPS unit');}
- for(const input of nativeFixtures){await page.evaluate(name=>window.__apply(name),input.name);for(const [name,v]of Object.entries(await read())){assert.equal(v.cap,input.expected,JSON.stringify({name,input,v}));cases.push(name+': publisher '+input.name);}}
+ await page.evaluate(()=>window.__apply('explicit-unlimited'));for(const [name,v]of Object.entries(await read())){assert.equal(v.cap,'Off');assert.equal(v.unit,null);cases.push(name+': valid zero without stray FPS unit');}
+ for(const input of nativeFixtures){await page.evaluate(name=>window.__apply(name),input.name);for(const [name,v]of Object.entries(await read())){assert.equal(v.cap,input.expected==='不限'?'Off':input.expected,JSON.stringify({name,input,v}));cases.push(name+': publisher '+input.name);}}
  await page.evaluate(()=>window.__apply('missing','corner',1,true));for(const [name,v]of Object.entries(await read())){assert.equal(v.cap,null);cases.push(name+': auto-hide unknown cap');}
- await page.evaluate(()=>window.__apply('explicit-unlimited','corner',1,true));for(const [name,v]of Object.entries(await read())){assert.equal(v.cap,'不限');cases.push(name+': auto-hide retains valid unlimited');}
+ await page.evaluate(()=>window.__apply('explicit-unlimited','corner',1,true));for(const [name,v]of Object.entries(await read())){assert.equal(v.cap,'Off');cases.push(name+': auto-hide retains valid unlimited');}
  await page.evaluate(()=>window.__apply('integral','bar',1,false,true));if(requested)await page.screenshot({path:path.join(browserOut,'fps-live-before-expiry.png')});await page.evaluate(()=>window.__advance(1000));for(const [name,v]of Object.entries(await read())){assert.equal(v.cap,'—');assert.equal(v.fpsState,'live');assert.match(v.fpsText,/117/);cases.push(name+': expired cap not revived by fresh actual FPS/transport');}
  await page.evaluate(()=>window.__apply('integral'));const beforeRepeat=await page.evaluate(()=>window.__debugTimers());for(let i=0;i<100;i++)await page.evaluate(()=>window.__apply('integral'));const timerDetails=await page.evaluate(()=>window.__debugTimers());assert.deepEqual(timerDetails,beforeRepeat);assert.deepEqual(timerDetails.map(t=>t.at-1700000000000).sort((a,b)=>a-b),[5000,5000,5000,8000,8000,8000,300000]);assert.equal(await page.locator('[data-monitor-hud]').count(),3);cases.push('100 repeated frames keep bounded timers and exactly three owned roots');
 // Replay the same PID across process and monitor lifetimes. Sequence and

@@ -2,14 +2,14 @@
 import fs from 'node:fs';import path from 'node:path';import crypto from 'node:crypto';
 import {pinMonitorBuild} from './fixtures/baseline_build_storage.mjs';
 import assert from 'node:assert/strict';
-import {spawnSync} from 'node:child_process';
+import {trackChild} from './fixtures/monitor_native_publication.mjs';
 import {fileURLToPath} from 'node:url';
 import {monitorWorkspaceMsvc} from './fixtures/monitor_workspace_msvc.mjs';
 import {withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
 import {fixtureOutputDirectory} from './boot_modes_fixture/harness.mjs';
 
 const root=path.resolve(import.meta.dirname,'..');
-export function publishFpsFixtures(directory){
+export function publishFpsFixtures(directory,tracker=trackChild()){
 const out=fixtureOutputDirectory(directory);
 assert.deepEqual(fs.readdirSync(out),[],'Empty output directory required');
 const sourceFile=path.join(root,'native/main.cpp'),s=fs.readFileSync(sourceFile,'utf8');
@@ -42,13 +42,13 @@ int main(int argc,char** argv) {
     std::ofstream(argv[1])<<cases.dump();std::cout<<"Actual native FPS-cap publication PASS: "<<cases.size()<<" fixtures\\n";
 }`;
 const header=`#define NOMINMAX\n#include <windows.h>\n#include <cassert>\n#include <fstream>\n#include <iostream>\n#include <limits>\n#include "${r}/deps/json/json.hpp"\n#include "${r}/native/monitor_battery_energy.h"\n#include "${r}/native/monitor_rtss_global.h"\n#include "${r}/native/monitor_voltage.h"\n#include "${r}/native/monitor_fan_receipt.h"\n#include "${r}/native/monitor_memory_network.h"\n#include "${r}/native/monitor_filesystem_rates.h"\n#include "${r}/native/monitor_hw_text.h"\nusing json=nlohmann::json;\n`;
-const publisherDependencies=`#include "${r}/native/monitor_presented_target.h"\n#include "${r}/native/monitor_gpu_selection.h"\n#include "${r}/native/monitor_freshness.h"\n`;
+const publisherDependencies=`#include "${r}/native/monitor_presented_target.h"\n#include "${r}/native/monitor_game_rates.h"\n#include "${r}/native/monitor_gpu_selection.h"\n#include "${r}/native/monitor_freshness.h"\n`;
 const write=(name,text)=>fs.writeFileSync(path.join(out,name),text,{flag:'wx'});
 write('native-fps-publisher.cpp',header+publisherDependencies+structure+'\n'+constructor+tests);
 write('FPS-PUBLISHER-PIN.json',JSON.stringify({file:sourceFile,constructorSha256:crypto.createHash('sha256').update(constructor).digest('hex'),scope:'Extracted unchanged real production constructor; synthetic arguments'},null,2));
 const {vc,env}=monitorWorkspaceMsvc(out);
 const invoke=(cmd,args)=>{
- const child=spawnSync(cmd,args,{cwd:out,env,encoding:'utf8',maxBuffer:2e6,windowsHide:true,timeout:45000});
+ const child=tracker.run(cmd,args,{cwd:out,env,encoding:'utf8',maxBuffer:2e6,windowsHide:true,timeout:45000});
  assert.ifError(child.error);
  if(child.status!==0)throw Error((child.stdout+child.stderr).slice(-2400));
  return child.stdout;
@@ -70,5 +70,7 @@ assert.equal(JSON.parse(fs.readFileSync(receipt,'utf8')).length,10);
 return receipt;
 }
 if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){
- await withHwinfoFixtureOutput(process.env.YMCC_FPS_AUDIT_OUT,'fps-publisher',publishFpsFixtures);
+ const tracker=trackChild();
+ await withHwinfoFixtureOutput(process.env.YMCC_FPS_AUDIT_OUT,'fps-publisher',
+   dir=>publishFpsFixtures(dir,tracker),{retainScratch:tracker.pending});
 }

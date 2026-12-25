@@ -27,6 +27,8 @@ $names=@('native\first.h','capabilities\sample.json','tools\msi_foreground_isola
     'tools\gpd_native_handoff_cycle_checks.h','tools\gpd_native_handoff_cycle_legacy.h',
     'tools\gpd_native_handoff_cycle_partial_before.h','deps\json\json.hpp')
 foreach($name in $names){[IO.File]::WriteAllText((Join-Path $root $name),'sample')}
+$names+='native\compressible.h'
+[IO.File]::WriteAllText((Join-Path $root $names[-1]),('x' * 262144))
 $plan=Get-DesktopMouseSourcePlan $root
 $dest=Join-Path $d 'source-snapshot'
 [void][IO.Directory]::CreateDirectory($dest)
@@ -36,6 +38,32 @@ Reject {Assert-DesktopMousePlanCurrent $plan} 'content changed'
 Reject {Copy-DesktopMouseSourcePlan $plan $dest} 'content changed'
 if([IO.Directory]::GetFileSystemEntries($dest).Length){throw 'Copied stale source'}
 [IO.File]::WriteAllText($first,'sample')
+$last=$plan.files[-1].FullName
+$lastText=[IO.File]::ReadAllText($last)
+[IO.File]::WriteAllText($last,('e' * $lastText.Length))
+Reject {Copy-DesktopMouseSourcePlan $plan $dest} 'content changed'
+if([IO.Directory]::GetFileSystemEntries($dest).Length){throw 'Copied stale prefix before final input validation'}
+[IO.File]::WriteAllText($last,$lastText)
+$extra=Join-Path $root 'native\late.h'
+[IO.File]::WriteAllText($extra,'late')
+Reject {Copy-DesktopMouseSourcePlan $plan $dest} 'source set changed'
+if([IO.Directory]::GetFileSystemEntries($dest).Length){throw 'Copied stale source set'}
+[IO.File]::Delete($extra)
+$wrong=$plan.PSObject.Copy()
+$wrong.bytes++
+Reject {Copy-DesktopMouseSourcePlan $wrong $dest} 'Snapshot total changed'
+if([IO.Directory]::GetFileSystemEntries($dest).Length){throw 'Wrote files before total validation'}
+foreach($sub in 'native','tools','deps\json'){
+    [void][IO.Directory]::CreateDirectory((Join-Path $dest $sub))
+}
+$foreign=Join-Path $dest 'deps\json\unrelated.txt'
+[IO.File]::WriteAllText($foreign,'retain')
+Reject {Copy-DesktopMouseSourcePlan $plan $dest} 'Unexpected snapshot contents'
+if([IO.File]::ReadAllText($foreign) -cne 'retain' -or
+   [IO.Directory]::GetFiles($dest,'*',[IO.SearchOption]::AllDirectories).Length -ne 1){
+    throw 'Modified occupied snapshot'
+}
+[IO.File]::Delete($foreign)
 Assert-DesktopMousePlanCurrent $plan
 Copy-DesktopMouseSourcePlan $plan $dest
 $manifest=Join-Path $d 'compiled-snapshot-hashes.json'
@@ -77,6 +105,40 @@ $mismatch[1].sha256='wrong'
 Reject {Confirm-DesktopMouseObjectPins $d $objects $mismatch} 'linker object changed'
 Reject {Confirm-DesktopMouseObjectPins $d $mismatch $objects} 'linker object changed'
 Reject {Confirm-DesktopMouseObjectPins $d $objects $null} 'Missing desktop object pins'
+# Space can disappear while the archive is being prepared.
+& {
+    $probe=[pscustomobject]@{reads=0}
+    function Get-PSDrive($Name){
+        $probe.reads++
+        [pscustomobject]@{Free=if($probe.reads -eq 1){30GB}else{20GB}}
+    }
+    Reject {Pack-Test} 'insufficient space'
+    if($probe.reads -ne 2 -or (Test-Path $zipPath) -or (Test-Path "$zipPath.pending")){
+        throw 'Storage refusal left an archive'
+    }
+}
+Confirm-DesktopMouseObjectPins $d $objects
+foreach($pin in $pins){if((Get-FileHash -LiteralPath $pin.Path).Hash -ne $pin.Hash){throw 'Lost source on refusal'}}
+# Simulate verification failure after a real, non-empty disk write.
+& {
+    function Get-FileHash {
+        [CmdletBinding()]
+        param($LiteralPath,$InputStream,$Algorithm)
+        if($InputStream -is [IO.FileStream] -and $InputStream.Name -eq "$zipPath.pending"){
+            if(!$InputStream.Length){throw 'Empty write probe'}
+            return [pscustomobject]@{Hash='invalid'}
+        }
+        Microsoft.PowerShell.Utility\Get-FileHash @PSBoundParameters
+    }
+    Reject {Pack-Test} 'Pending snapshot changed'
+}
+$marker=Get-Item -LiteralPath "$zipPath.pending" -Force
+if($marker.Length -ne 0 -or $marker.LinkType -or (Test-Path $zipPath)){
+    throw 'Failed verification retained archive bytes or published output'
+}
+[IO.File]::Delete($marker.FullName)
+Confirm-DesktopMouseObjectPins $d $objects
+foreach($pin in $pins){if((Get-FileHash -LiteralPath $pin.Path).Hash -ne $pin.Hash){throw 'Lost source after disk failure'}}
 foreach($suffix in '.pending',''){
     $prior=$zipPath+$suffix
     $file=[IO.File]::Open($prior,'CreateNew','Write','None')
@@ -94,6 +156,10 @@ if(Test-Path $dest){throw 'Loose snapshot not retired'}
 foreach($name in $objs){if(Test-Path (Join-Path $d $name)){throw 'Object not retired'}}
 $zip=[IO.Compression.ZipFile]::OpenRead($zipPath)
 try{
+    $probeEntry=$zip.GetEntry('native/compressible.h')
+    if(!$probeEntry -or $probeEntry.Length -ne 262144 -or $probeEntry.CompressedLength -gt 768){
+        throw 'Snapshot compression regression'
+    }
     if($zip.Entries.Count -ne $pins.Count){throw 'Archive count mismatch'}
     foreach($pin in $pins){
         $stream=$zip.GetEntry([IO.Path]::GetRelativePath($dest,$pin.Path).Replace('\','/')).Open()

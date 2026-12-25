@@ -22,13 +22,36 @@ function freshOutput(file){
  assert(target!==workspace&&!fs.lstatSync(target,{throwIfNoEntry:false}),'COLD_RETURN_OUTPUT_MUST_BE_NEW');
  return target;
 }
-let ownedRoot;
-const transientWin4=args[2]==='--case'&&args[3]===win4PresentCase;
+// Use the same native case and assertions, with no unbounded evidence
+// directory on routine replay. Explicit --out retains its existing contract.
+const singleCases=['guard/visibility-unknown','win5/ps-edge-session-end-stale',
+ 'win5/ps-edge-cold-off-physical-return','settlement/all-personas-late-writer',win4PresentCase];
+if(args.length===4&&args[0]==='--toolchain'&&path.isAbsolute(args[1])&&args[2]==='--case'&&singleCases.includes(args[3])){
+ plainWorkspacePath(args[1]);
+ const {withHwinfoFixtureOutput}=await import('./fixtures/hwinfo_fixture_output.mjs');
+ let pending=false;
+ await withHwinfoFixtureOutput(null,'cold-return',async(directory,_env,measure)=>{
+  const slot=path.resolve(directory);
+  args.unshift('--out',path.join(slot,'r'));
+  await executeCold(slot,(...call)=>{
+   pending=true;
+   const result=spawnSync(...call);
+   pending=!!result.error||!!result.signal||!Number.isInteger(result.status);
+   if(pending)throw result.error??Error('COLD_RETURN_CHILD_UNCONFIRMED');
+   return result;
+  });
+  console.log(JSON.stringify({transientFootprint:measure(args[1])}));
+ },{retainScratch:()=>pending});
+ console.log(JSON.stringify({scratchCleaned:true}));
+}else await executeCold(undefined,spawnSync);
+
+async function executeCold(ownedRoot,spawnSync){
+
 const transientManaged=args[2]==='--session-claimed-offer'&&path.isAbsolute(args[3]??'');
-if(args.length===4&&args[0]==='--toolchain'&&path.isAbsolute(args[1])&&(transientWin4||transientManaged)){
+if(args.length===4&&args[0]==='--toolchain'&&path.isAbsolute(args[1])&&transientManaged){
  plainWorkspacePath(args[1]);
  const base=plainWorkspacePath(path.join(workspace,'Testing/YMCC/Workspace'));
- ownedRoot=fs.mkdtempSync(path.join(base,transientWin4?'w4ps-':'claim130-'));
+ ownedRoot=fs.mkdtempSync(path.join(base,'claim130-'));
  const identity=fs.lstatSync(ownedRoot,{bigint:true});
  process.once('exit',()=>{
   const current=fs.lstatSync(ownedRoot,{bigint:true});
@@ -47,7 +70,7 @@ if(args.length===6&&args[0]==='--out'&&args[2]==='--toolchain'&&args[4]==='--cas
  process.exit(result.status??1);
 }
 const sharedLateWriterCase='settlement/all-personas-late-writer';
-const cases=['guard/visibility-unknown','win5/ps-edge-session-end-stale','win5/ps-edge-cold-off-physical-return',sharedLateWriterCase,win4PresentCase];
+const cases=singleCases;
 const claimedOffer=args.length===6&&args[4]==='--session-claimed-offer'&&path.isAbsolute(args[5]);
 const sessionRemoteOffer=claimedOffer||(args.length===5&&args[4]==='--session-remote-offer');
 const selected=sessionRemoteOffer?cases[1]:args.length===6&&args[4]==='--case'&&cases.includes(args[5])?args[5]:null;
@@ -242,3 +265,5 @@ try{
  throw error;
 }
 if(ownedRoot)console.log(JSON.stringify({transient:true,resultSha256:hash(path.join(out,'RESULT.json'))}));
+
+}

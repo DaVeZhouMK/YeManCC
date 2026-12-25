@@ -7,13 +7,13 @@
 // A Native record may still own a resident write after its mirror was retired.
 namespace ymcc::logging::replayEpoch {
 using Serial = std::uint64_t;
-inline constexpr unsigned domainCount = 5; // domainLogStreamIndex, including separate sample files
+inline constexpr unsigned domainCount = 6; // domainLogStreamIndex, including separate sample files
 inline std::atomic<Serial> all{0}, detail{0}, app{0};
 inline std::array<std::atomic<Serial>,domainCount> domains{};
 inline std::atomic<Serial> retiredWrites{0};
-// First five slots follow domainLogStreamIndex; the rest are not domains.
+// First six slots follow domainLogStreamIndex; the rest are not domains.
 inline constexpr unsigned residentLane=domainCount, detailLane=domainCount+1, appLane=domainCount+2;
-inline constexpr const char* laneNames[]={"gyro","virtual","focus","gyro-sampling","virtual-sampling",
+inline constexpr const char* laneNames[]={"gyro","virtual","focus","gyro-sampling","virtual-sampling","virtual-frames",
                                          "native-resident","native-detail","app"};
 inline std::array<std::atomic<Serial>,appLane+1> retiredByLane{};
 static_assert(sizeof(laneNames)/sizeof(laneNames[0])==retiredByLane.size());

@@ -364,6 +364,39 @@ static json storePauseAdmissions(){
  check("ROG Command Center cannot be a sleep pause target",!fakeOs::nativeValveReadCurrentTarget());
  explicitWhitelist={L"commandcenter"};
  check("a saved whitelist cannot revive the ROG frontend",!fakeOs::nativeValveReadCurrentTarget());
+ for(const auto* path:{L"D:/SteamLibrary/steamapps/common/DSX/Main_v3_Beta/DSX.exe",
+     L"D:/DSX/DSX.Steam.EXE",L"D:/DSX/DSX.Engine.Tray.Windows.exe"}){
+    publishSyntheticTarget(path);
+    explicitWhitelist={sgBaseName(path)};
+    check("saved DSX membership cannot revive a controller utility",!fakeOs::nativeValveReadCurrentTarget());
+    explicitWhitelist={L"dsx*"};
+    check("wildcard cannot revive a DSX tool",!fakeOs::nativeValveReadCurrentTarget());
+ }
+ for(const auto* path:{L"C:/Apps/红果短剧.exe",L"C:/Apps/红果免费短剧.exe",L"C:/Apps/HongGuo.exe",
+                       L"C:/Apps/HongGuoDuanJu.EXE",L"C:/Apps/hongguo-desktop.exe",L"C:/Apps/hongguo-player.exe"}){
+    publishSyntheticTarget(path);
+    const auto stem=sgBaseName(path);
+    explicitWhitelist.clear();
+    check("short drama is not a game or monitor target",nativeMonitorExcluded(stem)&&!fakeOs::nativeValveReadCurrentTarget());
+    explicitWhitelist={stem};
+    check("short drama cannot be restored by saved membership",!fakeOs::nativeValveReadCurrentTarget());
+    explicitWhitelist={L"*"};
+    check("short drama cannot be restored by wildcard",!fakeOs::nativeValveReadCurrentTarget());
+ }
+ publishSyntheticTarget(L"D:/Games/HongGuo-Racing.exe");
+ check("unrelated game with a similar prefix remains eligible",fakeOs::nativeValveReadCurrentTarget());
+ publishSyntheticTarget(L"C:/Program Files/360/360Safe/safemon/360Tray.EXE");
+ explicitWhitelist.clear();
+ check("tray is not a game even with no rule file",!fakeOs::nativeValveReadCurrentTarget());
+ explicitWhitelist={L"360tray"};
+ check("archived 360tray whitelist cannot pause background updates",!fakeOs::nativeValveReadCurrentTarget());
+ explicitWhitelist={L"360*"};
+ check("wildcard cannot revive the tray",!fakeOs::nativeValveReadCurrentTarget());
+ publishSyntheticTarget(L"D:/Games/360Tray-Racing.exe");
+ check("a similarly named game stays eligible",fakeOs::nativeValveReadCurrentTarget());
+ explicitWhitelist={L"dsx*"};
+ publishSyntheticTarget(L"D:/Games/DSX-Racing.exe");
+ check("DSX lookalike game retains whitelist precedence",fakeOs::nativeValveReadCurrentTarget());
  explicitWhitelist.clear();
  publishSyntheticTarget(L"D:/GAME/LittleKittyBigCity/Little Kitty, Big City.exe");
  check("ROG foreground game remains eligible for sleep pause",fakeOs::nativeValveReadCurrentTarget());
@@ -408,6 +441,13 @@ const code=`#include <algorithm>\n#include <string>\n#include <vector>\n#include
  }
  assert(!denied(L"ayaspace-racing",false,{}));
  checks.push_back("OEM UI cannot outrank games including with an old MSI Center wildcard, similar games remain eligible");
+ for(const auto* exe:{L"DSX.exe",L"DSX.Steam.EXE",L"DSX.Engine.Tray.Windows.exe"}){
+   const auto stem=sgBaseName(exe);
+   assert(denied(stem,false,{})&&!denied(stem,true,{}));
+   assert(std::count(std::begin(SG_BLACKLIST),std::end(SG_BLACKLIST),stem)==1);
+ }
+ assert(!denied(L"dsx-racing",false,{})&&!denied(L"dsx.steam.game",false,{}));
+ checks.push_back("Exact DSX base list; effective whitelist veto tested through the live-target reader");
  const auto accelerator=sgBaseName(L"Steam++.EXE");
  assert(accelerator==L"steam++" && denied(accelerator,false,{}) && !denied(accelerator,true,{}) && !denied(L"metaphor",false,{}));
  assert(std::count(std::begin(SG_BLACKLIST),std::end(SG_BLACKLIST),accelerator)==1);
@@ -458,6 +498,7 @@ const code=`#include <algorithm>\n#include <string>\n#include <vector>\n#include
  workingSetFixture::check();
  checks.push_back("Same-name thresholds, same-length collisions, custom and whitelist priorities preserve PID ranking and birth");
  const auto sleepTargetAdmission=storePauseAdmissions();
+ for(const auto& row:sleepTargetAdmission)if(row.at("pass")!=true)std::cerr<<"FAIL "<<row.dump()<<std::endl;
  const bool ok=std::all_of(sleepTargetAdmission.begin(),sleepTargetAdmission.end(),[](const auto& row){return row.at("pass")==true;});
  json result={{"ok",ok},{"checks",checks},{"sleepTargetAdmission",sleepTargetAdmission},{"scope","Extracted shared rules, game selection reader and identity validation; OS process ports and rule storage synthetic."}};
  std::ofstream(argv[1])<<result.dump(2);std::cout<<"Shared game exclusions: "<<checks.size()<<" original cases and "<<sleepTargetAdmission.size()<<" sleep target cases\\n";

@@ -2677,6 +2677,29 @@ static void fixtureDeckSend(uint64_t mask,bool tap=false){
     neptuneShortcut::observe(sample,bytes,tap?2:1,g_inputHostVirtualIntentRevision);
     check(neptuneOemCurrent(),"actual Deck scoped publication");
 }
+static void deckFrontendCases() {
+    for(bool quick:{false,true})for(int mode=0;mode<7;++mode){
+        const auto key=quick?kOemBitSpecial2:kOemBitSpecial;
+        resetRoute(mode==4?json::array({rule("os.openTouchKeyboard","unused","press","oem",quick?"special2":"special")}):json::array());
+        fixtureCustomLibraryOwner=false;g_inputReleaseRequired=false;
+        g_inputHostBoundPersona=mode==1?"":mode==2?"dualsense-edge":"elite";
+        tick(0,10000);fixtureDeckSend(0);
+        if(mode==3)fixtureCustomLibraryOwner=true;
+        fixtureDeckSend(key);fixtureDeckSend(key);fixtureDeckSend(0);
+        nativeOemProducerDrain();
+        if(mode==5)fixtureCustomLibraryOwner=true;
+        if(mode==6)neptuneShortcut::retire();
+        flushJobs();
+        const auto expected=mode==0?1u:0u;
+        check(fixtureSteamRequests.size()==expected&&fixtureSteamAttempts==int(expected)&&
+              !g_frontendButtonPulse.pending()&&fixtureSendInputs.empty(),
+              "Deck physical key one Steam route incl release and isolation mode "+std::to_string(mode));
+        if(expected)check(std::any_of(fixtureLogs.begin(),fixtureLogs.end(),[quick](const json& row){
+            return row.value("event","")=="shortcut-frontend-button" && row.value("button",0)==(quick?5:1);
+        }),"Deck native button identity");
+        fixtureCustomLibraryOwner=false;neptuneShortcut::retire();
+    }
+}
 static void nativeOemClickActionsCases() {
     auto noHost=[] {
         g_realStickTest.enabled=false;g_realStickTest.virtualTargetEnabled=false;
@@ -4130,6 +4153,7 @@ int main() {
 #else
 #if defined(YMCC_SHORTCUT_FRONTEND_CASE_MODE)
         shortcutSummonFrontendCases();
+        deckFrontendCases();
         std::cout << "frontend buttons: " << passed << " cases passed\n";
         return 0;
 #endif

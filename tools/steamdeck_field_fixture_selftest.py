@@ -11,11 +11,279 @@ reader = runpy.run_path(str(Path(__file__).with_name('steamdeck_field_fixture.py
 inspect = reader['inspect']
 
 
+def check_slot_allocations():
+    # Independently enumerate two drains (2+1 slots) and one pending slot.
+    # Missing fields leave all physical allocations possible, not just zero.
+    from itertools import product
+    from ai_log_reader import CaptureNoticeWindow
+
+    def observations(size):
+        return product([None,*range(size+1)], [None,0,1,15,16,30] if size==2 else [None,0,1,15])
+
+    def allocations(size, observed):
+        deck, folds=observed
+        return [(d,f) for d in range(size+1) for f in range(15*d+1)
+                if deck in (None,d) and folds in (None,f)]
+
+    for left,right in product(observations(2),observations(1)):
+        if left[0] is None and right[0] is None:
+            continue
+        snapshot=dict(status='writer-bound',snapshotTickMs=100,drainCounterSaturated=False,
+            evictionsTakenByDrains=3,evictionBatchesV1=dict(affected=2,peakSlots=2),
+            evictionsSinceLastDrainOrReset=1,queueClearV1=dict(queuedEvictionsRemoved=0),
+            queueStartupResetV1=dict(queuedEvictionsRemoved=0))
+        window=CaptureNoticeWindow(snapshot,1)
+        for i,(deck,extra) in enumerate((left,right),1):
+            row=dict(evictionBatchV1=i,t=10,dropped=3-i,reason='diagnostic-writer-backlog')
+            if deck is not None:
+                row['neptuneSlotsDroppedV1']=deck
+            if extra is not None:
+                row['neptuneExtraCopiesDroppedV1']=extra
+            window.add(row,'input-capture.jsonl',i,0,json.dumps(row).encode())
+        for pending in (0,1):
+            possible={(a+b+p,x+y) for (a,x),(b,y),(p,_) in product(
+                allocations(2,left),allocations(1,right),allocations(1,(None,pending)))}
+            for lifetime,drained in product(range(5),range(46)):
+                if lifetime<(drained+14)//15+pending:
+                    continue  # already rejected at snapshot admission
+                snapshot.update(neptuneSlotsEvictedV1=lifetime,neptuneExtraCopiesDroppedV1=pending,
+                                neptuneEvictedFoldsV1=dict(drained=drained,cleared=0,startupReset=0))
+                result=window._neptune_slot_summary()
+                accepted=result['state'] in ('partial','covered')
+                assert accepted==((lifetime,drained) in possible), (left,right,lifetime,pending,drained,result)
+
+
+def check_gyro_status_admissions():
+    from unittest.mock import patch
+    def line(n,t,**kw):
+        row = dict(event='gyro-status-second',writerPid=7,writerProcessCreation100ns='123',
+                   writerEnvelopeSchema=1,sampleTickMs=t,gyroStatusAdmissionV1=n)
+        row.update(kw)
+        if n is None:
+            del row['gyroStatusAdmissionV1']
+        return json.dumps(row).encode()+b'\n'
+    def read(previous,current):
+        with ZipFile(io.BytesIO(),'w') as z:
+            z.writestr('gyro-motion-samples.log.1',previous)
+            z.writestr('gyro-motion-samples.log',current)
+            v=reader['neptune_receipt_join'](z,(7,'123'),9000,reader['NeptuneImuFootprint']())
+            return v.get('gyroStatusAdmissionsV1')
+    a,b,c=line(5,1000),line(6,2000),line(9,5000)
+    v=read(a+b,b+c+line(10,10000)+line(7,3000,writerProcessCreation100ns='999'))
+    assert v['state']=='observed' and v['uniqueThroughStart']==3 and v['uniqueAfterStart']==1
+    assert v['interiorMissing']==2 and v['rows']['identicalCopies']==1 and v['gapCount']==1
+    gap,=v['examples']
+    assert gap['before']['ordinal']==6 and gap['before']['byteOffset']==0
+    assert gap['before']['member']=='gyro-motion-samples.log'
+    assert gap['after']['ordinal']==9 and gap['after']['rawLineSha256']==hashlib.sha256(c).hexdigest()
+    legacy_alias=line(None,2000,event=None,kind='gyro-status-second')
+    assert read(b'',legacy_alias) is None
+    assert read(a+c,legacy_alias)==dict(state='incomplete-carriers',coverage=dict(aliasStatusRows=1))
+    for ignored in (line(6,2000,event='unrelated',kind='gyro-status-second'),
+                    line(6,2000,event=None,eventName='unrelated',kind='gyro-status-second'),
+                    line(6,2000,event=None,type='gyro-status-second',writerPid=8)):
+        assert read(a+c,ignored)==read(a+c,b'')
+    assert read(a,b)['interiorMissing']==0 and read(a,line(5,2000))['state']=='conflicting-copies'
+    assert read(c,line(10,4000))['state']=='tick-order-conflict'
+    assert read(a,line(2**53-1,3000))['rows']['saturated']==1
+    assert read(b'',line(None,1000)) is None
+    for bad in (line(0,3000),line(True,3000),line(2**53,3000),line(7,3000,writerEnvelopeSchema=True),
+                line(None,3000)):
+        r=read(a+c,bad)
+        assert r['state']=='partial-markers' and 'interiorMissing' not in r
+    for bad in (b'bad\n',b'42\n',b'{"a":1,"a":2}\n',b'{}',line(7,3000).rstrip()):
+        assert read(bad,a+c)==dict(state='incomplete-carriers',coverage=dict(damagedMembers=1))
+    assert read(a+b'bad\nbad\n',c+b'[]\n')==dict(state='incomplete-carriers',coverage=dict(damagedMembers=2))
+    assert read(a+c,line(7,3000,writerPid=None))==dict(state='incomplete-carriers',coverage=dict(unqualifiedWriterRows=1))
+    assert read(b'bad\n',line(None,1000)) is None
+    assert read(b'\xef\xbb\xbf{}\r\n \n',a+c)['interiorMissing']==3
+    assert read(a,line(8,2000))['state']=='cadence-conflict'
+    from ai_log_reader import GyroAdmissionWindow
+    copies=[('a',a),('b',a),('c',line(5,1100)),('d',line(5,1200)),
+            ('e',line(6,1200)),('f',line(6,1300))]
+    def conflict(records):
+        window=GyroAdmissionWindow()
+        for member,raw in records:
+            window.observe(json.loads(raw),raw,member,1,0)
+        result=window.summary(9000)
+        assert result['state']=='conflicting-copies'
+        assert result['rows']==dict(marked=6,identicalCopies=1,conflictingCopies=3),result['rows']
+        return window.conflict_evidence(result['state'])
+    witness=conflict(copies)
+    from itertools import permutations
+    for order in permutations(copies):
+        assert conflict(order)==witness
+    assert {r['ordinal'] for r in witness['rows']}=={5}
+    assert len({r['rawLineSha256'] for r in witness['rows']})==2
+    assert all(r['member']!='b' for r in witness['rows'])
+    def boundary(rows,**changes):
+        window=GyroAdmissionWindow()
+        for i,raw in enumerate(rows,1):
+            window.observe(json.loads(raw),raw,'gyro-motion-samples.log',i,0)
+        q=dict(status='writer-bound',gyroStatusDueV1=1,snapshotTickMs=3000)
+        q.update(changes)
+        return window.queue_boundary(window.summary(900),q,900)
+    assert boundary([a,b])['byRelation']['higher-before']['ordinals']==2
+    assert boundary([a,line(6,2000)],gyroStatusDueV1=0)['state']=='compared'
+    assert boundary([a],snapshotTickMs=899)['state']=='unqualified-snapshot'
+    assert boundary([a],gyroStatusDueV1=True)['state']=='unqualified-snapshot'
+    assert boundary([a],gyroStatusDueV1=2**53-1)['state']=='saturated'
+    assert boundary([a,line(2**53-1,3000)])['state']=='saturated'
+    assert boundary([a,line(None,2000)])['state']=='unqualified-admissions'
+    assert boundary([a,line(5,1100)])['state']=='unqualified-admissions'
+    assert boundary([a],status='unbound') is None
+    assert boundary([line(None,1000)]) is None
+    with patch.object(GyroAdmissionWindow,'limit',1):
+        assert read(a,b)['state']=='index-limit'
+        assert read(a+a,a)['rows']['identicalCopies']==2
+        for left,right in [(a+a,line(5,1200)),(line(5,1200),a+a),(a,line(5,1200)+a)]:
+            limited=read(left,right)
+            assert limited['state']=='index-limit' and limited['rows']=={'marked':3,'overBudget':2}
+            assert 'interiorMissing' not in limited
+
+
+def check_writer_health():
+    from measure_log_zip_delta import writer_health_snapshot
+    from log_lane_audit import buffered_native_sink_evidence
+    seen={}
+    name='virtual-gamepad.log'
+    def observe(n,failures,*,pending=0,stage='rotation-size-still-at-limit',at=100,attempts=1,commit=True,birth='93'):
+        witness=dict(stage=stage,tickKnown=True,tick=at,bufferedRowsAtObservation=0,
+                     errorCodeObserved=False,errorCode=None) if failures else None
+        slot=dict(file=name,failureObservations=failures,counterSaturated=False,pendingRows=pending,
+                  streamOpen=True,streamGood=True,first=witness,last=witness,
+                  rotationObservationsV1=dict(attempts=attempts,reopenedBelowLimit=0,reopenedAtOrAboveLimit=attempts),
+                  appendActivityV1=dict(calls=10+n,streamAcceptedLines=10+n,
+                      scope='writer-instance-cumulative;before-flush;not-durability-or-retained-rows'))
+        if attempts:
+            slot['rotationCallsV1']=dict(replaced=0,belowLimit=0,sizeErrors=0,replaceErrors=attempts,
+                                         lastError=dict(stage='replace',code=32,attemptTickMs=100))
+        doc=dict(bufferedNativeLogEvidence=dict(schemaVersion=1,writerPid=37,counterLimit=2**53-1,
+            evidenceScope='current-Native-owned-buffer-slots;not-file-write-or-whole-history-proof',
+            snapshotAtomicAcrossSinks=False,fileWriteProof=False,sinks=[slot]))
+        source=buffered_native_sink_evidence(doc,dict(status='selected',selectedOccurrence=0),'37')
+        health=writer_health_snapshot(next(s for s in source['sinks'] if s['file']==name),200+n)
+        if health is None:
+            return None
+        snapshot=dict(state='reported',snapshotTickMs=str(200+n),slots={},health={name:health})
+        result,updates=reader['domain_activity_progress'](snapshot,dict(ordinal=n,startedTickMs=100+n),(37,birth),seen)
+        if commit:
+            seen.update(updates)
+        return result['healthByMemberV1'][name]
+    assert observe(1,0,attempts=0)['state']=='initial'
+    first=observe(2,1)
+    assert first['lastNewFailureStage']=='rotation-size-still-at-limit'
+    assert first['rotationIntervalV1']['callbackDeltaV1']['replaceErrors']==1
+    assert observe(3,1,at=99)['state']=='failure-history-conflict'
+    assert observe(3,1,at=999) is None
+    assert observe(3,1,stage='unknown') is None
+    assert observe(3,0)['state']=='failure-history-conflict'
+    assert observe(3,1,commit=False)['baselineOrdinal']==2
+    same=observe(4,1,pending=2)
+    assert same['unchangedFailureHistory'] and same['additionalFailureObservations']==0
+    assert same['pendingAfter']==2 and same['baselineOrdinal']==2 and 'lastNewFailureStage' not in same
+    assert 'lastError' not in same['rotationIntervalV1']['callbackDeltaV1']
+    assert observe(4,1)['state']=='repeat-or-older'
+    assert observe(5,1,attempts=0)['rotationIntervalV1']['state']=='inconsistent-snapshots'
+    assert 'rotationIntervalV1' not in observe(6,1)
+    assert observe(7,1,birth='94')['state']=='initial'
+
+
+def check_domain_activity():
+    seen = {}
+    name = 'gyro-motion-samples.log'
+    def observe(n, accepted, *, tick=None, count=0, at=0, birth='93', commit=True, alias=False, wrong=False,
+                opening=None):
+        writer = (37, birth)
+        op = dict(schema=1, id=f'37-{100+n}-{n}', writerPid=37, writerProcessCreation100ns=birth,
+                  ordinal=str(n), startedTickMs=str(100+n),
+                  scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        activity = dict(calls=accepted, streamAcceptedLines=accepted,
+            scope='writer-instance-cumulative;before-flush;not-durability-or-retained-rows',
+            activeFileDeletesV1=dict(count=count, acceptedAtLast=at,
+                scope='local-deleteCurrent-or-domainClear;active-file-only'))
+        slot = dict(file=name, failureObservations=0, counterSaturated=False, pendingRows=0,
+                    streamOpen=False, streamGood=True, first=None, last=None, appendActivityV1=activity)
+        doc = dict(schemaVersion=1, evidenceScope='discovery-before-snapshot-not-packed-byte-proof',
+            exportOperation=dict(op,writerPid=38) if wrong else op, files=[],
+            bufferedNativeLogEvidence=dict(schemaVersion=1, writerPid=37, counterLimit=2**53-1,
+                evidenceScope='current-Native-owned-buffer-slots;not-file-write-or-whole-history-proof',
+                snapshotAtomicAcrossSinks=False, fileWriteProof=False, domainSnapshotTickMs=str(tick or 200+n),
+                sinks=[slot]+([dict(slot,file=name.upper())] if alias else [])))
+        with ZipFile(io.BytesIO(),'w') as z:
+            if opening:
+                from unittest.mock import patch
+                slot['rotationObservationsV1']=dict(attempts=1,reopenedBelowLimit=1,reopenedAtOrAboveLimit=0)
+                snapshot=dict(schemaVersion=1,evidenceScope='actual-staged-files',archiveAttemptContext=dict(
+                    schema=1,attempt=1,maxAttempts=2,exportOperation=op,scope='ordinary-export-staging-attempt;diagnostic-only'),
+                    files=[dict(entry=name,listIndex=0,bytes=3,copyObservation=dict(schema=1,
+                        scope='original-shared-copy-calls-only',stage='copied',sourceSizeKnown=True,
+                        sourceBytesAtOpen=3,successfulReadBytes=3,successfulWriteBytes=3,readCalls=1,writeCalls=1,
+                        destinationCreated=True,copyComplete=True,sourceStabilityProven=False,
+                        durableWriteProven=False,resourceReturnProven=False,
+                        gyroMotionSamplesWriterBoundary='captured-under-writer-lock'))],
+                    gyroSampleOpenV1=dict(schema=1,listIndex=0,tickMs='300',calls=accepted+1,
+                        streamAcceptedLines=accepted+1,flushReturned=True,
+                        scope=name+';writer-cumulative-after-source-open;not-durability',
+                        activeFileDeletesV1=activity['activeFileDeletesV1'],
+                        rotationAtOpenV1=dict(attempts=2,reopenedBelowLimit=2,reopenedAtOrAboveLimit=0)))
+                z.writestr(name,b'{}\n' if opening!='short' else b'{}')
+                z.writestr('log-export-snapshot.json',json.dumps(snapshot))
+                if opening=='collision':
+                    z.writestr('LOG-EXPORT-SNAPSHOT.JSON','{}')
+            z.writestr('log-export-availability.json',json.dumps(doc))
+            backlog = {}
+            if opening:
+                receipts=reader['_export_receipts'](z)
+                with patch.object(z,'read',wraps=z.read) as reads:
+                    reader['capture_queue_snapshot'](z,writer,op,backlog=backlog,receipts=receipts)
+                    stage=reader['monitor_copy_evidence'](z,op,{},receipts=receipts)
+                    receipts('log-export-availability.json')
+                    names=[call.args[0].filename for call in reads.call_args_list]
+                    assert names.count('log-export-availability.json')==1 and name not in names
+                    assert names.count('log-export-snapshot.json')==int(opening!='collision' and not wrong)
+                if opening=='collision':
+                    assert stage['status']=='unreadable'
+                return backlog.get('domainSourceOpenV1',{}).get('byMember',{}).get(name)
+            reader['capture_queue_snapshot'](z,writer,op,backlog=backlog)
+        report, changes = reader['domain_activity_progress'](backlog['domainActivitySnapshotV1'],op,writer,seen)
+        if commit:
+            seen.update(changes)
+        return report.get('slots',{}).get(name,report)
+    opened=observe(1,10,opening='valid')
+    assert opened['acceptedAtSourceOpen']==11 and opened['additionalStreamAcceptedLines']==1
+    assert opened['rotationIntervalV1']['additionalAttempts']==1
+    assert opened['deleteIntervalV1']['additionalActiveDeletes']==0
+    assert observe(1,10,opening='short')==dict(state='copy-unqualified')
+    assert observe(1,10,opening='collision') is None
+    assert observe(1,10)['state']=='initial'
+    assert observe(2,14,wrong=True)['state']=='operation-unverified'
+    assert observe(2,14,alias=True)['state']=='slot-unverified'
+    assert observe(2,14,tick=201)['state']=='snapshot-clock-unqualified'
+    assert observe(2,9)['state']=='inconsistent-snapshots'
+    assert observe(2,14,count=1,at=9)['state']=='inconsistent-snapshots'
+    assert observe(2,14,count=1,at=12,commit=False)['acceptedAfterLastDelete']==2
+    row=observe(3,15,count=1,at=13)
+    assert row['baselineOrdinal']==1 and row['additionalAcceptedLines']==5 and row['acceptedThroughLastDelete']==3
+    assert observe(3,15)['state']=='repeat-or-older'
+    assert observe(4,16,birth='94')['state']=='initial'
+    assert observe(4,2**53-1)['state']=='counter-saturated'
+
+
 def check():
+    check_domain_activity()
+    check_writer_health()
+    check_gyro_status_admissions()
+    check_slot_allocations()
     with ZipFile(io.BytesIO(), 'w') as archive:
         for i, data in enumerate(('', '\n', '\r\n\r', '\ufeffa\r\nb\rc\n\n', 'x'*8191+'\r\nx\u2028y\x85z', 'a\ufeffb')):
             archive.writestr(str(i), data)
             assert list(reader['member_lines'](archive, str(i))) == reader['member'](archive, str(i)).splitlines()
+        for n, ending in enumerate(('\r\n','\r','\n','\u2028','\x85')):
+            raw = 'x'*65535 + ending + 'y' + ending + 'z\r'
+            archive.writestr('sep'+str(n),raw)
+            assert list(reader['member_lines'](archive,'sep'+str(n),separators=True)) == [
+                ('x'*65535,ending),('y',ending),('z','\r')]
         limit = reader['MAX_LOG_ROW_BYTES']
         for index, data in enumerate(('x'*65535+'\r\n'+'y'*65536+'\u2029\nend',
                                       '\ufeff'+'\u4e2d'*(limit//3)+'x\r\n\n',
@@ -35,6 +303,17 @@ def check():
                 assert str(exc)=='oversize log row'
             else:
                 raise AssertionError('oversized row was split or accepted')
+        for suffix, expected in ((b'\xe4\n{}\n',1),(b'\xe4\xb8',2),(b'\xff\n',0),(b'\xe4x',0)):
+            with ZipFile(io.BytesIO(),'w') as interrupted:
+                interrupted.writestr('monitor-detail.log',b'x'*4095+suffix)
+                try:
+                    list(reader['member_lines'](interrupted,'monitor-detail.log',separators=True))
+                except UnicodeDecodeError as exc:
+                    refusal=reader['rejection'](interrupted,exc)
+                    assert refusal['rejected'] and refusal['error']=='UnicodeDecodeError'
+                    assert refusal.get('monitorUtf8Boundary',{}).get('prefixBytes',0)==expected
+                else:
+                    raise AssertionError('damaged UTF-8 accepted')
         archive.writestr('bad', b'good\n\xff')
         try:
             list(reader['member_lines'](archive, 'bad'))
@@ -615,15 +894,30 @@ def check():
                            parameterWindow=dict(loss=dict(queueRejectedAttempts=3, queueRejectedWindows=1))))
     after = counters(dict(logWriter=dict(rejected=2, failed=0, sharedQueue=dict(DroppedFull=5)),
                           parameterWindow=dict(loss=dict(queueRejectedAttempts=5, queueRejectedWindows=2))))
-    details = reader['export_gap_details']({'host': {7: (8, after), 1: (4, before)}, 'other': {3: (9, before)}})
+    details = reader['export_gap_details']({'host': {7: (8, after, 4), 1: (4, before, 2)}, 'other': {3: (9, before, 1)}})
     gap, = details
     assert (gap['firstMissing'], gap['lastMissing']) == (5, 6)
     delta = gap['nonAtomicWriterDelta']
     assert delta['rejected'] == 1 and delta['DroppedFull'] == 2 and delta['failed'] == 0
     assert delta['DroppedBusy'] is None
     assert delta['queueRejectedWindows'] == 1 and delta['queueRejectedAttempts'] == 2
-    reset, = reader['export_gap_details']({'host': {1: (4, after), 7: (8, before)}})
+    reset, = reader['export_gap_details']({'host': {1: (4, after, 1), 7: (8, before, 3)}})
     assert reset['nonAtomicWriterDelta']['rejected'] is None
+    assert reset['diagnosticRejectsVsGap']=='unknown' and reset['bothDiagnosticCountsMatch'] is None
+    assert gap['skippedWindowIds']==1 and gap['bothDiagnosticCountsMatch'] is True
+    for right_id, expected in ((1,None),(2,None),(3,False),(5,False)):
+        check_gap,=reader['export_gap_details']({'host':{1:(4,before,2),7:(8,after,right_id)}})
+        assert check_gap['diagnosticRejectsVsGap']=='equal'
+        assert check_gap['bothDiagnosticCountsMatch'] is expected
+    assert gap['diagnosticRejectsVsGap']=='equal' and gap['missingAttempts']==2
+    assert gap['bindingIndex']==0 and not gap['gameInputLossProven']
+    for attempts, windows, expected in [(3,1,'below'),(4,2,'below'),(6,2,'above'),
+                                        (5,1,'inconsistent'),(5,4,'inconsistent'),
+                                        (True,2,'unknown'),(5,None,'unknown')]:
+        end=dict(after,queueRejectedAttempts=attempts,queueRejectedWindows=windows)
+        item,=reader['export_gap_details']({'other':{1:(4,before,1)},'host':{1:(4,before,1),7:(8,end,3)}})
+        assert item['bindingIndex']==1 and item['diagnosticRejectsVsGap']==expected
+        assert not item['gameInputLossProven']
     writer = dict(writerPid=7, writerProcessCreation100ns='123')
     with ZipFile(io.BytesIO(), 'w') as log:
         activity = dict(writer, event='input-idle-window', virtualTargetEnabled=True,
@@ -633,15 +927,109 @@ def check():
                 activity, dict(activity, writerProcessCreation100ns='999', windowEndTick=99),
                 dict(activity, virtualTargetEnabled=False, windowStartTick=10)])))
         result = reader['observed_activity'](log, (7, '123'), {1: (19, 21), 2: (30, 35)})
+        evidence=result.pop('windowEvidenceV1')
+        assert evidence['rows']=={'inline':2} and evidence['distinctWindows']==1
         assert result == dict(meaningfulFrames=3, activeWindows=1, sd64StickWindowsOverlapping=1)
+    def check_activity():
+        compact=dict(activity,scopeSchema=1,emptyChannelMaskV1=7,hostAcceptedContent=dict(samples=0),
+                     physicalBeforePublication=dict(samples=0),actualSubmitAttempts=dict(samples=0))
+        name='virtual-gamepad-samples.log'
+        with ZipFile(io.BytesIO(),'w') as z:
+            line=b'\xef\xbb\xbf'+json.dumps(dict(compact,note='a\u2028b'),ensure_ascii=False).encode()+b'\r\n'
+            z.writestr(name+'.prev',line)
+            z.writestr(name+'.previous',json.dumps(dict(compact,windowEndTick=31,hostAcceptedContent={})))
+            z.writestr(name,json.dumps(dict(activity,windowEndTick=32)))
+            z.writestr(name+'.1',json.dumps(dict(activity,hostAcceptedContent={})))
+            result=reader['observed_activity'](z,(7,'123'),{1:(20,29)},export_tick=30)
+            evidence=result['windowEvidenceV1']
+            assert result['meaningfulFrames']==result['activeWindows']==result['sd64StickWindowsOverlapping']==0
+            assert evidence['rows']==dict(restoredEmpty=1,endsAfterStart=2,unknownFrames=1)
+            ref=evidence['firstByState']['restoredEmpty']
+            assert ref['member']==name+'.prev' and ref['rawLineSha256']==hashlib.sha256(line).hexdigest()
+        for patch in (dict(windowStartTick=True),dict(windowEndTick=2**64),dict(emptyChannelMaskV1=True),
+                      dict(hostAcceptedContent=dict(samples=0,meaningfulFrames=1))):
+            with ZipFile(io.BytesIO(),'w') as z:
+                z.writestr(name,json.dumps(dict(compact,**patch)))
+                try:
+                    reader['observed_activity'](z,(7,'123'),{},export_tick=30)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError('bad activity clock or compact mask accepted')
+        for other in (name+'.previous',name.upper()):
+            with ZipFile(io.BytesIO(),'w') as z:
+                z.writestr(name,json.dumps(activity))
+                z.writestr(other,json.dumps(compact))
+                try:
+                    reader['observed_activity'](z,(7,'123'),{},export_tick=30)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError('ambiguous activity accepted')
+        def window(t,a,b,j,frames):
+            return dict(activity,windowStartTick=t,windowEndTick=t+1,
+                        actualSubmitAttempts=dict(samples=a,meaningfulFrames=frames),
+                        hostAcceptedContent=dict(samples=b,meaningfulFrames=frames),hostRejectedAttempts=j)
+        with ZipFile(io.BytesIO(),'w') as z:
+            records=[dict(compact,hostRejectedAttempts=0),window(1,5,0,5,0),window(2,4,3,1,0),
+                     window(3,3,3,0,2),dict(activity,windowStartTick=5,windowEndTick=6)]
+            z.writestr(name,'\n'.join(map(json.dumps,records)))
+            z.writestr(name+'.prev',json.dumps(records[2]))
+            result=reader['observed_activity'](z,(7,'123'),{},export_tick=30)
+            evidence=result['windowEvidenceV1']['submissionV1']
+            assert evidence['windows']==dict(noAttempts=1,allRejected=1,acceptedBelowThreshold=1,
+                                              acceptedMeaningful=1,unreported=1)
+            assert evidence['totals']==dict(attempts=12,accepted=6,rejected=6)
+            assert evidence['firstByState']['allRejected']['line']==2
+        def deck(t,**fields):
+            return dict(dict(window(t,2,2,0,1),source='neptune-hid',contextKnown=True,
+                             mixedSourceOrTargetWindow=False,contextTransitions=0,
+                             physicalBeforePublication=dict(samples=1)),**fields)
+        with ZipFile(io.BytesIO(),'w') as z:
+            rows=[deck(1),deck(2,contextTransitions=1,mixedSourceOrTargetWindow=True),
+                  deck(3,physicalBeforePublication=dict(samples=0)),deck(4,source='private'),
+                  deck(5,contextTransitions=True),deck(6,mixedSourceOrTargetWindow=True),
+                  deck(7,contextKnown=False),deck(8,physicalBeforePublication=dict(samples=True)),
+                  dict(compact,source='neptune-hid',contextKnown=True,mixedSourceOrTargetWindow=False,
+                       contextTransitions=0,hostRejectedAttempts=0)]
+            z.writestr(name,'\n'.join(map(json.dumps,rows)))
+            z.writestr(name+'.previous',json.dumps(rows[0]))
+            result=reader['observed_activity'](z,(7,'123'),{},export_tick=30)
+            ctx=result['windowEvidenceV1']['contextV1']['byState']
+            assert {k:v['windows'] for k,v in ctx.items()}==dict(deckObserved=1,mixed=1,
+                noPhysicalSamples=2,otherObserved=1,unknown=4)
+            assert ctx['deckObserved']['totals']['accepted']==2 and ctx['mixed']['meaningfulFrames']==1
+            assert ctx['noPhysicalSamples']['accountedWindows']==2
+            assert sum(v['meaningfulFrames'] for v in ctx.values())==result['meaningfulFrames']==8
+            assert 'private' not in json.dumps(result)
+        for bad in (window(1,3,2,0,0),window(1,3,2,1,3),window(1,True,1,0,0),
+                    dict(window(1,3,2,1,0),actualSubmitAttempts=dict(samples=3,meaningfulFrames=2))):
+            with ZipFile(io.BytesIO(),'w') as z:
+                z.writestr(name,json.dumps(bad))
+                try:
+                    reader['observed_activity'](z,(7,'123'),{},export_tick=30)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError('inconsistent submission counts accepted')
+    check_activity()
     op = dict(writer, id='7-30-1', startedTickMs='30')
     def check_operation(candidate):
         with ZipFile(io.BytesIO(), 'w') as archive:
             archive.writestr('YeManCC-export-manifest.txt',
                 'processId=7\nappVersion=test\nexportOperation=' + json.dumps(candidate))
             return reader['export_identity'](archive)[1]
-    complete = dict(op, ordinal='1', schema=1)
+    assert check_operation(op)==op
+    complete = dict(op, ordinal='1', schema=1,scope='admitted-ordinary-log-export;diagnostic-correlation-only')
     assert check_operation(complete) == complete
+    for candidate in (None,[],{},dict(complete,scope='other'),dict(complete,ordinal=1),
+                      dict(complete,startedTickMs=30),dict(complete,extra='a'*4096),
+                      *({k:v for k,v in complete.items() if k!=omit} for omit in ('scope','schema','ordinal'))):
+        try:
+            check_operation(candidate)
+        except ValueError:
+            continue
+        raise AssertionError('invalid versioned operation accepted')
     maximum = dict(complete, ordinal=str(2**64-1), id=f'7-30-{2**64-1}')
     assert check_operation(maximum) == maximum
     for change in [dict(id='8-30-1'), dict(id='7-31-1'), dict(id='7-30-2'),
@@ -738,10 +1126,36 @@ def check():
     for key, cap in (('runId',160), ('targetId',160), ('profileIdentity',96), ('persona',64)):
         aligned([(receipt,key),(bound,key)], ('x'*cap,), ('x'*(cap+1), 'abc\x00'))
     original = list(reader['sdk_receipts'](frame))
+    def check_sdk_binding_scope():
+        from copy import deepcopy
+        candidate=deepcopy(frame)
+        candidate.update(bindingCapturedBeforeRequest=True,bindingTruncated=False,requestJsonDecoded=True)
+        candidate['replayRequest'].update(epoch=1,configRevision=1,persona='elite')
+        sample=candidate['nativeReceiptJson']['sdkFirstWitnesses'][0]['sample']['request']
+        sample['commandSequenceSource']='actual-command-envelope'
+        assert list(reader['sdk_receipts'](candidate))==original
+        for target,key,bad in [(candidate,'bindingTruncated',True),(candidate,'bindingTruncated',0),
+                (candidate,'bindingCapturedBeforeRequest',False),(candidate,'requestJsonDecoded',1),
+                (candidate,'gameConsumptionProven',True),(sample,'commandSequenceSource','last-context-only'),
+                (sample,'commandSequenceSource',None),(candidate['replayRequest'],'epoch',True),
+                (candidate['replayRequest'],'configRevision',1.0),(candidate['replayRequest'],'persona','other')]:
+            prior=target.copy()
+            target[key]=bad
+            packets={}
+            try:
+                list(reader['sdk_receipts'](candidate,packets))
+            except ValueError as exc:
+                assert str(exc) in ('invalid SDK frame scope','SDK request binding mismatch') and not packets
+            else:
+                raise AssertionError('contradictory SDK binding admitted')
+            finally:
+                target.clear()
+                target.update(prior)
+    check_sdk_binding_scope()
     for ordinal in ('1', '01'):
         witness['sample']['ordinal'] = ordinal
         assert list(reader['sdk_receipts'](frame)) == original
-    for ordinal in (True, 1.0, -1, '1.0', ' 1', '1e0', '', None, 2**64, str(2**64)):
+    for ordinal in (True, 1.0, -1, 0, '0', '00', '1.0', ' 1', '1e0', '', None, 2**64, str(2**64)):
         witness['sample']['ordinal'] = ordinal
         try:
             list(reader['sdk_receipts'](frame))
@@ -750,7 +1164,7 @@ def check():
         else:
             raise AssertionError('invalid SDK ordinal admitted')
     witness['sample']['ordinal'] = 1
-    rows.append(dict(category='virtual-sdk-first-witness', firstSample=frame))
+    rows.append(dict(category='virtual-sdk-first-witness', capturedTickMs=10, firstSample=frame))
     elite = json.loads(json.dumps(frame))
     elite_sample = elite['nativeReceiptJson']['sdkFirstWitnesses'][0]['sample']
     elite_sample.pop('sdkArguments', None)
@@ -789,6 +1203,36 @@ def check():
                 assert str(error) == 'invalid SDK witness coverage' and not packets
             else:
                 raise AssertionError('invalid witness coverage admitted')
+        for first,suffix,label in [(True,'attempt','attempt'),(False,'return-candidate','returnCandidate')]:
+            candidate,ack=make()
+            item=ack['sdkFirstWitnesses'][0]
+            item['firstAttempt']=first
+            prefix='first-controls-nonzero-' if any(item['sample']['canonical'].values()) else 'first-controls-zero-'
+            item['sample'].update(selection=prefix+suffix,reason='live-frame')
+            evidence=next(reader['sdk_receipts'](candidate))[1]['selectionV1']
+            assert evidence['selection']==label and evidence['reasonClass']=='liveFrame'
+            assert evidence['firstAttempt'] is first and evidence['firstReturned'] is True
+            opposite='first-controls-zero-' if prefix=='first-controls-nonzero-' else 'first-controls-nonzero-'
+            for bad in (opposite+suffix,prefix+('attempt' if not first else 'return-candidate'),None,True):
+                item['sample']['selection']=bad
+                packets={}
+                try:
+                    list(reader['sdk_receipts'](candidate,packets))
+                except ValueError as exc:
+                    assert str(exc)=='invalid SDK selection' and not packets
+                else:
+                    raise AssertionError('contradictory SDK selection admitted')
+        candidate, ack = make()
+        earlier=ack['sdkFirstWitnesses'][0]['sample']['request']
+        earlier.update(commandSequenceSource='actual-command-envelope',commandSequence=2,
+                       monotonicTick=7,requestId='prior-command')
+        packets={}
+        try:
+            list(reader['sdk_receipts'](candidate,packets))
+        except reader['_EarlierSdkCommand']:
+            assert not packets
+        else:
+            raise AssertionError('earlier SDK packet queued against current command')
         candidate, ack = make()
         ack['sdkFirstWitnesses'] *= 2
         reject(candidate)
@@ -797,7 +1241,9 @@ def check():
         reject(candidate)
         ack['sdkFirstWitnessCoverage']['emittedSamples'] = 0
         assert not list(reader['sdk_receipts'](candidate, {}))
-        for field, value in [('emittedSamples', True), ('remainingSamples', -1),
+        ack['sdkFirstWitnessCoverage']['remainingSamples']=1
+        reject(candidate)
+        for field, value in [('processSampleLimit',True),('replyBudgetDeferralLimit',0),('emittedSamples', True), ('remainingSamples', -1),
                              ('remainingSamples', 16), ('dropped', 0.0), ('emissionFailures', False),
                              ('scope', 'driver'), ('attemptAndReturnedSeparate', 1)]:
             candidate, ack = make()
@@ -905,6 +1351,60 @@ def check():
         assert 'Incomplete SD64' in str(error)
     else:
         raise AssertionError('Partial SD64 accepted during read-only inspection')
+    def check_creation():
+        from copy import deepcopy
+        local='b'*32
+        token='target-creation:v1:'+local+':'
+        life=dict(schema=1,version=1,source='caller-confirmed-sdk-target-object-lifecycle',
+                  scope='host-local-SDK-object-creation-lifetime-diagnostic-only',state='live',
+                  reason='sdk-object-created',closed=False,disabled=False,osIncarnationProven=False,
+                  sdkOwnershipProven=False,steamConsumptionProven=False,gameInputUnverified=True,
+                  protocolTupleIncluded=False,namespace='target-creation-local:v1:'+local,
+                  attemptOrdinal='3',creationOrdinal='2',lifetimeToken=token+'2',
+                  closedCreationOrdinal='1',closedLifetimeToken=token+'1')
+        candidate=deepcopy(frame)
+        sample=candidate['nativeReceiptJson']['sdkFirstWitnesses'][0]['sample']
+        sample.update(lifetimeKnown=True,lifetimeSnapshotScope='captured-at-create;closed-is-not-current-dispose-result',
+                      targetCreationLifetimeEvidence=life)
+        key,ev=next(reader['sdk_receipts'](candidate))
+        assert ev['creationV1']['state']=='atCreation' and local not in json.dumps(ev)
+        sample['targetCreationLifetimeEvidence']=dict(life,creationOrdinal='3',lifetimeToken=token+'3')
+        other_key,other=next(reader['sdk_receipts'](candidate))
+        assert key==other_key and ev!=other  # same command cannot silently acquire a different creation
+        for patch in (dict(closed=True),dict(schema=True),dict(creationOrdinal='02'),dict(attemptOrdinal='1'),
+                      dict(lifetimeToken=token+'1'),dict(closedLifetimeToken=token+'2'),
+                      dict(osIncarnationProven=True),dict(sdkOwnershipProven=0),dict(gameInputUnverified=False)):
+            sample['targetCreationLifetimeEvidence']=dict(life,**patch)
+            packets={}
+            try:
+                list(reader['sdk_receipts'](candidate,packets))
+            except ValueError as exc:
+                assert str(exc)=='invalid SDK creation snapshot' and not packets
+            else:
+                raise AssertionError('contradictory SDK creation admitted')
+        sample.update(lifetimeKnown=False,targetCreationLifetimeEvidence=None)
+        assert next(reader['sdk_receipts'](candidate))[1]['creationV1']=={'state':'unknown'}
+        assert next(reader['sdk_receipts'](frame))[1]['creationV1']=={'state':'unreported'}
+    def check_creation_history():
+        seen={}
+        def observe(expected,tokens,*,birth='123',binding='a',commit=True):
+            entries={('run','host',binding):{token:dict(line=i) for i,token in enumerate(tokens,1)}}
+            view,changes=reader['_creation_history'](entries,(7,birth),'export-'+tokens,seen)
+            assert view['bindingTokenPairs']==expected,view
+            if commit:
+                seen.update(changes)
+            return view['firstByState']
+        observe({'firstObservedBinding':2},'ab')
+        observe({'differentFromPrior':1},'c',commit=False)
+        refs=observe({'differentFromPrior':1,'seenEarlier':1},'cb')
+        assert refs['seenEarlier']['prior']==dict(line=2,export='export-ab')
+        assert refs['differentFromPrior']['prior']==dict(line=1,export='export-ab')
+        refs['seenEarlier']['prior']['line']=77
+        assert observe({'seenEarlier':2},'bc')['seenEarlier']['prior']['line']==2
+        observe({'firstObservedBinding':1},'a',birth='124')
+        observe({'firstObservedBinding':1},'a',binding='other')
+    check_creation_history()
+    check_creation()
     first_key, first_value = next(reader['sdk_receipts'](frame))
     for field, changed in [('targetId','target-b'),('configHash','hash-b'),('configRevision',2),
                            ('powerGeneration',2),('profileIdentity','alternate'),('persona','steamdeck')]:
@@ -962,7 +1462,165 @@ def check():
         assert backlog['members']==2 and backlog['reportedAcrossRows']==553 and backlog['noticeRows']==3
         assert backlog['afterExportRows']==1 and not backlog['repeatedRows'] and not backlog['invalidRows']
         assert not backlog['deviceLossProven'] and not backlog['completeHistoryProven']
+        assert backlog['noticeWindowV1']['retainedVsDrained']=='unverifiedSnapshot'
     with ZipFile(io.BytesIO(),'w') as z:
+        name='input-capture.jsonl.previous'
+        raw=b'\xef\xbb\xbf'+b''.join(json.dumps(dict(notice,t=t,dropped=t)).encode()+b'\r\n'
+                                     for t in (29,30,31,32,33))
+        z.writestr(name,raw)
+        def compare(tick,total,saturated=False):
+            view=dict(queueSnapshot=dict(status='writer-bound',snapshotTickMs=tick,
+                      evictionsTakenByDrains=total,drainCounterSaturated=saturated))
+            reader['read_input'](z,(7,'123'),30,backlog=view)
+            assert view['reportedAcrossRows']==59 and view['afterExportRows']==(4 if 'input-capture.jsonl' in z.namelist() else 3)
+            return view['noticeWindowV1']
+        v=compare(32,122)
+        assert v['retainedVsDrained']=='equal' and v['throughSnapshotSlots']==122
+        assert v['slotsAcrossRows']==dict(beforeStart=29,atStart=30,beforeSnapshot=31,atSnapshot=32,afterSnapshot=33)
+        for ref in v['firstByPeriod'].values():
+            start=ref['byteOffset']
+            assert hashlib.sha256(raw[start:start+ref['byteLength']]).hexdigest()==ref['rawLineSha256']
+        assert compare(30,60)['rows']['atStartAndSnapshot']==1
+        assert compare(30,60)['retainedVsDrained']=='below'
+        assert compare(30,58)['retainedVsDrained']=='above'
+        assert compare(30,59,True)['retainedVsDrained']=='saturated'
+        z.writestr('input-capture.jsonl',json.dumps(dict(notice,t=33,dropped=True)))
+        assert compare(32,122)['retainedVsDrained']=='invalidNotice'
+    with ZipFile(io.BytesIO(),'w') as z:
+        def batch_notice(ordinal,tick=30,dropped=3):
+            return dict(notice,t=tick,dropped=dropped,evictionBatchV1=ordinal)
+        def batch_view(rows,previous=(),total=7,affected=3,peak=3,saturated=False,**fields):
+            view=dict(queueSnapshot=dict(status='writer-bound',snapshotTickMs=32,drainCounterSaturated=saturated,
+                evictionsTakenByDrains=total,evictionBatchesV1=dict(affected=affected,peakSlots=peak),**fields))
+            with ZipFile(io.BytesIO(),'w') as log:
+                if previous:
+                    log.writestr('input-capture.jsonl.prev',b'\xef\xbb\xbf'+b''.join(
+                        json.dumps(item).encode()+b'\r\n' for item in previous))
+                log.writestr('input-capture.jsonl','\n'.join(map(json.dumps,rows)))
+                reader['read_input'](log,(7,'123'),30,backlog=view)
+            return view['noticeWindowV1']['evictionBatchV1']
+        first_notice=batch_notice(1)
+        def retention(rows,skip=0,active=0,**errors):
+            failed=dict.fromkeys(('no-path','stream-open-or-tail','stream-not-ready','stream-write',
+                                  'stream-flush','append-threw'),0)
+            failed.update(errors)
+            return batch_view(rows,activeDrainBatches=active,evictionNoticeFailuresV1=failed,
+                              queueClearV1=dict(takenDropNoticesSkipped=skip))['noticeCoverageV1']
+        pair=[first_notice,batch_notice(2)]
+        for failure in ('stream-write','stream-flush','append-threw'):
+            coverage=retention(pair,**{failure:1})
+            assert coverage['observedWithoutError']==dict(minimum=1,maximum=2)
+            assert coverage['unobservedWithoutError']==dict(minimum=0,maximum=1)
+        for failure in ('no-path','stream-open-or-tail','stream-not-ready'):
+            coverage=retention(pair,**{failure:1})
+            assert coverage['observedWithoutError']==dict(minimum=2,maximum=2)
+            assert retention(pair,skip=1,**{failure:1})['state']=='more-notices-than-possible-writes'
+        assert retention([],skip=1)['unobservedWithoutError']==dict(minimum=2,maximum=2)
+        assert retention([batch_notice(1,33)])['state']=='settled-clock-conflict'
+        late=batch_notice(1,33)
+        assert batch_view([late],activeDrainBatches=0)['state']=='inconsistent'
+        assert batch_view([late,late],activeDrainBatches=1)['state']=='partial'
+        excess=batch_view([late,batch_notice(2,34),dict(notice,t=33,dropped=1)],activeDrainBatches=1)
+        assert excess['state']=='inconsistent'
+        assert excess['noticeCoverageV1']==dict(state='late-notices-exceed-active',distinctLate=2,activeDrainBatches=1)
+        assert batch_view([batch_notice(1,32)],activeDrainBatches=0)['state']=='partial'
+        assert retention([batch_notice(1,33)],active=1)==dict(state='active-batches-unsettled')
+        assert retention([first_notice,first_notice,batch_notice(4,33)])['observedWithoutError']==dict(minimum=1,maximum=1)
+        batch=batch_view([first_notice,batch_notice(2),batch_notice(3,34,1),batch_notice(4,32)], [first_notice])
+        assert batch['state']=='allOrdinalsObserved' and batch['distinctThroughSnapshot']==3
+        assert batch['slotsThroughSnapshot']==7 and batch['rows']==dict(
+            throughSnapshot=2,noticeLater=1,detachedAfterSnapshot=1,repeated=1)
+        assert batch['firstByState']['noticeLater']['line']==3
+        assert not batch['ordinalGapsV1']['unobservedOrdinals']
+        assert batch['drainedSubsetsV1']['extraCopies']['state']=='unreportedSnapshot'
+        def subsets(rows,folds=20,context=2,**kw):
+            return batch_view(rows,previous=[packed_first],neptuneEvictedFoldsV1=dict(drained=folds),
+                contextEvictionsV1=dict(drainedSlots=context),**kw)['drainedSubsetsV1']
+        packed_first=dict(first_notice,neptuneExtraCopiesDroppedV1=17,contextSlotsDroppedV1=1)
+        second=dict(batch_notice(2),neptuneExtraCopiesDroppedV1=3,contextSlotsDroppedV1=1)
+        last=dict(batch_notice(3,33,1),neptuneExtraCopiesDroppedV1=0,contextSlotsDroppedV1=0)
+        post=dict(batch_notice(4,32),neptuneExtraCopiesDroppedV1=30,contextSlotsDroppedV1=1)
+        def sources(value,lifetime=4):
+            a=dict(packed_first,neptuneSlotsDroppedV1=value)
+            return batch_view([a,dict(second,neptuneSlotsDroppedV1=1),dict(last,neptuneSlotsDroppedV1=0),
+                dict(post,neptuneSlotsDroppedV1=3)],previous=[a],neptuneSlotsEvictedV1=lifetime,
+                evictionsSinceLastDrainOrReset=1,queueClearV1=dict(queuedEvictionsRemoved=0),
+                queueStartupResetV1=dict(queuedEvictionsRemoved=0))['neptuneSlotNoticesV1']
+        assert sources(2)==dict(state='covered',reportedBatches=3,neptuneSlots=3,otherSlots=4,foldConflicts=0)
+        assert sources(1)['foldConflicts']==1
+        assert sources(True)['state']==sources(4)['state']=='invalidNotice'
+        assert sources(2,2)['state']==sources(2,5)['state']=='inconsistent'
+        def joint(rows,lifetime,drained=20,pending=0):
+            return batch_view(rows,neptuneSlotsEvictedV1=lifetime,evictionsSinceLastDrainOrReset=1,
+                queueClearV1=dict(queuedEvictionsRemoved=0),queueStartupResetV1=dict(queuedEvictionsRemoved=0),
+                neptuneExtraCopiesDroppedV1=pending,neptuneEvictedFoldsV1=dict(
+                    drained=drained,cleared=0,startupReset=0))['neptuneSlotNoticesV1']
+        paired=dict(packed_first,neptuneSlotsDroppedV1=3)
+        one=dict(batch_notice(2),neptuneSlotsDroppedV1=1)
+        zero=dict(batch_notice(2),neptuneSlotsDroppedV1=0)
+        assert joint([paired,second,last],3)['conflictV1']=='insufficient-neptune-slots'
+        assert joint([paired,one,last],4)['minimumDrainedNeptuneSlotsV1']==4
+        assert joint([paired,one,last],4,pending=1)['conflictV1']=='insufficient-neptune-slots'
+        assert joint([paired,one,last],5,pending=1)['state']=='partial'
+        assert joint([paired,zero,last],3)['conflictV1']=='unplaceable-drained-folds'
+        assert joint([paired,zero],4)['minimumDrainedNeptuneSlotsV1']==4
+        assert joint([paired,zero],4,drained=33)['state']=='inconsistent'
+        assert joint([paired,one],4,drained=32)['state']=='partial'
+        assert joint([paired,one],4,drained=33)['state']=='inconsistent'
+        full=subsets([post,last,packed_first,second])
+        for field,amount in [('extraCopies',20),('contextSlots',2)]:
+            assert full[field]['state']=='matched' and full[field]['reportedValue']==amount
+            assert full[field]['reportedBatches']==3 and full[field]['coveredSlots']==7
+        assert full['extraCopies']['minimumDrainedNeptuneSlotsV1']==3
+        # 20 folds fit two slots in aggregate, but 17 and 3 in separate
+        # detached batches require three, even with a repeated volume.
+        def slots_view(rows,slots,cleared=0,reset=0,pending=0):
+            return batch_view(rows,previous=[packed_first],neptuneSlotsEvictedV1=slots,
+                neptuneExtraCopiesDroppedV1=pending,neptuneEvictedFoldsV1=dict(
+                    drained=20,cleared=cleared,startupReset=reset))['drainedSubsetsV1']['extraCopies']
+        assert slots_view([packed_first,second,last],3)['state']=='matched'
+        for retained in ([],[second],[second,last]):
+            fault=slots_view(retained,2)
+            assert fault['state']=='inconsistent' and fault['conflictV1']=='insufficient-neptune-slots'
+            assert slots_view(retained,5,1,1,1)['state']=='inconsistent'
+            assert slots_view(retained,6,1,1,1)['minimumDrainedNeptuneSlotsV1']==3
+        assert subsets([second])['extraCopies']['state']=='partial'
+        assert subsets([second],folds=35)['extraCopies']['uncoveredSlots']==1
+        assert subsets([second],folds=36)['extraCopies']['state']=='inconsistent'
+        assert subsets([second,last],folds=19)['extraCopies']['state']=='inconsistent'
+        assert subsets([second,last],context=3)['contextSlots']['state']=='inconsistent'
+        assert subsets([second,last],saturated=True)['extraCopies']['state']=='saturated'
+        broken=subsets([second,dict(last,neptuneExtraCopiesDroppedV1=True)])
+        assert broken['extraCopies']['state']=='invalidNotice' and broken['contextSlots']['state']=='matched'
+        missing=subsets([second,batch_notice(3,33,1)])
+        assert missing['contextSlots']['state']==missing['extraCopies']['state']=='partial'
+        sparse=batch_view([batch_notice(6),batch_notice(2),batch_notice(9,34),batch_notice(11,34)],
+                          [batch_notice(4),batch_notice(2)],total=23,affected=10)
+        gaps=sparse['ordinalGapsV1']
+        assert gaps['byPosition']==dict(prefix=1,interior=4,suffix=1) and gaps['ranges']==5
+        assert gaps['unobservedOrdinals']==6 and sparse['distinctThroughSnapshot']==4
+        between=gaps['firstRangeByPosition']['interior']
+        assert between['firstOrdinal']==between['lastOrdinal']==3
+        assert between['left']['line']==2 and between['right']['line']==1
+        assert between['left']['member']==between['right']['member']=='input-capture.jsonl.prev'
+        assert gaps['firstRangeByPosition']['suffix']['left']['line']==3
+        assert batch_view([],total=0,affected=0,peak=0)['ordinalGapsV1']['ranges']==0
+        assert batch_view([batch_notice(4,33)])['ordinalGapsV1']['byPosition']==dict(noneObserved=3)
+        huge=2**53-2
+        assert batch_view([batch_notice(huge,dropped=1)],total=huge,affected=huge,peak=1)[
+            'ordinalGapsV1']['unobservedOrdinals']==huge-1
+        for uncertain in (batch_view([notice]),batch_view([batch_notice(2**53-1)]),
+                          batch_view([first_notice],saturated=True),
+                          batch_view([first_notice,batch_notice(1,31)])):
+            assert 'ordinalGapsV1' not in uncertain
+        assert batch_view([first_notice])['state']=='partial'
+        assert batch_view([first_notice,batch_notice(1,31)])['state']=='inconsistent'
+        assert batch_view([batch_notice(4,31)])['rows']=={'clockConflict':1}
+        assert batch_view([batch_notice(2,31,4)])['rows']=={'peakConflict':1}
+        assert batch_view([batch_notice(True)])['state']=='inconsistent'
+        assert batch_view([batch_notice(2**53-1)])['state']=='partial'
+        assert batch_view([first_notice,batch_notice(2)],total=6)['state']=='inconsistent'
+        assert batch_view([batch_notice(n,33) for n in range(1,1026)])['state']=='indexLimit'
         malformed=[dict(notice,dropped=n) for n in (0,-1,True,2**64,1.0)]
         malformed.extend((dict(notice,t=False),dict(notice,reason='other')))
         z.writestr('input-capture.jsonl','\n'.join(map(json.dumps,[notice,notice,*malformed,*[dict(notice,t=i) for i in range(10)]])))
@@ -1020,11 +1678,100 @@ def check():
         except ValueError:
             continue
         raise AssertionError(bad)
+    bound_io=dict(schema='ymcc.input-capture-log-failures/2',writerLifetimeKnown=True,
+                  writerProcessCreation100ns='123',snapshotTickMs=30,first=None,last=None)
+    assert io_result(bound_io)['status']=='writer-bound'
+    assert io_result(dict(bound_io,writerLifetimeKnown=False,writerProcessCreation100ns=None))['status']=='export-operation-only'
+    for patch in (dict(snapshotTickMs=29),dict(snapshotTickMs=True),dict(writerProcessCreation100ns='124'),
+                  dict(writerLifetimeKnown=False),dict(writerProcessCreation100ns=None)):
+        try:
+            io_result(dict(bound_io,**patch))
+        except ValueError:
+            continue
+        raise AssertionError('IO identity contradiction accepted')
+    assert io_result({})['failureWitnessesV1']['state']=='unreported'
+    assert io_result(dict(first=None,last=None))['failureWitnessesV1']['state']=='no-recorded-failures'
+    start=dict(stage='stream-write',tickMs=0)
+    end=dict(stage='stream-flush',tickMs=2**64-1)
+    history=dict(first=dict(start,extra='private'),last=end,failureObservations=2,
+                 countsByStage={**stages,'stream-write':1,'stream-flush':1})
+    assert io_result(history)['failureWitnessesV1']==dict(state='reported',first=start,last=end)
+    same=dict(history,last=start,countsByStage={**stages,'stream-write':2})
+    assert io_result(same)['failureWitnessesV1']['last']==start
+    for bad in (dict(first=None),dict(first=start,last=start),dict(history,last=start),
+                dict(history,first=end,last=start),dict(history,last=dict(end,tickMs=True)),
+                dict(history,first=dict(start,stage=[])),dict(history,last=dict(end,tickMs=2**64)),
+                dict(history,last=dict(end,stage='export-flush')),dict(countsByStage=dict(stages,unknown=0)),
+                dict(same,failureObservations=1,countsByStage={**stages,'stream-write':1},last=dict(start,tickMs=1))):
+        try:
+            io_result(bad)
+        except ValueError:
+            continue
+        raise AssertionError('inconsistent IO witnesses accepted')
     closed=io_result({})
     assert closed['exportFlushOk'] and not closed['streamOpenAtSnapshot'] and not closed['durableDeliveryProven']
-    assert closed['rotation']==rotation and not closed['writerLifetimeKnown']
+    assert closed['rotation']==dict(rotation,state='replacement-observed',saturatedFields=[]) and not closed['writerLifetimeKnown']
+    witness=dict(stage='replace',tickMs=0,win32Error=32)
+    retried=dict(rotation,replaceFailures=8,lastFailure=witness)
+    latest=io_result(dict(rotationV1=retried))['rotation']
+    assert latest['lastFailure']==dict(witness,sharingViolation=True,handleOwnerProven=False)
+    assert latest['replaceFailures']==8 and not latest['lastAttemptFailed']
+    assert latest['state']=='replacement-after-failure'
+    assert io_result(dict(rotationV1=dict(retried,lastAttemptFailed=True)))['rotation']['state']=='last-attempt-failed'
+    assert io_result(dict(rotationV1=dict(retried,replaced=2**53-1)))['rotation']['saturatedFields']==['replaced']
+    assert 'rotationRetryV1' not in io_result(dict(rotationV1=retried))
+    episode=dict(firstFailureTickMs=0,failedAttempts=3,sharingFailures=2,successStartTickMs=3100)
+    history=dict(retried,lastFailure=dict(witness,tickMs=2100))
+    def retry_view(r=history,**patch):
+        return io_result(dict(rotationV1=r,rotationRetryV1=dict(episode,**patch)))['rotationRetryV1']
+    assert retry_view()['lastFailureToSuccessStartMs']==1000
+    assert retry_view(dict(history,lastAttemptFailed=True),successStartTickMs=None)['state']=='awaiting-success'
+    for change in (dict(firstFailureTickMs=True),dict(firstFailureTickMs=101),dict(failedAttempts=1),
+                   dict(failedAttempts=9),dict(sharingFailures=0),dict(sharingFailures=4),
+                   dict(successStartTickMs=3099),dict(successStartTickMs=None),dict(unexpected='private')):
+        assert retry_view(**change)==dict(state='unqualified')
+    assert retry_view(dict(history,lastAttemptFailed=True,replaced=0),successStartTickMs=None)==dict(state='unqualified')
+    assert retry_view(dict(history,lastFailure=dict(witness,tickMs=2100,win32Error=5)),
+                      sharingFailures=3)==dict(state='unqualified')
+    from ai_log_reader import capture_io_progress
+    rotation_seen={}
+    def transition(ordinal,tick,failures,replaced,failed,last_tick,**changes):
+        rot=dict(replaced=replaced,closeFailures=0,replaceFailures=failures,lastAttemptFailed=failed,
+                 lastFailure=dict(witness,tickMs=last_tick) if failures else None)
+        rot.update(changes)
+        snap=io_result(dict(bound_io,snapshotTickMs=tick,rotationV1=rot))
+        view,updates=capture_io_progress(snap,ordinal,(7,'123'),rotation_seen)
+        rotation_seen.update(updates)
+        assert view.get('additionalObservations',0)==0
+        return view['rotationProgressV1']
+    assert transition(1,100,0,0,False,None)['comparison']=='initial'
+    assert transition(2,200,1,0,True,150)['transition']=='new-failure-pending'
+    assert transition(3,300,1,0,True,150)['transition']=='prior-failure-still-pending'
+    assert transition(4,1200,1,1,False,150)['transition']=='prior-failure-then-success'
+    assert transition(5,1300,1,1,False,150)['transition']=='historical-failure-only'
+    assert transition(6,1400,1,1,False,151)['comparison']=='witness-conflict'
+    assert transition(7,1500,0,1,False,None)['comparison']=='counter-regression'
+    assert transition(8,1600,2,1,False,1550)['comparison']=='witness-conflict'
+    recovered=transition(9,4500,3,2,False,3300)
+    assert recovered['transition']=='new-failure-then-success' and recovered['previousOrdinal']==5
+    assert recovered['additionalFailures']==2 and recovered['delta']['replaced']==1
+    assert transition(10,4600,3,2**53-1,False,3300)['comparison']=='saturated'
+    no_code=dict(rotation,closeFailures=1,lastFailure=dict(stage='close',tickMs=0,win32Error=None))
+    assert io_result(dict(rotationV1=no_code))['rotation']['lastFailure']['sharingViolation'] is None
+    for bad in [dict(rotation,lastFailure=witness),dict(retried,lastFailure=None),dict(retried,replaced=0),
+                dict(no_code,lastFailure=dict(witness,stage='close')),
+                *(dict(retried,lastFailure=dict(witness,**change)) for change in
+                  (dict(stage='close'),dict(tickMs=True),dict(tickMs=-1),dict(win32Error=2**32),
+                   dict(win32Error=False),dict(win32Error=0)))]:
+        try:
+            io_result(dict(rotationV1=bad))
+        except ValueError as error:
+            assert str(error)=='invalid input capture IO receipt'
+        else:
+            raise AssertionError('invalid rotation witness accepted')
     failed_io=io_result(dict(failureObservations=1,countsByStage={**stages,'stream-write':1},
                              rotationV1=dict(rotation,closeFailures=1,lastAttemptFailed=True)),dict(flush,ok=False))
+    assert failed_io['rotation']['state']=='failure-witness-unreported'
     assert failed_io['failureObservations']==1 and not failed_io['exportFlushOk']
     assert io_result(dict(failureObservations=2**53-1,counterSaturated=True,
                      countsByStage={**stages,'stream-write':2**53-1,'stream-flush':1}))['counterSaturated']
@@ -1039,7 +1786,7 @@ def check():
             assert str(error)=='invalid input capture IO receipt'
         else:
             raise AssertionError('Invalid capture IO receipt accepted')
-    def queue_snapshot(change,operation=op):
+    def queue_snapshot(change,operation=op,**flags):
         q=dict(writer,schema='ymcc.input-capture-queue-export/2',writerLifetimeKnown=True,
                scope='current-Native-queue-and-drain-batches;not-row-completion-or-file-delivery',
                snapshotTickKnown=True,snapshotTickMs=32,capacityRows=256,queuedRows=0,pendingSignal=False,
@@ -1049,12 +1796,110 @@ def check():
                evictionCounterIsLifetimeHistory=False,detachedRowsKnown=False,counterSaturationProtected=False)
         q.update(change)
         with ZipFile(io.BytesIO(),'w') as z:
-            z.writestr('log-export-availability.json',json.dumps(dict(exportOperation=operation,inputCaptureQueueEvidence=q)))
+            z.writestr('log-export-availability.json',json.dumps(dict(exportOperation=operation,inputCaptureQueueEvidence=q,**flags)))
             return reader['capture_queue_snapshot'](z,(7,'123'),op)
     queue=queue_snapshot({})
     assert 'neptuneExtraCopiesDroppedV1' not in queue
+    assert 'neptunePackingV1' not in queue
+    assert 'evictionBatchesV1' not in queue
+    for affected,peak in [(3,324),(1,553),(2,552),(20,28)]:
+        shape=dict(affected=affected,peakSlots=peak)
+        assert queue_snapshot(dict(evictionBatchesV1=shape))['evictionBatchesV1']==shape
+    for affected,peak in [(0,0),(True,553),(3,1.0),(2,276),(2,553),(21,50),(1,0),(0,553)]:
+        try:
+            queue_snapshot(dict(evictionBatchesV1=dict(affected=affected,peakSlots=peak)))
+        except ValueError as exc:
+            assert str(exc)=='invalid input queue receipt'
+        else:
+            raise AssertionError('impossible eviction batch distribution admitted')
+    assert 'gyroStatusDueV1' not in queue
+    assert queue_snapshot(dict(gyroStatusDueV1=2))['gyroStatusDueV1']==2
+    assert 'sensorDetailEnabledV1' not in queue
+    assert 'contextEvictionsV1' not in queue
+    subset=dict(pendingSlots=1,drainedSlots=553)
+    assert queue_snapshot(dict(evictionsSinceLastDrainOrReset=1,contextEvictionsV1=subset))['contextEvictionsV1']==subset
+    for bad in (dict(contextEvictionsV1=subset),dict(contextEvictionsV1=dict(pendingSlots=0,drainedSlots=554)),
+                dict(contextEvictionsV1=dict(pendingSlots=False,drainedSlots=0)),
+                dict(contextEvictionsV1=None),dict(snapshotTickMs=29),dict(queuedRows=1,pendingSignal=False),
+                dict(rowsTakenByDrains=2**53-1,drainCounterSaturated=True),
+                dict(drainBatchesStarted=1,rowsTakenByDrains=257),dict(drainBatchesStarted=0,rowsTakenByDrains=0),
+                dict(drainBatchesStarted=0,rowsTakenByDrains=1,evictionsTakenByDrains=0)):
+        try:
+            queue_snapshot(bad)
+        except ValueError as exc:
+            assert str(exc)=='invalid input queue receipt'
+        else:
+            raise AssertionError('impossible queue snapshot accepted: '+str(bad))
+    assert queue_snapshot(dict(snapshotTickMs=30))['snapshotTickMs']==30
+    assert queue['detailGatesV1']['comparison']=='incomplete' and queue['detailGatesV1']['sensor']=='unreported'
+    assert 'queueDomainClockV1' not in queue['detailGatesV1']
+    assert 'ioQueueClockV1' not in queue['detailGatesV1']
+    for patch,state,gap in [({},'later-queue-tick',2),(dict(snapshotTickMs=32),'same-tick',0),
+            (dict(snapshotTickMs=33),'queue-before-io',None),(dict(snapshotTickMs=29),'unverified',None),
+            (dict(writerProcessCreation100ns='124'),'unverified',None),
+            (dict(writerProcessCreation100ns=None,writerLifetimeKnown=False),'unverified',None),
+            (dict(rotationV1=dict(lastFailure=dict(tickMs=31))),'unverified',None),
+            (dict(rotationRetryV1=dict(successStartTickMs=31)),'unverified',None),
+            (dict(maintenanceV1=dict(lastClear=dict(tickMs=31))),'unverified',None)]:
+        result=queue_snapshot({},inputCaptureLogFailureEvidence={**receipt,**bound_io,**patch})
+        clock=result['detailGatesV1']['ioQueueClockV1']
+        assert clock['state']==state and clock.get('gapMs')==gap and clock['atomic'] is False
+    wrapper=dict(schemaVersion=1,writerPid=7,counterLimit=2**53-1,domainSnapshotTickMs='32',
+                 evidenceScope='current-Native-owned-buffer-slots;not-file-write-or-whole-history-proof',
+                 snapshotAtomicAcrossSinks=False,fileWriteProof=False,sinks=[])
+    for patch,expected,gap in [({},'same-tick',0),(dict(domainSnapshotTickMs='47'),'later-domain-tick',15),
+            (dict(domainSnapshotTickMs='31'),'domain-before-queue',None),
+            (dict(domainSnapshotTickMs='29'),'before-export-start',None),
+            (dict(domainSnapshotTickMs='032'),'invalid',None),(dict(domainSnapshotTickMs=True),'invalid',None),
+            (dict(domainSnapshotTickMs=str(2**64)),'invalid',None),
+            (dict(writerPid=8),'wrapper-unverified',None),(dict(schemaVersion=True),'wrapper-unverified',None)]:
+        observed=queue_snapshot(dict(gyroStatusDueV1=2),bufferedNativeLogEvidence=dict(wrapper,**patch))
+        clock=observed['detailGatesV1']['queueDomainClockV1']
+        assert clock['state']==expected and clock.get('gapMs')==gap and clock['atomic'] is False
+        assert observed['gyroStatusDueV1']==2
+    for virtual,gyro,expected in ((True,True,'agree'),(True,False,'differ'),(1,True,'incomplete')):
+        gated=queue_snapshot(dict(sensorDetailEnabledV1=True),detailEnabled=virtual,gyroDetailEnabled=gyro)
+        assert gated['detailGatesV1']['comparison']==expected
+        if type(virtual) is not bool:
+            assert gated['detailGatesV1']['virtual']=='invalid'
+    for enabled in (True,False):
+        assert queue_snapshot(dict(sensorDetailEnabledV1=enabled))['sensorDetailEnabledV1'] is enabled
+    packing=dict(queuedSlots=2,foldedOffers=17)
+    assert queue_snapshot(dict(neptunePackingV1=packing))['neptunePackingV1']==packing
     packed_queue=queue_snapshot(dict(evictionsSinceLastDrainOrReset=2,neptuneExtraCopiesDroppedV1=17))
     assert packed_queue['neptuneExtraCopiesDroppedV1']==17
+    assert 'neptuneEvictedFoldsV1' not in packed_queue
+    counts=dict(drained=17,cleared=2,startupReset=1)
+    folded=dict(neptuneEvictedFoldsV1=counts,neptunePackingV1=dict(queuedSlots=6,foldedOffers=24),
+                evictionsSinceLastDrainOrReset=1,neptuneExtraCopiesDroppedV1=2,
+                queuedRows=1,pendingSignal=True,neptuneTailCopiesV1=3,
+                queueClearV1=dict(clears=1,queuedEvictionsRemoved=1,queuedRowsRemoved=1,
+                                  takenDropNoticesSkipped=0,takenRowsSkipped=0))
+    assert queue_snapshot(folded)['neptuneEvictedFoldsV1']==counts
+    assert 'queueStartupResetV1' not in queue
+    startup=dict(resets=1,queuedRowsRemoved=256,queuedEvictionsRemoved=2,contextSlotsRemoved=1)
+    assert queue_snapshot(dict(folded,queueStartupResetV1=startup))['queueStartupResetV1']==startup
+    for patch in (dict(resets=0),dict(queuedRowsRemoved=257),dict(queuedRowsRemoved=True),
+                  dict(queuedEvictionsRemoved=0,contextSlotsRemoved=0),dict(contextSlotsRemoved=3),
+                  dict(resets=1.0),dict(extra=0)):
+        try:
+            queue_snapshot(dict(folded,queueStartupResetV1=dict(startup,**patch)))
+        except ValueError as exc:
+            assert str(exc)=='invalid input queue receipt'
+        else:
+            raise AssertionError('inconsistent startup reset admitted')
+    for changes in (dict(neptuneEvictedFoldsV1=dict(counts,cleared=False)),
+                    dict(neptuneEvictedFoldsV1=dict(counts,drained=-1)),
+                    dict(neptuneEvictedFoldsV1=dict(counts,startupReset=2)),
+                    dict(neptunePackingV1=dict(queuedSlots=5,foldedOffers=24)),
+                    dict(queueClearV1=None),dict(evictionsTakenByDrains=1),
+                    dict(queueClearV1=dict(folded['queueClearV1'],queuedEvictionsRemoved=0))):
+        try:
+            queue_snapshot(dict(folded,**changes))
+        except ValueError as exc:
+            assert str(exc)=='invalid input queue receipt'
+        else:
+            raise AssertionError('inconsistent evicted folds admitted')
     assert queue['evictionsTakenByDrains']==553 and not queue['queuedRows'] and not queue['deviceLossProven']
     def progress(ordinal, snapshot, birth='123', commit=True):
         item,update=reader['queue_progress'](snapshot,dict(op,id='7-30-'+str(ordinal)),(7,birth),queue_history)
@@ -1063,6 +1908,267 @@ def check():
         return item
     queue_history={}
     assert progress(1,queue,commit=False)['comparison']=='initial' and not queue_history
+    def fold_loss(n,*,pending=12,drained=0,cleared=0,reset=0,starts=20,taken=10,
+                  clears=0,removed=0,queued=10,birth='932',tick=None,legacy=False):
+        fields=dict(snapshotTickMs=tick if tick is not None else 50+n,
+                    drainBatchesStarted=starts,evictionsTakenByDrains=taken,
+                    queueClearV1=dict(clears=clears,queuedEvictionsRemoved=removed,queuedRowsRemoved=0,
+                                      takenDropNoticesSkipped=0,takenRowsSkipped=0),
+                    queuedRows=queued,pendingSignal=bool(queued),neptuneTailCopiesV1=0,
+                    evictionsSinceLastDrainOrReset=int(bool(pending)),neptuneExtraCopiesDroppedV1=pending,
+                    neptunePackingV1=dict(queuedSlots=10,foldedOffers=70))
+        if not legacy:
+            fields['neptuneEvictedFoldsV1']=dict(drained=drained,cleared=cleared,startupReset=reset)
+        return progress(n,queue_snapshot(fields),birth=birth).get('neptuneEvictedFoldsV1')
+    assert fold_loss(1)['comparison']=='initial'
+    assert fold_loss(2,legacy=True) is None
+    assert fold_loss(3,tick=52) is None
+    assert fold_loss(3,pending=4)['comparison']=='inconsistent-fold-transfer'
+    assert fold_loss(4,pending=0,drained=6,reset=6,starts=21,taken=11)['comparison']=='inconsistent-fold-transfer'
+    carried=fold_loss(5,pending=0,drained=12,starts=21,taken=11)
+    assert carried['previousOrdinal']==1 and carried['newlyEvictedFolds']==0
+    assert carried['delta']==dict(drained=12,cleared=0,startupReset=0)
+    assert carried['pendingBefore']==12 and carried['pendingAfter']==0
+    assert fold_loss(6,pending=3,drained=12,starts=21,taken=11)['newlyEvictedFolds']==3
+    assert fold_loss(7,pending=3,drained=11,starts=21,taken=11)['comparison']=='counter-regression'
+    cleared=fold_loss(8,pending=0,drained=12,cleared=5,starts=21,taken=11,clears=1,removed=1)
+    assert cleared['previousOrdinal']==6 and cleared['newlyEvictedFolds']==2
+    assert fold_loss(1,birth='933')['comparison']=='initial'
+    reset=fold_loss(2,birth='933',pending=0,reset=12)
+    assert reset['delta']['startupReset']==12 and reset['newlyEvictedFolds']==0
+    assert fold_loss(1,birth='934',queued=0,pending=0)['comparison']=='initial'
+    assert fold_loss(2,birth='934',pending=1)['comparison']=='inconsistent-fold-transfer'
+    def reset_progress(n,resets,removed,context,rows=0,*,birth='935',pending=0,moved=0):
+        fields=dict(snapshotTickMs=50+n,evictionsSinceLastDrainOrReset=int(pending>0),
+                    queuedRows=8,pendingSignal=True,neptuneExtraCopiesDroppedV1=pending,
+                    neptunePackingV1=dict(queuedSlots=10,foldedOffers=70),neptuneTailCopiesV1=0,
+                    queueClearV1=dict(clears=0,queuedRowsRemoved=0,queuedEvictionsRemoved=0,
+                                      takenRowsSkipped=0,takenDropNoticesSkipped=0),
+                    neptuneEvictedFoldsV1=dict(drained=0,cleared=0,startupReset=moved))
+        if resets is not None:
+            fields['queueStartupResetV1']=dict(resets=resets,queuedRowsRemoved=rows,
+                queuedEvictionsRemoved=removed,contextSlotsRemoved=context)
+        return progress(n,queue_snapshot(fields),birth=birth)
+    boundary='queueStartupResetV1'
+    extra='neptuneEvictedFoldsV1'
+    assert reset_progress(1,1,3,1)[boundary]['comparison']=='initial'
+    assert boundary not in reset_progress(2,None,0,0)
+    assert reset_progress(3,1,4,1)[boundary]['comparison']=='inconsistent-startup-bound'
+    assert reset_progress(4,2,4,3)[boundary]['comparison']=='inconsistent-startup-bound'
+    assert reset_progress(5,2,4,2,257)[boundary]['comparison']=='inconsistent-startup-bound'
+    valid=reset_progress(6,2,4,2,256)[boundary]
+    assert valid['previousOrdinal']==1 and valid['delta']==dict(resets=1,queuedRowsRemoved=256,
+            queuedEvictionsRemoved=1,contextSlotsRemoved=1)
+    assert reset_progress(7,1,3,1)[boundary]['comparison']=='counter-regression'
+    assert reset_progress(8,2**53-1,4,2,256)[boundary]['comparison']=='saturated'
+    assert reset_progress(9,3,4,2,256)[boundary]['comparison']=='saturated'
+    assert reset_progress(1,1,2,0,birth='936',pending=15)[extra]['comparison']=='initial'
+    assert reset_progress(2,2,2,0,birth='936',moved=15)[extra]['comparison']=='inconsistent-fold-transfer'
+    real=reset_progress(3,3,3,0,birth='936',moved=15)[extra]
+    assert real['previousOrdinal']==1 and real['newlyEvictedFolds']==0
+    assert reset_progress(4,4,4,0,birth='936',moved=31)[extra]['comparison']=='inconsistent-fold-transfer'
+    def balance(n,queued=256,pending=2,drain=0,evicted=0,deck=2,folds=17,
+                clear=0,reset=0,birth='940',legacy=False):
+        fields=dict(snapshotTickMs=70+n,evictionsSinceLastDrainOrReset=pending,
+                    queuedRows=queued,pendingSignal=bool(queued),rowsTakenByDrains=drain,
+                    drainBatchesStarted=(drain+255)//256,evictionsTakenByDrains=evicted,
+                    neptunePackingV1=dict(queuedSlots=deck,foldedOffers=folds),
+                    queueClearV1=dict(clears=int(bool(clear)),queuedRowsRemoved=clear,queuedEvictionsRemoved=0,
+                                      takenRowsSkipped=0,takenDropNoticesSkipped=0))
+        if not legacy:
+            fields['queueStartupResetV1']=dict(resets=int(bool(reset)),queuedRowsRemoved=reset,
+                queuedEvictionsRemoved=0,contextSlotsRemoved=0)
+        return progress(n,queue_snapshot(fields),birth=birth).get('slotBalanceV1')
+    initial=balance(1)
+    assert initial['totals']==dict(physicalPushes=258,evictedSlots=2,neptuneSlots=2,otherSlots=256,foldedOffers=17)
+    initial['totals']['physicalPushes']=0
+    assert balance(2,legacy=True) is None
+    assert balance(3,pending=0)['comparison']=='inconsistent-slot-balance'
+    transfer=balance(4,queued=0,pending=0,drain=256,evicted=2)
+    assert transfer['previousOrdinal']==1 and not any(transfer['delta'].values())
+    later=balance(5,queued=3,pending=0,drain=256,evicted=2,deck=3,folds=19)
+    assert later['delta']==dict(physicalPushes=3,evictedSlots=0,neptuneSlots=1,otherSlots=2,foldedOffers=2)
+    assert balance(6,queued=0,pending=0,drain=256,evicted=2,deck=3,folds=19,clear=3)['delta']['physicalPushes']==0
+    assert balance(1,queued=2,pending=0,birth='941')['comparison']=='initial'
+    assert balance(2,queued=0,pending=0,birth='941',reset=2)['delta']['physicalPushes']==0
+    assert balance(1,queued=1,pending=0,birth='942')['comparison']=='inconsistent-slot-balance'
+    assert balance(1,pending=2**53-1,birth='943')['comparison']=='saturated'
+    def source_balance(n,slots,extras=17,evicted=3):
+        fields=dict(snapshotTickMs=90+n,evictionsTakenByDrains=evicted,drainBatchesStarted=20+n,
+                    neptuneEvictedFoldsV1=dict(drained=extras,cleared=0,startupReset=0),
+                    neptunePackingV1=dict(queuedSlots=8,foldedOffers=70),neptuneTailCopiesV1=0,
+                    neptuneExtraCopiesDroppedV1=0,queueStartupResetV1=startup,
+                    queueClearV1=folded['queueClearV1'])
+        if slots is not None:
+            fields['neptuneSlotsEvictedV1']=slots
+        return progress(n,queue_snapshot(fields),birth='944')['slotBalanceV1'].get('evictionSourcesV1')
+    for bad in (1,True,2.0,7,9):
+        try:
+            source_balance(1,bad)
+        except ValueError as exc:
+            assert str(exc)=='invalid input queue receipt'
+        else:
+            raise AssertionError('impossible Neptune eviction attribution admitted')
+    assert source_balance(1,2)['totals']==dict(neptuneSlots=2,otherSlots=4,neptuneExtraOffers=17)
+    assert source_balance(2,None) is None
+    assert source_balance(3,2,18,4)['comparison']=='inconsistent-eviction-sources'
+    try:
+        source_balance(4,5,18,5)
+    except ValueError as exc:
+        assert str(exc)=='invalid input queue receipt'
+    else:
+        raise AssertionError('52 folds cannot occupy the remaining three slots')
+    assert source_balance(4,5,25,5)['comparison']=='inconsistent-eviction-sources'
+    repaired=source_balance(5,3,32,6)
+    assert repaired['previousOrdinal']==1
+    assert repaired['delta']==dict(neptuneSlots=1,otherSlots=2,neptuneExtraOffers=15)
+    def due_progress(n,due,tick,birth='924',**extra):
+        fields=dict(snapshotTickMs=tick,**extra)
+        if due is not None:
+            fields['gyroStatusDueV1']=due
+        return progress(n,queue_snapshot(fields),birth=birth).get('gyroStatusDueV1')
+    assert due_progress(1,0,51)['comparison']=='initial'
+    assert due_progress(2,1,51) is None
+    assert due_progress(2,None,52) is None
+    assert due_progress(2,1,53) is None
+    due=due_progress(3,2,2053)
+    assert due['previousOrdinal']==1 and due['elapsedMs']==2002 and due['delta']==dict(admissions=2)
+    assert due_progress(4,1,3053)['comparison']=='counter-regression'
+    assert due_progress(5,2,4053)['previousOrdinal']==3
+    assert due_progress(6,2,5053)['delta']==dict(admissions=0)
+    assert due_progress(7,2**53-1,6053)['comparison']=='saturated'
+    assert due_progress(8,3,7053)['comparison']=='saturated'
+    assert due_progress(1,0,51,birth='925')['comparison']=='initial'
+    assert due_progress(2,1,1051,birth='925',evictionsTakenByDrains=2**53-1,
+                        drainCounterSaturated=True)['delta']==dict(admissions=1)
+    def eviction_progress(n,affected,total,peak,starts,birth='926',tick=None):
+        fields=dict(snapshotTickMs=50+n if tick is None else tick,drainBatchesStarted=starts,
+                    evictionsTakenByDrains=total,drainCounterSaturated=total==2**53-1)
+        if affected is not None:
+            fields['evictionBatchesV1']=dict(affected=affected,peakSlots=peak)
+        return progress(n,queue_snapshot(fields),birth=birth).get('evictionBatchesV1')
+    assert eviction_progress(1,1,8,8,20)['comparison']=='initial'
+    assert eviction_progress(2,None,9,None,21) is None
+    assert eviction_progress(2,2,9,8,21) is None
+    assert eviction_progress(3,3,15,8,22,tick=52) is None
+    batch=eviction_progress(3,3,15,8,22)
+    assert batch['previousOrdinal']==1 and batch['elapsedMs']==2
+    assert batch['delta']==dict(drainBatchesStarted=2,affected=2,evictionsTakenByDrains=7)
+    assert batch['intervalPeakSlots']==dict(minimum=4,maximum=6) and not batch['newLifetimePeak']
+    assert eviction_progress(4,3,15,7,23)['comparison']=='counter-regression'
+    assert eviction_progress(5,3,16,8,24)['comparison']=='inconsistent-batch-bound'
+    assert eviction_progress(6,4,17,9,25)['comparison']=='inconsistent-batch-bound'
+    batch=eviction_progress(7,5,27,10,26)
+    assert batch['previousOrdinal']==3 and batch['newLifetimePeak']
+    assert batch['intervalPeakSlots']==dict(minimum=10,maximum=10)
+    assert eviction_progress(8,5,27,10,27)['intervalPeakSlots'] is None
+    assert eviction_progress(9,7,29,10,28)['comparison']=='inconsistent-batch-bound'
+    assert eviction_progress(10,8,2**53-1,2**53-1,30)['comparison']=='saturated'
+    assert eviction_progress(11,8,31,10,31)['comparison']=='saturated'
+    assert eviction_progress(1,0,0,0,20,birth='927')['comparison']=='initial'
+    def check_peak_bounds():
+        from ai_log_reader import _eviction_batch_interval
+        from itertools import product
+        # Enumerate all small batch schedules, including unaffected drains.
+        for old_peak in range(5):
+            before=(1,int(bool(old_peak)),old_peak,old_peak)
+            for length in range(4):
+                outcomes={}
+                for sequence in product(range(5),repeat=length):
+                    peak=max(sequence,default=0)
+                    current=(1+length,before[1]+sum(v>0 for v in sequence),
+                             old_peak+sum(sequence),max(old_peak,peak))
+                    outcomes.setdefault(current,set()).add(peak)
+                for current,peaks in outcomes.items():
+                    view=_eviction_batch_interval(before,current)
+                    assert view['comparison']=='later'
+                    assert view['intervalPeakSlots']==(dict(minimum=min(peaks),maximum=max(peaks))
+                                                        if max(peaks) else None)
+    check_peak_bounds()
+    def context_progress(n,slots,total,starts,pending=0,birth='920',tick=None):
+        fields=dict(snapshotTickMs=tick if tick is not None else 50+n,evictionsTakenByDrains=total,
+                    evictionsSinceLastDrainOrReset=pending,drainBatchesStarted=starts,
+                    drainCounterSaturated=total==2**53-1)
+        if slots is not None:
+            fields['contextEvictionsV1']=dict(pendingSlots=pending,drainedSlots=slots)
+        return progress(n,queue_snapshot(fields),birth=birth).get('contextEvictionsV1')
+    assert context_progress(1,1,4,20,3)['comparison']=='initial'
+    assert context_progress(2,1,4,20)['delta']==dict(drainedSlots=0,evictionsTakenByDrains=0)
+    assert context_progress(2,2,5,21) is None
+    assert context_progress(3,3,6,21,tick=52) is None
+    assert context_progress(3,None,6,21) is None
+    assert context_progress(4,0,7,22)['comparison']=='counter-regression'
+    assert context_progress(5,6,8,23)['comparison']=='inconsistent-drain-bound'
+    repaired=context_progress(6,3,9,24)
+    assert repaired['previousOrdinal']==2 and repaired['delta']==dict(drainedSlots=2,evictionsTakenByDrains=5)
+    assert context_progress(7,4,10,24)['comparison']=='inconsistent-drain-bound'
+    assert context_progress(8,4,10,25)['previousOrdinal']==6
+    assert context_progress(9,4,2**53-1,26)['comparison']=='saturated'
+    assert context_progress(10,4,11,27)['comparison']=='saturated'
+    assert context_progress(1,0,0,20,birth='921')['comparison']=='initial'
+    def packed_progress(n,slots,folds,birth='901',**kw):
+        snap = queue_snapshot(dict(snapshotTickMs=50+n,neptunePackingV1=dict(
+            queuedSlots=slots,foldedOffers=folds),**kw))
+        return progress(n,snap,birth=birth)
+    assert packed_progress(1,2,0,queuedRows=1,pendingSignal=True)['neptunePackingV1']['comparison']=='initial'
+    assert packed_progress(2,2,15)['neptunePackingV1']['delta']==dict(queuedSlots=0,foldedOffers=15)
+    assert 'neptunePackingV1' not in packed_progress(2,2,16)
+    assert packed_progress(3,2,14)['neptunePackingV1']['comparison']=='counter-regression'
+    assert 'neptunePackingV1' not in progress(4,dict(queue,snapshotTickMs=54),birth='901')
+    later=packed_progress(5,3,19)['neptunePackingV1']
+    assert later['previousOrdinal']==2 and later['delta']==dict(queuedSlots=1,foldedOffers=4)
+    assert packed_progress(6,3,40)['neptunePackingV1']['comparison']=='inconsistent-tail-bound'
+    assert packed_progress(7,4,20)['neptunePackingV1']['previousOrdinal']==5
+    assert packed_progress(8,2**53-1,20)['neptunePackingV1']['comparison']=='saturated'
+    assert packed_progress(9,4,20)['neptunePackingV1']['delta'] is None
+    assert packed_progress(1,4,20,birth='903')['neptunePackingV1']['comparison']=='initial'
+    assert packed_progress(2,4,21,birth='903')['neptunePackingV1']['comparison']=='inconsistent-tail-bound'
+    assert packed_progress(1,4,20,birth='902',queuedRows=1,pendingSignal=True)['neptunePackingV1']['comparison']=='initial'
+    # A saturated transfer count needs at least ceil((2**53-1)/256) batches.
+    saturated_starts=2**45
+    assert packed_progress(2,4,21,birth='902',drainBatchesStarted=saturated_starts,rowsTakenByDrains=2**53-1,drainCounterSaturated=True)['neptunePackingV1']['delta']['foldedOffers']==1
+    for tail,room in ((0,0),(7,9),(16,0)):
+        birth = str(930+tail)
+        packed_progress(1,4,20,birth=birth,queuedRows=1,pendingSignal=True,neptuneTailCopiesV1=tail)
+        bad = packed_progress(2,4,21+room,birth=birth)['neptunePackingV1']
+        assert bad['comparison']=='inconsistent-tail-bound' and bad['delta'] is None
+        good = packed_progress(3,4,20+room,birth=birth)['neptunePackingV1']
+        assert good['previousOrdinal']==1 and good['delta']['foldedOffers']==room
+    # A positive tail with zero new Neptune slots must still be the same
+    # pending slot: a whole-queue drain or a different queue depth rules it out.
+    empty_clear=dict(clears=0,queuedRowsRemoved=0,queuedEvictionsRemoved=0,
+                     takenDropNoticesSkipped=0,takenRowsSkipped=0)
+    for idx,change in enumerate((dict(drainBatchesStarted=21,rowsTakenByDrains=601),
+                                 dict(queuedRows=2),dict(evictionsSinceLastDrainOrReset=1),
+                                 dict(queueClearV1=dict(empty_clear,clears=1,queuedRowsRemoved=1)))):
+        birth=str(970+idx)
+        def continuity(n,slots=4,**opts):
+            base=dict(queuedRows=256 if idx==2 else 1,pendingSignal=True,
+                      neptuneTailCopiesV1=7,queueClearV1=empty_clear)
+            base.update(opts)
+            return packed_progress(n,slots,20 if slots==4 else 26,birth=birth,**base)['neptunePackingV1']
+        assert continuity(1)['comparison']=='initial'
+        rejected=continuity(2,**change)
+        assert rejected['comparison']=='inconsistent-tail-bound' and rejected['delta'] is None
+        assert continuity(3,5,**change)['previousOrdinal']==1
+    def tail_window(n,slots,folds,tail):
+        return packed_progress(n,slots,folds,birth='950',queuedRows=1,pendingSignal=True,
+                               neptuneTailCopiesV1=tail)['neptunePackingV1']
+    assert tail_window(1,4,20,7)['comparison']=='initial'
+    assert tail_window(2,4,22,8)['comparison']=='inconsistent-tail-bound'
+    assert tail_window(3,4,22,9)['previousOrdinal']==1
+    assert tail_window(4,5,30,1)['comparison']=='inconsistent-tail-bound'
+    # The new one-copy tail took no folds: all seven went to the old tail.
+    exact=tail_window(5,5,29,1)
+    assert exact['previousOrdinal']==3
+    assert exact['foldOriginsV1']==dict(priorTailMin=7,priorTailMax=7,newSlotsMin=0,newSlotsMax=0)
+    # Two new slots, the last has three copies. The other can take up to 15.
+    mixed=tail_window(6,7,49,3)
+    assert mixed['foldOriginsV1']==dict(priorTailMin=3,priorTailMax=15,newSlotsMin=5,newSlotsMax=17)
+    assert 'foldOriginsV1' not in tail_window(7,7,50,3)
+    same=tail_window(8,7,50,4)
+    assert same['previousOrdinal']==6
+    assert same['foldOriginsV1']==dict(priorTailMin=1,priorTailMax=1,newSlotsMin=0,newSlotsMax=0)
     assert progress(1,queue)['delta'] is None
     later_queue=dict(queue,snapshotTickMs=50,drainBatchesStarted=21,rowsTakenByDrains=603,evictionsTakenByDrains=555)
     for ordinal,change,expected in [(1,{},'repeat-or-older'),(2,dict(snapshotTickMs=32),'clock-not-advancing'),
@@ -1075,15 +2181,101 @@ def check():
     assert delta['delta']==dict(drainBatchesStarted=1,rowsTakenByDrains=3,evictionsTakenByDrains=2)
     assert queue_snapshot(dict(writerLifetimeKnown=False))==dict(status='unverified-writer')
     assert queue_snapshot(dict(schema='other'))==dict(status='unsupported-schema')
-    assert queue_snapshot(dict(rowsTakenByDrains=2**53-1,drainCounterSaturated=True))['drainCounterSaturated']
+    assert queue_snapshot(dict(drainBatchesStarted=saturated_starts,rowsTakenByDrains=2**53-1,drainCounterSaturated=True))['drainCounterSaturated']
     clear_counts=dict(clears=1,queuedRowsRemoved=256,queuedEvictionsRemoved=1000,
                       takenRowsSkipped=600,takenDropNoticesSkipped=20)
     during=queue_snapshot(dict(queueClearV1=clear_counts,activeDrainBatches=1))
     assert during['queueClearV1']==clear_counts and during['evictionsTakenByDrains']==553
+    assert 'contextEvictionsClearedV1' not in during
+    context_clear=dict(queueClearV1=clear_counts,contextEvictionsClearedV1=1000,
+                       contextEvictionsV1=dict(pendingSlots=0,drainedSlots=0))
+    assert queue_snapshot(context_clear)['contextEvictionsClearedV1']==1000
+    for invalid_clear in (True,-1,1001,None):
+        try:
+            queue_snapshot(dict(context_clear,contextEvictionsClearedV1=invalid_clear))
+        except ValueError as exc:
+            assert str(exc)=='invalid input queue receipt'
+        else:
+            raise AssertionError('invalid cleared subset accepted')
     assert not during['deviceLossProven'] and not during['completeDeliveryProven']
     zero={k:0 for k in clear_counts}
     failures=dict.fromkeys(('append-threw','no-path','not-attempted','stream-flush',
                            'stream-not-ready','stream-open-or-tail','stream-write'),0)
+    assert queue['drainCounterLimit']==2**53-1 and queue['pendingSignal'] is False
+    assert queue_snapshot(dict(drainFailuresV1=failures,queueClearV1=clear_counts,activeDrainBatches=1))
+    for bad in (dict(drainFailuresV1=failures,queueClearV1=clear_counts),
+                dict(drainFailuresV1=dict(failures,**{'append-threw':21})),
+                dict(drainFailuresV1=dict(failures,**{'stream-write':600,'no-path':1})),
+                dict(drainFailuresV1=dict(failures,other=1)),
+                dict(queueClearV1=dict(clear_counts,other=1)),
+                dict(queueClearV1=clear_counts,evictionBatchesV1=dict(affected=3,peakSlots=324))):
+        try:
+            queue_snapshot(bad)
+        except ValueError as exc:
+            assert str(exc)=='invalid input queue receipt'
+        else:
+            raise AssertionError('invalid drain outcomes admitted')
+    def notice_outcome(n,affected,*,miss=0,flush=0,clears=1,skipped=0,active=0,birth='957',legacy=False):
+        fields=dict(snapshotTickMs=200+n,activeDrainBatches=active,drainBatchesStarted=20+n,
+            evictionsTakenByDrains=affected,evictionBatchesV1=dict(affected=affected,peakSlots=1),
+            queueClearV1=dict(zero,clears=clears,takenDropNoticesSkipped=skipped),drainFailuresV1=failures)
+        if not legacy:
+            stages={k:0 for k in failures if k!='not-attempted'}
+            fields['evictionNoticeFailuresV1']=dict(stages,**{'no-path':miss,'stream-flush':flush})
+        return progress(n,queue_snapshot(fields),birth=birth).get('noticeOutcomeV1')
+    assert notice_outcome(1,2,miss=1)['intervalV1']['comparison']=='initial'
+    assert notice_outcome(2,3,miss=1,active=1)['state']=='active-batches-unsettled'
+    assert notice_outcome(3,3,legacy=True) is None
+    retired=notice_outcome(4,4,miss=1,flush=1)['intervalV1']
+    assert retired['previousOrdinal']==1 and retired['elapsedMs']==3
+    assert retired['delta']==dict(affected=2,failed=1,skippedByClear=0,returnedWithoutError=1)
+    assert retired['failuresByStage']['stream-flush']==1 and retired['failuresByStage']['no-path']==0
+    assert notice_outcome(4,4,miss=1,flush=1) is None
+    assert notice_outcome(5,5,miss=2)['intervalV1']['comparison']=='counter-regression'
+    assert notice_outcome(6,5,miss=2,flush=2)['intervalV1']['comparison']=='inconsistent-notice-outcomes'
+    assert notice_outcome(7,5,miss=1,flush=1,skipped=1)['intervalV1']['comparison']=='inconsistent-notice-outcomes'
+    next_window=notice_outcome(8,6,miss=1,flush=1,skipped=1,clears=2)['intervalV1']
+    assert next_window['previousOrdinal']==4 and next_window['delta']['skippedByClear']==1
+    assert notice_outcome(1,1,birth='958')['intervalV1']['comparison']=='initial'
+    def settled(n,starts,rows,failed=0,skipped=0,active=0,birth='955'):
+        receipt=queue_snapshot(dict(snapshotTickMs=100+n,drainBatchesStarted=starts,
+            rowsTakenByDrains=rows,activeDrainBatches=active,
+            drainFailuresV1=dict(failures,**{'stream-write':failed,'not-attempted':skipped})))
+        return progress(n,receipt,birth=birth).get('drainOutcomeV1')
+    assert settled(1,20,600,1,2)['totals']['appendReturnedWithoutError']==597
+    pending_outcome=settled(2,21,610,2,2,active=1)
+    assert pending_outcome['comparison']=='active-batches-unsettled' and 'totals' not in pending_outcome
+    retired_outcome=settled(3,21,610,3,5)
+    assert retired_outcome['previousOrdinal']==1 and retired_outcome['elapsedMs']==2
+    assert retired_outcome['delta']==dict(rowsTakenByDrains=10,appendFailures=2,notAttempted=3,
+                                           appendReturnedWithoutError=5)
+    assert settled(3,21,610,3,5) is None
+    assert settled(4,21,610,4,5)['comparison']=='inconsistent-drain-outcomes'
+    assert settled(5,22,611,3,5)['previousOrdinal']==3
+    assert settled(6,22,612,4,5)['comparison']=='inconsistent-drain-outcomes'
+    assert settled(1,20,600,active=1,birth='956')['comparison']=='active-batches-unsettled'
+    assert settled(2,20,600,birth='956')['comparison']=='initial'
+    def clear_progress(n,slots,total,clears,birth='922',tick=None):
+        fields=dict(snapshotTickMs=tick if tick is not None else 50+n,
+                    queueClearV1=dict(zero,clears=clears,queuedEvictionsRemoved=total))
+        if slots is not None:
+            fields.update(contextEvictionsV1=dict(pendingSlots=0,drainedSlots=0),
+                          contextEvictionsClearedV1=slots)
+        return progress(n,queue_snapshot(fields),birth=birth)
+    cleared='contextEvictionsClearedV1'
+    assert clear_progress(1,2,6,1)[cleared]['comparison']=='initial'
+    assert cleared not in clear_progress(2,3,7,2,tick=51)
+    assert cleared not in clear_progress(2,None,7,2)
+    assert clear_progress(3,3,8,2)['queueClearV1']['comparison']=='inconsistent-clear-bound'
+    assert clear_progress(4,1,8,3)[cleared]['comparison']=='counter-regression'
+    assert clear_progress(5,6,9,4)[cleared]['comparison']=='inconsistent-clear-bound'
+    recovered_clear=clear_progress(6,5,10,5)[cleared]
+    assert recovered_clear['previousOrdinal']==1 and recovered_clear['elapsedMs']==5
+    assert recovered_clear['delta']==dict(clearedSlots=3,queuedEvictionsRemoved=4)
+    assert clear_progress(7,5,10,5)[cleared]['delta']==dict(clearedSlots=0,queuedEvictionsRemoved=0)
+    assert clear_progress(8,6,2**53-1,6)[cleared]['comparison']=='saturated'
+    assert clear_progress(9,6,11,7)[cleared]['comparison']=='saturated'
+    assert clear_progress(1,0,0,0,birth='923')[cleared]['comparison']=='initial'
     initial=queue_snapshot(dict(queueClearV1=zero,drainFailuresV1=failures))
     assert progress(1,initial,birth='200')['queueClearV1']['comparison']=='initial'
     advanced=dict(later_queue,queueClearV1=clear_counts,drainFailuresV1=dict(failures,**{'stream-write':2}))
@@ -1102,7 +2294,7 @@ def check():
     recovered=progress(4,dict(advanced,snapshotTickMs=52),birth='200')
     assert recovered['queueClearV1']['previousOrdinal']==2
     assert recovered['drainFailuresV1']==dict(comparison='saturated',delta=None)
-    saturated=queue_snapshot(dict(snapshotTickMs=50,rowsTakenByDrains=2**53-1,
+    saturated=queue_snapshot(dict(snapshotTickMs=50,drainBatchesStarted=saturated_starts,rowsTakenByDrains=2**53-1,
                                   drainCounterSaturated=True,queueClearV1=clear_counts))
     assert progress(1,initial,birth='202')['comparison']=='initial'
     capped=progress(2,saturated,birth='202')
@@ -1121,8 +2313,18 @@ def check():
                    dict(queueClearV1=dict(clear_counts,takenRowsSkipped=601)),
                    dict(queueClearV1=dict(clear_counts,takenDropNoticesSkipped=21)),
                    dict(queueClearV1=clear_counts,evictionsTakenByDrains=19),
+                   dict(gyroStatusDueV1=True),dict(gyroStatusDueV1=-1),dict(gyroStatusDueV1=2**53),
+                   dict(sensorDetailEnabledV1=1),dict(sensorDetailEnabledV1=None),
+                   dict(neptuneTailCopiesV1=True),dict(neptuneTailCopiesV1=1,neptunePackingV1=packing),
+                   dict(neptuneTailCopiesV1=17,queuedRows=1,pendingSignal=True,neptunePackingV1=packing),
+                   dict(neptuneTailCopiesV1=1,queuedRows=1,pendingSignal=True,neptunePackingV1=packing),
+                   dict(neptuneTailCopiesV1=7,queuedRows=1,pendingSignal=True,neptunePackingV1=packing,
+                        evictionsSinceLastDrainOrReset=1,neptuneExtraCopiesDroppedV1=12),
+                   dict(neptunePackingV1=dict(queuedSlots=True,foldedOffers=1)),
+                   dict(neptunePackingV1=dict(queuedSlots=1,foldedOffers=16)),
                    dict(neptuneExtraCopiesDroppedV1=True),dict(neptuneExtraCopiesDroppedV1=1),
                    dict(evictionsSinceLastDrainOrReset=1,neptuneExtraCopiesDroppedV1=16),
+                   dict(evictionsSinceLastDrainOrReset=2,neptuneExtraCopiesDroppedV1=18,neptunePackingV1=packing),
                    dict(queuedRows=257),dict(writerPid=8),dict(writerProcessCreation100ns='124'),
                    dict(drainFailuresV1={}),dict(queueClearV1=False),dict(evictionsTakenByDrains=True),dict(completeDeliveryProven=True),dict(snapshotTickMs=-1),
                    dict(drainCounterSaturated=True),dict(rowsTakenByDrains=2**53),dict(pendingSignal=0),{}):
@@ -1134,6 +2336,965 @@ def check():
             raise AssertionError('invalid queue receipt accepted')
     imu=dict(writer,kind='controller-family-imu',family='neptune-hid',t=10,capturedAt=9,
              powerGeneration=1,rawGeneration=3,sampleAgeMs=1,neptuneRevSeqV1=[17,0])
+    with ZipFile(io.BytesIO(),'w',compression=ZIP_DEFLATED) as rotation:
+        unit = b'{}'+b' '*(1024**2-4)+b'\r\n'
+        cross_row = json.dumps(imu).encode()+b'\r\n'
+        rotation_data = unit*5+cross_row+b'{}\n'
+        rotation.writestr('input-capture.jsonl.prev',b'\xef\xbb\xbf'+rotation_data[:-3])
+        rotation.writestr('input-capture.jsonl',rotation_data)
+        reader['read_input'](rotation,(7,'123'),30,backlog=backlog)
+        prev,active=backlog['memberFootprints'].values()
+        assert prev['crossing']==dict(row=5,rowBytes=len(unit),bytesFollowing=len(cross_row),
+                                      writerTickMsFromExportStart=None)
+        assert active['crossing']==dict(
+            row=6,rowBytes=len(cross_row),bytesFollowing=3,writerTickMsFromExportStart=-20)
+        assert active['excessBytes']==len(cross_row)+3 and not active['rotationFailureProven']
+    with ZipFile(io.BytesIO(),'w') as z:
+        lines=[b'\xef\xbb\xbf'+cross_row,cross_row[:-2]+b'\n',cross_row]
+        for changes in (dict(t=30),dict(t=31),dict(writerProcessCreation100ns='124'),
+                        dict(writerPid=11),dict(t=True),dict(kind=['private'])):
+            lines.append(json.dumps(dict(dict(writer,kind='device-wake',t=2),**changes)).encode()+b'\n')
+        data=b''.join(lines)+b'{}'
+        z.writestr('input-capture.jsonl',data)
+        captured={}
+        reader['read_input'](z,(7,'123'),30,backlog=captured)
+        view=captured['memberFootprints']['input-capture.jsonl']['physicalVolumeV1']
+        groups={(g['kind'],g['reportedWriter'],g['tickVsExportStart']):g for g in view['groups']}
+        assert view['unterminatedTailBytes']==2 and sum(g['bytes'] for g in groups.values())==len(data)-2
+        assert sum(g['rows'] for g in groups.values())==len(lines) and 'private' not in json.dumps(view)
+        entry=groups['controller-family-imu','export-writer','before']
+        assert (entry['rows'],entry['bytes'])==(3,sum(map(len,lines[:3])))
+        assert entry['first']['rawLineSha256']==hashlib.sha256(lines[0]).hexdigest()
+        for bucket in ('other-writer','same-pid-other-birth'):
+            assert groups['device-wake',bucket,'unbound']['rows']==1
+        for timing in ('tied','after','invalid-or-missing'):
+            assert groups['device-wake','export-writer',timing]['rows']==1
+    for left,right,expected in [(953,1000,True),(953,999,False),(1000,1001,False),
+                                 (1001,1000,None),(True,1000,None),(953,None,None)]:
+        edge_state={'ioSnapshot':{'rotation':latest},'rotationBoundary':{'spansRetryThreshold':'stale'}}
+        with ZipFile(io.BytesIO(),'w') as z:
+            first_row=json.dumps(imu)
+            z.writestr('input-capture.jsonl.prev',first_row+'\n'+json.dumps(dict(imu,t=left)))
+            z.writestr('input-capture.jsonl',json.dumps(dict(imu,t=right))+'\n'+first_row)
+            reader['read_input'](z,(7,'123'),30,backlog=edge_state)
+        assert edge_state.get('rotationBoundary',{}).get('spansRetryThreshold') is expected
+    timing=io_result(dict(rotationV1=history,rotationRetryV1=episode))['rotationTimingV1']
+    assert timing['firstFailureFromStartMs']==-30 and timing['lastFailureFromStartMs']==2070
+    assert timing['successStartFromStartMs']==3070
+    edge_state={'ioSnapshot':io_result(dict(rotationV1=history,rotationRetryV1=dict(episode,successStartTickMs=3120)))}
+    with ZipFile(io.BytesIO(),'w') as z:
+        old=json.dumps(dict(imu,t=3119)).encode()
+        new=json.dumps(dict(imu,t=3120)).encode()
+        z.writestr('input-capture.jsonl.prev',b'\xef\xbb\xbf'+old+b'\r\n'+old)
+        z.writestr('input-capture.jsonl',new+b'\r\n')
+        reader['read_input'](z,(7,'123'),30,backlog=edge_state)
+        boundary=edge_state['rotationBoundary']
+        assert boundary['spansSuccessStart'] and not boundary['spansRetryThreshold']
+        assert boundary['previousLastMsFromSuccessStart']==-1 and boundary['activeFirstMsFromSuccessStart']==0
+        for key,number in [('previousLastRef',2),('activeFirstRef',1)]:
+            ref=boundary[key]
+            raw=z.read(ref['member']).splitlines(keepends=True)[number-1]
+            assert ref['line']==number and hashlib.sha256(raw).hexdigest()==ref['rawLineSha256']
+    observe_tail=reader['observe_capture_tail']
+    window_ticks=dict(beginTick=40,endTick=50)
+    for when in (None,39,40,50,51):
+        item={}
+        observe_tail(item,when,1,window_ticks,30,True)
+        assert 'captureTiming' not in item
+    item={}
+    observe_tail(item,42,1,window_ticks,30,True)
+    for when,n in [(None,9),(41,3),(50,5),(51,7)]:
+        observe_tail(item,when,n,window_ticks,30,False)
+    assert item['captureTiming']==dict(msIntoCall=2,msBeforeReturn=8,followingBytesStrictlyInside=3,
+        followingBytesAtBoundary=5,followingBytesOutside=7,followingBytesUnknown=9,childHandleProven=False)
+    receipt_key=dict(powerGeneration=1,rawGeneration=3,capturedTickMs=9,revision=17,sequence=0,ageMs=1)
+    gyro=dict(writer,event='gyro-status-second',neptuneSampleCurrent=True,sampleTickMs=10,
+              neptuneReceiptV1=receipt_key,gyroSeq=99)
+    with ZipFile(io.BytesIO(),'w') as z:
+        z.writestr('input-capture.jsonl',json.dumps(imu))
+        gyro_rows=[gyro,dict(gyro,writerPid=8),dict(gyro,writerProcessCreation100ns='999'),
+              dict(gyro,sampleTickMs=31),dict(gyro,neptuneSampleCurrent=False,neptuneReceiptV1=None),
+              dict(gyro,neptuneSelectionV1='rejected')]
+        gyro_rows.extend(dict(gyro,neptuneReceiptV1=dict(receipt_key,**change)) for change in
+            [dict(powerGeneration=2),dict(rawGeneration=4),dict(revision=18),dict(sequence=1),
+             dict(capturedTickMs=8,ageMs=2),dict(ageMs=0),dict(sequence=False)])
+        z.writestr('gyro-motion-samples.log','\n'.join(map(json.dumps,gyro_rows)))
+        reader['read_input'](z,(7,'123'),30,backlog=backlog)
+        from ai_log_reader import NEPTUNE_SEQUENCE_SCOPE
+        assert backlog['neptuneReceiptJoin']==dict(sequenceContextV1=dict(
+            rows=dict(exactOnly=1,otherOnly=1,noSamePrefix=4),indexUnavailable=False,scope=NEPTUNE_SEQUENCE_SCOPE),
+            adjacentOtherRouteToReady=0,routeExamples=[],enabledHostTriggerStates={},members=1,nonCurrentByReason={'not-recorded':{'unknown':1}},matchedRows=1,conflictingAxisRows=0,matchedWithAxes=0,noExactKeyRows=5,unmatchedStatusBeforeFirstImuTick=0,
+            indexUnavailableRows=0,invalidRows=3,afterExportRows=1,deviceLossProven=False,gameConsumptionProven=False)
+        capped=reader['NeptuneImuFootprint']()
+        capped.capped=True
+        assert reader['neptune_receipt_join'](z,(7,'123'),30,capped)['indexUnavailableRows']==6
+    with ZipFile(io.BytesIO(),'w') as z:
+        inactive=dict(gyro,neptuneSampleCurrent=False,neptuneSelectionV1='motion-unobserved',
+                      neptuneReceiptV1=None,motionEnabled=False,hostAlive=False)
+        statuses=[inactive,dict(inactive,neptuneSelectionV1='other-route',motionEnabled=True,hostAlive=True),
+                  dict(inactive,neptuneSelectionV1='current'),dict(inactive,neptuneReceiptV1=receipt_key),
+                  dict(gyro,sourceFamily='other'),dict(gyro,sequenceScopeV1='windows-counters-only'),
+                  dict(gyro,neptuneSampleCurrent=1),dict(inactive,sampleTickMs=31)]
+        z.writestr('gyro-motion-samples.log','\n'.join(map(json.dumps,statuses)))
+        summary_join=reader['neptune_receipt_join'](z,(7,'123'),30,capped)
+        assert summary_join['invalidRows']==5 and summary_join['afterExportRows']==1
+        assert summary_join['nonCurrentByReason']=={'motion-unobserved':{'disabledHostDown':1},
+                                                    'other-route':{'enabledHostAlive':1}}
+    vector=dict(x=0.0,y=1,z=-1)
+    complete=dict(imu,dps=vector,g=vector)
+    for x,conflicts in [(0,0),(-0.0,1),(0.25,1)]:
+        with ZipFile(io.BytesIO(),'w') as z:
+            other_axis=dict(complete,g=dict(vector,x=x))
+            z.writestr('input-capture.jsonl.prev',json.dumps(complete))
+            z.writestr('input-capture.jsonl','\n'.join(map(json.dumps,[other_axis,other_axis,complete])))
+            z.writestr('gyro-motion-samples.log',json.dumps(gyro))
+            reader['read_input'](z,(7,'123'),30,backlog=backlog)
+            joined=backlog['neptuneReceiptJoin']
+            assert joined['conflictingAxisRows']==backlog['neptuneImu']['conflictingAxisKeysObserved']==conflicts
+            assert joined['matchedWithAxes']==joined['matchedRows']==1-conflicts
+    classify_trigger=reader['motion_trigger_observation']
+    hold=dict(mode='off',trigger='lt',triggerResolved=True,triggerPressed=False,motionTriggered=False)
+    for update,expected in [({},'lt-not-held'),(dict(trigger='rt'),'other-not-held'),
+            (dict(mode='toggle'),'not-triggered'),(dict(triggerResolved=False),'unresolved'),
+            (dict(triggerPressed=0),'unknown'),(dict(motionTriggered=True),'hold-unpressed-conflict'),
+            (dict(triggerPressed=True,motionTriggered=True),'triggered'),
+            (dict(mode='on',triggerPressed=True,motionTriggered=True),'inverse-pressed-conflict'),
+            (dict(mode='on',triggerPressed=True),'inverse-pressed'),
+            (dict(mode='on',motionTriggered=True),'triggered'),
+            (dict(mode='on'),'not-triggered'),
+            (dict(mode='toggle',motionTriggered=True),'triggered'),
+            (dict(triggerResolved=False,motionTriggered=True),'unresolved-active-conflict'),
+            (dict(trigger=' L2 '),'lt-not-held')]:
+        assert classify_trigger(dict(hold,**update))==expected
+    live=dict(gyro,**hold,epoch=2,persona='elite',processorReady=True,hostAlive=True,motionEnabled=True,
+              neptuneSelectionV1='current')
+    waiting=dict(live,sampleTickMs=8,neptuneSampleCurrent=False,neptuneReceiptV1=None,
+                 processorReady=False,neptuneSelectionV1='other-route')
+    for events,expected_count in [([waiting,live],1),([waiting,{},live],0),
+            ([waiting,dict(live,epoch=3)],0),([waiting,dict(live,epoch=2.0)],0),
+            ([waiting,dict(live,persona='other')],0),([dict(waiting,sampleTickMs=9),live],0),
+            ([waiting,dict(live,writerPid=8)],0),([waiting,dict(live,processorReady=False)],0)]:
+        with ZipFile(io.BytesIO(),'w') as z:
+            z.writestr('input-capture.jsonl',json.dumps(complete))
+            z.writestr('gyro-motion-samples.log','\n'.join(map(json.dumps,events)))
+            reader['read_input'](z,(7,'123'),30,backlog=backlog)
+            joined=backlog['neptuneReceiptJoin']
+            assert joined['adjacentOtherRouteToReady']==len(joined['routeExamples'])==expected_count
+    # Actual non-Deck status can have an empty family. Missing legacy
+    # fields are not the same as an explicit contradiction or malformed tag.
+    windows='windows-counters-only'
+    deck_scope=windows+';neptuneReceiptV1-for-selected-sample'
+    for changes,valid in [({},True),(dict(sourceFamily='',sequenceScopeV1=windows),True),
+            (dict(sourceFamily='neptune-hid'),False),(dict(sourceFamily=None),False),
+            (dict(sequenceScopeV1=deck_scope),False),(dict(sequenceScopeV1=None),False),
+            (dict(sequenceScopeV1='bad'),False),(dict(sequenceScopeV1=[]),False)]:
+        with ZipFile(io.BytesIO(),'w') as z:
+            z.writestr('input-capture.jsonl',json.dumps(complete))
+            z.writestr('gyro-motion-samples.log','\n'.join(map(json.dumps,[dict(waiting,**changes),live])))
+            reader['read_input'](z,(7,'123'),30,backlog=backlog)
+            joined=backlog['neptuneReceiptJoin']
+            assert joined['invalidRows']==int(not valid),changes
+            assert joined['adjacentOtherRouteToReady']==int(valid),changes
+            assert joined['matchedWithAxes']==1
+    with ZipFile(io.BytesIO(),'w') as z:
+        statuses=[dict(inactive,sourceFamily='neptune-hid',sequenceScopeV1=deck_scope),
+                  dict(inactive,sequenceScopeV1=None),dict(inactive,sourceFamily='windows'),
+                  dict(inactive,sourceFamily='neptune-hid',sequenceScopeV1=windows)]
+        z.writestr('gyro-motion-samples.log','\n'.join(map(json.dumps,statuses)))
+        checked=reader['neptune_receipt_join'](z,(7,'123'),30,capped)
+        assert checked['invalidRows']==3 and checked['nonCurrentByReason']=={'motion-unobserved':{'disabledHostDown':1}}
+    for start_plan,end_plan,expected in [('deck-ui','none','none'),('cleanup','other-neutral','other-neutral'),
+            ('deck-ui+cleanup',True,'unsupported'),('none',[],'unsupported')]:
+        with ZipFile(io.BytesIO(),'w') as z:
+            z.writestr('input-capture.jsonl',json.dumps(complete))
+            z.writestr('gyro-motion-samples.log','\n'.join(map(json.dumps,[
+                dict(waiting,outputNeutralPlanV1=start_plan),dict(live,outputNeutralPlanV1=end_plan)])))
+            reader['read_input'](z,(7,'123'),30,backlog=backlog)
+            trace,=backlog['neptuneReceiptJoin']['routeExamples']
+            assert trace['neutralPlanAtStart']==start_plan and trace['neutralPlanAtEnd']==expected
+    # Same-tick distinct sequences count separately. A later observation,
+    # different raw generation, revision, power or ambiguous axis key cannot
+    # establish earlier motion in this interval.
+    prior_imu=dict(complete,t=7,capturedAt=6,neptuneRevSeqV1=[17,9])
+    decoy=dict(prior_imu,t=5,capturedAt=4)
+    for selected_tick in (10,11):
+        with ZipFile(io.BytesIO(),'w') as z:
+            inputs=[dict(complete,t=selected_tick),prior_imu,dict(prior_imu,neptuneRevSeqV1=[17,10]),
+                    dict(decoy,t=12,neptuneRevSeqV1=[17,12]),dict(decoy,rawGeneration=8),
+                    dict(decoy,neptuneRevSeqV1=[18,9]),dict(decoy,powerGeneration=2),
+                    decoy,dict(decoy,g=dict(vector,x=2))]
+            z.writestr('input-capture.jsonl','\n'.join(map(json.dumps,inputs)))
+            z.writestr('gyro-motion-samples.log','\n'.join(map(json.dumps,[dict(waiting,sampleTickMs=3),live])))
+            reader['read_input'](z,(7,'123'),30,backlog=backlog)
+            traces=backlog['neptuneReceiptJoin']['routeExamples']
+            if selected_tick>10:
+                assert not traces
+            else:
+                assert traces[0]['triggerAtStart']==traces[0]['triggerAtEnd']=='lt-not-held'
+                assert traces[0]['neutralPlanAtStart']==traces[0]['neutralPlanAtEnd']=='unreported'
+                assert backlog['neptuneReceiptJoin']['enabledHostTriggerStates']=={'lt-not-held':2}
+                assert traces[0]['firstRetainedCaptureMsAfterStatus']==3
+                assert traces[0]['selectedCaptureMsAfterStatus']==6
+                assert traces[0]['retainedKeysThroughSelectedTick']==3
+                witness=traces[0]['imuWitnessV1']
+                assert witness['earliestKeys']==2 and witness['earliestUnique'] is None
+                assert witness['selected']['line']==1 and witness['selected']['observedTick']==10
+                assert backlog['neptuneReceiptJoin']['sequenceContextV1']['rows']=={'exactOnly':1}
+    def check_axis_witness():
+        prev='input-capture.jsonl.prev'
+        active='input-capture.jsonl'
+        statuses='\n'.join(map(json.dumps,[dict(waiting,sampleTickMs=3),live]))
+        for earlier in (True,False):
+            with ZipFile(io.BytesIO(),'w') as z:
+                head=b'\xef\xbb\xbf'+json.dumps(prior_imu).encode()+b'\r\n'
+                old=json.dumps(complete).encode()+b'\n'
+                z.writestr(prev,head+old)
+                decoys=[dict(complete,t=9,sampleAgeMs=0,writerPid=9),
+                        dict(complete,t=9,sampleAgeMs=0,neptuneRevSeqV1=[17,5]),imu]
+                prefix=b''.join(json.dumps(r).encode()+b'\n' for r in decoys)
+                chosen=dict(complete,t=9,sampleAgeMs=0) if earlier else complete
+                body=json.dumps(chosen).encode()
+                z.writestr(active,prefix+body+b'\r\n'+body)
+                z.writestr('gyro-motion-samples.log',statuses)
+                local={}
+                reader['read_input'](z,(7,'123'),30,backlog=local)
+                trace,=local['neptuneReceiptJoin']['routeExamples']
+                evidence=trace['imuWitnessV1']
+                def ref(member,line,start,raw,tick):
+                    return dict(member=member,line=line,byteOffset=start,byteLength=len(raw),
+                                rawLineSha256=hashlib.sha256(raw).hexdigest(),observedTick=tick)
+                assert evidence['earliestKeys']==1 and evidence['earliestUnique']==ref(prev,1,0,head,7)
+                expected=ref(active,4,len(prefix),body+b'\r\n',9) if earlier else ref(prev,2,len(head),old,10)
+                assert evidence['selected']==expected
+        for bad in (dict(complete,g=dict(vector,x=2)),dict(complete,dps=None)):
+            with ZipFile(io.BytesIO(),'w') as z:
+                z.writestr(prev,json.dumps(complete))
+                z.writestr(active,json.dumps(bad))
+                z.writestr('gyro-motion-samples.log',statuses)
+                local={}
+                reader['read_input'](z,(7,'123'),30,backlog=local)
+                assert not local['neptuneReceiptJoin']['routeExamples']
+    check_axis_witness()
+    with ZipFile(io.BytesIO(),'w') as z:
+        source_row=dict(powerGeneration=1,readContextStable=True,snapshotKnown=True,readAttemptSequence=1,
+                        topologyGeneration=3,inputSource='none',live=False)
+        frame_row=dict(writer,event='input-host-frame-evidence',diagnosticOnly=True,observedTick=9,
+                       source=source_row,powerGeneration=1,hostActive=True,hostSubmission='frame-accepted')
+        notices=[dict(frame_row,writerPid=8),dict(frame_row,powerGeneration=True),dict(frame_row,observedTick=11),
+                 dict(frame_row,source=dict(source_row,powerGeneration=2)),
+                 dict(frame_row,source=dict(source_row,readContextStable=False)),frame_row,
+                 dict(frame_row,source=dict(source_row,inputSource='neptune-hid',live=True,readAttemptSequence=2))]
+        z.writestr('virtual-gamepad.log','\n'.join(map(json.dumps,notices)))
+        example=dict(fromTick=8,toTick=10,selectedPowerGeneration=1)
+        reader['motion_frame_context'](z,(7,'123'),[example])
+        context_frames=example['frameContext']
+        assert context_frames['rows']==2 and not context_frames['sameEpochProven']
+        assert [e['attempt'] for e in context_frames['observations']]==[1,2]
+        assert context_frames['snapshotCountsV1']=={'unreported':2}
+    with ZipFile(io.BytesIO(),'w') as z:
+        change=dict(frame_row,formatVersion=2,snapshotReason='state-change',diagnosticRecoveryReoffer=False)
+        periodic=dict(change,snapshotReason='periodic',frameScopeSchema=1)
+        notices=[periodic]*9+[change,dict(change,frameTopologyOnlyV1=True),
+                dict(change,diagnosticRecoveryReoffer=True),dict(change,frameScopeSchema=1),
+                dict(periodic,frameScopeSchema=True),dict(periodic,frameTopologyOnlyV1=True),
+                dict(change,frameTopologyOnlyV1=1),dict(periodic,diagnosticRecoveryReoffer=True)]
+        z.writestr('virtual-gamepad.log','\n'.join(map(json.dumps,notices)))
+        reader['motion_frame_context'](z,(7,'123'),[example])
+        frames=example['frameContext']
+        assert frames['snapshotCountsV1']=={'periodic':9,'state-change':1,'topology-only':1,
+                                            'recovery-reoffer':1,'unverified':5}
+        assert frames['rows']==17 and frames['omittedObservations']==9
+        assert [r['snapshotKindV1'] for r in frames['observations']]==['periodic']*8
+    with ZipFile(io.BytesIO(),'w') as z:
+        z.writestr('virtual-gamepad.log.1',json.dumps(change))
+        z.writestr('virtual-gamepad-frames.log','\n'.join(map(json.dumps,[periodic,change,dict(periodic,success=False)])))
+        z.writestr('virtual-gamepad-frames.log.1',json.dumps(periodic))
+        reader['motion_frame_context'](z,(7,'123'),[example])
+        frames=example['frameContext']
+        assert frames['snapshotCountsV1']=={'periodic':2,'state-change':1} and frames['members']==3
+        assert frames['dedicatedRows']==2
+        for suffix in ('.prev','.previous'):
+            z.writestr('virtual-gamepad.log'+suffix,json.dumps(change))
+            z.writestr('virtual-gamepad-frames.log'+suffix,json.dumps(periodic))
+        reader['motion_frame_context'](z,(7,'123'),[example])
+        frames=example['frameContext']
+        assert frames['members']==7 and frames['dedicatedRows']==4
+        assert frames['snapshotCountsV1']=={'periodic':4,'state-change':3}
+        z.writestr('VIRTUAL-GAMEPAD-FRAMES.LOG',json.dumps(periodic))
+        try:
+            reader['motion_frame_context'](z,(7,'123'),[example])
+        except ValueError as exc:
+            assert str(exc)=='ambiguous frame log'
+        else:
+            raise AssertionError('case-aliased periodic frame file accepted')
+    for names in [('VIRTUAL-GAMEPAD-FRAMES.LOG',),('virtual-gamepad.log.1','VIRTUAL-GAMEPAD.LOG.1')]:
+        with ZipFile(io.BytesIO(),'w') as z:
+            for name in names:
+                z.writestr(name,json.dumps(periodic))
+            try:
+                reader['motion_frame_context'](z,(7,'123'),[example])
+            except ValueError as exc:
+                assert str(exc)=='ambiguous frame log'
+            else:
+                raise AssertionError('case-aliased frame input accepted')
+    frame_row=dict(frame_row,pid=7,writerEnvelopeSchema=1,formatVersion=2)
+    ack_check=reader['motion_frame_ack']
+    ack=dict(hostAckAccepted=True,tupleCapturedBeforeRequest=True,runId='r',hostInstanceId='h',
+             epoch=2,persona='elite',commandSequence=17,receiptCompletedTick=9,profileIdentity='profile')
+    bind=('r','h',2,'elite','target',1,'hash',1,'profile')
+    ack_example=dict(epoch=2,_persona='elite',selectedPowerGeneration=1)
+    def check_ack(bindings,**changes):
+        item=dict(frame_row,frameProof=dict(hostReceipt=dict(ack,**changes),sampleSequence=1,
+                                           motionPairProofId='pair-unproven-safe-zero'))
+        return ack_check(item,ack_example,bindings)
+    assert check_ack({'h':[bind]}) is None
+    assert check_ack({'h':[bind]},sampleSequence=1)['motionProof']=='pair-unproven-safe-zero'
+    for invalid in (True,1.0,2,None):
+        assert check_ack({'h':[bind]},sampleSequence=invalid) is None
+    compact_ack=dict(frame_row,formatVersion=2,snapshotReason='periodic',frameCopiesV1=2,
+                     frameProof=dict(hostReceipt=ack,sampleSequence=1))
+    assert ack_check(compact_ack,ack_example,{'h':[bind]})['sample']==1
+    assert 'sampleSequence' not in ack
+    for marker in (True,1,3,4):
+        assert ack_check(dict(compact_ack,frameCopiesV1=marker),ack_example,{'h':[bind]}) is None
+    conflict=dict(compact_ack,frameProof=dict(hostReceipt=dict(ack,sampleSequence=1),sampleSequence=1))
+    assert ack_check(conflict,ack_example,{'h':[bind]}) is None
+    ack['sampleSequence']=1
+    assert check_ack({'h':[bind,(*bind[:4],'other',*bind[5:])]}) is None
+    for change in (dict(epoch=2.0),dict(epoch=3),dict(persona='other'),dict(hostAckAccepted=1),
+                   dict(receiptCompletedTick=10),dict(commandSequence=True),dict(runId='different')):
+        assert check_ack({'h':[bind]},**change) is None
+    # Nine periodic observations precede an accepted frame in another
+    # member. Display budget and ZIP order must not determine ACK coverage.
+    accepted=dict(frame_row,formatVersion=2,writerEnvelopeSchema=1,pid=7,
+                  snapshotReason='state-change',diagnosticRecoveryReoffer=False,
+                  frameProof=dict(hostReceipt=ack,sampleSequence=1))
+    suppressed=dict(accepted,hostSubmission='publication-suppressed',hostActive=False,
+                    snapshotReason='periodic',frameScopeSchema=1,frameProof={})
+    with ZipFile(io.BytesIO(),'w') as z:
+        z.writestr('virtual-gamepad.log.1','\n'.join(map(json.dumps,[suppressed]*9)))
+        z.writestr('virtual-gamepad.log','\ufeff\r\n{}\u2028'+'\r\n'.join(map(json.dumps,[
+            accepted,dict(accepted,pid=8),dict(accepted,writerEnvelopeSchema=True),
+            dict(accepted,ok=False),dict(accepted,success=False,snapshotReason='periodic',frameScopeSchema=1),
+            dict(suppressed,success=False),
+            dict(accepted,formatVersion=1),dict(accepted,frameProof=dict(hostReceipt=ack,sampleSequence=2)),
+            dict(accepted,frameTopologyOnlyV1=True),dict(accepted,hostSubmission='publication-suppressed')])))
+        z.writestr('virtual-gamepad-frames.log',json.dumps(dict(suppressed,hostActive=True,
+                    hostSubmission='frame-accepted',frameProof=accepted['frameProof'])))
+        ex=dict(ack_example,fromTick=8,toTick=10)
+        reader['motion_frame_context'](z,(7,'123'),[ex],{'h':[bind]})
+        ctx=ex['frameContext']
+        assert ctx['rows']==20 and len(ctx['observations'])==8 and ctx['omittedObservations']==12
+        assert ctx['snapshotCountsV1']['explicit-failure']==3
+        witnesses=ctx['firstByAckAndSnapshotV1']
+        late=witnesses['matched']['state-change']
+        assert late['member']=='virtual-gamepad.log' and late['record']==3
+        assert late['textSha256']==hashlib.sha256(json.dumps(accepted).encode()).hexdigest()
+        physical=('{}\u2028'+json.dumps(accepted)+'\r\n').encode()
+        assert (late['line'],late['recordInLine'],late['byteOffset'],late['byteLength'])==(2,2,5,len(physical))
+        assert late['rawLineSha256']==hashlib.sha256(physical).hexdigest()
+        assert witnesses['matched']['periodic']['member']=='virtual-gamepad-frames.log'
+        assert witnesses['unverified']['explicit-failure']['record']==6
+        assert witnesses['publication-suppressed']['periodic']['record']==1
+        assert ctx['ackRowsV1']=={'publication-suppressed':9,'matched':3,'unverified':8}
+        assert ctx['matchedAckBySnapshotV1']=={'state-change':1,'topology-only':1,'periodic':1}
+        assert all(x['epochMatchedAck'] is None for x in ctx['observations'])
+        assert not ctx['gameDeliveryProven']
+        assert ctx['matchedAckMotionV1']=={'unknown':{'unreported':3}}
+    def check_sdk_frame_join():
+        source=dict(source_row,inputSource='neptune-hid',live=True,admittedMask=0,readStartedTick=7,readCompletedTick=8)
+        sdk=dict(source=dict(source,readPowerGeneration=1,readTopologyGeneration=3),
+                 nativeReceiptJson=dict(ack,ok=True,powerGeneration=1,targetId='target',configRevision=1,configHash='hash'),
+                 commandSequence=17,wireSampleSequence=1,wireMonotonicTick=8)
+        match=dict(accepted,source=source,observedTick=10)
+        def check(rows,state,*,sample=sdk,repeated=False,extra=None,captured=10,gap=None):
+            join=reader['_SdkFrameJoin']()
+            join.add(sample,dict(line=1),captured)
+            if repeated:
+                join.add(sample,dict(line=2),captured)
+            with ZipFile(io.BytesIO(),'w') as z:
+                z.writestr('virtual-gamepad.log','\n'.join(map(json.dumps,rows)))
+                if extra:
+                    z.writestr('virtual-gamepad-frames.log.previous',json.dumps(extra))
+                reader['motion_frame_context'](z,(7,'123'),[],{'h':[bind]},export_tick=30,sdk_join=join)
+            summary=join.summary()
+            assert summary['rows']=={state:2 if repeated else 1},summary
+            assert 'target' not in json.dumps(summary['firstByState'])
+            if gap:
+                assert summary['unmatchedReadV1']['rows']=={gap:1},summary
+            return summary['frameMotionRelationV1']
+        key=[3,7,17,0]
+        marked=dict(sdk,source=dict(sdk['source'],sdkNeptuneReadV1=key))
+        def domain(value):
+            return dict(match,source=dict(source,neptuneReadV1=value))
+        for sample,row,state in [(sdk,match,'unreported'),(marked,match,'sdkOnly'),(sdk,domain(key),'frameOnly'),
+                (marked,domain(key),'same'),(marked,domain([3,7,17,1]),'conflict'),
+                (marked,domain([3,7,18,0]),'conflict'),(marked,domain([3,7,17,False]),'invalid'),
+                (marked,domain([3,9,17,0]),'afterWire')]:
+            view=check([row],'matchedLocalAck',sample=sample)
+            assert view['rows']=={state:1},view
+            ref=view['firstByState'][state]
+            assert ref['session']['line']==ref['frame']['line']==1
+        for reason in ('connected-mask','no-revision','motion-unobserved','no-tick','after-wire',None,[],'unknown'):
+            for base in (sdk,marked):
+                carrier=dict(base,source=dict(base['source'],sdkNeptuneOmissionV1=reason))
+                valid=base is sdk and reason not in (None,[],'unknown')
+                relation=check([domain(key)],'matchedLocalAck',sample=carrier)
+                assert relation['rows']=={('omissionConflict' if valid else 'invalid'):1}
+                join=reader['_SdkFrameJoin']()
+                join.add(carrier,dict(line=2),10)
+                join.match_motion(reader['NeptuneImuFootprint']())
+                expected='omitted:'+reason if valid else 'invalid'
+                assert join.summary()['motionCandidateV1']['rows']=={expected:1}
+        def omitted(reason):
+            return dict(sdk,source=dict(sdk['source'],sdkNeptuneOmissionV1=reason))
+        masked=dict(match,source=dict(source,admittedMask=1))
+        for reason,row,state in [
+                ('connected-mask',masked,'omissionMaskConfirmed'),
+                ('connected-mask',match,'omissionConflict'),
+                ('motion-unobserved',masked,'omissionConflict'),
+                ('motion-unobserved',match,'omissionUnverified'),
+                ('no-tick',dict(match,source=dict(source,admittedMask=False)),'invalid'),
+                ('no-revision',dict(match,source={k:v for k,v in source.items() if k!='admittedMask'}),'omissionUnverified'),
+                ('after-wire',domain([3,9,17,0]),'omissionAfterWireConfirmed'),
+                ('after-wire',domain([3,8,17,0]),'omissionConflict'),
+                ('no-revision',domain([3,9,17,0]),'omissionConflict')]:
+            relation=check([row],'matchedLocalAck',sample=omitted(reason))
+            assert relation['rows']=={state:1},relation
+        assert not check([masked,masked],'multipleFrames',sample=omitted('connected-mask'))['rows']
+        assert not check([domain(key)]*2,'multipleFrames',sample=marked)['rows']
+        assert not check([domain(key)],'repeatedSdkRead',sample=marked,repeated=True)['rows']
+        assert not check([],'misplacedFrame',sample=marked,extra=domain(key))['rows']
+        assert not check([],'noObservedFrame',sample=marked)['rows']
+        assert check([domain(key)],'identityConflict',sample=dict(marked,commandSequence=18))['rows']=={'same':1}
+        for marker,tick,expected in [([3,7,17,0],8,'matchedWithAxes'),([3,7,17,0],9,'axesOnlyLater'),
+                ([3,7,17,0],31,'captureOnlyAfterStart'),([3,7,17,1],8,'noRetainedKey'),
+                ([4,7,17,0],8,'noRetainedKey'),([3,7,17,False],8,'invalid'),
+                ([3,9,17,0],8,'invalid'),(None,8,'invalid')]:
+            join=reader['_SdkFrameJoin']()
+            join.add(dict(sdk,source=dict(sdk['source'],sdkNeptuneReadV1=marker)),dict(line=2),10)
+            with ZipFile(io.BytesIO(),'w') as z:
+                raw=json.dumps(dict(complete,capturedAt=7,t=tick,sampleAgeMs=tick-7)).encode()+b'\r\n'
+                z.writestr('input-capture.jsonl.previous',raw)
+                reader['read_input'](z,(7,'123'),30,backlog={},sdk_join=join)
+            evidence=join.summary()
+            assert evidence['rows']=={'noObservedFrame':1}
+            view=evidence['motionCandidateV1']
+            assert view['rows']=={expected:1},view
+            if expected in ('matchedWithAxes','axesOnlyLater'):
+                ref=view['firstByState'][expected]['capture']
+                assert ref['rawLineSha256']==hashlib.sha256(raw).hexdigest()
+        for tick,frames,carrier,outcome in [
+                (7,[domain(key)],marked,'sameKey:axesBeforeWire'),
+                (8,[domain(key)],marked,'sameKey:axesAtWire'),
+                (9,[domain(key)],marked,'sameKey:axesOnlyLater'),
+                (31,[domain(key)],marked,'sameKey:captureOnlyAfterStart'),
+                (8,[domain([3,7,17,1])],marked,'conflict'),
+                (8,[match],sdk,'unreported'),
+                (8,[masked],omitted('connected-mask'),'omissionMaskConfirmed'),
+                (8,[domain(key)],omitted('motion-unobserved'),'omissionConflict'),
+                (8,[domain([3,9,17,0])],omitted('after-wire'),'omissionAfterWireConfirmed'),
+                (8,[domain(key)]*2,marked,None),
+                (8,[domain(key)],dict(marked,commandSequence=18),None)]:
+            join=reader['_SdkFrameJoin']()
+            join.add(carrier,dict(line=2),10)
+            with ZipFile(io.BytesIO(),'w') as z:
+                raw=json.dumps(dict(complete,capturedAt=7,t=tick,sampleAgeMs=tick-7)).encode()+b'\r\n'
+                z.writestr('input-capture.jsonl.previous',raw)
+                z.writestr('virtual-gamepad.log','\n'.join(map(json.dumps,frames)))
+                reader['read_input'](z,(7,'123'),30,backlog={},bindings={'h':[bind]},sdk_join=join)
+            summary=join.summary()
+            joined=summary['localAckMotionV1']
+            assert joined['rows']==({outcome:1} if outcome else {}),summary
+            assert sum(joined['rows'].values())==summary['rows']['matchedLocalAck']
+            if outcome:
+                ref=joined['firstByState'][outcome]
+                assert ref['session']['line']==2 and ref['frame']['line']==1
+                if outcome.startswith('sameKey:axes'):
+                    assert ref['capture']['rawLineSha256']==hashlib.sha256(raw).hexdigest()
+                else:
+                    assert 'capture' not in ref
+        check([match],'ackAfterCapture',captured=8)
+        check([match],'matchedLocalAck',captured=9)
+        check([],'noObservedFrame',gap='noWriterFrame')
+        check([dict(match,source=dict(source,topologyGeneration=4))],'noObservedFrame',gap='noComparableContext')
+        def attempt(n):
+            return dict(match,source=dict(source,readAttemptSequence=n))
+        middle=dict(sdk,source=dict(sdk['source'],readAttemptSequence=3))
+        for values,reason in [([1,2],'afterReadRange'),([5,4],'beforeReadRange'),([4,1],'insideReadRange')]:
+            check(list(map(attempt,values)),'noObservedFrame',sample=middle,gap=reason)
+        check([match,dict(match,writerPid=8),dict(match,observedTick=31)],'matchedLocalAck')
+        check([match,match],'multipleFrames')
+        check([match],'repeatedSdkRead',repeated=True)
+        check([match],'ackUnverified',sample=dict(sdk,nativeAccepted=False))
+        check([match],'identityConflict',sample=dict(sdk,commandSequence=18))
+        check([match],'ackBeforeWire',sample=dict(sdk,wireMonotonicTick=10))
+        check([dict(match,source=dict(source,readStartedTick=6))],'readClockUnverified')
+        check([dict(match,source=dict(source,readAttemptSequence=True))],'noObservedFrame')
+        check([],'misplacedFrame',extra=match)
+        check([match],'invalidRead',sample=dict(sdk,source=dict(sdk['source'],readPowerGeneration=True)))
+    check_sdk_frame_join()
+    def check_frame_separators():
+        with ZipFile(io.BytesIO(),'w') as z:
+            note='quote"\u2028 slash\\\u2029 next\x85end'
+            first=json.dumps(dict(accepted,note=note),ensure_ascii=False)
+            second=json.dumps(dict(accepted,ok=False,note=note),ensure_ascii=False)
+            raw=('\ufeff'+first+'\x85'+second).encode()
+            z.writestr('virtual-gamepad.log',raw)
+            reader['motion_frame_context'](z,(7,'123'),[ex],{'h':[bind]})
+            ctx=ex['frameContext']
+            assert ctx['ackRowsV1']=={'matched':1,'unverified':1}
+            witnesses=ctx['firstByAckAndSnapshotV1']
+            for i,(ref,body) in enumerate([(witnesses['matched']['state-change'],first),
+                                            (witnesses['unverified']['explicit-failure'],second)],1):
+                assert ref['line']==1 and ref['recordInLine']==ref['record']==i
+                assert ref['byteOffset']==0 and ref['byteLength']==len(raw)
+                assert ref['rawLineSha256']==hashlib.sha256(raw).hexdigest()
+                assert ref['textSha256']==hashlib.sha256(body.encode()).hexdigest()
+    check_frame_separators()
+    with ZipFile(io.BytesIO(),'w') as z:
+        safe='pair-unproven-safe-zero'
+        deck='hc-controller-neptune-hid-v1'
+        def status(neutral,proof):
+            return dict(accepted,semanticNeutral=neutral,frameProof=dict(accepted['frameProof'],motionPairProofId=proof))
+        frames=[status(True,safe)]*9+[status(False,safe),status(False,deck),status(True,deck),
+                status(1,deck),status(False,None),status(True,'new-label'),dict(status(True,deck),pid=8)]
+        z.writestr('virtual-gamepad.log','\n'.join(map(json.dumps,frames)))
+        reader['motion_frame_context'](z,(7,'123'),[ex],{'h':[bind]})
+        ctx=ex['frameContext']
+        assert ctx['matchedAckMotionV1']=={'neutral':{safe:9,deck:1,'other':1},
+            'not-neutral':{safe:1,deck:1,'invalid':1},'unknown':{deck:1}}
+        assert ctx['ackRowsV1']=={'matched':15,'unverified':1} and ctx['omittedObservations']==8
+        assert all(o['epochMatchedAck']['semanticNeutral'] is True for o in ctx['observations'])
+        assert not ctx['gameDeliveryProven']
+    assert ctx['receiptTimingV1']=={'selection-unknown':15}
+    with ZipFile(io.BytesIO(),'w') as z:
+        def delayed(completed):
+            return dict(accepted,observedTick=10,frameProof=dict(sampleSequence=1,
+                        hostReceipt=dict(ack,receiptCompletedTick=completed)))
+        # All observations have the same in-window tick; receipts need not.
+        z.writestr('virtual-gamepad.log','\n'.join(json.dumps(delayed(t)) for t in [7,8,9,10,11]+[8]*9))
+        timed=dict(ack_example,fromTick=8,toTick=10,selectedCaptureMsAfterStatus=1)
+        reader['motion_frame_context'](z,(7,'123'),[timed],{'h':[bind]})
+        ctx=timed['frameContext']
+        assert ctx['receiptTimingV1']=={'before-window':1,'before-selected':10,'same-tick':1,'after-selected':1}
+        assert ctx['ackRowsV1']=={'matched':13,'unverified':1}
+        assert ctx['observations'][0]['epochMatchedAck']['receiptMsFromStatus']==-1
+        assert [o['epochMatchedAck']['receiptMsFromSelected'] for o in ctx['observations'][1:4]]==[-1,0,1]
+        assert ctx['observations'][4]['epochMatchedAck'] is None and not ctx['gameDeliveryProven']
+    # The status is logged before submission. A same-read frame may be
+    # observed later and must not inflate the earlier transition window.
+    def check_selected_read():
+        key=dict(attempt=1,topology=3)
+        selected_source=dict(source_row,inputSource='neptune-hid',live=True)
+        later=dict(accepted,observedTick=12,source=selected_source,
+                   frameProof=dict(sampleSequence=1,hostReceipt=dict(ack,receiptCompletedTick=11)))
+        def marked(seq):
+            return dict(later,source=dict(selected_source,admittedMask=0,neptuneReadV1=[3,9,17,seq]))
+        for read_key,rows,expected,unique in [
+                (key,[marked(False)],1,False),
+                (key,[dict(later,source=dict(selected_source,readStartedTick=9,readCompletedTick=10))],1,True),
+                (key,[dict(later,source=dict(selected_source,readStartedTick=9,readCompletedTick=11))],1,False),
+                (key,[dict(later,frameCopiesV1=1,source=dict(selected_source,readStartedTick=11,readCompletionAgeMs=1))],1,False),
+                (key,[dict(later,frameCopiesV1=1,source=dict(selected_source,readStartedTick=9,readCompletionAgeMs=3))],1,True),
+                (key,[dict(later,frameCopiesV1=1,source=dict(selected_source,readStartedTick=9,readCompletionAgeMs=2))],1,False),
+                (key,[dict(later,source=dict(selected_source,readStartedTick=11,readCompletedTick=9))],1,False),
+                (key,[marked(0),marked(1),marked(False)],3,False),
+                (key,[later],1,True),(key,[later,later],2,False),
+                (key,[dict(later,source=dict(selected_source,admittedMask=0,neptuneReadV1=[3,9,17,0]))],1,True),
+                (key,[dict(later,source=dict(selected_source,admittedMask=0,neptuneReadV1=[3,9,17,1]))],1,False),
+                (dict(key,attempt=True),[later],0,False),(dict(key,topology=3.0),[later],0,False),
+                (key,[dict(later,success=False)],1,False),
+                (key,[dict(later,frameProof=accepted['frameProof'])],1,False),
+                (key,[dict(later,observedTick=31),dict(later,pid=8),dict(later,powerGeneration=2),
+                      dict(later,source=dict(selected_source,readAttemptSequence=True)),
+                      dict(later,source=dict(selected_source,topologyGeneration=4)),
+                      dict(later,source=dict(selected_source,inputSource='none'))],0,False)]:
+            with ZipFile(io.BytesIO(),'w') as z:
+                z.writestr('input-capture.jsonl',json.dumps(complete))
+                status=dict(live,neptuneReceiptV1=dict(live['neptuneReceiptV1'],frameReadV1=read_key))
+                z.writestr('gyro-motion-samples.log','\n'.join(map(json.dumps,[waiting,status])))
+                z.writestr('virtual-gamepad.log.previous','\n'.join(map(json.dumps,rows)))
+                reader['read_input'](z,(7,'123'),30,backlog=backlog,bindings={'h':[bind]})
+                trace,=backlog['neptuneReceiptJoin']['routeExamples']
+                result=trace['frameContext']['selectedReadRowsV1']
+                assert result['rows']==expected and ('uniqueLocalAck' in result)==unique,result
+                if expected==1 and (rows[0]['source'].get('readCompletedTick')==11 or
+                                    rows[0]['source'].get('readCompletionAgeMs')==1):
+                    assert result['readClockRowsV1']=={'completedAfterStatus':1}
+                if expected==3:
+                    assert result['imuKeyRowsV1']=={'same':1,'different':1,'invalid':1}
+                    assert result['first']['imuKeyStateV1']=='same'
+                    assert result['second']['imuKeyStateV1']=='different' and result['second']['line']==2
+                    assert 'sameImuKeyV1' not in result
+                elif expected==1 and 'neptuneReadV1' in rows[0]['source']:
+                    seq=rows[0]['source']['neptuneReadV1'][-1]
+                    if type(seq) is bool:
+                        assert result['imuKeyRowsV1']=={'invalid':1} and 'sameImuKeyV1' not in result
+                    else:
+                        assert result['sameImuKeyV1'] is (seq==0)
+                assert trace['frameContext']['rows']==0
+                if unique:
+                    assert result['first']['msAfterStatus']==2 and result['uniqueLocalAck']['command']==17
+                    assert not result['uniqueLocalAck']['gameDeliveryProven']
+        status=dict(live,neptuneReceiptV1=dict(live['neptuneReceiptV1'],frameReadV1=key))
+        # A matching but misplaced observation prevents a unique local ACK.
+        # It must not be admitted to the dedicated periodic totals.
+        for suffix in ('','.1','.prev','.previous'):
+            for same_read in (True,False):
+                with ZipFile(io.BytesIO(),'w') as z:
+                    z.writestr('input-capture.jsonl',json.dumps(complete))
+                    z.writestr('gyro-motion-samples.log','\n'.join(map(json.dumps,[waiting,status])))
+                    z.writestr('virtual-gamepad.log',json.dumps(marked(0)))
+                    unrelated=[dict(later,writerProcessCreation100ns='456'),dict(later,observedTick=31),
+                        dict(later,source=dict(selected_source,topologyGeneration=4)),
+                        dict(later,source=dict(selected_source,readAttemptSequence=True))]
+                    bad=[marked(0),dict(marked(0),success=False)] if same_read else []
+                    name='virtual-gamepad-frames.log'+suffix
+                    data=b'\r\n'.join(json.dumps(r).encode() for r in unrelated+bad)
+                    z.writestr(name,data)
+                    local={}
+                    reader['read_input'](z,(7,'123'),30,backlog=local,bindings={'h':[bind]})
+                    joined=local['neptuneReceiptJoin']
+                    trace,=joined['routeExamples']
+                    selected=trace['frameContext']['selectedReadRowsV1']
+                    assert selected['rows']==1 and trace['frameContext']['rows']==0
+                    assert sum(joined['frameMotionSourceV1']['rows'].values())==1
+                    assert ('uniqueLocalAck' in selected)==(not same_read)
+                    assert ('sameImuKeyV1' in selected)==(not same_read)
+                    if same_read:
+                        assert selected['misplacedFramesV1']=={'state-change':1,'explicit-failure':1}
+                        ref=selected['firstMisplacedV1']
+                        assert ref['member']==name and ref['line']==5
+                        part=data[ref['byteOffset']:ref['byteOffset']+ref['byteLength']]
+                        assert part==data.splitlines(keepends=True)[4]
+                        assert ref['rawLineSha256']==hashlib.sha256(part).hexdigest()
+                    else:
+                        assert 'misplacedFramesV1' not in selected
+        # A second escaped event or key is still the same status/BUS read.
+        # Reconstruct witnesses from original bytes, not reserialized JSON.
+        before=b'\xef\xbb\xbf'+json.dumps(dict(waiting,note='a\u2028b\x85c'),ensure_ascii=False).encode()+b'\r\n'
+        after=json.dumps(status).replace('neptuneSampleCurrent',r'\u006eeptuneSampleCurrent').encode()
+        frame=json.dumps(later)
+        escaped=frame.replace('input-host-frame-evidence',r'input-host-frame-\u0065vidence')
+        assert escaped!=frame and json.loads(escaped)==later and json.loads(after)==status
+        for duplicate_status,frames,expected in [(False,[escaped],1),(False,[frame,escaped],2),(True,[frame],0)]:
+            with ZipFile(io.BytesIO(),'w') as z:
+                z.writestr('input-capture.jsonl',json.dumps(complete))
+                z.writestr('gyro-motion-samples.log',before+after)
+                if duplicate_status:
+                    z.writestr('gyro-motion.log.prev',after)
+                z.writestr('virtual-gamepad.log','\n'.join(frames))
+                reader['read_input'](z,(7,'123'),30,backlog=backlog,bindings={'h':[bind]})
+                trace,=backlog['neptuneReceiptJoin']['routeExamples']
+                ref=trace['statusWitnessV1']
+                assert ref['member']=='gyro-motion-samples.log'
+                for i,(key_name,raw,offset) in enumerate([('before',before,0),('after',after,len(before))],1):
+                    assert ref[key_name]==dict(line=i,byteOffset=offset,byteLength=len(raw),
+                                               rawLineSha256=hashlib.sha256(raw).hexdigest())
+                result=trace['frameContext']['selectedReadRowsV1']
+                assert result['rows']==expected and ('uniqueLocalAck' in result)==(expected==1)
+                if expected:
+                    line=(frames[0]+('\n' if expected>1 else '')).encode()
+                    witness=result['first']
+                    assert witness['rawLineSha256']==hashlib.sha256(line).hexdigest()
+                    assert witness['byteLength']==len(line) and witness['byteOffset']==0
+                if duplicate_status:
+                    assert trace['selectedFrameReadV1']['statusRows']==2
+        for member,other,unique in [
+                ('gyro-motion.log.previous',status,False),
+                ('gyro-motion-samples.log.prev',dict(status,neptuneReceiptV1=dict(
+                    status['neptuneReceiptV1'],sequence=888)),False),
+                ('gyro-motion-samples.log.1',dict(status,writerPid=8),True),
+                ('gyro-motion.log',dict(status,sampleTickMs=31,neptuneReceiptV1=dict(
+                    status['neptuneReceiptV1'],ageMs=22)),True)]:
+            with ZipFile(io.BytesIO(),'w') as z:
+                z.writestr('input-capture.jsonl',json.dumps(complete))
+                z.writestr(member,json.dumps(other))
+                z.writestr('gyro-motion-samples.log.previous','\n'.join(map(json.dumps,[waiting,status])))
+                z.writestr('virtual-gamepad.log',json.dumps(later))
+                reader['read_input'](z,(7,'123'),30,backlog=backlog,bindings={'h':[bind]})
+                trace,=backlog['neptuneReceiptJoin']['routeExamples']
+                result=trace['frameContext']['selectedReadRowsV1']
+                assert ('uniqueLocalAck' in result)==unique
+                if not unique:
+                    assert result['keyState']=='repeated-status-read'
+                    assert trace['selectedFrameReadV1']['statusRows']==2
+        with ZipFile(io.BytesIO(),'w') as z:
+            z.writestr('gyro-motion.log.prev',json.dumps(status))
+            z.writestr('GYRO-MOTION.LOG.PREV',json.dumps(status))
+            try:
+                reader['read_input'](z,(7,'123'),30,backlog=backlog)
+            except ValueError as exc:
+                assert str(exc)=='ambiguous gyro status log'
+            else:
+                raise AssertionError('ambiguous gyro status accepted')
+    check_selected_read()
+    def check_frame_motion():
+        # No gyro-status-second rows: the frame can still identify a retained IMU.
+        def frame_read(values,tick=12,**patch):
+            source=dict(source_row,inputSource='neptune-hid',live=True,admittedMask=0,neptuneReadV1=values)
+            return dict(accepted,observedTick=tick,source=source,**patch)
+        key=[3,9,17,0]
+        for inputs,outcome in [([complete],'matchedWithAxes'),([dict(complete,t=13)],'axesOnlyLater'),
+                ([imu],'missingAxes'),([complete,dict(complete,g=dict(vector,x=2))],'conflictingAxes')]:
+            with ZipFile(io.BytesIO(),'w') as z:
+                z.writestr('input-capture.jsonl','\n'.join(map(json.dumps,inputs)))
+                z.writestr('virtual-gamepad.log','\n'.join(map(json.dumps,[
+                    frame_read(key),frame_read(key,31),frame_read(key,writerPid=8),frame_read(key,pid=8),
+                    frame_read([3,9,17,False]),frame_read([3,13,17,0]),frame_read([4,9,17,0]),
+                    frame_read([3,9,18,0]),frame_read([3,9,17,1])])))
+                z.writestr('virtual-gamepad-frames.log.1',json.dumps(dict(frame_read(key),
+                    snapshotReason='periodic',frameScopeSchema=1)))
+                z.writestr('native-detail.log',json.dumps(frame_read(key)))
+                reader['read_input'](z,(7,'123'),30,backlog=backlog)
+                counts=backlog['neptuneReceiptJoin']['frameMotionSourceV1']['rows']
+                assert counts=={outcome:2,'afterExportStart':1,'invalid':3,'noRetainedKey':3},counts
+                seq=backlog['neptuneReceiptJoin']['frameMotionSourceV1']['sequenceContextV1']
+                assert seq['rows']==dict(exactOnly=2,noSamePrefix=2,otherOnly=1),seq
+        with ZipFile(io.BytesIO(),'w') as z:
+            z.writestr('input-capture.jsonl',json.dumps(complete))
+            z.writestr('input-capture.jsonl.prev',json.dumps(dict(complete,neptuneRevSeqV1=[17,1])))
+            z.writestr('gyro-motion-samples.log',json.dumps(live))
+            z.writestr('virtual-gamepad.log',json.dumps(frame_read(key)))
+            reader['read_input'](z,(7,'123'),30,backlog=backlog)
+            join=backlog['neptuneReceiptJoin']
+            assert join['sequenceContextV1']['rows']=={'exactAndOther':1}
+            assert join['frameMotionSourceV1']['sequenceContextV1']['rows']=={'exactAndOther':1}
+    check_frame_motion()
+    def check_capture_names():
+        from ai_log_reader import NEPTUNE_CAPTURE_FILES
+        assert reader['CAPTURE_MEMBERS']==NEPTUNE_CAPTURE_FILES
+        for name in NEPTUNE_CAPTURE_FILES+('old!input-capture.jsonl','input-capture.jsonl.2'):
+            with ZipFile(io.BytesIO(),'w') as z:
+                z.writestr(name,json.dumps(complete))
+                z.writestr('gyro-motion-samples.log',json.dumps(live))
+                local={}
+                reader['read_input'](z,(7,'123'),30,backlog=local)
+                assert local['neptuneReceiptJoin']['matchedRows']==int(name in NEPTUNE_CAPTURE_FILES)
+        with ZipFile(io.BytesIO(),'w') as z:
+            z.writestr('input-capture.jsonl.1',json.dumps(complete))
+            z.writestr('INPUT-CAPTURE.JSONL.1',json.dumps(complete))
+            local={}
+            try:
+                reader['read_input'](z,(7,'123'),30,backlog=local)
+            except ValueError as exc:
+                assert str(exc)=='ambiguous capture log' and not local
+            else:
+                raise AssertionError('ambiguous capture log admitted')
+    check_capture_names()
+    motion_key=reader['controller_motion_key']
+    from collections import Counter as EvidenceCounts
+    m=dict(calibrationOwner='neptune-session',sampleObserved=True,physicalIdentity='neptune-hid',
+           powerGeneration=1,rawGeneration=3,capturedAt=9,captureEpoch=17,
+           processed=True,sourcePairProven=True,orientationFinite=True)
+    with ZipFile(io.BytesIO(),'w') as z:
+        compact_sample=dict(base,t=10,slot=0,buttons=0,imu=dict(imuActive=False),
+                            matrixIdentity='hc-neptune-report-body-axes',controllerMotion=m)
+        absent=dict(calibrationOwner='neptune-session',sampleObserved=False,processed=False,
+                    sourcePairProven=False,orientationFinite=True,selectedSide=0)
+        variants=[{},dict(controllerMotion=absent),dict(controllerMotion=None),
+                  dict(imu=dict(imuActive=0)),dict(imu=dict(imuActive=False,other=True)),dict(t=31),
+                  dict(writerPid=9),dict(matrixIdentity='different')]
+        z.writestr('input-capture.jsonl','\n'.join(json.dumps(dict(compact_sample,busTick=i,**change))
+                                            for i,change in enumerate(variants)))
+        reader['read_input'](z,(7,'123'),30,backlog=backlog)
+        assert backlog['controllerMotionCandidates']['compactWindowsImu']==dict(
+            rows=4,processedNeptune=2,processedWithBodyAxes=1,neptuneUnobserved=1,
+            unqualifiedOrUnknown=1,neptuneInactivityProven=False)
+    def check_sample_context():
+        with ZipFile(io.BytesIO(),'w') as z:
+            config=dict(enabled=False,motionRuntimeEnabled=True,virtualTargetEnabled=True,targetGyroEnabled=False,
+                        motionActionEnabled=True,motionEnabled=True,virtualTargetPersona='fixture',motionMode='off',
+                        motionTrigger='lt',targetStick='right',gyroProvider='g',accelProvider='a')
+            axis=dict(sourceSha256='',sourceScope='scope',validationScope='test',provider='winrt',legacyFieldOverride=False)
+            recipe=dict(gyro=dict(axis,id='g'),accel=dict(axis,id='a'),admissionIndependent=True)
+            refresh=dict(compact_sample,deckContextRefreshV1=True,testLaneConfig=config,
+                         hcSelectorCandidate=dict(resolved=False,providerBindingProven=False,effectiveRecipeReceipt=recipe),
+                         hcMatrixCandidate=dict(resolved=False,providerBindingProven=False,recipeReceipt=recipe))
+            z.writestr('input-capture.jsonl.prev',json.dumps(refresh))
+            variants=[compact_sample,dict(refresh,writerPid=8),dict(refresh,hcSelectorCandidate={}),
+                      refresh,dict(refresh,deckContextRefreshV1=1),dict(refresh,t=31)]
+            z.writestr('input-capture.jsonl','\n'.join(json.dumps(dict(r,busTick=i+100)) for i,r in enumerate(variants)))
+            local={}
+            reader['read_input'](z,(7,'123'),30,backlog=local)
+            view=local['sampleContextV1']['members']
+            assert local['sampleContextV1']['configRowsV1']['input-capture.jsonl']==dict(
+                absent=1,missingValidPrefix=1,withoutSelectorMatch=1,withSelectorMatch=2)
+            assert local['sampleContextV1']['recipeRowsV1']['input-capture.jsonl']==dict(
+                matrixAbsent=1,invalidSelector=1,selectorMatch=2)
+            assert view['input-capture.jsonl.prev']['refreshRows']==1
+            assert view['input-capture.jsonl']==dict(samples=4,testLaneConfig=3,hcSelectorCandidate=2,
+                testLaneConfigMissingPrefix=1,hcSelectorCandidateMissingPrefix=2,refreshRows=1,invalidRefreshRows=2,
+                invalidMarker=1,invalidSelector=1)
+        with ZipFile(io.BytesIO(),'w') as z:
+            drop=dict(writer,kind='sample-queue-drop',t=31,dropped=1,reason='diagnostic-writer-backlog',
+                      contextSlotsDroppedV1=1)
+            rows=[dict(refresh,busTick=1),drop,dict(refresh,busTick=2,t=11,testLaneConfig=dict(config,enabled=True))]
+            rows[0]['note']='a\u2028b\u2029c\x85d'
+            records=[json.dumps(r,ensure_ascii=False).encode() for r in rows]
+            records[0]=b'\xef\xbb\xbf'+records[0]+b'\r\n'
+            records[1]+=b'\n'
+            z.writestr('input-capture.jsonl',b''.join(records))
+            def location(i):
+                return dict(line=i+1,byteOffset=sum(map(len,records[:i])),byteLength=len(records[i]),
+                            rawLineSha256=hashlib.sha256(records[i]).hexdigest())
+            local={}
+            reader['read_input'](z,(7,'123'),30,backlog=local)
+            changes=local['sampleContextV1']['configComparisonsV1']['input-capture.jsonl']
+            assert changes['changedPairs']==0 and changes['breaks']=={'contextDropReported':1}
+            assert changes['firstBreakV1']['contextDropReported']==location(1)
+            coverage=changes['afterDropV1']
+            assert coverage['withLaterConfig']==1 and coverage['withoutConfigRows']==0
+            assert coverage['examples'][0]['config']['line']==3 and coverage['examples'][0]['end']=='valid-config'
+            assert coverage['withLaterRefresh']==1 and coverage['withoutRefreshRows']==0
+            assert coverage['examples'][0]['refresh']==location(2)
+            assert coverage['refreshReasonsV1']=={'unreported':1}
+        for invalid in (b'{}\r{}',b'{}\xe2\x80\xa8{}',b'{}\xff',b'{}'+b' '*(reader['MAX_LOG_ROW_BYTES']-1)+b'\n'):
+            with ZipFile(io.BytesIO(),'w') as z:
+                z.writestr('input-capture.jsonl',invalid)
+                try:
+                    reader['read_input'](z,(7,'123'),30,backlog={})
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError('accepted malformed physical capture row')
+    check_sample_context()
+    k=motion_key(dict(t=10,controllerMotion=m))
+    assert k==(1,3,9,17)
+    def check_legacy_clock():
+        from ai_log_reader import NeptuneClockCandidates
+        # Same captured millisecond; logging ticks are intentionally later.
+        records=[dict(complete,t=20,sampleAgeMs=1),dict(complete,t=20,sampleAgeMs=1),
+                 dict(complete,t=20,sampleAgeMs=2,neptuneRevSeqV1=[17,1]),
+                 dict(complete,t=31,sampleAgeMs=1,neptuneRevSeqV1=[17,2])]
+        for extra,expected in [([], 'oneOfSeveralAtClock'),
+                ([dict(complete,t=21,sampleAgeMs=1,neptuneRevSeqV1=[17,1])],'severalAtClock')]:
+            with ZipFile(io.BytesIO(),'w') as z:
+                z.writestr('input-capture.jsonl.prev',json.dumps(compact_sample))
+                z.writestr('input-capture.jsonl','\n'.join(map(json.dumps,records+extra)))
+                local={}
+                reader['read_input'](z,(7,'123'),30,backlog=local)
+                view=local['controllerMotionCandidates']
+                assert view['legacyClockV1']['rows']=={expected:1},view
+                assert not view['legacyClockV1']['exactSequenceProven']
+                assert view['rowsByEvidence']=={'multiple':1} and 'reportedSequenceV1' not in view
+        limited=NeptuneClockCandidates(1)
+        limited.observe((*k,0),1)
+        limited.observe((*k,1),2)
+        assert limited.summary({(k,10):1})['state']=='index-limit'
+    check_legacy_clock()
+    def check_controller_sequence():
+        for seq in (False,True,None,1.0,-1,2**32):
+            assert motion_key(dict(t=10,controllerMotion=dict(m,seqV1=seq)))=='invalidSequence'
+        for seq in (0,1,2**32-1):
+            assert motion_key(dict(t=10,controllerMotion=dict(m,seqV1=seq)))==(*k,seq)
+        selected=dict(compact_sample,controllerMotion=dict(m,seqV1=0))
+        different=dict(complete,neptuneRevSeqV1=[17,1],g=dict(vector,x=2))
+        for records,expected in [([complete,different],'matchedWithAxes'),([different],'noRetainedKey'),
+                ([dict(complete,t=11)],'axesOnlyLater'),([imu],'missingAxes'),
+                ([complete,dict(complete,g=dict(vector,x=2))],'conflictingAxes'),
+                ([complete,dict(complete,g=dict(vector,x=True))],'invalidAxes'),
+                ([dict(complete,g=dict(vector,x=True)),complete],'invalidAxes'),
+                ([dict(complete,t=31)],'captureOnlyAfterStart'),
+                ([dict(complete,t=31,neptuneRevSeqV1=[17,False])],'noRetainedKey'),
+                ([dict(complete,t=31,neptuneCopiesV1=True)],'noRetainedKey'),
+                ([complete,dict(complete,t=31,g=dict(vector,x=True))],'matchedWithAxes')]:
+            with ZipFile(io.BytesIO(),'w') as z:
+                z.writestr('input-capture.jsonl.prev',json.dumps(selected))
+                z.writestr('input-capture.jsonl','\n'.join(map(json.dumps,[selected,*records])))
+                local={}
+                reader['read_input'](z,(7,'123'),30,backlog=local)
+                result=local['controllerMotionCandidates']
+                assert result['reportedSequenceV1']['rowsByEvidence']=={expected:1},result
+                assert result['duplicateSamples']==1 and not result['rowsByEvidence']
+        for extra,expected in [([], 'otherReadTickOnly'),([dict(complete,t=12,sampleAgeMs=1)],'sameReadLogLater'),
+                ([dict(complete,t=10,sampleAgeMs=1)],'sameReadAndLogTick')]:
+            with ZipFile(io.BytesIO(),'w') as z:
+                z.writestr('input-capture.jsonl.prev',json.dumps(selected))
+                z.writestr('input-capture.jsonl','\n'.join(map(json.dumps,[
+                    dict(complete,t=9,sampleAgeMs=0),dict(different,t=10,sampleAgeMs=1),
+                    dict(complete,t=31,sampleAgeMs=1),*extra])))
+                local={}
+                reader['read_input'](z,(7,'123'),30,backlog=local)
+                assert local['controllerMotionCandidates']['reportedSequenceV1']['readClockV1']['rows']=={expected:1}
+        from ai_log_reader import NeptuneAxisClocks
+        clocks=NeptuneAxisClocks(1)
+        clocks.observe((*k,0),1,10)
+        clocks.observe((*k,0),2,11)
+        assert clocks.classify((*k,0),10)=='indexUnavailable'
+    check_controller_sequence()
+    with ZipFile(io.BytesIO(),'w') as z:
+        z.writestr('input-capture.jsonl.prev','\n'.join(map(json.dumps,[
+            dict(complete,t=31,neptuneCopiesV1=16),dict(complete,t=32),
+            dict(complete,t=32,capturedAt=31),dict(complete,t=33,neptuneRevSeqV1=[17,1])])))
+        z.writestr('input-capture.jsonl',json.dumps(dict(complete,t=30,neptuneRevSeqV1=[17,1])))
+        z.writestr('gyro-motion-samples.log',json.dumps(live))
+        reader['read_input'](z,(7,'123'),30,backlog=backlog)
+        assert backlog['neptuneImu']['crossingKeysV1']==dict(state='counted',keys=2,rows=3,onlyAfterStartKeys=1)
+        assert backlog['neptuneImu']['representedOffers']==1
+        join=backlog['neptuneReceiptJoin']
+        assert join['captureOnlyAfterStart']==1 and not join['matchedRows'] and not join['noExactKeyRows']
+    for updates,expected in [(dict(captureEpoch=True),'invalid'),(dict(capturedAt=11),'invalid'),
+            (dict(processed=False),'conflictingFlags'),(dict(sampleObserved=False),'conflictingFlags'),
+            (dict(processed=False,sourcePairProven=False),'notQualified')]:
+        assert motion_key(dict(t=10,controllerMotion=dict(m,**updates)))==expected
+    assert motion_key(dict(t=10,controllerMotion=absent))=='unobserved'
+    for field in ('seqV1','capturedAt','captureEpoch','physicalIdentity','powerGeneration','rawGeneration'):
+        assert motion_key(dict(t=10,controllerMotion=dict(absent,**{field:0})))=='conflictingFlags'
+    # Repeated samples across a rotation must not multiply the candidate
+    # count, and a changed motion identity is not the same sample.
+    for variant in [{},dict(controllerMotion=dict(m,captureEpoch=18)),
+                    dict(controllerMotion=dict(m,processed=False)),dict(controllerMotion=None),
+                    dict(matrixIdentity='other'),dict(imu=dict(imuActive=0)),dict(lt=25)]:
+        with ZipFile(io.BytesIO(),'w') as z:
+            z.writestr('input-capture.jsonl.prev',json.dumps(compact_sample))
+            z.writestr('input-capture.jsonl',json.dumps(dict(compact_sample,**variant)))
+            try:
+                reader['read_input'](z,(7,'123'),30,backlog=backlog)
+            except ValueError as error:
+                assert variant and str(error) in ('conflicting controller motion sample','conflicting local input')
+            else:
+                assert not variant
+                evidence=backlog['controllerMotionCandidates']
+                assert evidence['rowsByEvidence']=={'indexUnavailable':1}
+                assert evidence['duplicateSamples']==1 and evidence['compactWindowsImu']['rows']==1
+    projection_index=reader['NeptuneImuFootprint']()
+    def classify_projection():
+        return reader['motion_candidates'](projection_index,{k:2},EvidenceCounts())['rowsByEvidence']
+    assert classify_projection()=={'indexUnavailable':2}
+    for n,(changes,expected) in enumerate([(dict(rawGeneration=5),'none'),({},'single'),
+            (dict(neptuneRevSeqV1=[17,1]),'multiple'),(dict(g=dict(vector,x=1)),'conflict')]):
+        motion_record=dict(complete,**changes)
+        projection_index.add(motion_record,json.dumps(motion_record),30)
+        assert classify_projection()=={expected:2}
+    for alternate,expected in [(vector,'identical'),(dict(vector,x=-0.0),'different'),
+                               (dict(vector,z=0.25),'different'),(None,'incompleteAxes')]:
+        index_imu=reader['NeptuneImuFootprint']()
+        another=dict(complete if alternate is not None else imu,neptuneRevSeqV1=[17,1])
+        if alternate is not None:
+            another['g']=alternate
+        for record_imu in (complete,another,another):
+            index_imu.add(record_imu,json.dumps(record_imu),30)
+        classification=reader['motion_candidates'](index_imu,{k:2},EvidenceCounts())
+        if alternate is None:
+            assert classification['rowsByEvidence']=={'incompleteAxes':2} and not classification['multiSequenceAxes']
+        else:
+            assert classification['multiSequenceAxes']=={expected:2} and not classification['exactSequenceProven']
+    for bad_axis in (None,{},dict(vector,x=True),dict(vector,x=10**500)):
+        probe=reader['NeptuneImuFootprint']()
+        probe.add(dict(complete,g=bad_axis),'{}',30)
+        assert probe.invalid==1 and not probe.reports
+        for axis_records in ((dict(complete,g=bad_axis),),(complete,dict(complete,g=bad_axis)),
+                     (dict(complete,g=bad_axis),complete),
+                     (complete,dict(complete,g=bad_axis,neptuneRevSeqV1=[17,1])),
+                     (complete,dict(complete,g=bad_axis,rawGeneration=5))):
+            probe=reader['NeptuneImuFootprint']()
+            for record in axis_records:
+                probe.add(record,json.dumps(record),30)
+            result=reader['motion_candidates'](probe,{k:2},EvidenceCounts())
+            expected='single' if axis_records[-1].get('rawGeneration')==5 else 'invalidAxes'
+            assert result['rowsByEvidence']=={expected:2} and not result['multiSequenceAxes'],result
     legacy=dict(imu)
     del legacy['neptuneRevSeqV1']
     with ZipFile(io.BytesIO(),'w') as z:
@@ -1147,6 +3308,11 @@ def check():
         assert result['rows']==6 and result['distinctLines']==5 and result['distinctReportKeys']==3
         assert result['repeatedLineBytes']==len(json.dumps(imu).encode()) and result['missingRevSeq']==1
         assert result['invalidRows']==2 and result['afterExportRows']==1 and not result['hardwarePacketCountProven']
+        assert result['latestAfterExportStartMs']==1
+        assert result['afterExportUtf8BytesExcludingSeparators']==len(json.dumps(imu_rows[5]).encode())
+        assert result['invalidRowUtf8BytesExcludingSeparators']==sum(len(json.dumps(r).encode()) for r in imu_rows[-2:])
+        assert result['writerUtf8BytesExcludingSeparators']==sum(len(json.dumps(r).encode())
+            for r in [imu,*imu_rows[:6],*imu_rows[-2:]])
     assert result['adjacentParsesReused']==0  # equal text across rotation only
     with ZipFile(io.BytesIO(),'w') as z:
         raw=json.dumps(dict(imu,note='\u6d4b'),ensure_ascii=False)
@@ -1185,6 +3351,19 @@ def check():
         assert counts['invalidRows']==8 and counts['afterExportRows']==1
         assert backlog['noticeRows']==4 and backlog['reportedAcrossRows']==158
         assert backlog['packedEvictionsV1']==dict(reportedRows=2,extraCopies=17,invalidRows=1,limitReached=False)
+    assert backlog['contextEvictionsV1']['slots'] is None
+    with ZipFile(io.BytesIO(),'w') as z:
+        notices=[dict(notice,dropped=2,contextSlotsDroppedV1=v) for v in (2,0,3,True,-1)]
+        z.writestr('input-capture.jsonl','\n'.join(map(json.dumps,[*notices,dict(notices[0],t=31)])))
+        local={}
+        reader['read_input'](z,(7,'123'),30,backlog=local)
+        ctx=local['contextEvictionsV1']
+        assert ctx['slots']==2 and ctx['invalidRows']==3 and ctx['reportedRows']==2
+        assert local['reportedAcrossRows']==10 and not ctx['limitReached']
+        assert 'sampleContextV1' not in local
+        windows=local['afterDropByMemberV1']['input-capture.jsonl']
+        assert windows['windowStatesV1']=={'noEligibleSample':5}
+        assert windows['notices']==5 and windows['examples'][-1]['notice']['line']==6
     limited=reader['NeptuneImuFootprint']()
     limited.limit=1
     for item in (imu,imu,legacy,imu):
@@ -1258,7 +3437,230 @@ def check():
     window = dict(version=2, bindingGeneration=1, windowId=1, attempts=1, sdkReturned=1,
                   sdkThrew=0, pendingCompletions=0, liveFrame=dict(Calls=1), neutral=dict(Calls=0),
                   first=dict(ordinal=1), last=dict(ordinal=1), controls=dict(attempted=controls_seen))
-    signal = dict(kind='host-virtual-signal', request=dict(binding, bindingGeneration=1), parameterWindow=window)
+    signal = dict(kind='host-virtual-signal', request=dict(binding, bindingGeneration=1,bindingTextTruncated=False), parameterWindow=window)
+    def check_clipped_binding():
+        request=signal['request']
+        legacy={k:v for k,v in request.items() if k!='bindingTextTruncated'}
+        for kind in ('host-virtual-signal','host-virtual-signal-tail'):
+            with ZipFile(io.BytesIO(),'w') as z:
+                cases=[legacy]+[dict(request,bindingTextTruncated=v) for v in (True,0,None,'false')]
+                cases.append(request)
+                z.writestr('input-host-signal.log','\n'.join(json.dumps(dict(signal,kind=kind,request=q)) for q in cases))
+                counts={}
+                tracker=reader['UnmatchedHostRows']()
+                stats,added=reader['host_windows'](z,{'host':{reader['host_binding'](binding)}},{},
+                                                  row_counts=counts,unmatched=tracker)
+                assert stats['newWindows']==len(added)==1 and tracker.total==5
+                assert counts==dict(bindingTruncationUnreported=1,bindingTextTruncated=1,
+                                    invalidBindingTruncation=3,new=1)
+    check_clipped_binding()
+    def check_stick_timing():
+        bits=bytearray(64)
+        bits[:4]=bytes((1,0,9,64))
+        bits[48]=1
+        payload=dict(minLength=64,maxLength=64,coveredPrefixBytes=64,orHex=bits.hex(),andHex=bits.hex())
+        controls=dict(domain='SD64-button-bits;trigger-u16',
+                      attempted=dict(controls_seen,buttonsOrHex='0',buttonsAndHex='0'))
+        deck_request=dict(signal['request'],persona='steamdeck',profileIdentity='steam-deck-composite')
+        host={'host':{reader['host_binding'](deck_request)}}
+        sticks={}
+        def record(i,first,last):
+            w=dict(window,windowId=i,controls=controls,rawBytes=payload,first=dict(ordinal=i),last=dict(ordinal=i))
+            if first is not None:
+                w['first']['tick']=first
+            if last is not None:
+                w['last']['tick']=last
+            return dict(signal,request=deck_request,parameterWindow=w)
+        spans=[(None,21),(20,None),(19,20),(29,29),(30,30),(19,19),(29,31),(31,33)]
+        with ZipFile(io.BytesIO(),'w') as z:
+            rows=[record(i,*span) for i,span in enumerate(spans,1)]
+            z.writestr('input-host-signal.log.previous','\n'.join(map(json.dumps,rows)))
+            z.writestr('input-host-signal.log',json.dumps(rows[2]))
+            z.writestr('virtual-gamepad-samples.log',json.dumps(activity))
+            stats,_=reader['host_windows'](z,host,{},sticks=sticks)
+            assert stats['newWindows']==len(sticks)==8
+            sd=stats['sd64StickRangesV1']
+            assert sd['exportWindows']==sd['newWindows']=={'left':8}
+            assert sd['byAttemptSpanV1']['missingTick']['windows']=={'left':2}
+            for period in sd['byAttemptSpanV1'].values():
+                ref=period['firstByState']['left']
+                data=z.read(ref['member'])
+                raw=data[ref['byteOffset']:ref['byteOffset']+ref['byteLength']]
+                assert raw==data.splitlines(keepends=True)[ref['line']-1]
+                assert hashlib.sha256(raw).hexdigest()==ref['rawLineSha256']
+            view=reader['observed_activity'](z,(7,'123'),sticks,export_tick=30)
+            assert view['sd64StickWindowsOverlapping']==2
+            assert view['windowEvidenceV1']['stickTimingV1']['windows']==dict(
+                missingTick=2,overlap=2,noOverlap=2,crossesExportStart=1,afterExportStart=1)
+            z.writestr('INPUT-HOST-SIGNAL.LOG.PREVIOUS',json.dumps(rows[0]))
+            try:
+                reader['host_windows'](z,host,{})
+            except ValueError as exc:
+                assert str(exc)=='ambiguous host signal log'
+            else:
+                raise AssertionError('ambiguous host signal rotation accepted')
+        assert stats['controlDomainsV1']['stickEligibility']=={'nonzeroSd64':8}
+        base=record(1,20,22)
+        changed=bits.copy()
+        changed[48]=2
+        other=changed.hex()
+        def observe(request=deck_request,history=None,**patch):
+            with ZipFile(io.BytesIO(),'w') as z:
+                z.writestr('input-host-signal.log',json.dumps(dict(base,request=request,
+                    parameterWindow=dict(base['parameterWindow'],**patch))))
+                result={}
+                stats,added=reader['host_windows'](z,{'host':{reader['host_binding'](request)}},
+                                                  history or {},sticks=result)
+                return stats,added,result
+        for patch in [dict(request=dict(deck_request,persona='elite')),
+                      dict(request=dict(deck_request,profileIdentity='other')),
+                      dict(rawArguments=True),dict(mixedSemanticDomainCallsOmitted=1),
+                      dict(rawBytes=dict(payload,minLength=64.0)),
+                      dict(rawBytes=dict(payload,andHex=other)),
+                      dict(rawBytes=dict(payload,andHex=(bits[:4]+bytes(60)).hex())),
+                      dict(controls=dict(controls,attempted=dict(controls['attempted'],buttonsAndHex='1')))]:
+            checked,_,eligible=observe(**patch)
+            assert not eligible and checked['sd64StickRangesV1']['exportWindows']=={'unknown':1}
+        _,history,_=observe()
+        try:
+            observe(history=history,rawBytes=dict(payload,orHex=other,andHex=other))
+        except ValueError as exc:
+            assert str(exc)=='conflicting host window'
+        else:
+            raise AssertionError('different masks for same stick side merged')
+        host={'host':{reader['host_binding'](binding)}}
+        with ZipFile(io.BytesIO(),'w') as z:
+            domains=['Sony-data-only63-digital-mask;trigger-u8',
+                     'HM-typed-buttons-and-Z/Rz-only;no-encoded-report-or-touch-semantics',
+                     'SD64-button-bits;trigger-u16','private']
+            values=[dict(signal,parameterWindow=dict(window,windowId=i,first=dict(ordinal=i),
+                        last=dict(ordinal=i),controls=dict(window['controls'],domain=domain)))
+                    for i,domain in enumerate(domains,1)]
+            z.writestr('input-host-signal.log.previous','\n'.join(map(json.dumps,values)))
+            z.writestr('input-host-signal.log',json.dumps(values[0]))
+            first,history=reader['host_windows'](z,host,{})
+            again,_=reader['host_windows'](z,host,history)
+            view=first['controlDomainsV1']
+            assert view['exportWindows']==view['newWindows']==dict(sd64=1,sony63=1,hmTyped=1,unknown=1)
+            assert view['stickEligibility']==dict(otherFormat=2,insufficientSd64=1,unknownFormat=1)
+            assert not again['controlDomainsV1']['newWindows']
+            assert again['controlDomainsV1']['exportWindows']==view['exportWindows']
+            assert 'private' not in json.dumps(view)
+        with ZipFile(io.BytesIO(),'w') as z:
+            z.writestr('input-host-signal.log',json.dumps(dict(signal,parameterWindow=dict(
+                window,controls=dict(window['controls'],domain=domains[1])))))
+            try:
+                reader['host_windows'](z,host,history)
+            except ValueError as exc:
+                assert str(exc)=='conflicting host window'
+            else:
+                raise AssertionError('changed SDK argument format merged')
+    check_stick_timing()
+    def check_elite_range():
+        request=dict(signal['request'],profileIdentity='xbox-elite-v2')
+        host={'host':{reader['host_binding'](request)}}
+        elite_signal=dict(signal,request=request)
+        axes=[dict(axis=k,finiteCalls=2,missingCalls=0,nonfiniteCalls=0,min=.5,max=.5)
+              for k in ('X','Y','Rx','Ry','Z','Rz')]
+        w=dict(window,typedArguments=2,rawArguments=0,missingArguments=0,observationFailures=0,
+               mixedSemanticDomainCallsOmitted=0,attempts=2,sdkReturned=2,last=dict(ordinal=2),
+               controls=dict(domain='HM-typed-buttons-and-Z/Rz-only;no-encoded-report-or-touch-semantics',
+                             attempted=dict(controls_seen,calls=2,analogKnownCalls=2)))
+        def sample(**patch):
+            return dict(w,typed=dict(axes=[dict(axes[0],**patch),*axes[1:]]))
+        for patch,expected in [({},'centered'),(dict(min=0,max=0),'constantOffCenter'),
+                (dict(min=.25),'varied'),(dict(min=True),'invalid'),(dict(max=2),'invalid'),
+                (dict(axis='Y'),'invalid'),(dict(finiteCalls=1),'invalid'),
+                (dict(finiteCalls=1,missingCalls=1),'incomplete')]:
+            assert reader['_elite_stick_range'](sample(**patch))[0]==expected
+        with ZipFile(io.BytesIO(),'w') as z:
+            z.writestr('input-host-signal.log',json.dumps(dict(signal,parameterWindow=sample(min=.25))))
+            wrong,_=reader['host_windows'](z,{'host':{reader['host_binding'](binding)}},{})
+            assert 'eliteStickRangesV1' not in wrong and wrong['controlDomainsV1']['exportWindows']=={'hmTyped':1}
+        with ZipFile(io.BytesIO(),'w') as z:
+            text=json.dumps(dict(elite_signal,parameterWindow=sample(min=.25)))
+            z.writestr('input-host-signal.log.previous',text+'\r\n'+text)
+            stats,history=reader['host_windows'](z,host,{})
+            view=stats['eliteStickRangesV1']
+            assert view['exportWindows']=={'varied':1}
+            assert view['byAttemptSpanV1']['missingTick']['windows']=={'varied':1}
+            assert view['firstByState']['varied']['textSha256']==hashlib.sha256(text.encode()).hexdigest()
+        with ZipFile(io.BytesIO(),'w') as z:
+            z.writestr('input-host-signal.log',json.dumps(dict(elite_signal,parameterWindow=sample(min=.1))))
+            try:
+                reader['host_windows'](z,host,history)
+            except ValueError as exc:
+                assert str(exc)=='conflicting host window'
+            else:
+                raise AssertionError('changed Elite axis range merged')
+        with ZipFile(io.BytesIO(),'w') as z:
+            name='input-host-signal.log.previous'
+            first=json.dumps(dict(elite_signal,parameterWindow=sample(),note='中文\u2028x\x85y'),ensure_ascii=False).encode()
+            prefix=b'\xef\xbb\xbf'+first+b'\r\n'
+            last=json.dumps(dict(elite_signal,parameterWindow=dict(sample(min=.25),windowId=2,
+                first=dict(ordinal=3),last=dict(ordinal=4)))).encode()
+            z.writestr(name,prefix+last)
+            stats,_=reader['host_windows'](z,host,{})
+            refs=stats['eliteStickRangesV1']['firstByState']
+            for state,n,offset,raw,body in [('centered',1,0,prefix,first),('varied',2,len(prefix),last,last)]:
+                ref=refs[state]
+                assert (ref['line'],ref['record'],ref['byteOffset'],ref['byteLength'])==(n,n,offset,len(raw))
+                assert ref['rawLineSha256']==hashlib.sha256(raw).hexdigest()
+                assert ref['textSha256']==hashlib.sha256(body).hexdigest()
+            tracker=reader['UnmatchedHostRows']()
+            reader['host_windows'](z,{}, {},unmatched=tracker)
+            assert tracker.unbound_members[name]==hashlib.sha256(prefix+last).digest()
+        with ZipFile(io.BytesIO(),'w') as z:
+            timed=dict(sample(min=.25),first=dict(ordinal=1,tick=20),last=dict(ordinal=2,tick=30))
+            text=json.dumps(dict(elite_signal,parameterWindow=timed))
+            z.writestr('input-host-signal.log.previous',text)
+            z.writestr('input-host-signal.log',text)
+            history={}
+            for tick,state in [(19,'afterExportStart'),(20,'crossesExportStart'),(30,'throughStart')]:
+                stats,added=reader['host_windows'](z,host,history,export_tick=tick)
+                history.update(added)
+                view=stats['eliteStickRangesV1']
+                assert view['newWindows']==({'varied':1} if tick==19 else {})
+                assert list(view['byAttemptSpanV1'])==[state]
+                period=view['byAttemptSpanV1'][state]
+                assert period['windows']=={'varied':1}
+                ref=period['firstByState']['varied']
+                assert (ref['firstTick'],ref['lastTick'])==(20,30)
+    check_elite_range()
+    def check_sony_range():
+        request=dict(signal['request'],persona='dualsense-edge',profileIdentity='dualsense-edge')
+        host={'host':{reader['host_binding'](request)}}
+        c=dict(domain='Sony-data-only63-digital-mask;trigger-u8',attempted=dict(controls_seen,calls=2,analogKnownCalls=2))
+        w=dict(window,controls=c,rawArguments=2,typedArguments=0,missingArguments=0,rawOnlyCalls=0,
+               mixedSemanticDomainCallsOmitted=0,observationFailures=0,attempts=2,sdkReturned=2,last=dict(ordinal=2))
+        def sample(a,b):
+            return dict(w,rawBytes=dict(minLength=63,maxLength=63,coveredPrefixBytes=63,
+                orHex=(a+bytes(59)).hex(),andHex=(b+bytes(59)).hex()))
+        center=bytes([128]*4)
+        for i in range(4):
+            other=bytearray(center)
+            other[i]=129
+            assert reader['_sony_stick_range'](sample(other,center))[0]=='varied'
+            assert reader['_sony_stick_range'](sample(other,other))[0]=='constantOffCenter'
+            assert reader['_sony_stick_range'](sample(center,other))[0]=='invalid'
+        stable=sample(center,center)
+        stable['rawBytes']['orHex']=center.hex()+'0000ff'+'00'*56
+        assert reader['_sony_stick_range'](stable)[0]=='centered'
+        assert reader['_sony_stick_range'](dict(stable,rawArguments=True))[0]=='invalid'
+        assert reader['_sony_stick_range'](dict(stable,rawOnlyCalls=1))[0]=='incomplete'
+        with ZipFile(io.BytesIO(),'w') as z:
+            text=json.dumps(dict(signal,request=request,parameterWindow=stable))
+            z.writestr('input-host-signal.log.1',text+'\n'+text)
+            stats,history=reader['host_windows'](z,host,{})
+            view=stats['sonyStickRangesV1']
+            assert view['newWindows']==view['exportWindows']=={'centered':1}
+            assert view['byAttemptSpanV1']['missingTick']['windows']=={'centered':1}
+            assert view['firstByState']['centered']['textSha256']==hashlib.sha256(text.encode()).hexdigest()
+            again,_=reader['host_windows'](z,host,history)
+            assert not again['sonyStickRangesV1']['newWindows']
+            assert again['sonyStickRangesV1']['exportWindows']=={'centered':1}
+            assert reader['host_windows'](z,{},{} )==(None,{})
+    check_sony_range()
     tail = dict(signal, kind='host-virtual-signal-tail', parameterWindow=dict(
         window, version=1, windowId=2, first=dict(ordinal=2), last=dict(ordinal=2),
         liveFrame=dict(Calls=0), neutral=dict(Calls=1), controls=dict(attempted=dict(controls_seen, buttonsOrHex='0'))))
@@ -1310,7 +3712,7 @@ def check():
         assert result['neptuneAfterLastObservedDisabledFinal'] == windows[2]
         assert result['newLocalFinals'][1]['physicalReturn'] is None
         assert not inspect(z, seen, {})['newLocalFinals']
-    def switch_boundary(end, tick=31, duplicate=False, reverse=False, *, flags=None):
+    def switch_boundary(end, tick=31, duplicate=False, reverse=False, *, flags=None,sdk_tick=10):
         output = io.BytesIO()
         operation = dict(op, startedTickMs=str(end), id=f'7-{end}-1')
         with ZipFile(good) as src, ZipFile(output,'w') as dst:
@@ -1319,6 +3721,11 @@ def check():
                 if name == 'virtual-adaptation-session.jsonl':
                     records = list(map(json.loads,data.splitlines()))
                     records[0]['exportOperation'] = operation
+                    sdk_row=next(r for r in records if r.get('category')=='virtual-sdk-first-witness')
+                    if sdk_tick=='missing':
+                        del sdk_row['capturedTickMs']
+                    else:
+                        sdk_row['capturedTickMs']=sdk_tick
                     producer = dict(records[-1]['firstSample']['producer'],requestId=3,**(flags or {}))
                     if duplicate:
                         records.append(dict(category='virtual-step-witness',capturedTickMs=31,
@@ -1334,6 +3741,56 @@ def check():
                     data = data.decode().replace(json.dumps(op),json.dumps(operation))
                 dst.writestr(name,data)
         return output
+    for stamp,state in [(31,'afterStart'),('missing','unreportedTick'),(True,'invalidTick'),
+                        (None,'invalidTick'),(-1,'invalidTick'),(2**64,'invalidTick')]:
+        early,later=reader['replay']([switch_boundary(30,sdk_tick=stamp),switch_boundary(31,sdk_tick=31)])
+        assert early['sdkCaptureWindowV1']['rows']=={state:1}
+        assert not early['newSdkWitnesses'] and early['hostWindows'] is None
+        assert later['sdkCaptureWindowV1']['rows']=={'atStart':1}
+        assert len(later['newSdkWitnesses'])==1 and later['hostWindows']['newWindows']==2
+    inverted,same=reader['replay']([switch_boundary(30,sdk_tick=7),switch_boundary(30,sdk_tick=8)])
+    clock=inverted['sdkCaptureWindowV1']['nativeClockV1']
+    assert clock['rows']=={'wireAfterCapture':1} and clock['firstByState']['wireAfterCapture']['line']==2
+    assert not inverted['newSdkWitnesses'] and inverted['hostWindows'] is None
+    assert not inverted['sdkCaptureWindowV1']['emissionV1']['rows']
+    assert same['sdkCaptureWindowV1']['nativeClockV1']['rows']=={'sameTick':1}
+    assert len(same['newSdkWitnesses'])==1 and same['hostWindows']['newWindows']==2
+    for invalid in (True,7,8.0):
+        row=dict(firstSample=dict(frame,replayRequest=dict(request,monotonicTick=invalid)),capturedTickMs=7)
+        try:
+            reader['_sdk_native_clock'](row)
+        except ValueError as exc:
+            assert str(exc)=='invalid SDK sequence'
+        else:
+            raise AssertionError('invalid wire copies treated as clock inversion')
+    def earlier_command_case(**patch):
+        output=io.BytesIO()
+        with ZipFile(switch_boundary(30)) as src, ZipFile(output,'w') as dst:
+            for name in src.namelist():
+                data=src.read(name)
+                if name=='virtual-adaptation-session.jsonl':
+                    entries=list(map(json.loads,data.splitlines()))
+                    sdk_row=next(r for r in entries if r.get('category')=='virtual-sdk-first-witness')
+                    first=sdk_row['firstSample']
+                    req=first['nativeReceiptJson']['sdkFirstWitnesses'][0]['sample']['request']
+                    req.update(commandSequenceSource='actual-command-envelope',commandSequence=2,
+                               requestId='earlier',monotonicTick=7)
+                    req.update(patch)
+                    data=b'\n'.join(json.dumps(r).encode() for r in entries)
+                dst.writestr(name,data)
+        return output
+    older,original=reader['replay']([earlier_command_case(),switch_boundary(30)])
+    assert not older['newSdkWitnesses'] and older['hostWindows'] is None
+    assert older['newLocalFinals'] and len(original['newSdkWitnesses'])==1
+    assert original['hostWindows']['newWindows']==2
+    emission=older['sdkCaptureWindowV1']['emissionV1']
+    assert emission['rows']=={'earlierCommand':1}
+    assert emission['firstByState']['earlierCommand']['line']==2
+    for changes in (dict(commandSequence=4),dict(commandSequence=3),dict(commandSequence=True),
+                    dict(epoch=2),dict(epoch=True),dict(requestId='frame-1'),dict(monotonicTick=9),
+                    dict(commandSequenceSource='last-context-only')):
+        rejected=next(reader['replay']([earlier_command_case(**changes)]))
+        assert rejected.get('rejected'),changes
     unsupported = io.BytesIO()
     with ZipFile(switch_boundary(30)) as src, ZipFile(unsupported, 'w') as dst:
         for name in src.namelist():
@@ -1368,6 +3825,93 @@ def check():
         assert bad.get('rejected'), (member_name, key)
         assert bad['reason'] == 'duplicate JSON field'
         assert not clean.get('rejected') and clean['switchAndVisibilityAfterCutoff'] == 2
+
+    def check_carrier_stamp():
+        name='virtual-adaptation-session.jsonl'
+        def stamped(**changes):
+            output=io.BytesIO()
+            with ZipFile(switch_boundary(30)) as src, ZipFile(output,'w') as dst:
+                for n in src.namelist():
+                    data=src.read(n)
+                    if n==name:
+                        rows=list(map(json.loads,data.splitlines()))
+                        item=next(x for x in rows if x.get('category')=='virtual-sdk-first-witness')
+                        frame=item['firstSample']
+                        receipt=frame['nativeReceiptJson']
+                        frame.update(nativeAccepted=True,source=dict(snapshotKnown=True,live=True,
+                            inputSource='neptune-hid',readContextStable=True,readTopologyGeneration=1,
+                            readContinuityGeneration=5,readPowerGeneration=receipt['powerGeneration'],
+                            readStartedTick=1,readCompletedTick=1,readAttemptSequence=7))
+                        identity=dict(runId=receipt['runId'],hostInstanceId=receipt['hostInstanceId'],
+                            epoch=receipt['epoch'],power=receipt['powerGeneration'],nativeAccepted=True,
+                            topology=1,sourceGeneration=5)
+                        witness=receipt['sdkFirstWitnesses'][0]
+                        projected=dict(outcome=witness['outcome'])
+                        for field in ('ordinal','selection','reason','request','targetCreationLifetimeEvidence'):
+                            if field in witness['sample']:
+                                projected[field]=witness['sample'][field]
+                        projected.update(changes.pop('projection',{}))
+                        identity['sdkWitnesses']=[projected]
+                        identity.update(changes)
+                        item['uniqueKey']=dict(schema=1,category=item['category'],identity=identity)
+                        data='\n'.join(map(json.dumps,rows))
+                    dst.writestr(n,data)
+            return output
+        gap=dict(dropped=1,emissionFailures=0,processSampleLimit=16,replyBudgetDeferralLimit=4)
+        coverage=dict(gap,scope='response-emission-only;not-durable-native-receipt',
+                      attemptAndReturnedSeparate=True,emittedSamples=0,remainingSamples=0)
+        empty=dict(sdkFirstWitnesses=[],sdkFirstWitnessCoverage=coverage)
+        def gap_state(identity):
+            return reader['_sdk_witness_key_state'](dict(firstSample=dict(nativeReceiptJson=empty),
+                uniqueKey=dict(schema=1,category='virtual-sdk-first-witness',identity=identity)))
+        assert gap_state(dict(sdkWitnesses=[],sdkCoverageGap=gap))=='coverage'
+        assert gap_state(dict(sdkWitnesses=[],sdkCoverageGap=dict(gap,dropped=True)))=='conflict'
+        assert gap_state(dict(sdkWitnesses=[]))=='conflict'
+        del empty['sdkFirstWitnessCoverage']
+        assert gap_state(dict(sdkWitnesses=[]))=='empty'
+        for change in (dict(projection=dict(ordinal=True)),dict(projection=dict(outcome='unexpected')),
+                       dict(projection=dict(request={})),dict(sdkWitnesses=[]),dict(sdkCoverageGap={})):
+            bad,good=reader['replay']([stamped(**change),stamped()])
+            assert bad['reason']=='invalid SDK witness key' and bad['rejectedRecordV1']['member']==name
+            assert good['sdkCaptureWindowV1']['witnessKeyV1']['rows']=={'sample':1}
+            assert good['newSdkWitnesses']
+        for change in (dict(topology=True),dict(sourceGeneration=6)):
+            report,=reader['replay']([stamped(**change)])
+            view=report['sdkCaptureWindowV1']
+            assert view['carrierStampV1']['rows']=={'sourceConflict':1}
+            assert view['frameJoinV1']['rows']=={'sourceConflict':1}
+            assert view['frameJoinV1']['motionCandidateV1']['rows']=={'sourceConflict':1}
+            assert report['newSdkWitnesses'] and report['hostWindows']
+        for change in (dict(epoch=True),dict(power=0),dict(hostInstanceId='foreign'),dict(nativeAccepted=1)):
+            rejected,clean=reader['replay']([stamped(**change),stamped()])
+            assert rejected['reason']=='invalid SDK carrier stamp' and rejected['rejectedRecordV1']['member']==name
+            assert clean['newSdkWitnesses'] and clean['sdkCaptureWindowV1']['carrierStampV1']['rows']=={'consistent':1}
+    check_carrier_stamp()
+
+    def rejected_record_locations():
+        name='virtual-adaptation-session.jsonl'
+        with ZipFile(switch_boundary(30)) as src:
+            original={k:src.read(k) for k in src.namelist()}
+        prefix=b'\xef\xbb\xbf'+original[name].decode('utf-8-sig').split('\n')[0].rstrip('\r').encode()+b'\r\n'
+        for raw,kind in [(b'{"private":','JSONDecodeError'),(b'{"private":1,"private":2}\r\n','DuplicateField'),
+                         (b'{"private":"\xff"}\n','UnicodeDecodeError'),(b'x'*(limit+10),'ValueError')]:
+            stream=io.BytesIO()
+            with ZipFile(stream,'w') as dst:
+                for k,v in original.items():
+                    dst.writestr(k,prefix+raw if k==name else v)
+            for batch in ([stream],iter([stream])):
+                bad,=reader['replay'](batch)
+                assert bad['error']==kind and 'private' not in json.dumps(bad),bad
+                ref=bad['rejectedRecordV1']
+                assert (ref['member'],ref['line'],ref['byteOffset'])==(name,2,len(prefix))
+                if len(raw)>limit:
+                    assert limit<ref['observedBytesAtLeast']<=len(raw) and 'rawLineSha256' not in ref
+                else:
+                    assert ref['byteLength']==len(raw) and ref['lfTerminated']==raw.endswith(b'\n')
+                    assert ref['rawLineSha256']==hashlib.sha256(raw).hexdigest()
+                    if kind=='UnicodeDecodeError':
+                        assert ref['invalidByteOffset']==len(prefix)+raw.index(b'\xff')
+    rejected_record_locations()
 
     overflow = io.BytesIO()
     with ZipFile(overflow, 'w') as archive:
@@ -1477,7 +4021,64 @@ def check():
     assert sum(clean['fpsHistory']['newStates'].values()) == 1
     isolated, = reader['replay']([monitor], 'SD')
     assert isolated['fpsHistory']['samples'] == 1 and 'newLocalFinals' not in isolated
+    over = io.BytesIO()
+    with ZipFile(good) as original, ZipFile(over,'w',compression=ZIP_DEFLATED) as dest:
+        for entry in original.namelist():
+            if entry not in reader['CAPTURE_MEMBERS']:
+                dest.writestr(entry,original.read(entry))
+        dest.writestr('input-capture.jsonl.prev', b'{}\n')
+        with dest.open('input-capture.jsonl','w') as stream:
+            for _ in range(128):
+                stream.write(bytes(65536))
+            stream.write(b'x')
+    original_open = ZipFile.open
+    def bounded_open(self, name, *args, **kwargs):
+        assert getattr(name,'filename',name) not in reader['CAPTURE_MEMBERS']
+        return original_open(self,name,*args,**kwargs)
+    with member_patch.object(ZipFile,'open',bounded_open):
+        limited,=reader['replay']([over],'SD')
+        denied,=reader['replay']([over])
+        with ZipFile(over) as pair:
+            state = {}
+            try:
+                reader['read_input'](pair,(7,'123'),30,backlog=state)
+            except ValueError as exc:
+                assert exc.capture_size_warning['member']=='input-capture.jsonl'
+            else:
+                raise AssertionError('oversized pair admitted')
+            assert not state
+    assert not limited.get('rejected') and denied['rejected']
+    warning,=limited['unreadCaptureSizeWarnings']
+    assert denied['unreadCaptureSizeWarnings']==[warning] and warning['overBy']==1
+    assert not warning['contentVerified'] and not warning['rotationFailureProven']
     assert next(reader['replay']([monitor], 'Win5'))['rejected']
+    # Even an admissible first member must stay unopened if its sibling
+    # fails directory validation. No large payload is needed for this probe.
+    groups_to_check = [
+        ('native-lifecycle.log.1','native-lifecycle.log',lambda z: reader['recovery_history'](z,(7,'123'))),
+        ('monitor-detail.log.1','monitor-detail.log',lambda z: reader['fps_history'](z,(7,'123'),{},{})),
+        ('virtual-gamepad-samples.log.1','virtual-gamepad-samples.log',lambda z: reader['observed_activity'](z,(7,'123'),{})),
+        ('input-host-signal.log.prev','input-host-signal.log',lambda z: reader['host_windows'](z,{},{})),
+        ('input-capture.jsonl.prev','input-capture.jsonl',lambda z: reader['read_input'](z,(7,'123'),30))]
+    for previous_name, active_name, consume in groups_to_check:
+        for cause in ('oversize','encrypted','unsupported'):
+            with ZipFile(io.BytesIO(),'w') as pair:
+                pair.writestr(previous_name,b'{}')
+                pair.writestr(active_name,b'{}')
+                entry=pair.getinfo(active_name)
+                if cause=='oversize':
+                    entry.file_size=reader['LOG_MEMBER_LIMIT']+1
+                elif cause=='encrypted':
+                    entry.flag_bits |= 1
+                else:
+                    entry.compress_type=99
+                with member_patch.object(pair,'open',side_effect=AssertionError('premature sibling read')):
+                    try:
+                        consume(pair)
+                    except ValueError as exc:
+                        assert str(exc) in (active_name,'ambiguous or encrypted log member','unsupported log compression')
+                    else:
+                        raise AssertionError('invalid rotation admitted')
     # Exercise the disk manifest planner with in-memory ZIPs and interleaved births.
     from unittest.mock import patch
     # Synthetic stat records only: no links or test archives on disk.
@@ -1626,6 +4227,19 @@ def check():
     rejected, recovered = reader['replay']([duplicate, monitor], 'SD')
     assert rejected['rejected'] and rejected['error'] == 'ValueError'
     assert recovered == isolated
+    # Raw positions include BOM and CRLF; an incomplete scalar may straddle
+    # the decoder's chunk boundary. Rejection must not consume later history.
+    for offset, prefix, suffix in [(4096,b'\xe4',b'\n{}\n'),(65537,b'\xf0\x9f\x8e',b'\r\n'),(8192,b'\xe4\xb8',b'')]:
+        torn = io.BytesIO(good.getvalue())
+        lead=b'\xef\xbb\xbf{}\r\n'
+        with ZipFile(torn,'a') as z:
+            z.writestr('monitor-detail.log.1',lead+b'x'*(offset-len(lead)-len(prefix))+prefix+suffix)
+        refused, after = reader['replay']([torn, good])
+        assert refused['rejected'] and refused['error']=='UnicodeDecodeError'
+        boundary=refused['monitorUtf8Boundary']
+        assert boundary['member']=='monitor-detail.log.1' and boundary['prefixBytes']==len(prefix)
+        assert boundary['prefixEndOffsetExclusive']==offset and boundary['aligned4KiB']==(offset%4096==0)
+        assert after==next(reader['replay']([good]))
     conflict = io.BytesIO(good.getvalue())
     with ZipFile(conflict, 'a') as z:
         z.writestr('monitor-detail.log.1', json.dumps(dict(detail, hwinfoFpsEvidence={})))
@@ -1779,6 +4393,15 @@ def check():
     wrong_demand, = intervals([start, dict(discard, completedDemandGeneration=2)], [failed])
     assert 'action' not in wrong_demand
     discarded, = intervals([start, discard], [failed])
+    ready = dict(discard, powerReady=True)
+    successor = dict(start, recoveryAttemptId=2, time=ready['time'])
+    result = dict(finish, recoveryAttemptId=2, recoveryDemandGeneration=3, time=ready['time'])
+    linked = intervals([start, ready, successor, result], [failed])[0]
+    assert linked['nextDemandObservation'] == dict(attempt=2, demand=3, discardToQueueWallMs=0,
+                                                  terminal='hwinfo-management-complete')
+    for rows in ([ready, successor, result, result], [ready, successor, dict(result, recoveryDemandGeneration=2)],
+                 [dict(ready, powerReady=False), successor, result], [ready, dict(successor, time=start['time']), result]):
+        assert 'nextDemandObservation' not in intervals([start, *rows], [failed])[0]
     assert discarded['demandChanged'] and not discarded['powerChanged']
     pair_history = {}
     def replay_pair(*actions, birth='123', commit=True):
@@ -1967,6 +4590,25 @@ def check():
             partial = reader['fps_history'](archive,writer_key,snapshot,{})
             first_bad, middle_bad = partial['malformedContext']
             assert first_bad['after'] is None and first_bad['before']['birth']=='172'
+            with ZipFile(io.BytesIO(),'w') as aligned:
+                prefix=json.dumps(dict(left, label=chr(0x4e2d)),ensure_ascii=False)
+                tail='{'+' '*((-(len(prefix.encode())+2))%4096)
+                aligned.writestr('monitor-detail.log.1',prefix)
+                aligned.writestr('monitor-detail.log','\n'.join([tail,json.dumps(right),prefix,tail,tail]))
+                issues=reader['fps_history'](aligned,writer_key,snapshot,{})['malformedContext']
+                assert all(issues[i]['utf8Lf4KiBModel']==dict(rowsChecked=0,matches=[],causeProven=False)
+                           for i in (0,2))
+                with ZipFile(io.BytesIO(),'w') as mixed_endings:
+                    mixed_endings.writestr('monitor-detail.log',prefix+'\r\n'+tail)
+                    bad,=reader['fps_history'](mixed_endings,writer_key,snapshot,{})['malformedContext']
+                    assert bad['utf8Lf4KiBModel']==dict(rowsChecked=0,matches=[],causeProven=False)
+                with ZipFile(io.BytesIO(),'w') as single:
+                    single.writestr('monitor-detail.log',b'{' + b' '*4095 + b'\n\n')
+                    fragment,empty=reader['fps_history'](single,writer_key,snapshot,{})['malformedContext']
+                    assert fragment['utf8Lf4KiBModel']['matches']==[dict(precedingRows=0,bytes=4096)]
+                    assert empty['utf8Lf4KiBModel']['matches']==[]
+                assert issues[1]['utf8Lf4KiBModel']==dict(rowsChecked=1,causeProven=False,
+                    matches=[dict(precedingRows=1,bytes=len(prefix.encode())+1+len(tail))])
             assert middle_bad['before']['birth']=='172' and middle_bad['after']['birth']=='173'
             assert first_bad['utf8LineSha256']==middle_bad['utf8LineSha256']
             assert partial['malformedWriterScope']==dict(unknown=2) and partial['samples']==1
@@ -2075,6 +4717,23 @@ def check():
             assert set(measured.get('priorReportJoin',{}))==expected
             assert not measured['exportOverlapProven']
 
+        admission = dict(schema=1, queryDispatchTickMs='7')
+        capture_phases = dict(preparation=2, captureCall=11)
+        diag = dict(queryAdmissionTiming=admission, queryPhaseElapsedMs=capture_phases,
+                    query=dict(ran=True, elapsedMs=13))
+        def capture(**changes):
+            return reader['monitor_capture_window'](dict(windowsSleepDiagnostics=dict(diag, **changes)), join(), old)
+        assert capture() == dict(beginTick=9, endTick=20)
+        assert capture(queryAdmissionTiming=dict(admission, queryDispatchTickMs='6'))['beginTick'] == 8
+        assert capture(queryAdmissionTiming=dict(admission, queryDispatchTickMs='4')) is None
+        for bad in [dict(querySuppressed=True), dict(queryAdmissionTiming=dict(admission, schema=True)),
+                    dict(queryPhaseElapsedMs=dict(capture_phases, preparation=False)),
+                    dict(query=dict(ran=True, elapsedMs=12)),
+                    dict(queryAdmissionTiming=dict(admission, queryDispatchTickMs='9'))]:
+            assert capture(**bad) is None
+        advance(1,5,birth='506',reportJoinWindow=dict(join(),captureCall=capture()))
+        checked = advance(2,25,birth='506',priorExportPhase=context())
+        assert checked['priorCaptureCall'] == {'first':dict(msIntoCall=1, msBeforeReturn=10, childHandleProven=False)}
         assert not context()['blockingHandleProven'] and not context()['renameTimeProven']
         assert context(events=dict(first=dict(event,tick=7),last=dict(event,tick=21))) is None
         for bad in (dict(old,writerProcessCreation100ns='124'),dict(old,id='7-6-1'),new,dict(old,writerPid=7.0)):
@@ -2259,6 +4918,9 @@ def check():
     sdk, = reports[2]['newSdkWitnesses']
     assert sdk['nonzeroControls'] and sdk['game'] is None and sdk['driver'] is None
     assert not reports[3]['newSdkWitnesses']
+    inventory=reports[2]['hostSignalInventoryV1']
+    assert inventory['state']=='windowsListed'
+    assert sum(m['windows'] for m in inventory['members'].values())==3
     host = reports[2]['hostWindows']
     assert host['newWindows'] == host['attempts'] == 2
     assert host['exportRanges'] == [dict(persona='elite', firstOrdinal=1, lastOrdinal=2)]
@@ -2329,6 +4991,61 @@ def check():
     with patch.dict(replay.__globals__, open_export=open_input):
         pair = [Path('good'), Path('partial')]
         reference = list(replay(iter(pair)))
+        # Even a missing payload after the cutoff cannot erase eligible
+        # Host identities during disk preflight. Compare against stream replay.
+        late=io.BytesIO()
+        with ZipFile(good) as src, ZipFile(late,'w') as dst:
+            for name in src.namelist():
+                data=src.read(name)
+                if name=='virtual-adaptation-session.jsonl':
+                    prefix=b'\xef\xbb\xbf'+data.replace(b'\n',b'\r\n')+b'\r\n'
+                    extra=json.dumps(dict(category='virtual-sdk-first-witness',capturedTickMs=31,
+                        note='a\u2028b\x85c'),ensure_ascii=False).encode()+b'\r\n'
+                    data=prefix+extra+b'{"category":"virtual-sdk-first-witness"}'
+                dst.writestr(name,data)
+        files[Path('late')]=late.getvalue()
+        cases=[Path('late'),pair[0]]
+        batch_rows=list(replay(cases))
+        assert batch_rows==list(replay(iter(cases)))
+        assert not batch_rows[0].get('rejected') and batch_rows[0]['hostWindows']['newWindows']==2
+        assert batch_rows[1]['hostWindowRows']['seenEarlier']==2
+        cut=batch_rows[0]['sdkCaptureWindowV1']
+        assert cut['rows']=={'beforeStart':1,'afterStart':1,'unreportedTick':1}
+        ref=cut['firstByPeriodV1']['afterStart']
+        assert ref['byteOffset']==len(prefix) and ref['byteLength']==len(extra)
+        assert ref['rawLineSha256']==hashlib.sha256(extra).hexdigest()
+        # A coverage-only response does not need a Host ID for preflight.
+        # Repeated cumulative counters describe rows, never additive losses.
+        coverage_zip=io.BytesIO()
+        with ZipFile(good) as src, ZipFile(coverage_zip,'w') as dst:
+            for name in src.namelist():
+                data=src.read(name)
+                if name=='virtual-adaptation-session.jsonl':
+                    entries=list(map(json.loads,data.splitlines()))
+                    original=next(r for r in entries if r.get('category')=='virtual-sdk-first-witness')
+                    empty=json.loads(json.dumps(original))
+                    ack=empty['firstSample']['nativeReceiptJson']
+                    del ack['hostInstanceId']
+                    ack['sdkFirstWitnesses']=[]
+                    ack['sdkFirstWitnessCoverage']=dict(emittedSamples=0,remainingSamples=0,dropped=5,
+                        emissionFailures=2,attemptAndReturnedSeparate=True,
+                        scope='response-emission-only;not-durable-native-receipt')
+                    entries.extend([empty,empty,dict(empty,capturedTickMs=31)])
+                    data=b'\r\n'.join(json.dumps(r).encode() for r in entries)
+                    expected_line=len(entries)-2
+                    expected_raw=data.splitlines(keepends=True)[expected_line-1]
+                dst.writestr(name,data)
+        files[Path('coverage')]=coverage_zip.getvalue()
+        cases=[Path('coverage'),pair[0]]
+        combined=list(replay(cases))
+        assert combined==list(replay(iter(cases)))
+        assert combined[0]['hostWindows']['newWindows']==2 and len(combined[0]['newSdkWitnesses'])==1
+        summary=combined[0]['sdkCaptureWindowV1']['emissionV1']
+        assert summary['rows']=={'coverageOnly':2,'legacySample':1}
+        assert summary['positiveRows']=={'dropped':2,'emissionFailures':2}
+        ref=summary['firstPositive']['dropped']
+        assert ref['reported']==5 and ref['line']==expected_line
+        assert ref['rawLineSha256']==hashlib.sha256(expected_raw).hexdigest()
         # Supply one synthetic argument to exercise scheduling without launching the SDK.
         original_receipts = replay.__globals__['sdk_receipts']
         calls = []
@@ -2338,6 +5055,19 @@ def check():
                 yield identity, evidence
         def reject_monitor(*args, **kwargs):
             raise ValueError('injected monitor rejection')
+        # Resource refusals are batch-wide, unlike a damaged export.
+        import errno
+        for failure,reason in [(RuntimeError('FIXTURE_STORAGE_FREE_SPACE'),'FIXTURE_STORAGE_FREE_SPACE'),
+                               (RuntimeError('FIXTURE_STORAGE_PENDING_SCRATCH: private'),'FIXTURE_STORAGE_PENDING_SCRATCH'),
+                               (OSError(errno.ENOSPC,'no space'),'FIXTURE_STORAGE_FREE_SPACE')]:
+            attempts=[]
+            def deny_sdk(packets):
+                attempts.append(len(packets))
+                raise failure
+            with patch.dict(replay.__globals__,sdk_receipts=packet_receipts,replay_recorded_arguments=deny_sdk):
+                refused=list(replay([pair[0]]*3,sdk_replay=True))
+            assert len(refused)==len(attempts)==1 and refused[0]['rejected']
+            assert refused[0]['batchStopped'] and refused[0]['reason']==reason
         def probe_sdk(packets):
             calls.append(len(packets))
             if len(calls)==1:
@@ -2377,7 +5107,7 @@ def check():
         batch.close()
         fallback = [pair[0], Path('incomplete'), pair[1]]
         assert list(replay(fallback)) == list(replay(iter(fallback)))
-        with patch.dict(replay.__globals__, session_hosts=lambda archive:set()):
+        with patch.dict(replay.__globals__, session_hosts=lambda archive,end:set()):
             assert all(row.get('rejected') for row in replay(pair))
     history = {('host-window', ('run','host'), 1, 1): 1,
                ('pad-cost','run','host',1): 1, ('pad-cost','run','other',1): 2}
@@ -2651,6 +5381,18 @@ def check():
         finally:
             env['field_json']=original_json
         assert clone_counts==original_counts and clone_result==original_result
+        assert clone.signal_members==prior.signal_members
+        for name,info in clone.signal_members.items():
+            assert info is not prior.signal_members[name]
+        assert sum(m['windows'] for m in clone.signal_members.values())==prior.total
+        for payload,state in [(None,'missing'),(b'','empty'),(b'{}','noSignalRows'),
+                (b'{"kind":"host-virtual-signal"}','legacyOnly')]:
+            with ZipFile(io.BytesIO(),'w') as log:
+                if payload is not None:
+                    log.writestr('input-host-signal.log.previous',payload)
+                inv={}
+                reader['host_windows'](log,{}, {},inventory=inv)
+                assert inv['state']==state,inv
         assert clone.rows==prior.rows and clone.rows is not prior.rows and clone.neutral==prior.neutral
         rebound,bound_counts,bound_result=unbound_scan(mixed,clone,{'host':{reader['host_binding'](binding)}})
         assert rebound.unbound_members is None and bound_counts==counts and bound_result==(stats,new)
@@ -2732,7 +5474,7 @@ def check():
                 except ValueError:
                     continue
                 raise AssertionError('invalid binding text')
-        for changes in [dict(loss=dict(queueRejectedAttempts=True)),dict(loss=dict(queueRejectedWindows=-1)),
+        for changes in [dict(loss=[]), dict(loss=False), dict(loss=dict(queueRejectedWindows=2**63)), dict(loss=dict(queueRejectedAttempts=True)),dict(loss=dict(queueRejectedWindows=-1)),
                         dict(neutral=dict(Calls=False)),dict(neutral=dict(Calls=1)),
                         dict(first=dict(ordinal=1,tick=1.0)),dict(last=dict(ordinal=1,tick=False)),
                         dict(first=dict(ordinal=1,tick=2),last=dict(ordinal=1,tick=1)),
@@ -2778,7 +5520,7 @@ def check():
                 for result in (tracker.compare(other), other.compare(tracker)):
                     assert result['status'] == ('incomplete-parameter-windows' if expected else 'compared')
     for field in ('version', 'windowId', 'bindingGeneration', 'requestGeneration'):
-        for invalid in (True, 1.0):
+        for invalid in ((True, 1.0) if field == 'version' else (True, 1.0, 2**63)):
             if field == 'requestGeneration':
                 changed = dict(signal, request=dict(signal['request'], bindingGeneration=invalid))
             else:
@@ -2796,7 +5538,7 @@ def check():
                         raise AssertionError('non-integral host identity admitted')
                 assert history == ({} if same_export else prior_windows)
     for endpoint in ('first','last'):
-        for invalid in (True, 1.0, '1', None):
+        for invalid in (True, 1.0, '1', None, 2**63):
             altered = dict(window, **{endpoint:dict(ordinal=invalid)})
             with ZipFile(io.BytesIO(), 'w') as archive:
                 archive.writestr('input-host-signal.log', json.dumps(dict(signal, parameterWindow=altered)))
@@ -2806,12 +5548,30 @@ def check():
                     assert str(error) == 'invalid host ordinal'
                 else:
                     raise AssertionError('invalid host ordinal admitted')
-    for endpoint in ('first','last'):
+    for bad in [False, [], dict(rejected=True), dict(failed=-1), dict(invalid=2**63),
+                dict(sharedQueue=[]), dict(sharedQueue=dict(DroppedFull='1'))]:
+        try:
+            counters(dict(logWriter=bad))
+        except ValueError as err:
+            assert str(err)=='invalid host writer counters'
+        else:
+            raise AssertionError('untyped diagnostic counter admitted')
+    assert counters(dict(logWriter=None)) == counters({})
+    for endpoint in ('first','last','queueRejectedAttempts','queueRejectedWindows','rejected','DroppedFull'):
         timed = dict(window, first=dict(ordinal=1,tick=10), last=dict(ordinal=1,tick=10))
-        conflict = dict(timed, **{endpoint:dict(ordinal=1,tick=11)})
+        if endpoint.startswith('queue'):
+            timed['loss'] = {endpoint: 1}
+            conflict = dict(timed, loss={endpoint: 2})
+        else:
+            conflict = dict(timed, **{endpoint:dict(ordinal=1,tick=11)})
         for within in (True, False):
             original = dict(signal, parameterWindow=timed)
             duplicate = dict(signal, parameterWindow=conflict)
+            if endpoint in ('rejected','DroppedFull'):
+                def writer_snapshot(n):
+                    return dict(rejected=n) if endpoint=='rejected' else dict(sharedQueue=dict(DroppedFull=n))
+                original['logWriter']=writer_snapshot(1)
+                duplicate=dict(original,logWriter=writer_snapshot(2))
             with ZipFile(io.BytesIO(), 'w') as archive:
                 archive.writestr('input-host-signal.log', json.dumps(original))
                 bindings = {'host': {reader['host_binding'](binding)}}
@@ -2824,7 +5584,7 @@ def check():
                 except ValueError as error:
                     assert str(error) == 'conflicting host window'
                 else:
-                    raise AssertionError('changed Host timestamps merged')
+                    raise AssertionError('changed Host timestamps or loss counters merged')
     for ordinal in (1, 4):
         altered = dict(window, windowId=3, first=dict(ordinal=ordinal), last=dict(ordinal=ordinal),
                        loss=dict(queueRejectedAttempts=2))
@@ -2848,6 +5608,26 @@ def check():
             summary, fresh = reader['host_windows'](log, hosts, history)
             history.update(fresh)
             return summary
+    def loss_window(host, generation, count):
+        row = ordinal_window(1, host)
+        row['request']['bindingGeneration'] = generation
+        row['parameterWindow'].update(bindingGeneration=generation, loss=dict(queueRejectedAttempts=count))
+        return row
+    reset = [loss_window('host', 1, 3), loss_window('host', 2, 5)]
+    assert read_windows(*reset)['exportQueueRejectedAttempts'] == 5
+    combined = read_windows(*reset, loss_window('another', 1, 2))
+    assert combined['exportQueueRejectedAttempts'] == 7
+    history.clear()
+    unknown = read_windows(*reset, ordinal_window(1, 'another'))
+    assert unknown['exportQueueRejectedAttempts'] is None and unknown['exportQueueRejectedHostsUnknown'] == 1
+    history.clear()
+    twins = [ordinal_window(1), ordinal_window(1,'another')]
+    first = read_windows(*twins, twins[0])
+    repeat = read_windows(*twins)
+    assert first['attempts'] == 2 and repeat['attempts'] == 0
+    assert first['exportBindingCounts'] == repeat['exportBindingCounts']
+    assert [c['attempts'] for c in first['exportBindingCounts']] == [1, 1]
+    history.clear()
     assert read_windows(ordinal_window(1), ordinal_window(4,'another'))['retainedInteriorGaps'] == 0
     split = read_windows(ordinal_window(4))
     assert split['exportInteriorGaps'] == 0 and split['retainedInteriorGaps'] == 2
@@ -2885,6 +5665,40 @@ def check():
 
 
 def check_private_reports():
+    project = Path(__file__).absolute().parent.parent
+    boundary = runpy.run_path(str(project/'tools/fixtures/sleep_residency/output_scope.py'))
+    def slot():
+        return boundary['fixture_temporary_directory'](project, prefix='sd-memory-', single_slot=True)
+    with slot() as directory:
+        owned = Path(directory)
+        assert owned.name=='sd-memory-slot'
+        marker = owned/'owner.txt'
+        marker.write_bytes(b'owned')
+        # A stale ordinary file must stop the batch too. Probe inside our
+        # own directory, never replace an actual standalone reservation.
+        obstacle=owned/'probe-slot'
+        obstacle.write_bytes(b'foreign')
+        class Boundary:
+            @staticmethod
+            def error(message):
+                raise ValueError(message)
+        try:
+            with boundary['_FixtureTemporaryDirectory'](Boundary,boundary['project_workspace'](project),
+                    owned,'probe-',single_slot=True):
+                raise AssertionError('occupied slot admitted')
+        except RuntimeError as error:
+            assert reader['rejection'](None,error)['reason']=='FIXTURE_STORAGE_PENDING_SCRATCH'
+        assert obstacle.read_bytes()==b'foreign'
+        try:
+            with slot():
+                raise AssertionError('second SDK scratch admitted')
+        except RuntimeError as error:
+            assert reader['rejection'](None,error)['reason']=='FIXTURE_STORAGE_PENDING_SCRATCH'
+        assert marker.read_bytes()==b'owned'
+    assert not owned.exists()
+    with slot() as second:
+        assert second==directory and not any(Path(second).iterdir())
+    assert not owned.exists()
     # HMAxis projection and bit order are independent of the C# SDK report builder.
     import random
     import struct
@@ -2910,10 +5724,8 @@ def imu_run_trial(z, writer, end):
     from hashlib import sha256
     result = {}
     header = struct.Struct('<BHI')
-    for name in ('input-capture.jsonl.prev', 'input-capture.jsonl'):
-        if name not in z.namelist():
-            continue
-        info = reader['checked_member'](z,name)
+    admitted = reader['checked_log_group'](z, reader['CAPTURE_MEMBERS'])
+    for name, info in admitted.items():
         original, restored = sha256(), sha256()
         before, after = zlib.compressobj(9,8,-15), zlib.compressobj(9,8,-15)
         plain_reader, trial_reader = zlib.decompressobj(-15), zlib.decompressobj(-15)
@@ -2970,8 +5782,10 @@ def imu_run_trial(z, writer, end):
 
         validator = reader['NeptuneImuFootprint']()
         with z.open(info) as stream:
-            while raw := stream.readline(reader['MAX_LOG_ROW_BYTES']+1):
-                if len(raw)>reader['MAX_LOG_ROW_BYTES']:
+            limit = reader['MAX_LOG_ROW_BYTES']
+            while raw := stream.readline(limit+3):
+                delimiter = 2 if raw.endswith(b'\r\n') else int(raw.endswith(b'\n'))
+                if len(raw)-delimiter > limit:
                     raise ValueError('oversize log row')
                 total += len(raw)
                 rows += 1
@@ -3020,6 +5834,33 @@ def check_imu_runs():
     def record(**change):
         return json.dumps(dict(row,**change)).encode()+b'\n'
     line=record()
+    from unittest.mock import patch
+    with ZipFile(io.BytesIO(),'w') as z:
+        z.writestr('input-capture.jsonl.prev',line)
+        z.writestr('input-capture.jsonl',line)
+        z.getinfo('input-capture.jsonl').file_size = reader['LOG_MEMBER_LIMIT']+1
+        with patch.object(z,'open',side_effect=AssertionError('trial opened rejected pair')):
+            try:
+                imu_run_trial(z,writer,30)
+            except ValueError as error:
+                assert error.capture_size_warning['overBy']==1
+            else:
+                raise AssertionError('trial admitted oversized rotation')
+    # Preserve delimiter bytes without charging CRLF against the line limit.
+    with patch.dict(reader,MAX_LOG_ROW_BYTES=len(line)-1):
+        for suffix in (b'',b'\n',b'\r\n'):
+            with ZipFile(io.BytesIO(),'w') as z:
+                z.writestr('input-capture.jsonl',line[:-1]+suffix)
+                trial,=imu_run_trial(z,writer,30).values()
+                assert trial['roundTrip'] and trial['rawBytes']==len(line)-1+len(suffix)
+            with ZipFile(io.BytesIO(),'w') as z:
+                z.writestr('input-capture.jsonl',line[:-1]+b' '+suffix)
+                try:
+                    imu_run_trial(z,writer,30)
+                except ValueError as error:
+                    assert str(error)=='oversize log row'
+                else:
+                    raise AssertionError('oversized trial row accepted')
     with ZipFile(io.BytesIO(),'w') as z:
         z.writestr('input-capture.jsonl.prev',line*2)
         rows=[line,line,record(rawGeneration=4),line,line.replace(b'\n',b'\r\n'),
@@ -3050,12 +5891,156 @@ def check_imu_runs():
         assert dense['selectedDeflateBytes']+dense['savedDeflateBytes']==dense['deflateBytes']
 
 
+def check_decky_only():
+    snapshot=reader['decky_sd_snapshot']
+    name='decky-sidebar.log.previous'
+    def build(entries, device='SteamDeck'):
+        stream=io.BytesIO()
+        with ZipFile(stream,'w') as z:
+            op=dict(id='37-70000-1',writerPid=37,writerProcessCreation100ns='92',startedTickMs='70000')
+            z.writestr('YeManCC-export-manifest.txt','processId=37\nappVersion=fixture\nexportOperation='+json.dumps(op))
+            z.writestr('monitor-export-state.json',json.dumps(dict(machine=dict(
+                resolved=True,deviceClass='HandheldCompanion.Devices.'+device))))
+            z.writestr('input-capture.jsonl',b'not a controller fixture')
+            for member,data in entries:
+                z.writestr(member,data)
+        return stream
+    assert snapshot(build([]))['deckyModeReadReplayV1']['state']=='not-reported'
+    rare='decky-loader-lifecycle.log'
+    assert snapshot(build([]))['deckyLoaderV1']['state']=='not-reported'
+    def notice(stage='loader-stop-started',**changes):
+        entry=dict(diagnosticSchema=2,event='bootstrap-watch',scope='loader-stop',bootstrapStage=stage,
+                   processPid=37,writerProcessCreation100ns='92',pid=41,loaderBirth100ns='77',secret='private')
+        return json.dumps(dict(entry,**changes)).encode()+b'\r\n'
+    def copy_pair(**patch):
+        base=dict(time='fixture-time',nativePowerGeneration=9,loaderStopCause='runtime-stop')
+        dedicated=notice(**base)
+        sidebar=notice(**dict(base,loaderRetentionV1='flushed',powerControlDirectory='private',**patch))
+        return dedicated,sidebar
+    dedicated,sidebar=copy_pair()
+    def compare(left,right):
+        return snapshot(build([(rare,left),(name,right)]))['deckyLoaderV1']['stopCopiesV1']
+    paired=compare(dedicated,sidebar)
+    assert paired['byProjection']=={'both':1} and paired['state']=='reviewed'
+    assert 'fixture-time' not in json.dumps(paired) and 'private' not in json.dumps(paired)
+    assert paired['examples'][0]['sidebar']['rawLineSha256']==hashlib.sha256(sidebar).hexdigest()
+    assert paired['examples'][0]['lifecycle']['rawLineSha256']==hashlib.sha256(dedicated).hexdigest()
+    for change in (dict(time='other'),dict(nativePowerGeneration=10),dict(processPid=38),
+                   dict(writerProcessCreation100ns='93'),dict(pid=99),dict(loaderBirth100ns='78'),
+                   dict(loaderStopCause='connection-recycle')):
+        assert compare(*copy_pair(**change))['byProjection']=={'sidebar-only':1,'lifecycle-only':1}
+    assert compare(dedicated,sidebar+sidebar)['byProjection']=={'multiple':1}
+    assert compare(dedicated,notice())['skippedRows']=={'unbound':1}
+    assert compare(dedicated,sidebar+b'tail')['state']=='partial'
+    many=b''.join(notice(time=str(i),nativePowerGeneration=9) for i in range(513))
+    limited=compare(many,b'')
+    assert limited['skippedRows']=={'overBudget':1} and limited['omitted']==500 and limited['state']=='partial'
+    first=notice()
+    finish=notice('loader-stop-finished',loaderStopExitKnown=False,loaderStopExitCode=0,loaderStopRootExited=True)
+    other=notice(writerProcessCreation100ns='93')+notice(loaderBirth100ns='78')
+    view=snapshot(build([(rare+'.1',first),(rare,finish+other+notice('loader-exited',scope='loader-exit'))]))['deckyLoaderV1']
+    assert view['state']=='reviewed' and view['exitRowsByWriter']=={'export-writer':1}
+    assert 'private' not in json.dumps(view)
+    assert view['exitQueriesV1']['export-writer']['legacy-unverified']['rows']==1
+    def exited(**fields):
+        return notice('loader-exited',scope='loader-exit',**fields)
+    data=(exited(error=0)+exited(loaderExitKnownV1=True,error=0)+exited(loaderExitKnownV1=True,error=42)+
+          exited(loaderExitKnownV1=False,loaderExitQueryError=5)+exited(loaderExitKnownV1=False,error=0)+
+          exited(loaderExitKnownV1=True,error=True)+exited(loaderExitKnownV1=1,error=0))
+    query=snapshot(build([(rare,data)]))['deckyLoaderV1']
+    assert query['state']=='partial'
+    bins=query['exitQueriesV1']['export-writer']
+    assert bins['reported-zero']['rows']==1 and bins['reported-nonzero']['first']['exitCode']==42
+    assert bins['query-failed']['first']['queryError']==5 and bins['inconsistent']['rows']==3
+    assert all('exitCode' not in bins[k]['first'] for k in ('query-failed','legacy-unverified','inconsistent'))
+    def stopped(wait,**fields):
+        base=dict(loaderStopWait=wait,loaderStopRootExited=wait==0,loaderStopExitKnown=False)
+        return notice('loader-stop-finished',**dict(base,**fields))
+    job=dict(loaderStopHadJobV1=True,loaderStopJobEmptyConfirmed=False,loaderStopJobObservationV1='query-failed',
+             loaderStopJobQueryError=5)
+    for label in ('deadline','closed-before-query','query-failed'):
+        fields=dict(job,loaderStopJobObservationV1=label)
+        if label!='query-failed':
+            del fields['loaderStopJobQueryError']
+        evidence=snapshot(build([(rare,stopped(258,**fields))]))['deckyLoaderV1']
+        ref=evidence['stopIdentities'][0]['firstFinish']
+        assert ref['state']=='wait-timeout' and ref['loaderStopJobObservationV1']==label
+        assert ref.get('loaderStopJobQueryError')==fields.get('loaderStopJobQueryError')
+    for changes in (dict(loaderStopHadJobV1=False),dict(loaderStopJobEmptyConfirmed=True),
+                    dict(loaderStopJobQueryError=True),dict(loaderStopJobObservationV1='private'),
+                    dict(loaderStopJobObservationV1='deadline')):
+        invalid=snapshot(build([(rare,stopped(0,**dict(job,**changes)))]))['deckyLoaderV1']
+        assert invalid['state']=='partial' and 'private' not in json.dumps(invalid)
+    stops=[stopped(0,loaderStopExitQueryErrorV1=5,loaderStopHadJobV1=False),
+           stopped(258),stopped(0xffffffff,loaderStopWaitError=6),stopped(0),
+           stopped(0,loaderStopExitKnown=True,loaderStopExitCode=0),
+           stopped(258,loaderStopExitQueryErrorV1=5),stopped(0,loaderStopExitQueryErrorV1=True),
+           stopped(0,loaderStopHadJobV1=False,loaderStopJobEmptyConfirmed=True),
+           stopped(0,loaderStopExitCode=0),stopped(0,loaderStopRootExited=False)]
+    mixed=snapshot(build([(rare,b''.join(stops))]))['deckyLoaderV1']
+    assert mixed['state']=='partial'
+    stop,=mixed['stopIdentities']
+    assert stop['finishStatesV1']=={'exit-query-failed':1,'wait-timeout':1,'wait-failed':1,
+        'signaled-code-unverified':1,'exit-code-reported':1,'inconsistent':5}
+    assert stop['firstFinish']['loaderStopExitQueryErrorV1']==5 and stop['firstFinish']['loaderStopHadJobV1'] is False
+    pair,reused,second=view['stopIdentities']
+    assert pair['coverage']=='both-retained' and pair['firstStart']['rawLineSha256']==hashlib.sha256(first).hexdigest()
+    assert pair['causeComparisonV1']=='unreported'
+    reason='launch-power-retired'
+    begin=notice(loaderStopCause=reason)
+    for value,expected in ((reason,'agrees'),('runtime-stop','conflict'),(['private'],'unrecognized')):
+        end=notice('loader-stop-finished',loaderStopCause=value,elapsedMs=188)
+        observed=snapshot(build([(rare+'.1',begin),(rare,end)]))['deckyLoaderV1']
+        identity,=observed['stopIdentities']
+        assert identity['causeComparisonV1']==expected and identity['firstFinish']['elapsedMs']==188
+        assert identity['firstStart']['loaderStopCause']==reason and 'private' not in json.dumps(observed)
+        assert (observed['state']=='partial')==(expected=='conflict')
+    many=snapshot(build([(rare,begin+begin+end)]))['deckyLoaderV1']['stopIdentities'][0]
+    assert many['coverage']=='multiple' and 'causeComparisonV1' not in many
+    assert pair['firstFinish']['loaderStopRootExited'] and 'loaderStopExitCode' not in pair['firstFinish']
+    assert reused['reportedWriter']=='same-pid-other-birth' and reused['coverage']==second['coverage']=='start-only'
+    bad=first+first+notice(loaderBirth100ns='0')+b'\xff\n{"x":1,"x":2}\ntail'
+    view=snapshot(build([(rare,bad)]))['deckyLoaderV1']
+    assert view['state']=='partial' and view['issues']=={'unboundStopRows':1}
+    assert view['stopIdentities'][0]['coverage']=='multiple'
+    assert view['members'][rare]['invalidRows']==2 and view['members'][rare]['unterminatedTailBytes']==4
+    for entries in ([(rare,first),(rare.upper(),finish)],[(rare,b'x'*(256*1024+1))]):
+        view=snapshot(build(entries))['deckyLoaderV1']
+        assert view['state']=='partial' and not view['stopIdentities']
+    row=dict(event='steam-mode-read',diagnosticSchema=2,processPid=37,
+             writerProcessCreation100ns='92',modeReadPath='live-path',modeTransportWaitResult='busy',
+             modeTransportWaitMs=60000,modeTransportWindowV1=[1000,62000],reason='private')
+    raw=json.dumps(row).encode()+b'\n'
+    data=raw+json.dumps(dict(row,processPid=38)).encode()+b'\n{"x":1,"x":2}\ntail'
+    stream=build([(name,data)])
+    report=snapshot(stream)
+    assert report['archiveSha256']==hashlib.sha256(stream.getvalue()).hexdigest()
+    assert 'private' not in json.dumps(report)
+    view=report['deckyModeReadReplayV1']
+    item=view['members'][name]
+    assert view['state']=='partial' and item['invalidOrNonObjectLines']==1 and item['unterminatedTailBytes']==4
+    groups={g['reportedWriter']:g for g in item['groups']}
+    assert set(groups)=={'export-writer','other-writer'} and groups['export-writer']['rows']==1
+    longest=groups['export-writer']['transportWaitV1']['byResult']['busy']['longestQualifiedWindowV1']
+    assert longest['durationMs']==61000 and longest['rawLineSha256']==hashlib.sha256(raw).hexdigest()
+    assert longest['relativeToExportStart']=='before'
+    alias=snapshot(build([(name,raw),(name.upper(),raw)]))['deckyModeReadReplayV1']
+    assert alias['state']=='partial' and alias['members'][name]['state']=='ambiguous-or-noncanonical'
+    try:
+        snapshot(build([(name,raw)],'GPDWin5'))
+    except ValueError as error:
+        assert str(error)=='unexpected device'
+    else:
+        raise AssertionError('foreign machine accepted')
+
+
 if __name__ == '__main__':
     import argparse
     parser=argparse.ArgumentParser()
     parser.add_argument('--sdk-memory',action='store_true',help='Also check isolated SDK report encoding')
     parser.add_argument('--imu-run-trial',action='store_true',help='Read SD capture logs for a reversible in-memory size comparison')
     args=parser.parse_args()
+    check_decky_only()
     check()
     check_imu_runs()
     if args.imu_run_trial:

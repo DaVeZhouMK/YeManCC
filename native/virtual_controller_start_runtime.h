@@ -61,6 +61,52 @@ static bool inputHostRetireUnownedRogWakeHoldForStart() {
     return true;
 }
 
+// Only the previously deferred, pad-less BUS path. This is a hint to the
+// serial worker, not source admission: no slot, lease, hide or output is
+// granted here. Start must select the live candidate again before hiding.
+namespace ymcc::sonydual {
+inline bool mayQueueColdStart() {
+    if(!available.load(std::memory_order_acquire) || host || foreground::outstanding ||
+       g_inputHostEpochMirror || g_inputHostVirtualIntentWriters || !g_inputReady ||
+       g_inputHostPowerAdmissionRevoked || g_inputCaptureStop || g_exitRequested ||
+       g_externalPriorityVirtualSuspended || g_externalPrioritySourceMask ||
+       xinputNonVirtualConnectedMask() || g_xinputPhysicalSourceLocked ||
+       g_wakeHoldPhysicalUnhide || physicalReleaseWindowActive() || g_physicalReleaseWindowDutyActive ||
+       g_inputHostSwitchExecutionReturnPending || g_inputHostSwitchRecoveryPending ||
+       g_inputHostRecoveryPending || g_inputHostRuntimeRecoveryPending)return false;
+    const auto intent=g_inputHostVirtualIntentRevision.load();
+    {
+        std::unique_lock config(g_inputHostPersonaMx,std::try_to_lock);
+        if(!config || !g_realStickTest.enabled || !g_realStickTest.virtualTargetEnabled ||
+           g_realStickTest.virtualTargetPersona!="dualsense-edge")return false;
+    }
+    const bool gpd=nativeForegroundProfile()==nativeForeground::Profile::Gpd;
+    if(!gpd && !neptune_source::chassis())return false;
+    std::unique_lock owner(g_inputHostMx,std::try_to_lock);
+    if(!owner || g_inputHostProcess || g_inputHostEpoch || !g_inputHostRunId.empty() ||
+       g_inputHostReleaseQuarantined || g_inputHostStartBlocked || g_inputHostTransportFault ||
+       g_hidHideVisibilityJournal.active || foreground::outstanding || host)return false;
+    if(gpd) {
+        std::unique_lock native(g_msiNativeForegroundMx,std::try_to_lock);
+        const auto& lease=g_msiNativeForegroundLease;
+        if(!native || lease.active || lease.cycleProcess || lease.nativeRefreshWriter || lease.nativeVisibilitySession ||
+           lease.postHideCycle || lease.coldReturnCycle || lease.restorePending || !lease.deferredVirtualWork.empty() ||
+           g_msiNativeForegroundCyclePending || g_msiNativeForegroundPowerHold ||
+           g_postHideCycleOwned || g_coldReturnCycleOwned)return false;
+    }
+    {
+        std::unique_lock carried(g_hidHideCarriedMx,std::try_to_lock);
+        if(!carried || g_hidHideCarriedResponsibility.active)return false;
+    }
+    std::unique_lock source(gate,std::try_to_lock);
+    if(!source || !edgeIdentityLocked() || last.direct || !last.revision || last.revision!=publishedRevision)return false;
+    const auto now=GetTickCount64();
+    return fresh(last,now,g_hidResolveCacheGeneration.load(),currentPowerGeneration()) && now-last.tick<=100 &&
+        sleeppower::powerObservationCurrent(&readSharedSystemPower,last.publication) &&
+        !g_inputHostVirtualIntentWriters && intent==g_inputHostVirtualIntentRevision.load();
+}
+}
+
 // A first GPD Start must reach the existing serial dispatcher with a live
 // native writer or its settled, same-request handoff still owning the hide.
 // This grants QUEUEING only: native BeforeVirtualWork still owns the actual
@@ -170,7 +216,7 @@ static bool ymStartRecoverRogPendingIdentity(std::uint64_t ticket) {
             g_realStickTest.enabled && g_realStickTest.virtualTargetEnabled &&
             !g_inputHostVirtualIntentWriters.load(std::memory_order_acquire) &&
             intent==g_inputHostVirtualIntentRevision.load(std::memory_order_acquire) &&
-            inputHostConfiguredPersona()==persona && ymcc::controllerPersona::motionTouchOutput(persona) &&
+            inputHostConfiguredPersona()==persona && ymcc::controllerPersona::currentOutput(persona) &&
             g_inputHostProcess==process && process && g_inputHostEpoch==epoch && g_inputHostRunId==run &&
             g_inputHostHello && !g_inputHostPrepared && !g_inputHostPrepareMayHaveReachedHost &&
             !g_hidHideVisibilityJournal.active && !g_inputHostReleaseQuarantined &&
@@ -196,7 +242,17 @@ static bool ymStartRecoverRogPendingIdentity(std::uint64_t ticket) {
     {
         std::unique_lock<std::mutex> sample(g_gamepadReadMx,std::defer_lock),
             cache(g_hidResolveCacheMx,std::defer_lock),raw(g_hidHidePhysicalIdentityMx,std::defer_lock);
-        if(std::try_lock(sample,cache,raw)>=0 || !missingIdentity())return false;
+        if(std::try_lock(sample,cache,raw)>=0)return false;
+        // BUS can finish its normal identity-checked reconfirmation while
+        // HELLO is in flight. Only consume the already locked, live selection:
+        // a cleared pending bit alone must never select a new XInput slot.
+        if(persona=="elite" && !g_xinputSourceReconfirmMask.load(std::memory_order_acquire)){
+            const DWORD slot=g_xinputPhysicalSourceMask;
+            return contextCurrent() && g_xinputPhysicalSourceLocked && slot && !(slot&(slot-1)) &&
+                (slot&g_xinputPreTargetSlots)==slot && !(slot&g_xinputSlotUnknownMask) &&
+                (slot&xinputPhysicalConnectedMask())==slot;
+        }
+        if(!missingIdentity())return false;
         originalSlot=g_xinputSourceReconfirmMask.load(std::memory_order_acquire);
         topology=g_xinputTopologyEpoch.load(std::memory_order_acquire);
         identityEpoch=g_xinputSlotIdentityEpoch.load(std::memory_order_acquire);
@@ -767,6 +823,7 @@ static bool inputHostStart() {
     RecoveryStateBusyGuard recoveryBusyGuard("input-host-start");
     recoverySnapNotePhase("input-host-start");
     std::unique_lock<InputHostMutex> lock(g_inputHostMx);
+    if(ymcc::sonydual::foreground::outstanding.load() && !ymcc::sonydual::foreground::returnLocked())return false;
     // Lock acquisition may span a public revocation and a later Ready. Keep
     // the original Start permission; never borrow that later observation.
     if(!startPower->current())return false;
@@ -1128,7 +1185,14 @@ static bool inputHostStart() {
     // XInput persona, where a late slot could be the virtual endpoint.
     const bool msiSourceRequiredBeforeTarget = msiClawKnownBoardAuthority();
     const auto sourceAdmissionIntent=g_inputHostVirtualIntentRevision.load(std::memory_order_acquire);
-    bool physicalSourceAdmittedAtStart = ymStartAdmitSource();
+    ymcc::sonydual::Candidate dualCandidate;
+    if(!msiSourceRequiredBeforeTarget && requestedPersona=="dualsense-edge" &&
+       ymcc::sonydual::available.load() && !g_hidHideVisibilityJournal.active) {
+        const auto mask=xinputPhysicalConnectedMask();
+        dualCandidate=ymcc::sonydual::candidate(requestedPersona,mask || ymcc::neptune_source::online(),
+            g_externalPriorityPolicyEnabled.load(),(mask & g_externalPrioritySourceMask.load())!=0,sourceAdmissionIntent);
+    }
+    bool physicalSourceAdmittedAtStart = dualCandidate || ymStartAdmitSource();
     if(!startPower->current())return false;
     bool physicalSourcePending = !physicalSourceAdmittedAtStart;
     if (physicalSourcePending && !msiSourceRequiredBeforeTarget && !inputHostCanCreateTargetWithoutPhysicalSource()) {
@@ -1249,9 +1313,33 @@ static bool inputHostStart() {
         if(observed<0){if(g_inputHostEpoch==waitingEpoch && g_inputHostRunId==waitingRun)inputHostStopLocked("onex-pre-hide-source-context-retired");return false;}
         if(observed>0){physicalSourceAdmittedAtStart=true;physicalSourcePending=false;}
     }
-    if(hello && physicalSourcePending && !msiSourceRequiredBeforeTarget &&
-       ymStartRecoverRogPendingIdentity(requestTicket)) {
-        physicalSourceAdmittedAtStart=true;physicalSourcePending=false;
+    if(hello && !msiSourceRequiredBeforeTarget &&
+       (physicalSourcePending || (requestedPersona=="elite" && g_xinputSourceReconfirmMask.load(std::memory_order_acquire))) &&
+       nativeForegroundProfile()==ymcc::nativeForeground::Profile::Rog) {
+        // RC73XA 123756: native isolation returned slot 0 during HELLO.
+        // A locked selector with an outstanding reconfirm is NOT a live
+        // physical source. Never create an Elite endpoint to fill that gap.
+        const bool eliteReturn=requestedPersona=="elite";
+        const auto ownerEpoch=g_inputHostEpoch;
+        const auto ownerProcess=g_inputHostProcess;
+        const auto ownerRun=g_inputHostRunId;
+        if((!eliteReturn || sourceAdmissionIntent==g_inputHostVirtualIntentRevision.load(std::memory_order_acquire)) &&
+           ymStartRecoverRogPendingIdentity(requestTicket)){
+            physicalSourceAdmittedAtStart=true;physicalSourcePending=false;
+        } else if(eliteReturn){
+            if(!startPower->current() || ownerEpoch!=g_inputHostEpoch || ownerProcess!=g_inputHostProcess ||
+               ownerRun!=g_inputHostRunId || g_inputHostPrepared || g_inputHostPrepareMayHaveReachedHost)return false;
+            inputHostStopLocked("rog-elite-return-source-unproven");
+            const auto view=g_virtualStartProtection.view(inputHostStartProtectionNow());
+            if(startPower->current() && view.locked && view.requestId==requestTicket &&
+               view.persona==requestedPersona && inputHostConfiguredPersona()==requestedPersona &&
+               g_realStickTest.virtualTargetEnabled && !g_inputHostVirtualIntentWriters &&
+               sourceAdmissionIntent==g_inputHostVirtualIntentRevision.load() && !inputHostExitFenceRaised()){
+                g_inputHostFaultHoldsStart.store(true,std::memory_order_release);
+                inputHostStartProtectionFinish(requestTicket,"failure","rog-elite-return-source-unproven");
+            }
+            return false;
+        }
     }
     if(hello && physicalSourcePending && nativeForegroundProfile()==ymcc::nativeForeground::Profile::Gpd){
         const auto pendingEpoch=g_inputHostEpoch;const auto pendingRun=g_inputHostRunId;
@@ -1324,9 +1412,14 @@ static bool inputHostStart() {
         g_inputHostBoundPowerGeneration,inputHostBuildPersonaSnapshot(),deferredHideClock+deferredHideView.remainingMs,requestTicket,
         !g_hidHideVisibilityJournal.active);
     const ULONGLONG hideTxnStartedTick = GetTickCount64();
+    auto applySelectedHide=[&] {
+        if(dualCandidate && nativeHandoffRequired)return false;
+        ymcc::sonydual::Selection pin(dualCandidate);
+        return hidHideApplyPhysicalTransaction(g_inputHostRunId);
+    };
     bool physicalHidAdmitted = hello &&
         (kVirtualTestKeepPhysicalVisible || physicalVisibilitySkip ||
-         hidHideApplyPhysicalTransaction(g_inputHostRunId));
+         applySelectedHide());
     // 批131（照挖掘回函 §C-③"开·隐藏"拍）：一条汇总行（子步骤明细仍在 hidhide.* 行族）。
     // 批133（照 CTW 口径 §B3）：`HidHide pre-cloak armed for '{0}' (blocked={1}, cloak={2}, no re-enumeration)`
 // 的同形常开行 —— 三条件一次说清：**屏蔽条数 / cloak 位 / 不触发重枚举**（我方开启路径本来就 cycle=0）。
@@ -1365,7 +1458,7 @@ static bool inputHostStart() {
         const bool resetOk = hidHideRestorePhysicalTransaction("pre-target-hide-retry-reset");
         if (resetOk) {
             Sleep(100);
-            physicalHidAdmitted = hidHideApplyPhysicalTransaction(g_inputHostRunId);
+            physicalHidAdmitted = applySelectedHide();
         }
         appendNativeLifecycleLog("input-host-hide-not-admitted", {
             {"phase", "retry-result"}, {"sourcePresent", true},
@@ -1382,7 +1475,19 @@ static bool inputHostStart() {
         inputHostStopLocked("physical-hide-not-admitted");
         return false;
     }
-    if(hello && (physicalSourceOnlineAtStart || nativeHandoffRequired) &&
+    if(hello && dualCandidate) {
+        const bool owned=physicalHidAdmitted && !kVirtualTestKeepPhysicalVisible && !physicalVisibilitySkip &&
+            ymcc::sonydual::activate(dualCandidate) && startPower->current();
+        const bool feedbackBound=owned && ymcc::sonydual::feedback::bind(dualCandidate);
+        appendNativeLifecycleLog("sony-dual-virtual",{{"feedbackBound",feedbackBound},{"owned",owned},{"productId",dualCandidate.id.productId},
+            {"readerActive",ymcc::sonydual::reader::work.load()},{"readerSessions",ymcc::sonydual::reader::completedSessions.load()},
+            {"bluetooth",dualCandidate.id.dualLink==ymcc::sonydual::Link::bluetooth},{"cycle",false}});
+        if(!owned) {
+            inputHostStopLocked("sony-dual-post-hide-unproven");
+            return false;
+        }
+    }
+    if(hello && !dualCandidate && (physicalSourceOnlineAtStart || nativeHandoffRequired) &&
        nativeForegroundProfile()==ymcc::nativeForeground::Profile::Gpd){
         const auto gpdCyclePower=currentPowerGeneration();bool gpdCycleCompleted=false;
         const auto gpdCycleEpoch=g_inputHostEpoch;const auto gpdCycleRun=g_inputHostRunId;
@@ -1407,9 +1512,29 @@ static bool inputHostStart() {
             }
         }
     }
+    if(hello && !dualCandidate && neptuneVisibility::supportedTarget(requestedPersona) && physicalSourceOnlineAtStart &&
+       !kVirtualTestKeepPhysicalVisible && ymcc::neptune_source::chassis()) {
+        if(!neptuneVisibility::beforeTarget(requestTicket,sourceAdmissionIntent,requestedPersona) ||
+           !ymStartAdmitSource() || !startPower->current()) {
+            // A power revocation transfers recovery to the existing lifecycle;
+            // never unhide or refresh hardware in the retired power generation.
+            if(!startPower->current() || g_inputHostPowerAdmissionRevoked ||
+               currentPowerGeneration()!=g_inputHostBoundPowerGeneration)return false;
+            inputHostStopLocked("neptune-post-hide-source-unproven");
+            if(sourceAdmissionIntent==g_inputHostVirtualIntentRevision.load() &&
+               inputHostConfiguredPersona()==requestedPersona && g_realStickTest.virtualTargetEnabled &&
+               !g_inputHostVirtualIntentWriters && startPower->current())
+                g_inputHostFaultHoldsStart.store(true,std::memory_order_release);
+            inputHostStartProtectionFinish(requestTicket,"failure","neptune-post-hide-source-unproven");
+            return false;
+        }
+    }
+    if(hello && !dualCandidate && physicalSourceOnlineAtStart && !kVirtualTestKeepPhysicalVisible &&
+       ymcc::neptune_source::chassis() && neptuneVisibility::supportedTarget(requestedPersona))
+        neptuneDigital::primeLocked(sourceAdmissionIntent,false);
     // OneX capability adapter is independent of GPD/ROG native-OFF policies.
     // The optional specialized step cannot change the player's selected target.
-    if(hello && physicalSourceOnlineAtStart && inputHostOneXMachineEligible()){
+    if(hello && !dualCandidate && physicalSourceOnlineAtStart && inputHostOneXMachineEligible()){
         const int oneXRefresh=inputHostOneXPostHideBeforeTarget(requestTicket,lock);
         if(oneXRefresh<0){inputHostStopLocked("onex-post-hide-refresh-unproven");return false;}
         if(oneXRefresh>0){physicalSourceAdmittedAtStart=ymStartAdmitSource();physicalSourcePending=!physicalSourceAdmittedAtStart;
@@ -1521,6 +1646,9 @@ static bool inputHostStart() {
     // 隐藏（0912-18 基线 pXinput=UNENCLOSED）；publication 由
     // inputHostSubmitPad 的 per-tick physical-source 门（HC per-tick
     // isConnected skip）管控。
+    if(!dualCandidate && physicalHidAdmitted && neutralized && !kVirtualTestKeepPhysicalVisible &&
+       ymcc::neptune_source::chassis() && neptuneVisibility::supportedTarget(requestedPersona))
+        neptuneDigital::primeLocked(sourceAdmissionIntent,true);
     const bool visibilityAdmitted = physicalHidAdmitted;
     const char* xinputPlane = physicalSourcePending
         ? "UNENCLOSED-source-pending"

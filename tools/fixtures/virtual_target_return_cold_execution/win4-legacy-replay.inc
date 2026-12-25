@@ -62,7 +62,11 @@ pnp::Result replayAbsence(const std::vector<std::string>& ids){
     }
     return result;
 }
-pnp::Result inputHostTargetReturnColdAbsence(const std::vector<std::string>& ids){return replayAbsence(ids);}
+pnp::Result inputHostTargetReturnColdAbsence(const std::vector<std::string>& ids,const std::string& neptuneRoot){
+    check(neptuneRoot.empty(),"Win4 legacy replay must not claim a Steam Deck physical root");
+    if(!neptuneRoot.empty())return {};
+    return replayAbsence(ids);
+}
 struct ColdEnvironment {
     std::uint64_t ticket,power;
     std::string persona;
@@ -70,6 +74,7 @@ struct ColdEnvironment {
     bool absenceObserved=false;
     pnp::Result absenceResult;
     std::vector<std::string> initialHistoricalTargetIds;
+    std::string initialNeptuneRoot;
     bool current() const {return ticket==replay->ticket&&power==22&&intent==23&&replay->io.current()&&
         inputHostStartProtectionNow()<g_inputHostSwitchRecoveryStartDeadline;}
     const tr::Record* record() const {return replay->io.record();}

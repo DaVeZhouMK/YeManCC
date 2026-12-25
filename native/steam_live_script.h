@@ -5356,12 +5356,14 @@ R"YMSTEAM(null && after !== null;
       const s = window.settingsStore;
       if (!s || typeof s.GetClientSetting !== 'function' || typeof SteamClient?.Settings?.SetSetting !== 'function') fail('live-api-unavailable');
       const specs = {
+        controllerconnect_notification_toast: ['boolean'],
         enable_overlay: ['boolean'], overlay_fps_counter_corner: ['number',0,6,true],
         overlay_fps_counter_detail_level: ['number',1,4,true], overlay_fps_counter_scale_factor: ['number',.2,1.4],
         overlay_fps_counter_saturation_factor: ['number',0,1], overlay_fps_counter_bgopacity: ['number',0,1],
       };
       const keys = request.operation === 'settings.get' ? request.keys : Object.keys(request.values || {});
       if (!Array.isArray(keys) || !keys.length || keys.length>6 || new Set(keys).size!==keys.length) fail('invalid-steam-settings');
+      if(keys.includes('controllerconnect_notification_toast') && keys.length!==1) fail('invalid-steam-settings');
       const before = {}, desired = {};
       for (const key of keys) {
         const spec=specs[key];if(!spec)fail('invalid-steam-settings');
@@ -5403,10 +5405,10 @@ R"YMSTEAM(null && after !== null;
     // Retired: standard controllers use YMCC's realtime mouse providers.
     if (request.operation === 'desktopMouse.get' || request.operation === 'desktopMouse.set') fail('steam-desktop-mouse-retired');
     if (request.operation !== 'mouse.get' && request.operation !== 'mouse.set') fail('invalid-live-operation');
-    if (!['controller_neptune', 'controller_generic'].includes(request.controllerType)) fail('invalid-controller-type');
+    if (!['controller_neptune)YMSTEAM"
+R"YMSTEAM(', 'controller_generic'].includes(request.controllerType)) fail('invalid-controller-type');
     const s = window.controllerConfiguratorStore, c = window.ControllerStore;
-    )YMSTEAM"
-R"YMSTEAM(if (!s || !c || !['EnsureEditingConfiguration','SetControllerSourceMode','SaveEditingConfiguration'].every(k => typeof s[k] === 'function') || typeof c.GetControllers !== 'function' || typeof c.GetControllerTypeString !== 'function') fail('live-api-unavailable');
+    if (!s || !c || !['EnsureEditingConfiguration','SetControllerSourceMode','SaveEditingConfiguration'].every(k => typeof s[k] === 'function') || typeof c.GetControllers !== 'function' || typeof c.GetControllerTypeString !== 'function') fail('live-api-unavailable');
     const controllers = c.GetControllers();
     if (!Array.isArray(controllers)) fail('live-controller-not-connected');
     const matches = controllers.filter(x => c.GetControllerTypeString(x.eControllerType) === request.controllerType);

@@ -28,6 +28,21 @@ namespace fspath=std::filesystem;
 namespace ymcc::neptune_source {
 struct Sample {std::uint64_t tick{},power{},revision{};unsigned topology{},identity{};};
 }
+// This fixture models the physical reader; the full TU fixture exercises actual Sony ingress.
+namespace ymcc::sonydual {
+namespace desktop { inline bool allows(bool sony,std::uint64_t){return !sony;} }
+struct Frame {XINPUT_GAMEPAD pad{};std::uint64_t tick{},revision{};};
+inline Frame sample;
+inline bool select(bool connected,bool priority,bool external,Frame& out) {
+    if(!sample.revision || external || (connected&&!priority))return false;
+    out=sample;return true;
+}
+inline bool currentReport(std::uint64_t revision,std::uint64_t tick,std::uint64_t now) {
+    return sample.revision && revision==sample.revision && tick<=now && now-tick<=100;
+}
+}
+static std::atomic<bool> g_externalPriorityPolicyEnabled{false};
+static XINPUT_GAMEPAD inputCanonicalizeGamepad(const XINPUT_GAMEPAD& pad){return pad;}
 struct MsiCanonicalReadProof {
     std::uint64_t sequence=0,startedTick=0,completedTick=0,power=0,mode=0,sourceRevision=0;
     unsigned topology=0;
@@ -1020,6 +1035,21 @@ int main(int argc,char** argv){
         verify(moves>oldMoves&&cursor.x>0,"built-in Neptune left stick drives pointer without Xbox");
         sendDeck({});publishedRevision=0;sendDeck({});
         cursor=oldCursor;modeledTick-=16;injected.resize(baseline);
+    }
+    {
+        const auto baseline=injected.size();
+        auto dual=[&](XINPUT_GAMEPAD input,unsigned revision,bool external=false){
+            ymcc::sonydual::sample={input,modeledTick,revision};
+            desktopMouseSampleCostBoundary(0,false,"none",{}, {},modeledTick,true,21,71,81,0,external);
+            desktopMousePump();
+        };
+        dual({},32);dual(msiPad,32);
+        verify(injected.size()==baseline+1&&injected.back().kind==Event::Down,"Sony Dual click without XInput");
+        dual(msiPad,0);
+        verify(injected.size()==baseline+2&&injected.back().kind==Event::Up,"Sony Dual disconnect pays held release");
+        dual({},33,true);dual(msiPad,33,true);dual({},0);
+        verify(injected.size()==baseline+2,"Sony Dual cannot steal another external source");
+        injected.resize(baseline);
     }
     // Stable connected-neutral samples never notify the policy worker repeatedly.
     g_xinputPads[1].wButtons=0;read(3);desktopMousePump();

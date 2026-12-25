@@ -13,15 +13,16 @@ if __name__ == '__main__':
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from ai_log_reader import (EXPORT_MANIFEST_NAME, ZIP_READ_ERRORS, _reader_manifest_export_operation,
+from ai_log_reader import (EXPORT_MANIFEST_NAME, ZIP_READ_ERRORS, manifest_operation_from_bytes, checked_zip_member_bytes,
                            evidence_json_loads, export_operation_record)
 from compare_display_field_snapshots import capture_time, compare as compare_display_snapshots, read_snapshot
 from log_lane_audit import (NATIVE_DETAIL_ROOT_MEMBER, NATIVE_LOW_ROOT_MEMBER, NATIVE_BUILD_MARKER,
                             RUNNING_NATIVE_SCOPE, running_native_record)
-from measure_log_zip_delta import (FIELD_NATIVE_EVENTS, FOREGROUND_EVENTS, HOST_COST_EVENTS, STEAM_SLEEP_FACT_MEMBERS,
+from measure_log_zip_delta import (FIELD_NATIVE_EVENTS, DECKY_FIELD_MEMBERS, GYRO_FIELD_MEMBERS, FOREGROUND_EVENTS, HOST_COST_EVENTS, STEAM_SLEEP_FACT_MEMBERS,
                                    TDP_RESUME_MEMBERS,
                                    VIRTUAL_LOCAL_STAMP, VIRTUAL_PERIODIC_EVENTS, VerifiedZipChanged,
-                                   fan_instance_identity_evidence, measure, measure_snapshot, verified_zip_stream)
+                                   fan_instance_identity_evidence, measure, measure_snapshot, retained_active_delete_delta, retained_open_comparison,
+                                   verified_zip_stream, writer_health_snapshot, writer_health_change)
 
 SHA256 = re.compile(r'[0-9a-fA-F]{64}')
 MANIFEST_LIMIT = 8 * 1024 * 1024
@@ -103,7 +104,9 @@ def retained_lane_evidence(path, expected_sha256, *, include_cold_return_identit
                            foreground_local_window=None, recovery_local_window=None):
     volumes = []
     rotation_selection = inventory_sources = None
-    selections = [(FIELD_LANE_MEMBERS, False), (FIELD_RUNTIME_MEMBERS, True), (FIELD_LEGACY_ROTATIONS, False),
+    frame_files = ('virtual-gamepad-frames.log', 'virtual-gamepad-frames.log.1')
+    selections = [(FIELD_LANE_MEMBERS, False), (FIELD_RUNTIME_MEMBERS, True),
+                  (FIELD_LEGACY_ROTATIONS + frame_files, False),
                   (FIELD_FAN_LIFECYCLE_MEMBERS + STEAM_SLEEP_FACT_MEMBERS, False)]
     if include_cold_return_identity:
         selections.append((('virtual-adaptation.log',) + FIELD_RECOVERY_MEMBERS[1:], False))
@@ -129,6 +132,10 @@ def retained_lane_evidence(path, expected_sha256, *, include_cold_return_identit
         if inventory_sources is not None and inventory_sources != snapshot['exportMemberInventorySourcesV1']:
             raise ValueError('inconsistent inventory sources for the same field ZIP')
         inventory_sources = snapshot['exportMemberInventorySourcesV1']
+        if index==0 and inventory_sources.get('gyroDirectoryCandidateV1'):
+            selections.append((GYRO_FIELD_MEMBERS,False))
+        if index==0 and inventory_sources.get('deckyDirectoryCandidateV1'):
+            selections.append((DECKY_FIELD_MEMBERS,False))
         if 'nativeReceiptMemberNamesV1' in snapshot:
             extras = [name for name in snapshot['nativeReceiptMemberNamesV1']
                       if name not in FIELD_LIFECYCLE_MEMBERS and name not in FIELD_DETAIL_MEMBERS]
@@ -148,9 +155,10 @@ def retained_lane_evidence(path, expected_sha256, *, include_cold_return_identit
     for volume in volumes:
         member = {key: volume[key] for key in ('member', 'state', 'memberBytes', 'compressedBytes',
                     'memberSha256', 'completeLines',
-                    'unterminatedTailBytes', 'rowsByParseState', 'virtualGamepadFrequencyV1',
-                    'virtualWriterEnvelopeRowsByStateV1', 'virtualSampleWrongLaneV1',
+                    'unterminatedTailBytes', 'rowsByParseState', 'virtualGamepadFrequencyV1', 'gyroFrequencyV1', 'deckyModeReadVolumeV1',
+                    'virtualWriterEnvelopeRowsByStateV1', 'virtualSampleWrongLaneV1', 'virtualCliWriterV1',
                     'recoveryTargetVolumeV1', 'recoveryLocalWindowV1', 'fanFaultEnvelopeVolumeV1', 'fanPowerBoundaryVolumeV1',
+                    'fanPowerBoundaryScopeV1',
                     'foregroundRefreshAttemptVolumeV1', 'foregroundLocalWindowV1', 'exportMemberPresenceV1', 'fanHeartbeatVolumeV1',
                     'fanTimeoutEvidenceVolumeV1', 'gpdMouseReturnReceiptVolumeV1', 'msiCostBudgetEvidence',
                     'inputHostCostCaptureWindowV1', 'fanHostReceiptWindowV1', 'virtualPeriodicLocalWindowV1',
@@ -170,7 +178,7 @@ def retained_lane_evidence(path, expected_sha256, *, include_cold_return_identit
         if volume['member'] in ('virtual-gamepad.log', 'virtual-gamepad.log.1', 'virtual-gamepad.log.prev',
                                 'virtual-gamepad.log.previous') and 'eventWriterVolumeV1' in volume:
             member['retainedPeriodicInEventLaneV1'] = [row for row in volume['eventWriterVolumeV1']
-                                                        if row['event'] in VIRTUAL_PERIODIC_EVENTS and
+                                                        if (row['event'] in VIRTUAL_PERIODIC_EVENTS or row['event']=='input-host-frame-evidence') and
                                                         row['stage'] == 'periodic-sample']
         if volume['member'] == 'fan-host-fault.log' and 'events' in volume:
             member['largestRetainedFaultLedgerEvents'] = volume['events'][:5]
@@ -309,6 +317,35 @@ def export_gate_timeline(lines, detail_state):
     comparison = 'unverified' if detail_state not in ('on', 'off') else ('agrees' if detail_state == last else 'disagrees')
     return dict(state='reported', processId=int(pids[0]), observations=rows,
                 historyAtLimit=len(rows) == 64, exportSettingsComparison=comparison, **bounds)
+
+
+def virtual_gate_clock(lines, timeline, operation, *, include_ticks=False):
+    # One bounded positional sidecar immediately after the legacy section.
+    fields=[(i,line.partition('=')[2]) for i,line in enumerate(lines)
+            if line.partition('=')[0]=='virtualGateTicksV1']
+    if not fields:
+        return dict(state='not-reported')
+    if (len(fields)!=1 or fields[0][0]!=timeline['endLine'] or
+            timeline['processId']!=operation['writerPid']):
+        return dict(state='unbound')
+    rows=timeline['observations']
+    parts=fields[0][1].split(',',67)
+    if len(parts)!=len(rows)+2 or any(not re.fullmatch(r'0|[1-9][0-9]{0,19}',p) for p in parts):
+        return dict(state='invalid')
+    trimmed,snapshot,*ticks=map(int,parts)
+    start=int(operation['startedTickMs'])
+    if (trimmed+len(rows)>=2**64 or (trimmed and len(rows)!=64) or snapshot>=2**64
+            or snapshot<start or ticks[-1]>snapshot or ticks!=sorted(ticks)):
+        return dict(state='inconsistent')
+    before=sum(t<start for t in ticks)
+    tied=ticks.count(start)
+    result=dict(state='reported',trimmedObservations=trimmed,beforeStart=before,
+                sameTickAsStart=tied,afterStart=len(rows)-before-tied,
+                lastStrictlyBefore=rows[before-1]['value'] if before else 'not-retained',
+                scope='Retained observations only. Equal ticks do not order an observation against export start.')
+    if include_ticks:
+        result.update(snapshotTickMs=snapshot, observationTicksMs=ticks)
+    return result
 
 
 def export_fan_diagnostic(lines, virtual_state):
@@ -553,29 +590,36 @@ def read_native_digest(lines):
         return dict(state='native-digest-unreported')
     if len(fields) != 1 or not SHA256.fullmatch(fields[0]):
         return dict(state='native-digest-invalid-or-ambiguous')
-    return dict(state='native-digest-reported', reportedNativeSha256=fields[0].lower())
+    from ai_log_reader import native_disk_scope
+    scope = native_disk_scope(lines)
+    if scope == 'invalid-or-ambiguous':
+        return dict(state='native-digest-scope-invalid-or-ambiguous')
+    return dict(state='native-digest-reported', reportedNativeSha256=fields[0].lower(),
+                nativeDiskScopeV1=scope)
 
 
 RUNNING_NATIVE_AVAILABILITY = 'log-export-availability.json'
 
 
-def running_native_observation(archive, operation, expected_marker):
+def running_native_observation(archive, operation, expected_marker, *, availability_out=None):
     """Match the producer's executing-marker claim, never OS image or input behavior."""
     result = dict(state='availability-missing', wholeLoadedImageProven=False, fieldBehaviorProven=False)
     entries = [m for m in archive.infolist() if m.filename.casefold() == RUNNING_NATIVE_AVAILABILITY]
     if not entries:
         return result
-    if len(entries) != 1 or entries[0].filename != RUNNING_NATIVE_AVAILABILITY:
+    if len(entries) != 1 or entries[0].orig_filename != RUNNING_NATIVE_AVAILABILITY:
         return dict(result, state='availability-member-ambiguous-or-noncanonical')
     member = entries[0]
     if not 0 < member.file_size <= MANIFEST_LIMIT:
         return dict(result, state='availability-byte-budget-or-empty')
     try:
-        raw = archive.read(member)
+        raw = checked_zip_member_bytes(member,archive.read(member))
         data = evidence_json_loads(raw.decode('utf-8-sig'))
     except (ValueError, RecursionError, NotImplementedError, *ZIP_READ_ERRORS):
         return dict(result, state='availability-unreadable')
     result['source'] = dict(member=member.filename, bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+    if availability_out is not None and isinstance(data,dict):
+        availability_out.update(data)
     return dict(result, **running_native_record(data, operation, expected_marker))
 
 
@@ -609,9 +653,12 @@ def log_identity(path, expected, *, expected_running_marker=None, inspect_disk_m
                 members = [m for m in archive.infolist() if m.filename == EXPORT_MANIFEST_NAME]
                 if len(members) != 1:
                     return dict(result, state='manifest-missing' if not members else 'manifest-ambiguous')
+                if (members[0].orig_filename!=EXPORT_MANIFEST_NAME or
+                        sum(m.filename.casefold()==EXPORT_MANIFEST_NAME.casefold() for m in archive.infolist()) != 1):
+                    return dict(result,state='manifest-ambiguous')
                 if members[0].file_size > MANIFEST_LIMIT:
                     return dict(result, state='manifest-over-budget')
-                raw = archive.read(members[0])
+                raw = checked_zip_member_bytes(members[0],archive.read(members[0]))
                 result.update(manifestSha256=hashlib.sha256(raw).hexdigest(), manifestBytes=len(raw))
                 lines = [line.removesuffix('\r') for line in raw.decode('utf-8-sig').split('\n')]
                 result['exportLocalClockV1'] = export_local_clock(lines)
@@ -625,19 +672,24 @@ def log_identity(path, expected, *, expected_running_marker=None, inspect_disk_m
                 if native['state'] != 'native-digest-reported':
                     return dict(result, **native)
                 result['reportedNativeSha256'] = native['reportedNativeSha256']
-                index_entry = {'bytes': result['manifestBytes'], 'sha256': result['manifestSha256']}
+                result['nativeDiskScopeV1'] = native['nativeDiskScopeV1']
                 if result['reportedNativeSha256'] != expected:
                     if inspect_disk_mismatch and expected_running_marker is not None:
-                        state, operation = _reader_manifest_export_operation(archive, index_entry, require_index_entry=True)
+                        state, operation = manifest_operation_from_bytes(raw)
                         running = (running_native_observation(archive, operation, expected_running_marker)
                                    if operation is not None else dict(state='writer-unqualified'))
                         result['diskMismatchRunningContextV1'] = dict(writerState=state, observation=running,
                             qualifyingBuildProven=False)
                     return dict(result, state='native-digest-mismatch')
-                state, operation = _reader_manifest_export_operation(archive, index_entry, require_index_entry=True)
+                state, operation = manifest_operation_from_bytes(raw)
                 result['writerState'] = state
                 if operation is None:
                     return dict(result, state='matching-digest-writer-unqualified')
+                timeline = result['exportGateTimelineV1']
+                if timeline['state'] == 'reported':
+                    clock = virtual_gate_clock(lines, timeline, operation, include_ticks=True)
+                    if clock['state'] != 'not-reported':
+                        timeline['observationClockV1'] = clock
                 if expected_running_marker is not None:
                     result['runningNativeBuildV1'] = running_native_observation(
                         archive, operation, expected_running_marker)
@@ -661,12 +713,39 @@ def retained_gate_timeline_delta(earlier, later):
              'component flag, or per-row gate attribution; exports are non-atomic.')
     if any(view.get('state') not in ('reported', 'no-observation') for view in (a, b)):
         return dict(state='timeline-unqualified', scope=scope)
-    if any(view.get('historyAtLimit') for view in (a, b)):
-        return dict(state='timeline-at-retention-limit', scope=scope)
     before, after = (view.get('observations', []) for view in (a, b))
 
     def identity(row):
         return row['timeLocal'], row['value'], row['source']
+
+    # Full buffers can repeat identical wall times and states. Align by the
+    # process-local eviction count and require every shared row and tick.
+    ca, cb = (view.get('observationClockV1') for view in (a, b))
+    if ca or cb:
+        if (not all(clock and clock.get('state') == 'reported' for clock in (ca, cb)) or
+                any(not earlier.get(k) or earlier[k] != later.get(k)
+                    for k in ('writerPid', 'writerProcessCreation100ns'))):
+            return dict(state='timeline-clock-unqualified', scope=scope)
+        shift = cb['trimmedObservations'] - ca['trimmedObservations']
+        shared = len(before) - shift
+        if (shift < 0 or shared > len(after) or ca['snapshotTickMs'] > cb['snapshotTickMs']):
+            return dict(state='timeline-snapshot-order-conflict', scope=scope)
+        if shared <= 0:
+            return dict(state='timeline-no-retained-overlap', scope=scope)
+        if (ca['observationTicksMs'][shift:] != cb['observationTicksMs'][:shared] or
+                [identity(r) for r in before[shift:]] != [identity(r) for r in after[:shared]]):
+            return dict(state='timeline-overlap-conflict', scope=scope)
+        new_ticks = cb['observationTicksMs'][shared:]
+        if new_ticks and new_ticks[0] < ca['snapshotTickMs']:
+            return dict(state='timeline-snapshot-order-conflict', scope=scope)
+        appended = [dict(row, observationKind='recorded-switch', observedTickMs=tick)
+                    for row, tick in zip(after[shared:], new_ticks)]
+        return dict(state='appended-observations' if appended else 'same-retained-observations',
+                    earlierObservationCount=len(before), laterObservationCount=len(after),
+                    retiredObservations=shift, sharedObservations=shared,
+                    appendedObservations=appended, scope=scope)
+    if any(view.get('historyAtLimit') for view in (a, b)):
+        return dict(state='timeline-at-retention-limit', scope=scope)
 
     if [identity(row) for row in before] != [identity(row) for row in after[:len(before)]]:
         return dict(state='timeline-not-an-established-prefix', scope=scope)
@@ -677,7 +756,7 @@ def retained_gate_timeline_delta(earlier, later):
                 appendedObservations=appended, scope=scope)
 
 
-def retained_pair_delta(high_off, high_on, off, on):
+def retained_pair_delta(high_off, high_on, off, on, *, include_frames=False, gyro_members=(), include_decky=False):
     if any(off[key] != on[key] for key in ('writerPid', 'writerProcessCreation100ns')):
         return dict(state='different-reported-writers')
     observations = [(label, path, side) for side, label, path in ((off, 'off', high_off), (on, 'on', high_on))]
@@ -688,13 +767,26 @@ def retained_pair_delta(high_off, high_on, off, on):
     delta = measure(earlier_path, later_path, FIELD_DELTA_MEMBERS, recover_first_rotation=True)
     if (delta['earlier']['sha256'], delta['later']['sha256']) != (earlier['zipSha256'], later['zipSha256']):
         raise ValueError('field ZIP changed between identity and retained delta reads')
+    extra=(('virtual-gamepad-frames.log',) if include_frames else ())+tuple(gyro_members)
+    if include_decky:
+        extra+=('decky-sidebar.log',)
+    if extra:
+        # Keep the eight-member limit per read and verify both inputs again.
+        periodic = measure(earlier_path, later_path, extra, recover_first_rotation=True)
+        if any(periodic[k] != delta[k] for k in ('earlier','later','reportedExportStartDeltaMs')):
+            raise ValueError('field ZIP changed between event and periodic delta reads')
+        delta['members'].extend(periodic['members'])
     return dict(state='measured-selected-members', earlierLabel=earlier_label, laterLabel=later_label,
                 gateTimelineDeltaV1=retained_gate_timeline_delta(earlier, later), **delta)
 
 
 def retained_rotation_snapshot_comparison(delta, lanes):
     scope = ('Per-slot differences between retained counter snapshots, ordered by reported export start and ordinal. '
-             'Not action-window counts, rename outcomes, lost rows or retention pressure proof.')
+             'Health compares availability snapshots. Pending rows are not failures. Rotation callbacks and '
+             'failure observations may overlap; never sum them. '
+             'Active deletes cover successful local deleteCurrent or domainClear of this active file only. '
+             'Accepted lines are writer counts, not deleted or durable rows. Not action-window counts, '
+             'rename outcomes, lost rows or retention pressure proof.')
     if delta['state'] != 'measured-selected-members':
         return dict(state=delta['state'], scope=scope)
     labels = (delta['earlierLabel'], delta['laterLabel'])
@@ -707,13 +799,31 @@ def retained_rotation_snapshot_comparison(delta, lanes):
     else:
         clock_state = ('reported-increasing' if int(clocks[1]['tickMs']) > int(clocks[0]['tickMs']) else
                        'reported-not-increasing')
-    slots = [{slot['file']: slot.get('rotationObservationsV1') for slot in buffer['slots']}
-             for buffer in buffers]
+    slots = [{slot['file']: slot for slot in buffer['slots']} for buffer in buffers]
+    retained = [{m['member']: m for m in lanes[label]['members']} for label in labels]
+    suffixes = {m['member']: m for m in delta.get('members', [])}
+    health={}
+    if clock_state=='reported-increasing':
+        for name in ('virtual-gamepad.log','virtual-gamepad-samples.log','virtual-gamepad-frames.log','gyro-motion-samples.log'):
+            snapshots=[]
+            for label,lookup,clock in zip(labels,slots,clocks):
+                slot=(lanes[label]['exportMemberInventorySourcesV1'].get('gyroSampleBufferSlotV1')
+                      if name=='gyro-motion-samples.log' else lookup.get(name))
+                snapshots.append(writer_health_snapshot(slot,int(clock['tickMs'])))
+            if all(snapshots):
+                health[name]=writer_health_change(*snapshots)
     keys = ('attempts', 'reopenedBelowLimit', 'reopenedAtOrAboveLimit', 'unknownOutcomeAttempts')
     members = []
-    for member in ('virtual-gamepad.log', 'virtual-gamepad-samples.log'):
-        a, b = (side.get(member) for side in slots)
+    for member in ('virtual-gamepad.log', 'virtual-gamepad-samples.log', 'virtual-gamepad-frames.log'):
+        if member == 'virtual-gamepad-frames.log' and not any(member in side for side in slots):
+            continue
+        left, right = (side.get(member, {}) for side in slots)
+        a, b = (slot.get('rotationObservationsV1') for slot in (left, right))
         row = dict(member=member, earlier=a, later=b)
+        row['sourceOpenComparisonV1'] = retained_open_comparison(
+            suffixes.get(member), [side.get(member) for side in retained])
+        row['activeDeleteDeltaV1'] = retained_active_delete_delta(
+            left.get('appendActivityV1'), right.get('appendActivityV1'), clock_state)
         if a is None or b is None:
             state = 'counter-evidence-missing'
         elif a['state'] != 'reported' or b['state'] != 'reported':
@@ -728,7 +838,14 @@ def retained_rotation_snapshot_comparison(delta, lanes):
             state = 'snapshot-difference-observed'
             row['difference'] = {k: b[k] - a[k] for k in keys}
         members.append(dict(row, state=state))
+    gyro = [lanes[label]['exportMemberInventorySourcesV1'].get('gyroSampleBufferSlotV1') for label in labels]
     return dict(state='reviewed-ordered-snapshots', earlierLabel=labels[0], laterLabel=labels[1],
+                **(dict(gyroSampleSourceOpenV1=retained_open_comparison(
+                    suffixes['gyro-motion-samples.log'],[side.get('gyro-motion-samples.log') for side in retained]))
+                    if 'gyro-motion-samples.log' in suffixes else {}),
+                **(dict(healthByMemberV1=health) if health else {}),
+                gyroSampleActiveDeleteDeltaV1=retained_active_delete_delta(
+                    (gyro[0] or {}).get('appendActivityV1'), (gyro[1] or {}).get('appendActivityV1'), clock_state),
                 captureClockV1=dict(state=clock_state, byLabel=dict(zip(labels, clocks))),
                 receiptSha256ByLabel={label: buffer['receiptSha256'] for label, buffer in zip(labels, buffers)},
                 members=members, scope=scope)
@@ -752,7 +869,7 @@ def retained_pair_member_comparison(off, on):
     by_content = {}
     for label, volumes in (('off', left), ('on', right)):
         for name, volume in volumes.items():
-            family = re.fullmatch(r'(native-lifecycle\.log|virtual-gamepad(?:-samples)?\.log)(?:\.(?:1|prev|previous))?', name)
+            family = re.fullmatch(r'(native-lifecycle\.log|virtual-gamepad(?:-samples|-frames)?\.log|gyro-motion(?:-samples)?\.log)(?:\.(?:1|prev|previous))?', name)
             if not family or volume['state'] != 'measured-retained-member' or not volume['memberBytes']:
                 continue
             key = (family[1], volume['memberBytes'], volume['memberSha256'])
@@ -764,7 +881,7 @@ def retained_pair_member_comparison(off, on):
     return dict(offArchiveSha256=off['zipSha256'], onArchiveSha256=on['zipSha256'], members=members,
                 sameContentAcrossMemberNames=same_content,
                 scope='Exact member lengths and SHA-256 regardless of reported export writer. Cross-name matches are '
-                      'limited to the same lifecycle or virtual log family and do not establish rotation. '
+                      'limited to the same lifecycle, virtual or gyro log family and do not establish rotation. '
                       'Compressed bytes are member payload sizes from the ZIP directory, excluding container overhead. '
                       'Repeated content is not independent evidence; different content can overlap. '
                       'No ordering, interval delta, live rate or gate inference.')
@@ -1203,7 +1320,7 @@ def virtual_periodic_observations(**arms):
     for label, lanes in arms.items():
         members = []
         for m in lanes['members']:
-            if not re.fullmatch(r'virtual-gamepad(?:-samples)?\.log(?:\.(?:1|prev|previous))?', m['member']):
+            if not re.fullmatch(r'virtual-gamepad(?:-samples|-frames)?\.log(?:\.(?:1|prev|previous))?', m['member']):
                 continue
             groups = m.get('virtualPeriodicLocalWindowV1', {}).get('groups', [])
             bound = [g for g in groups if g['timeState'] == 'in-window' and g['reportedWriter'] == 'export-writer']
@@ -1228,7 +1345,7 @@ def virtual_periodic_observations(**arms):
                 gaps.append('periodic-local-time-unqualified')
             if any(g['reportedWriter'] == 'writer-unresolved' and 'unplacedPossibleWindowV1' in g for g in groups):
                 gaps.append('periodic-writer-unresolved')
-            lane = 'periodic' if m['member'].startswith('virtual-gamepad-samples.log') else 'event'
+            lane = 'periodic' if m['member'].startswith(('virtual-gamepad-samples.log','virtual-gamepad-frames.log')) else 'event'
             lane_window = m.get('virtualLaneLocalWindowV1', {})
             preserved = [g for g in lane_window.get('groups', ())
                          if g['kind'] in ('explicit-failure', 'event-or-transition-evidence') and
@@ -1321,7 +1438,11 @@ def virtual_periodic_observations(**arms):
             warnings.append('off:retained-periodic-rows-in-window')
         elif label == 'on' and not observed:
             warnings.append('on:no-bound-retained-periodic-rows-in-window')
-        if label == 'on' and any(m['lane'] == 'event' and m['observedInWindowEvents'] for m in members):
+        # Pre-split frames were legitimately mirrored into the event file.
+        # Keep their observed counts without treating them as a sample-lane regression.
+        if label == 'on' and any(m['lane'] == 'event' and
+                                 any(e in VIRTUAL_PERIODIC_EVENTS for e in m['observedInWindowEvents'])
+                                 for m in members):
             warnings.append('on:retained-periodic-rows-in-event-lane')
     result['warnings'] = warnings
     return result
@@ -1622,8 +1743,8 @@ def virtual_pair_optimization_review(report):
                                 for warning in member['writerBoundaryWarnings'])
             blockers.extend(f"{label}:{warning['member']}:{warning['kind']}"
                             for warning in arm['bufferReview']['warnings'])
-        if not any(member['lane'] == 'periodic' and member['observedInWindowRows']
-                   for member in observations['on']['members']):
+        if not any(member['lane'] == 'periodic' and member['member'].startswith('virtual-gamepad-samples.log')
+                   and member['observedInWindowRows'] for member in observations['on']['members']):
             blockers.append('on:no-bound-periodic-rows-in-periodic-lane')
         off_events, on_events = event_names['off'], event_names['on']
         shared = off_events & on_events
@@ -1819,7 +1940,15 @@ def check_pair(package, receipt, high_off, high_on, *, include_retained_lanes=Fa
                   'may precede the export-time gate state. Missing/partial members and absent receipts do not prove '
                   'the absence of an event. No automatic field acceptance or CPU inference.')
         result['retainedPairMemberComparisonV1'] = retained_pair_member_comparison(off_lanes, on_lanes)
-        result['retainedPairDeltaV1'] = retained_pair_delta(high_off, high_on, off, on)
+        frame_present = any(m['member'].startswith('virtual-gamepad-frames.log') and m['state'] != 'missing-member'
+                            for arm in (off_lanes,on_lanes) for m in arm['members'])
+        gyro_members=tuple(base for base in ('gyro-motion-samples.log','gyro-motion.log')
+                           if any(m['member'] in (base,base+'.1') and m['state']!='missing-member'
+                                  for arm in (off_lanes,on_lanes) for m in arm['members']))
+        result['retainedPairDeltaV1'] = retained_pair_delta(high_off, high_on, off, on,
+            include_frames=frame_present,gyro_members=gyro_members,
+            include_decky=any(arm['exportMemberInventorySourcesV1'].get('deckyDirectoryCandidateV1')
+                              for arm in (off_lanes,on_lanes)))
         result['retainedPairDeltaV1']['virtualRotationSnapshotsV1'] = retained_rotation_snapshot_comparison(
             result['retainedPairDeltaV1'], dict(off=off_lanes, on=on_lanes))
         if off_virtual_local_window is not None:

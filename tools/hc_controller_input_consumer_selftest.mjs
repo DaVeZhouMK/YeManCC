@@ -93,7 +93,9 @@ try{process.env.DOTNET_ROOT=sdkRoot;inputs=controllerInputTestDefinition(repo);}
 finally{if(originalRoot===undefined)delete process.env.DOTNET_ROOT;else process.env.DOTNET_ROOT=originalRoot;}
 const sources=[...new Set([...inputs.sources.map(f=>path.join(repo,f)),...inputs.artifacts])];
 // Pin the full frame projection, including the prepared envelope and restoration cases.
-const expectedFrame=Object.freeze({cases:341,assertions:5932});
+// Count the original non-Sony matrix independently of the Sony-only extension.
+const sonyFrame=Object.freeze({cases:67,assertions:681});
+const expectedFrame=Object.freeze({cases:369+sonyFrame.cases,assertions:6032+sonyFrame.assertions});
 const before=sources.map(file=>({path:file,sha256:sha(file)})),positives=[],faults=[];let failure=null;
 const mainInput=before.find(row=>row.path===path.join(repo,'native/main.cpp'));
 if(!mainInput)throw Error('CONTROLLER_INPUT_MAIN_PIN_MISSING');
@@ -125,7 +127,7 @@ try {
   checkMain(id);if(execution.status!==0){console.error(String(execution.stderr||execution.stdout||execution.error).slice(-1400));throw Error('CONTROLLER_ACTUAL_CONSUMER_FAILED:'+id);}
   const report=load(path.join(target,'LATEST.json'));
   const configs=report.results??report.profiles,expected=id==='pipe'?['Release','Checked']:['Release-diagnostic-off','Release-diagnostic-on','Checked-diagnostic-off','Checked-diagnostic-on'];
-  if(!configs||(id!=='pipe'&&report.passed!==true)||report.sourceChangedDuringRun?.length||report.sourceChanged?.length||Object.keys(configs).length!==expected.length||expected.some(name=>!configs[name]?.passed||!configs[name].assertions)||(id==='frame'&&Object.values(configs).some(r=>r.cases!==expectedFrame.cases||r.assertions!==expectedFrame.assertions)))throw Error('CONTROLLER_ORIGINAL_CONFIGURATIONS_NOT_PROVEN:'+id);
+  if(!configs||(id!=='pipe'&&report.passed!==true)||report.sourceChangedDuringRun?.length||report.sourceChanged?.length||Object.keys(configs).length!==expected.length||expected.some(name=>!configs[name]?.passed||!configs[name].assertions)||(id==='frame'&&Object.values(configs).some(r=>r.cases!==expectedFrame.cases||r.assertions!==expectedFrame.assertions||r.sony?.cases!==sonyFrame.cases||r.sony?.assertions!==sonyFrame.assertions)))throw Error('CONTROLLER_ORIGINAL_CONFIGURATIONS_NOT_PROVEN:'+id);
   positives.push({id,status:'PASS',run:report.run,reportSha256:sha(path.join(report.run,'RESULT.json')),configurations:Object.entries(configs).map(([name,r])=>({name,cases:r.cases??r.tests,assertions:r.assertions}))});
   if(id!=='frame')reclaimLocalPhase(target);
   console.log(id+': PASS in '+expected.length+' configurations');

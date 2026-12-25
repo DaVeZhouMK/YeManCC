@@ -1,7 +1,8 @@
 <script setup lang="ts">
+import {uiText} from '@/locale/render';
 import { computed, nextTick, onBeforeUnmount, onDeactivated, ref, watch } from 'vue';
 import { bootLaunchDelay, isBootFrontendPath, isBuiltinBootApp, type BootConfig, type BootModeSnapshot } from '@/bridge/bootModeModel';
-import { duplicateStartupPaths, reservedStartupId, quickAppPathKey as key } from '@/bridge/quickAppDefaults';
+import { duplicateStartupPaths, startupCollisionKey, reservedStartupId, quickAppPathKey as key } from '@/bridge/quickAppDefaults';
 import { STEAM_ADDONS, type SteamAddonKey } from '@/bridge/yeman';
 import type { SteamLinkedConfig, SteamLinkedCustomRow } from '@/bridge/steamLinkedConfig';
 import { captureKeyFeedbackAction } from '@/bridge/keyFeedback';
@@ -80,6 +81,9 @@ const timing = [
 function strings(value:unknown):string[] {
   return Array.isArray(value) ? value.filter((entry):entry is string=>typeof entry==='string') : [];
 }
+function launchDisplayName(row:Row) {
+  return row.module==='custom'||row.module==='softwareLaunch' ? row.name : uiText(row.name)
+}
 const rows = computed<Row[]>(()=>{
   const audio = props.snapshot.audioOptimization;
   const list:Row[] = [{module:'audioOptimization',name:'FxSound',path:'',enabled:audio.enabled===true,visible:true}];
@@ -91,7 +95,7 @@ const rows = computed<Row[]>(()=>{
   }
   const reserved = new Set<string>(), duplicates=duplicateStartupPaths(props.custom);
   for (const row of props.custom) {
-    const id=key(row.exe);
+    const id=startupCollisionKey(row.exe);
     reserved.add(id);
     list.push({module:'custom',name:row.name,path:row.exe,enabled:row.enabled,visible:true,source:row,unknown:!row.token,duplicate:duplicates.has(id),
       reservedId:!!props.config && reservedStartupId(props.config.fixed,row.id)});
@@ -104,12 +108,12 @@ const rows = computed<Row[]>(()=>{
   for (const app of props.apps) {
     if (typeof app?.path !== 'string') continue;
     const path=app.path.trim(), id=key(path);
-    if (!path || isBootFrontendPath(path) || isBuiltinBootApp(path) || reserved.has(id) || library.has(id)) continue;
+    if (!path || isBootFrontendPath(path) || isBuiltinBootApp(path) || reserved.has(startupCollisionKey(path)) || library.has(id)) continue;
     const name=typeof app.name==='string' && app.name.trim() ? app.name : path.split(/[\\/]/).pop() || path;
     library.set(id,{module:'softwareLaunch',name,path,enabled:selected.has(id),visible:listed.has(id)});
   }
   for (const path of [...strings(launch.value.paths),...strings(launch.value.listed)]) {
-    if (!library.has(key(path)) && !reserved.has(key(path)) && !isBootFrontendPath(path) && !isBuiltinBootApp(path))
+    if (!library.has(key(path)) && !reserved.has(startupCollisionKey(path)) && !isBootFrontendPath(path) && !isBuiltinBootApp(path))
       library.set(key(path),{module:'softwareLaunch',name:(path.split(/[\\/]/).pop()||path)+'（已移出应用库）',
         path,enabled:false,visible:true,missing:true});
   }
@@ -202,13 +206,13 @@ async function commitDelay(value:number) {
     </p>
     <div v-if="adding" class="chooser">
       <button type="button" :disabled="disabled" data-key-feedback-own-cue @click="emit('browse',$event)">添加本地应用</button>
-      <button type="button" v-for="row in choices" :key="row.module+row.path" :disabled="disabled" data-key-feedback-own-cue @click="press($event,row,false)">＋ {{row.name}}</button>
+      <button type="button" v-for="row in choices" :key="row.module+row.path" :disabled="disabled" data-key-feedback-own-cue @click="press($event,row,false)">＋ {{launchDisplayName(row)}}</button>
       <button type="button" @click="adding=false;addButton?.focus()">取消</button>
     </div>
     <div v-for="row in visible" :key="typeof row.source==='object'?'custom:'+row.source.id:row.module+row.path" class="app" :data-app-module="row.module">
       <img v-if="row.module==='frameGeneration'" src="@/assets/apps/lossless-scaling.png" alt="">
       <AppIcon v-else :name="row.module==='audioOptimization'?'speaker':row.module==='steamcheat'?'gamepad':'startup'"/>
-      <strong :title="row.path||row.name">{{row.name}}</strong>
+      <strong :title="row.path||row.name">{{launchDisplayName(row)}}</strong>
       <template v-if="row.duplicate || row.reservedId">
         <span v-if="row.reservedId">编号冲突，已跳过</span>
         <span v-else>路径重复，已跳过（{{row.unknown?'未确认':row.enabled?'原为启动':'原为不启动'}}）</span>

@@ -65,13 +65,13 @@ CPU来源命令存在≠固件接受≠写后可读/物理生效；AMD CO仍read
 |---|---|---|
 | 机型、别名、继承、来源身份 | 原总库设备表（仅诊断/来源） | 通用 TDP 不按机型准入或限幅；descriptor 的 modelId/modelRegistered 只作诊断，不新建 TDP 专属 DMI 匹配库 |
 | 实际 CPU 身份与兼容配方 | 现有 native CPU 身份和 helper `detect_amd_family`，策略提供配方数据 | 通用 TDP 以 vendor/family/model/CPUID 与固定 UXTU 配方为准；未知 CPU 不猜写；相同 CPU 不因机型登记状态改变能力 |
-| 应用请求范围、已有 OEM 传输条件 | `uxtu-tdp-policy.json`，生成的 `TdpCapabilityCatalog.generated.h` | 2–200W 是应用请求域；G3E 既有通道最小 8W。200W 均不是已确认的固件最大值；MS-1T91 板名只是既有 OEM 传输条件，不是 CPU 白名单 |
+| 应用请求范围、已有 OEM 传输条件 | `uxtu-tdp-policy.json`，生成的 `TdpCapabilityCatalog.generated.h` | 2–200W 是应用请求域；G3/G3 Extreme 共用的 MSI 通道最小 8W。200W 均不是已确认的固件最大值；MS-1T91 板名只是既有 OEM 传输条件，不是 CPU 白名单 |
 | 页面、配置、热键、开机/唤醒与调度目标 | `src/bridge/yeman.ts` 的 `getTdpExecutionCapability` / `resolveTdpTarget` / `setTdp`，现有 `performanceSchedule.ts` | 复用同一描述符和目标计算；保留保存意图、实际下发与读回的区别 |
 | native 特定通道 | `native/main.cpp` 的 `tdpExecutionCapability` / `msiG3eTdpSet` | 通用能力与 CPU 就绪来自 CPU；板名只选择既有 OEM 传输；保留现有真实身份、generation/deadline、范围、所有权及读回检查 |
 | 默认 CLI/daemon 通道 | `PowerControl/pawnio/YeManTdpCtl.py` 的 `apply_tdp` 及既有请求入口 | 同策略生成 CPU 配方，仍由原函数执行；未知/未验证配方不能因登记而可写 |
 | 退出、睡眠、恢复和失败 | 原 native/前端/helper 生命周期与操作回执 | 不缓存写入权限；不以配置保存、启动成功或进程退出 0 代替硬件结果；不在不确定写入后自动换通道 |
 
-G3E 策略的 `exactNormalizedBoard` 名称沿用已有声明；实际 native 检查的是启动机型身份中标准化后的 `product` 是否为 `MS-1T91`，并保留独立 CPU 条件。字段名称不构成对其他 DMI 字段或 MSI 家族的授权。
+普通 Intel Arc G3（含 `INTEL(R) ARC(TM) G3`）与 G3 Extreme 在 MS-1T91 上共用 `msi-g3e-wmi` 和原有回读、代次、超时策略，CPU 标识仍分列。2026-11-26 PID 9300 的日志证明普通 G3 曾被拒绝，不证明硬件接受了目标瓦数。该策略的 `exactNormalizedBoard` 名称沿用已有声明；实际 native 检查的是启动机型身份中标准化后的 `product` 是否为 `MS-1T91`，并保留独立 CPU 条件。字段名称不构成对其他 DMI 字段或 MSI 家族的授权。
 
 `hc-performance-metadata.json` 继续为 `reference-metadata-only`。其中 `tdp.route=existing-independent-consumers` 描述执行引擎职责；新增 `catalogBinding` / `sharedCapabilityPolicy` 才说明能力声明已接回同库。两者同时保留：**统一能力来源，沿用现有执行引擎**。HC 的 nTDP/cTDP/CpuClock/GfxClock 是原始局部声明，不能直接套用到当前设置；GPU 实际身份不能从 CPU 营销名称推断。
 

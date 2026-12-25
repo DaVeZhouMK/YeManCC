@@ -587,10 +587,13 @@ static unsigned desktopMouseLeaseChecks() {
     g_hardwareWriteGate=true;g_inputReady=true;g_powerGeneration=3;g_powerLifecycle=PowerLifecycle::Ready;
     g_desktopMouseBackendSelected=true;g_mousePolicyMode=1;
     // RC73XA: same HID game instance, two interface classes, no USB container path.
-    enum class Ally { Stable, Classic, ClassicX, Xbox, Foreign, Virtual, SecondRoot, WrongGame, ExternalClassic, Incomplete, NoFilter, PendingReturn, Rebind };
-    for(auto test:{Ally::Stable,Ally::Classic,Ally::ClassicX,Ally::Xbox,Ally::Foreign,Ally::Virtual,Ally::SecondRoot,
+    enum class Ally { Stable, Classic, ClassicX, Alias, LatePort, LateConnector, LateScan, Xbox, Foreign, Conflict, AliasOnly, Virtual, SecondRoot, WrongGame, ExternalClassic, Incomplete, NoFilter, PendingReturn, Rebind };
+    for(auto test:{Ally::Stable,Ally::Classic,Ally::ClassicX,Ally::Alias,Ally::LatePort,Ally::LateConnector,Ally::LateScan,Ally::Xbox,Ally::Foreign,Ally::Conflict,Ally::AliasOnly,Ally::Virtual,Ally::SecondRoot,
                    Ally::WrongGame,Ally::ExternalClassic,Ally::Incomplete,Ally::NoFilter,Ally::PendingReturn,Ally::Rebind}){
-        const bool classic=test==Ally::Classic || test==Ally::ExternalClassic;
+        const bool lateClassic=test>=Ally::LatePort && test<=Ally::LateScan;
+        const bool classic=lateClassic || test==Ally::Classic || test==Ally::ExternalClassic ||
+            test==Ally::Alias || test==Ally::Conflict || test==Ally::AliasOnly;
+        bool settled=false;
         g_machineIdentity.family=YmccFamily::AsusRogAllyX;
         g_machineIdentity.manufacturer="ASUSTeK COMPUTER INC.";g_machineIdentity.product="RC73XA";
         g_machineIdentity.deviceClass="HandheldCompanion.Devices.XboxROGAllyX";
@@ -621,14 +624,20 @@ static unsigned desktopMouseLeaseChecks() {
         bool changed=false;
         auto& io=g_msiNativeForegroundTestIo;
         g_msiForegroundTestIo.locations=[&](const auto& id){
+            if(id==base && classic){
+                const std::wstring alias=L"ACPI(_SB_)#ACPI(PCI0)#ACPI(XHC0)#ACPI(RHUB)#ACPI(PRT2)";
+                if(test==Ally::AliasOnly || (!settled && test==Ally::LatePort))return std::vector<std::wstring>{alias};
+                if(test==Ally::Conflict)return std::vector<std::wstring>{kAllyClassicPort,L"PCIROOT(0)#USBROOT(0)#USB(3)"};
+                if(test==Ally::Alias || lateClassic)return std::vector<std::wstring>{alias,kAllyClassicPort};
+            }
             return id==base?std::vector<std::wstring>{classic?L"PCIROOT(0)#PCI(0801)#PCI(0003)#USBROOT(0)#USB(2)":
                 L"PCIROOT(0)#PCI(0803)#PCI(0000)#USBROOT(0)#USB(4)"}:std::vector<std::wstring>{};};
-        io.classicConnector=[&](const auto&){return test==Ally::ExternalClassic?1:0;};
+        io.classicConnector=[&](const auto&){return test==Ally::ExternalClassic?1:(!settled && test==Ally::LateConnector?-1:0);};
         io.coldReturn=[](const char*){return true;};
         io.sourceDiscovery=[&](auto& found){
             found.push_back(pad);
             if(test==Ally::SecondRoot){auto otherPad=pad;otherPad.baseContainerDeviceInstanceId+="X";found.push_back(otherPad);}
-            return test!=Ally::Incomplete;};
+            return test!=Ally::Incomplete && (settled || test!=Ally::LateScan);};
         io.inventory=[&](const auto&){
             ++inventories;
             HidHideInterfaceRecord item;item.baseContainerDeviceInstanceId=base;item.vendorId=pad.vendorId;item.productId=pad.productId;
@@ -693,6 +702,15 @@ static unsigned desktopMouseLeaseChecks() {
         focus->desktopOnly=true;focus->mode=ymcc::mousePolicy::Mode::Auto;focus->context.identityKnown=true;
         g_desktopMouseFocusIdentity.store(focus);
         nativeDesktopMouseSetRequest(req);runOne();
+        if(lateClassic || test==Ally::AliasOnly){
+            need("RC71L waits without writing or claiming",!writes && !cycles && !nativeDesktopMouseClaimOutput());
+            const auto due=g_desktopRefreshProofDue.load();
+            need("RC71L one bounded retry",due==g_gpdPreHostFixtureTick+450);
+            settled=true;g_gpdPreHostFixtureTick=due;msiNativeForegroundMaintenance();runOne();
+            if(test==Ally::AliasOnly)need("ACPI alone never authorizes a port",!g_desktopRefreshProofDue.load());
+        }
+        if(classic && test<=Ally::Xbox)need("RC71L helper pins only original PCI path",
+            lease.locations==std::vector<std::wstring>{kAllyClassicPort});
         if(test>=Ally::Foreign && test<=Ally::Incomplete){
             need("ROG foreign/virtual/ambiguous/unverified cannot hide or claim",
                 !cycles && !writes && !lease.active && !nativeDesktopMouseClaimOutput());
@@ -1557,6 +1575,2909 @@ int wmain(int argc,wchar_t** argv) {
     bool samePort=true,includeObserved=true,loseFocusOnHide=false;
     unsigned discoveryCount=1;
     auto check=[&](const char* name,bool passed){++cases;if(!passed)++failures;std::cout<<(passed?"PASS ":"FAIL ")<<name<<"\n";};
+    {
+        namespace sd=ymcc::sonydual;
+        using L=sd::Link;
+        auto chain=[](std::vector<std::string> ids,unsigned length) {
+            size_t i=0;
+            return sd::physical(0x0ce6,length,[&](){return i<ids.size()?ids[i++]:std::string{};});
+        };
+        check("Dual Sony exact collection only",!sd::supported(0x045e,0x0ce6,1,5) &&
+            !sd::supported(0x054c,0x9999,1,5) && !sd::supported(0x054c,0x0ce6,1,4));
+        check("Dual USB physical",chain({"USB\\VID_054C&PID_0CE6&MI_03\\A","USB\\VID_054C&PID_0CE6\\A","USB\\ROOT_HUB30\\A","PCI\\A"},64)==L::usb);
+        check("Dual virtual USB denied",chain({"USB\\VID_054C&PID_0CE6\\A","USB\\ROOT_HUB30\\A","ROOT\\USBIP"},64)==L::none);
+        check("Dual Bluetooth physical",chain({"BTHENUM\\{A}_VID&0002054C_PID&0CE6\\A","BTH\\A","USB\\VID_1234&PID_1234\\A","USB\\ROOT_HUB30\\A","PCI\\A"},78)==L::bluetooth);
+        check("Dual Bluetooth virtual denied",chain({"BTHENUM\\{A}_VID&0002054C_PID&0CE6\\A","ROOT\\VIRTUAL"},78)==L::none);
+        for(unsigned pid:{0x05c4u,0x09ccu,0x0ce6u,0x0df2u}) {
+            for(int mode=0;mode<3;++mode) {
+                BYTE r[78]{};
+                const bool ds4=pid==0x05c4 || pid==0x09cc;
+                auto link=mode?L::bluetooth:L::usb;
+                unsigned n=mode==0?64:mode==1?10:78;
+                r[0]=mode==2?(ds4?0x11:0x31):1;
+                auto a=r+(mode==2?(ds4?3:2):1);
+                auto b=a+(ds4 || mode==1?4:7);
+                a[0]=255;a[1]=0;a[2]=127;a[3]=128;
+                b[0]=0x21;b[1]=0x13;b[2]=1;
+                a[ds4 || mode==1?7:4]=200;
+                auto stamp=[&]{if(mode==2){unsigned crc=sd::inputCrc(r);memcpy(r+74,&crc,4);}};
+                stamp();
+                XINPUT_GAMEPAD p{};
+                const auto label="Sony Dual pid="+std::to_string(pid)+" mode="+std::to_string(mode);
+                check((label+" press").c_str(),sd::decode(pid,link,r,n,p) && p.wButtons==0x1729 &&
+                    p.sThumbLX==32767 && p.sThumbLY==32767 && !p.sThumbRX && !p.sThumbRY && p.bLeftTrigger==200);
+                check((label+" truncated").c_str(),!sd::decode(pid,link,r,n-1,p));
+                if(mode==2){r[76]^=1;check((label+" CRC").c_str(),!sd::decode(pid,link,r,n,p));}
+                b[0]=8;b[1]=b[2]=0;stamp();
+                check((label+" release").c_str(),sd::decode(pid,link,r,n,p) && !p.wButtons);
+                r[0]=0xff;
+                check((label+" wrong report").c_str(),!sd::decode(pid,link,r,n,p));
+            }
+        }
+        // Touchpad click is a button even when no touch coordinates are present.
+        for(unsigned pid:{0x05c4u,0x09ccu,0x0ce6u,0x0df2u}) {
+            const bool old=sd::ds4(pid);
+            for(unsigned n:{10u,64u,78u,547u})for(bool enhanced:{false,true}) {
+                if((n==547 && !old) || (enhanced && n<78))continue;
+                const bool usb=n==64,compact=!usb && !enhanced;
+                BYTE row[547]{};
+                row[0]=enhanced?(old?0x11:0x31):1;
+                auto* body=row+(enhanced?(old?3:2):1);
+                body[0]=body[1]=body[2]=body[3]=128;
+                auto* keys=body+(old||compact?4:7);
+                keys[0]=8;
+                if(!old && !compact)body[32]=body[36]=0x80;
+                XINPUT_GAMEPAD pad{};sd::Surface s{};
+                const auto sample=[&](BYTE flags) {
+                    keys[2]=flags;
+                    if(enhanced){auto crc=sd::inputCrc(row);memcpy(row+74,&crc,4);}
+                    return sd::decode(pid,usb?L::usb:L::bluetooth,row,n,pad,&s);
+                };
+                const auto label=std::string("Dual pad-click ")+std::to_string(pid)+" "+std::to_string(n)+(enhanced?" full ":" id1 ");
+                check((label+"blocks both rearm and tap without mapping a fake key").c_str(),sample(2) &&
+                    !pad.wButtons && !sd::reader::neutral(pad,s) && !sd::taps::plain(pad,s) && s.full==(!old&&!compact));
+                check((label+"released or DS4 counter only").c_str(),sample(old?0xfc:0) &&
+                    sd::reader::neutral(pad,s) && sd::taps::plain(pad,s) && !s.click && !s.buttons);
+                check((label+"PS key remains independent").c_str(),sample(3) && pad.wButtons==0x400);
+            }
+        }
+        check("Dual standalone and external priority arbitration",sd::admitted(false,false,false) &&
+            sd::admitted(true,true,false) && !sd::admitted(true,false,false) && !sd::admitted(true,true,true));
+        const auto savedPower=g_powerGeneration.exchange(3);
+        const auto savedPhase=g_powerLifecycle.exchange(PowerLifecycle::Ready);
+        const auto savedGate=g_hardwareWriteGate.exchange(true);
+        const auto savedReady=g_inputReady.exchange(true);
+        const auto savedPriority=g_externalPriorityPolicyEnabled.exchange(false);
+        const auto connected=g_padConnected;
+        const auto buttons=g_curW;
+        g_padConnected=false;
+        alignas(RAWINPUT) BYTE packet[offsetof(RAWINPUT,data.hid.bRawData)+78]{};
+        auto* raw=reinterpret_cast<RAWINPUT*>(packet);
+        raw->header.dwSize=sizeof(packet);raw->header.dwType=RIM_TYPEHID;
+        raw->header.hDevice=reinterpret_cast<HANDLE>(2);
+        raw->data.hid.dwCount=1;raw->data.hid.dwSizeHid=78;
+        BYTE* bytes=raw->data.hid.bRawData;
+        bytes[0]=1;bytes[1]=bytes[2]=bytes[3]=bytes[4]=128;bytes[5]=0x28;
+        HidHidePhysicalIdentity dualId{};
+        dualId.resolved=true;dualId.usagePage=1;dualId.usage=5;
+        dualId.sourcePath="sony-test-interface";
+        dualId.deviceInstanceId="HID\\{00001124-0000-1000-8000-00805F9B34FB}_VID&0002054C_PID&0CE6\\TEST";
+        dualId.baseContainerDeviceInstanceId="BTHENUM\\{00001124-0000-1000-8000-00805F9B34FB}_VID&0002054C_PID&0CE6\\TEST";
+        dualId.vendorId=0x054c;dualId.productId=0x0ce6;dualId.dualLink=L::bluetooth;
+        const auto generation=g_hidResolveCacheGeneration.load();
+        auto emit=[&]{sd::capture(raw->header.hDevice,dualId,raw,sizeof(packet),generation,GetTickCount());};
+        emit();
+        {ExternalPriorityGamepadUiScope scope;
+            check("Dual padded BT simple report to UI without XInput",scope.sony && scope.slot()==4 &&
+                g_padConnected && g_curW==XINPUT_GAMEPAD_A);}
+        check("Dual UI restores pad and does not claim a slot",!g_padConnected && g_curW==buttons);
+        check("Dual current mouse proof and stale binding rejection",
+            sd::currentReport(sd::last.revision,sd::last.tick,GetTickCount64()) &&
+            !sd::currentReport(sd::last.revision+1,sd::last.tick,GetTickCount64()));
+        bytes[5]=8;emit();
+        {ExternalPriorityGamepadUiScope scope;check("Dual UI release",scope.sony && !g_curW);}
+        g_powerGeneration=4;
+        {ExternalPriorityGamepadUiScope scope;check("Dual revoked UI and mouse proof",!scope.sony &&
+            !sd::currentReport(sd::last.revision,sd::last.tick,GetTickCount64()));}
+        g_powerGeneration=3;
+        // A completed button tap can be shorter than the UI fallback
+        // heartbeat. Use production RAWINPUT decoding and direct delivery;
+        // the BUS must keep the actual UP. Only the foreground UI sees DOWN.
+        {
+            namespace sr=ymcc::sonydual::reader;
+            const auto savedFrame=sd::last;
+            const auto savedIdentity=sd::identity;
+            const auto savedSequence=sd::rawSequence;
+            const auto savedRev=sd::publishedRevision.load();
+            const auto savedStop=g_inputCaptureStop.exchange(false);
+            const auto savedTick=g_gpdPreHostFixtureTick;
+            const auto oldFocus=g_focusIsolationPrepared.exchange(true);
+            const auto oldBlock=g_inputReleaseRequired.exchange(false);
+            std::ofstream tapWire(fspath::path(g_yemanccDataDir)/L"sony-tap-ui.txt");
+            const auto oldAvailable=sd::available.load();
+            g_gpdPreHostFixtureTick=GetTickCount64()+1000;
+            for(unsigned pid:{0x05c4u,0x09ccu,0x0ce6u,0x0df2u})for(bool bt:{false,true})for(bool direct:{false,true}){
+                auto id=dualId;id.productId=static_cast<USHORT>(pid);
+                id.dualLink=bt?sd::Link::bluetooth:sd::Link::usb;
+                const auto tag=std::string("Dual tap ")+std::to_string(pid)+(bt?" BT ":" USB ")+(direct?"direct ":"raw ");
+                auto verify=[&](const char* name,bool ok){check((tag+name).c_str(),ok);};
+                const unsigned n=bt?78:64;
+                alignas(RAWINPUT) BYTE buf[offsetof(RAWINPUT,data.hid.bRawData)+78*9]{};
+                auto* packet=reinterpret_cast<RAWINPUT*>(buf);
+                packet->header.dwType=RIM_TYPEHID;packet->header.hDevice=raw->header.hDevice;
+                packet->data.hid.dwSizeHid=n;
+                BYTE* report=packet->data.hid.bRawData;
+                sr::Pin pin{};
+                const auto put=[&](std::initializer_list<BYTE> keys,bool asDirect,BYTE triggerBits=0,BYTE pressure=0,BYTE flags=0){
+                    g_gpdPreHostFixtureTick+=8;
+                    const auto at=GetTickCount64();unsigned index=0;
+                    for(auto key:keys){
+                        auto* row=report+n*index++;
+                        memset(row,0,n);
+                        row[0]=bt?(sd::ds4(pid)?0x11:0x31):1;
+                        BYTE* body=row+(bt?(sd::ds4(pid)?3:2):1);
+                        body[0]=body[1]=body[2]=body[3]=128;body[sd::ds4(pid)?4:7]=key;
+                        if(key!=8) {
+                            body[sd::ds4(pid)?5:8]=triggerBits;
+                            body[sd::ds4(pid)?7:4]=pressure;
+                            body[sd::ds4(pid)?6:9]=flags;
+                        }
+                        if(!sd::ds4(pid))body[32]=body[36]=0x80;
+                        if(bt){auto crc=sd::inputCrc(row);memcpy(row+74,&crc,4);}
+                        if(asDirect && !sr::publish(pin,row,n,at,at))throw std::runtime_error("Sony quick sample");
+                    }
+                    if(asDirect)return;
+                    packet->data.hid.dwCount=index;
+                    packet->header.dwSize=static_cast<DWORD>(offsetof(RAWINPUT,data.hid.bRawData))+index*n;
+                    sd::capture(packet->header.hDevice,id,packet,packet->header.dwSize,generation,static_cast<DWORD>(at));
+                };
+                sd::last={};sd::identity={};sd::available=false;sd::publishedRevision=0;
+                put({8},false);
+                pin.id=id;pin.raw=sd::last.device;pin.revision=sd::last.revision;pin.power=3;
+                pin.generation=generation;pin.intent=g_inputHostVirtualIntentRevision.load();
+                pin.sequence=sd::rawSequence;pin.publication=sd::last.publication;
+                if(direct)put({8},true);
+                const auto take=[&](bool powerRetired=false) -> WORD {
+                    ExternalPriorityGamepadUiScope scope;
+                    ++sd::taps::visit;
+                    if(powerRetired) {
+                        verify("suspend serial rejects selection before tap recovery",!scope.sony);
+                        if(!scope.sony)return 0;
+                    }
+                    if(!scope.sony)throw std::runtime_error("Sony quick UI selection");
+                    return g_curW?g_curW:sd::taps::take(scope.dual.revision,scope.dual.tick,
+                        {sonyDualUiWindowEpoch(),g_summonGeneration,1},GetTickCount64());
+                };
+                verify("neutral UI sample",!take());
+                put({0x28,8},direct);
+                verify("complete cross tap between UI ticks survives once",take()==XINPUT_GAMEPAD_A);
+                verify("latest physical report stays UP",!sd::last.pad.wButtons && !take());
+                put({2,8},direct);
+                verify("complete direction tap between UI ticks survives once",take()==XINPUT_GAMEPAD_DPAD_RIGHT);
+                verify("direction release not repeated",!take());
+                constexpr WORD buttons[]={XINPUT_GAMEPAD_DPAD_UP,XINPUT_GAMEPAD_DPAD_RIGHT,XINPUT_GAMEPAD_DPAD_DOWN,
+                    XINPUT_GAMEPAD_DPAD_LEFT,XINPUT_GAMEPAD_A,XINPUT_GAMEPAD_B,XINPUT_GAMEPAD_Y};
+                constexpr BYTE taps[]={0,2,4,6,0x28,0x48,0x88};
+                for(unsigned key=0;key<std::size(taps);++key){
+                    put({taps[key],taps[key],8},direct);
+                    const auto one=take(),again=take();
+                    check((tag+"UI-only singleton "+std::to_string(key)).c_str(),one==buttons[key] && !again &&
+                        !sd::last.pad.wButtons && !sd::host && !sd::virtualRevision);
+                    tapWire<<pid<<' '<<bt<<' '<<direct<<' '<<key<<' '<<one<<' '<<again<<'\n';
+                }
+                put({0x28},direct);
+                verify("held DOWN remains ordinary",take()==XINPUT_GAMEPAD_A);
+                put({8},direct);verify("an already visible press cannot repeat on UP",!take());
+                put({0x28,0x28,8,0x28,8},direct);
+                verify("two taps in one burst never guessed",!take());
+                put({0x28,0x48,8},direct);verify("overlap rejected",!take());
+                put({0x28,0x68,8},direct);verify("chord rejected",!take());
+                put({0x28,8},direct,4,1);
+                verify("grip no recovered cross from a partial L2 chord",!take() && !sd::last.pad.wButtons);
+                put({2,8},direct,8);
+                verify("grip no recovered direction with digital R2",!take());
+                put({0x28,8},direct,0,1);
+                verify("grip small analog noise alone preserves an ordinary tap",take()==XINPUT_GAMEPAD_A && !take());
+                put({0x28},direct,4,1);
+                verify("grip live key still reaches ordinary navigation",take()==XINPUT_GAMEPAD_A);
+                put({8},direct);verify("grip no duplicate when a visible chord lifts",!take());
+                put({0x28,8},direct,0,0,2);
+                verify("pad-click modified cross is not a UI tap",!take() && !sd::last.pad.wButtons);
+                put({2,8},direct,0,0,2);
+                verify("pad-click modified direction is not a UI tap",!take());
+                put({0x28},direct,0,0,2);
+                verify("pad-click does not suppress a live press",take()==XINPUT_GAMEPAD_A);
+                put({8},direct);
+                verify("pad-click release never duplicates that live press",!take());
+                put({0x18,8},direct);verify("no synthetic X or shortcut",!take());
+                put({1,8},direct);verify("diagonal not inferred",!take());
+                put({0x28,8},direct);g_gpdPreHostFixtureTick+=50;
+                verify("exact age boundary",take()==XINPUT_GAMEPAD_A);
+                put({0x28,8},direct);g_gpdPreHostFixtureTick+=51;
+                verify("expired tap never revived",!take());
+                put({8},direct);take();
+                for(int reason=0;reason<14;++reason){
+                    put({0x28,8},direct);
+                    if(reason==0)++g_keyFeedbackWindowEpoch;
+                    if(reason==1)++g_summonGeneration;
+                    if(reason==2)++g_externalPriorityRevision;
+                    if(reason==3)++g_inputHostVirtualIntentRevision;
+                    if(reason==4)++g_sharedPowerSuspendSerial;
+                    if(reason==5)++sd::taps::visit;
+                    if(reason==6)g_focusIsolationPrepared=false;
+                    if(reason==7)g_shortcutRecordingActive=true;
+                    if(reason==8)g_inputReleaseRequired=true;
+                    if(reason==9)++g_inputHostVirtualIntentWriters;
+                    if(reason==10)++g_xinputTopologyEpoch;
+                    if(reason==11)++g_xinputSlotIdentityEpoch;
+                    if(reason==12)sd::host=107;
+                    if(reason==13)++sd::taps::pending.publication.observedNotificationSequence;
+                    const auto denied=take(reason==4);
+                    if(reason==0)--g_keyFeedbackWindowEpoch;
+                    if(reason==1)--g_summonGeneration;
+                    if(reason==2)--g_externalPriorityRevision;
+                    if(reason==3)--g_inputHostVirtualIntentRevision;
+                    if(reason==4)--g_sharedPowerSuspendSerial;
+                    if(reason==6)g_focusIsolationPrepared=true;
+                    if(reason==7)g_shortcutRecordingActive=false;
+                    if(reason==8)g_inputReleaseRequired=false;
+                    if(reason==9)--g_inputHostVirtualIntentWriters;
+                    if(reason==10)--g_xinputTopologyEpoch;
+                    if(reason==11)--g_xinputSlotIdentityEpoch;
+                    if(reason==12)sd::host=0;
+                    check((tag+"context fence "+std::to_string(reason)).c_str(),!denied && !take());
+                }
+                if(!direct){
+                    put({0x28,8,8,8,8,8,8,8,8},false);
+                    verify("oversized history only publishes actual UP",!take() && !sd::last.pad.wButtons);
+                    put({0x2f,8},false);
+                    verify("invalid intermediate hat rejects entire tap",!take());
+                }
+                put({0x28,8},direct);++sd::last.revision;
+                verify("no tap on replacement",!take());
+                sd::taps::pending={};
+            }
+            // RAWHID batches that cannot fit the shared WM_INPUT buffer.
+            // Keep the production capture/selection/tap logic; only the
+            // metadata, identity and one bounded payload read are simulated.
+            for(unsigned pid:{0x05c4u,0x09ccu,0x0ce6u,0x0df2u})for(unsigned width:{64u,78u,547u}) {
+                if(width==547 && !sd::ds4(pid))continue;
+                const bool bt=width!=64;
+                const UINT count=width==547?2:bt?13:16;
+                constexpr UINT offset=offsetof(RAWINPUT,data.hid.bRawData);
+                const UINT length=offset+width*count;
+                alignas(RAWINPUT) BYTE data[offset+8*547]{};
+                auto& msg=*reinterpret_cast<RAWINPUT*>(data);
+                msg.header={RIM_TYPEHID,length,raw->header.hDevice,RIM_INPUTSINK};
+                auto& h=msg.data.hid;h.dwSizeHid=width;h.dwCount=count;
+                auto id=dualId;id.productId=static_cast<USHORT>(pid);id.dualLink=bt?L::bluetooth:L::usb;
+                auto observed=id;
+                DWORD vendor=0x054c;UINT reads=0,resolves=0;
+                const auto tag="Dual raw batch "+std::to_string(pid)+"/"+std::to_string(width)+" ";
+                const auto test=[&](const char* label,bool ok){check((tag+label).c_str(),ok);};
+                const auto fill=[&](UINT index,BYTE key){
+                    BYTE* row=h.bRawData+index*width;
+                    memset(row,0,width);
+                    row[0]=bt?(sd::ds4(pid)?0x11:0x31):1;
+                    auto* body=row+(bt?(sd::ds4(pid)?3:2):1);
+                    body[0]=body[1]=body[2]=body[3]=128;
+                    body[sd::ds4(pid)?4:7]=key;
+                    if(!sd::ds4(pid))body[32]=body[36]=128;
+                    if(bt){auto crc=sd::inputCrc(row);memcpy(row+74,&crc,4);}
+                };
+                for(UINT i=0;i<count;++i)fill(i,8);
+                const auto send=[&](int fault=0) {
+                    g_gpdPreHostFixtureTick+=8;reads=resolves=0;
+                    auto head=msg.header;
+                    return sd::captureBatch(head,length,static_cast<DWORD>(GetTickCount64()),
+                        [&](HANDLE dev,RID_DEVICE_INFO& ri){
+                            ri.dwType=RIM_TYPEHID;ri.hid.dwVendorId=vendor;ri.hid.dwProductId=pid;
+                            ri.hid.usUsagePage=1;ri.hid.usUsage=5;return dev==head.hDevice;
+                        },
+                        [&](HANDLE dev,HidHidePhysicalIdentity& resolved,uint64_t& gen){
+                            ++resolves;resolved=observed;gen=generation;return dev==head.hDevice;
+                        },
+                        [&](BYTE* dest,UINT bytesToRead){
+                            ++reads;if(bytesToRead!=length)return false;
+                            memcpy(dest,data,length);auto& copy=*reinterpret_cast<RAWINPUT*>(dest);
+                            if(fault==1)copy.header.hDevice=nullptr;
+                            if(fault==2)copy.data.hid.dwCount=~0u;
+                            if(fault==3)copy.data.hid.dwSizeHid=0;
+                            if(fault==4)copy.header.wParam=RIM_INPUT;
+                            if(fault==5)copy.data.hid.bRawData[(count-1)*width]=0xff;
+                            return fault!=6;
+                        });
+                };
+                const auto take=[&]() -> WORD {
+                    ExternalPriorityGamepadUiScope scope;++sd::taps::visit;
+                    if(!scope.sony)return 0xffff;
+                    return g_curW?g_curW:sd::taps::take(scope.dual.revision,scope.dual.tick,
+                        {sonyDualUiWindowEpoch(),g_summonGeneration,1},GetTickCount64());
+                };
+                sd::last={};sd::identity={};sd::available=false;sd::publishedRevision=0;sd::taps::pending={};
+                vendor=0x045e;
+                test("foreign VID never resolves or reads",!send()&&!reads&&!resolves&&!sd::available);
+                vendor=0x054c;observed.dualLink=L::none;
+                test("no virtual mirror payload",!send()&&!reads&&resolves==1&&!sd::available);
+                observed=id;
+                test("initial neutral",send()&&reads==1&&resolves==1&&!take());
+                const auto revision=sd::last.revision;
+                fill(0,0x28);
+                test("final UP with bounded history",send()&&!sd::last.pad.wButtons&&
+                    take()==(width==547?XINPUT_GAMEPAD_A:0)&&!take());
+                fill(0,8);fill(count-1,0x48);
+                test("latest press delivered once",send()&&take()==XINPUT_GAMEPAD_B&&sd::last.revision==revision);
+                fill(count-1,8);
+                test("true release reaches UI",send()&&!take()&&!sd::last.pad.wButtons);
+                if(width==547) {
+                    fill(0,0x28);
+                    test("failed read cannot turn an unseen chord into a tap",send()&&!send(6)&&!take());
+                    test("press after a clean visit survives",send()&&take()==XINPUT_GAMEPAD_A&&!take());
+                    fill(0,8);
+                }
+                const auto seq=sd::rawSequence;
+                const auto stamp=sd::last.tick;
+                for(int fault=1;fault<=6;++fault){
+                    const auto label="reject malformed or failed read "+std::to_string(fault);
+                    test(label.c_str(),!send(fault)&&reads==1&&sd::rawSequence==seq&&sd::last.tick==stamp);
+                }
+                sd::taps::pending={};
+            }
+            tapWire.close();check("Dual tap UI wire output",tapWire.good());
+            sd::last=savedFrame;sd::identity=savedIdentity;sd::rawSequence=savedSequence;
+            sd::available=oldAvailable;sd::publishedRevision=savedRev;
+            g_gpdPreHostFixtureTick=savedTick;g_inputCaptureStop=savedStop;
+            g_focusIsolationPrepared=oldFocus;g_inputReleaseRequired=oldBlock;
+        }
+        g_powerGeneration=3;emit();
+        const auto intent=g_inputHostVirtualIntentRevision.load();
+        // The cold-start hint is not the active Host's source readiness.
+        // Feed the production decoder; leave discovery, visibility and ownership untouched.
+        {
+            const auto machine=g_machineIdentity;
+            const auto settings=g_realStickTest;
+            const auto prior=sd::last;
+            const auto priorId=sd::identity;
+            const auto priorSequence=sd::rawSequence;
+            const auto priorRevision=sd::publishedRevision.load();
+            const auto priorTaps=sd::taps::pending;
+            const auto clock=g_gpdPreHostFixtureTick;
+            g_gpdPreHostFixtureTick=prior.tick;
+            g_realStickTest.enabled=g_realStickTest.virtualTargetEnabled=true;
+            g_realStickTest.virtualTargetPersona="dualsense-edge";
+            const auto hint=sd::mayQueueColdStart;
+            auto& m=g_machineIdentity;
+            m.resolved=true;
+            for(const std::string model:{"Jupiter","Galileo","G1618-05"}) {
+                const bool gpd=model=="G1618-05";
+                m.family=gpd?YmccFamily::Gpd:YmccFamily::ValveSteamDeck;
+                m.manufacturer=gpd?"GPD":"Valve";m.product=m.systemProduct=model;
+                for(unsigned pid:{0x05c4u,0x09ccu,0x0ce6u,0x0df2u})for(bool bt:{false,true}){
+                    auto id=dualId;id.productId=pid;id.dualLink=bt?L::bluetooth:L::usb;
+                    alignas(RAWINPUT) BYTE data[offsetof(RAWINPUT,data.hid.bRawData)+64]{};
+                    auto* sample=reinterpret_cast<RAWINPUT*>(data);
+                    sample->header=raw->header;sample->header.dwSize=sizeof(data);
+                    auto& hid=sample->data.hid;hid.dwCount=1;hid.dwSizeHid=bt?10:64;
+                    hid.bRawData[0]=1;hid.bRawData[bt || sd::ds4(pid)?5:8]=8;
+                    sd::last={};sd::identity={};sd::available=false;sd::publishedRevision=0;
+                    sd::capture(sample->header.hDevice,id,sample,sizeof(data),generation,DWORD(GetTickCount64()));
+                    const std::string label="Dual cold "+model+" pid="+std::to_string(pid)+(bt?" BT":" USB");
+                    check(label.c_str(),sd::available && sd::last.device && sd::last.pid==pid &&
+                        !inputHostAdmitSelectedPhysicalSource() && hint()==!sd::ds4(pid) &&
+                        !sd::host && !g_inputHostEpoch && !g_inputHostProcess && !g_hidHideVisibilityJournal.active &&
+                        !g_xinputPhysicalSourceLocked && !g_xinputPhysicalSourceMask && !sd::reader::work);
+                }
+            }
+            sd::last=prior;sd::identity=priorId;sd::publishedRevision=priorRevision;
+            sd::rawSequence=priorSequence;sd::taps::pending=priorTaps;
+            auto reject=[&](const char* name,auto& field,auto temporary){
+                const auto normal=std::decay_t<decltype(temporary)>(field);
+                field=temporary;check((std::string("Dual cold rejects ")+name).c_str(),!hint());field=normal;
+            };
+            check("Dual cold real sample permits worker only",hint() && !sd::host && !sd::visibilityVerified);
+            for(const std::string persona:{"disabled","elite","steamdeck","dualsense","unknown"})
+                reject(persona.c_str(),g_realStickTest.virtualTargetPersona,persona);
+            reject("off",g_realStickTest.virtualTargetEnabled,false);
+            reject("intent change",g_inputHostVirtualIntentWriters,1u);
+            reject("XInput",g_xinputConnectedMask,DWORD(2));
+            reject("existing slot",g_xinputPhysicalSourceLocked,true);
+            reject("external",g_externalPrioritySourceMask,DWORD(2));
+            reject("yield",g_externalPriorityVirtualSuspended,true);
+            reject("power",g_inputHostPowerAdmissionRevoked,true);
+            reject("public power",sd::last.publication.suspendSerial,sd::last.publication.suspendSerial+1);
+            reject("topology",sd::last.generation,sd::last.generation+1);
+            reject("stale report",g_gpdPreHostFixtureTick,prior.tick+101);
+            reject("future report",sd::last.tick,prior.tick+1);
+            reject("DSX read-only",sd::last.readOnly,uint64_t(1));
+            reject("retired reader",sd::last.direct,true);
+            reject("device gone",sd::last.device,HANDLE{});
+            reject("wrong model",sd::identity.productId,unsigned(0x0df2));
+            reject("wrong vendor",sd::identity.vendorId,unsigned(0x045e));
+            reject("no parent",sd::identity.baseContainerDeviceInstanceId,std::string{});
+            reject("unresolved",sd::identity.resolved,false);
+            reject("wrong transport",sd::identity.dualLink,L::usb);
+            reject("old Host",g_inputHostEpoch,1ull);
+            reject("bound Sony",sd::host,uint64_t(1));
+            reject("prior process",g_inputHostProcess,HANDLE(raw));
+            reject("visibility",g_hidHideVisibilityJournal.active,true);
+            reject("carried",g_hidHideCarriedResponsibility.active,true);
+            reject("native writer",g_msiNativeForegroundLease.active,true);
+            reject("foreground return",sd::foreground::outstanding,true);
+            reject("quarantine",g_inputHostReleaseQuarantined,true);
+            reject("switch return",g_inputHostSwitchExecutionReturnPending,true);
+            reject("wake",g_wakeHoldPhysicalUnhide,true);
+            reject("explicit rearm",g_inputHostStartBlocked,true);
+            reject("exit",g_exitRequested,true);
+            check("Dual cold clean retry",hint());
+            m.family=YmccFamily::MsiClaw;m.product="MS-1T91";m.manufacturer="MICRO-STAR";
+            check("Dual cold no MSI override",!hint());
+            g_machineIdentity=machine;g_realStickTest=settings;g_gpdPreHostFixtureTick=clock;
+        }
+        const auto owner=sd::candidate("dualsense-edge",false,false,false,intent);
+        check("Dual Edge only: external priority, no slot fabrication",owner &&
+            sd::candidate("dualsense-edge",true,true,false,intent) &&
+            !sd::candidate("dualsense-edge",true,false,false,intent) &&
+            !sd::candidate("dualsense-edge",true,true,true,intent) &&
+            !sd::candidate("steamdeck",false,true,false,intent) &&
+            !sd::candidate("elite",false,true,false,intent));
+        HidHideVisibilityJournal journal{};
+        journal.transactionId="sony";journal.active=true;journal.physical=dualId;
+        journal.physicalSources={dualId};
+        journal.hiddenByUs={U2W(dualId.deviceInstanceId),U2W(dualId.baseContainerDeviceInstanceId)};
+        HidHideVisibilitySnapshot view{};
+        view.valid=view.cloaking=true;view.inverseRaw="off";
+        view.applications={L"YMCC"};view.hidden=journal.hiddenByUs;
+        auto owned=[&]{return sd::proof(owner,journal,view,"sony","YMCC");};
+        check("Dual exact two-path readback",owned());
+        view.inverseRaw="on";check("Dual inverse denied",!owned());view.inverseRaw="off";
+        view.applications.clear();check("Dual absent application denied",!owned());view.applications={L"YMCC"};
+        journal.physical.sourcePath="same-model-other-path";
+        check("Dual unrelated matching model denied",!owned());journal.physical=dualId;
+        journal.hiddenByUs.pop_back();check("Dual borrowed third party path denied",!owned());
+        {
+            namespace fg=ymcc::sonydual::foreground;
+            struct Visibility {
+                HidHideVisibilitySnapshot s;
+                bool allowReserve=true,allowReturn=true,lie=false,failAfterWrite=false,reserved=false;
+                unsigned hides{},returns{},reads{},clears{};
+                bool snapshot(HidHideVisibilitySnapshot& view) {
+                    ++reads;view=s;
+                    return true;
+                }
+                bool reserve(const HidHidePhysicalIdentity&){return reserved=allowReserve;}
+                bool erase(){++clears;reserved=false;return true;}
+                void note(const char*,const fg::Lease&) {}
+                bool write(const HidHidePhysicalIdentity& id,bool hide) {
+                    if(!reserved)return false;
+                    if(hide) {
+                        ++hides;
+                        if(!lie)s.hidden.push_back(U2W(id.deviceInstanceId));
+                        return !failAfterWrite;
+                    }
+                    ++returns;
+                    if(!allowReturn)return false;
+                    std::erase(s.hidden,U2W(id.deviceInstanceId));return true;
+                }
+            };
+            auto base=[] {
+                Visibility io;io.s.valid=io.s.cloaking=true;io.s.inverseRaw="off";
+                io.s.applications={L"YMCC"};io.s.hidden={L"HID\\UNRELATED\\A"};
+                return io;
+            };
+            for(unsigned pid:{0x05c4u,0x09ccu,0x0ce6u,0x0df2u})for(bool bt:{false,true}) {
+                auto id=dualId;id.productId=static_cast<USHORT>(pid);
+                id.dualLink=bt?sd::Link::bluetooth:sd::Link::usb;
+                char family[48]{};
+                sprintf_s(family,bt?"_VID&0002054C_PID&%04X":"VID_054C&PID_%04X",pid);
+                id.deviceInstanceId=std::string(bt?"HID\\{00001124-0000-1000-8000-00805F9B34FB}":"HID\\")+family+"\\A";
+                id.baseContainerDeviceInstanceId=std::string(bt?"BTHENUM\\{00001124-0000-1000-8000-00805F9B34FB}":"USB\\")+family+"\\A";
+                const auto tag="Dual ordinary "+std::to_string(pid)+(bt?" BT ":" USB ");
+                auto io=base();fg::Lease l;
+                auto enter=[&]{return fg::acquire(l,io,id,8,"YMCC",500,[]{return true;});};
+                check((tag+"only selected HID").c_str(),enter() && l.owed && l.confirmed && io.hides==1 &&
+                    io.s.hidden.size()==2 && io.s.hidden.back()==U2W(id.deviceInstanceId));
+                check((tag+"no double hide").c_str(),!enter() && io.hides==1);
+                io.allowReturn=false;
+                check((tag+"retain failed return").c_str(),!fg::release(l,io,600) && l.owed && io.reserved);
+                io.allowReturn=true;
+                check((tag+"retry and preserve unrelated").c_str(),fg::release(l,io,1600) &&
+                    !l.owed && !io.reserved && io.s.hidden==base().s.hidden && io.clears==1);
+                io=base();io.s.hidden.push_back(U2W(id.deviceInstanceId));
+                check((tag+"no third-party takeover").c_str(),!enter() && !io.hides && !io.returns);
+                io=base();io.s.hidden.push_back(U2W(id.baseContainerDeviceInstanceId));
+                check((tag+"no base takeover").c_str(),!enter() && !io.hides && !io.returns);
+                io=base();io.s.inverseRaw="on";
+                check((tag+"inverse denied").c_str(),!enter() && !io.hides);
+                io=base();io.s.applications.clear();
+                check((tag+"reader not exempt").c_str(),!enter() && !io.hides);
+                io=base();io.s.cloaking=false;
+                check((tag+"no global cloak changes").c_str(),!enter() && !io.hides);
+                io=base();io.allowReserve=false;
+                check((tag+"no durable marker no write").c_str(),!enter() && !io.hides);
+                io=base();io.failAfterWrite=true;
+                check((tag+"partial failure rollback").c_str(),!enter() && io.returns==1 && !l.owed);
+                io=base();io.lie=true;
+                check((tag+"no fake hide success").c_str(),!enter() && !l.confirmed && !l.owed);
+                io=base();unsigned observations=0;
+                check((tag+"UI retired before write").c_str(),!fg::acquire(l,io,id,8,"YMCC",600,[&]{return ++observations<3;}) &&
+                    !io.hides && !io.returns && !io.reserved);
+                io=base();observations=0;
+                check((tag+"UI retired after write").c_str(),!fg::acquire(l,io,id,8,"YMCC",600,[&]{return ++observations<4;}) &&
+                    io.hides==1 && io.returns==1 && !l.owed);
+                if(pid==0x0ce6u && bt) {
+                    const auto name=(fspath::path(g_yemanccDataDir)/L"sony-fixture-duty.json").wstring();
+                    fg::Marker marker,other;
+                    check("Dual cold file creation and exclusive ownership",marker.reserve(id,name) && !other.reserve(id,name));
+                    check("Dual cold file cannot be borrowed",!other.recover(id,name));
+                    check("Dual cold file removed only after explicit settle",marker.erase() && !fspath::exists(name));
+                }
+                auto mismatch=id;mismatch.productId=pid==0x0ce6?0x0df2:0x0ce6;
+                check((tag+"descriptor path mismatch denied").c_str(),!fg::exact(mismatch));
+                io=base();id.vendorId=0x045e;
+                check((tag+"foreign VID no query").c_str(),!enter() && !io.reads && !io.hides);
+            }
+            const auto rev=sd::publishedRevision.load();
+            fg::observe(rev,true,500);
+            check("Dual ordinary only with fresh UI",fg::recent(rev,501) && !fg::recent(rev,851) && !fg::recent(rev+1,501));
+            fg::observe(rev,false,502);
+            check("Dual light isolation suppresses ordinary",!fg::recent(rev,502));
+            emit();
+        }
+        {
+            namespace fg=ymcc::sonydual::foreground;
+            const auto oldIo=g_msiNativeForegroundTestIo;
+            const auto oldPersona=g_realStickTest.virtualTargetPersona;
+            const bool oldVirtual=g_realStickTest.virtualTargetEnabled;
+            const auto oldEnable=g_controllerFrontendIsolationEnabled.exchange(true);
+            const auto oldStop=g_inputCaptureStop.exchange(false);
+            g_realStickTest.virtualTargetPersona="disabled";
+            g_realStickTest.virtualTargetEnabled=false;
+            HidHideVisibilitySnapshot state{};
+            state.valid=state.cloaking=true;state.inverseRaw="off";
+            state.applications={hidHideCurrentModulePath()};
+            state.hidden={L"HID\\UNRELATED\\C"};
+            const auto foreign=state.hidden;
+            unsigned mutations=0,snapshots=0;
+            g_msiNativeForegroundTestIo.ui=[] {return true;};
+            g_msiNativeForegroundTestIo.snapshot=[&](HidHideVisibilitySnapshot& out) {
+                ++snapshots;out=state;return true;
+            };
+            g_msiNativeForegroundTestIo.visibility=[&](const std::wstring& path,bool hide) {
+                if(path!=U2W(dualId.deviceInstanceId))return false;
+                ++mutations;
+                if(hide)state.hidden.push_back(path);else std::erase(state.hidden,path);
+                return true;
+            };
+            emit();
+            fg::ui(sd::publishedRevision.load());fg::maintain();
+            check("Dual actual foreground worker acquires one collection",fg::outstanding && fg::lease.confirmed &&
+                state.hidden.size()==2 && mutations==1 && snapshots==2);
+            for(int i=0;i<100;++i)fg::maintain();
+            check("Dual active source no repeated hide",mutations==1 && snapshots==2);
+            {
+                const auto before=g_inputHostVirtualIntentRevision.load();
+                const auto light=InputHostVirtualIntentMutation::lightRevision.load();
+                const auto savedOff=g_virtualStartProtection.view(inputHostStartProtectionNow());
+                const auto same=fg::lease.revision;
+                const json off={{"persona","disabled"},{"buttonMappingEnabled",false},{"gyroEnabled",false}};
+                const bool transparent=focusLightDisabledRepublish(off,false,false);
+                check("Dual OFF explicit unchanged disabled publication",transparent && !savedOff.locked);
+                {
+                    const InputHostVirtualIntentMutation mutation(!transparent);
+                    Sleep(80);emit();fg::ui(same);fg::maintain();
+                    check("Dual OFF no exposed frame during unchanged settings write",
+                        fg::outstanding && fg::lease.owed && fg::lease.confirmed && mutations==1 &&
+                        snapshots==2 && state.hidden.size()==2);
+                    if(!mutation.revokeLight)fg::disabledPublished();
+                }
+                Sleep(80);emit();fg::ui(same);fg::maintain();
+                check("Dual OFF UI keeps one exact hide on successful republish",
+                    fg::outstanding && fg::lease.confirmed && fg::lease.revision==same &&
+                    sd::publishedRevision==same && mutations==1 && snapshots==2 && state.hidden.size()==2);
+                check("Dual OFF current publication adopted without replacing physical pad",
+                    fg::lease.intent==before+2 && fg::lease.intent==g_inputHostVirtualIntentRevision &&
+                    InputHostVirtualIntentMutation::lightRevision==light);
+                {
+                    const InputHostVirtualIntentMutation mutation(!transparent);
+                    if(!mutation.revokeLight)fg::disabledPublished();
+                }
+                Sleep(80);emit();fg::ui(same);fg::maintain();
+                check("Dual OFF completed refresh entirely between worker ticks stays isolated",
+                    fg::outstanding && fg::lease.confirmed && fg::lease.intent==before+4 &&
+                    mutations==1 && snapshots==2 && state.hidden.size()==2);
+            }
+            fg::withdraw();fg::maintain();
+            check("Dual worker UI close and marker release",!fg::outstanding && state.hidden==foreign &&
+                mutations==2 && snapshots==4 && !fspath::exists(fg::Marker::path()));
+            g_inputHostVirtualIntentRevision=intent;
+            {
+                namespace reader=ymcc::sonydual::reader;
+                check("Dual read fallback only beyond silence boundary",!reader::stalled(1039,1000) &&
+                    reader::stalled(1040,1000) && !reader::stalled(100,101) && !reader::stalled(100,0));
+                emit();
+                auto& r=reader::state;
+                auto& io=r.io;
+                r.pin.id=dualId;r.pin.power=3;r.pin.intent=intent;r.pin.generation=generation;
+                r.pin.revision=sd::last.revision;r.pin.raw=sd::last.device;
+                r.pin.publication=sd::last.publication;r.pin.sequence=sd::rawSequence;
+                bytes[5]=0x28;
+                auto reject=[&](reader::Pin pin) {
+                    const auto now=GetTickCount64();
+                    return !reader::publish(pin,bytes,78,now,now);
+                };
+                auto bad=r.pin;bad.id.sourcePath="other";
+                check("Dual fallback rejects different device",reject(bad));
+                bad=r.pin;++bad.generation;
+                check("Dual fallback rejects changed topology",reject(bad));
+                bad=r.pin;++bad.power;
+                check("Dual fallback rejects retired power",reject(bad));
+                bad=r.pin;++bad.intent;
+                check("Dual fallback rejects changed intent",reject(bad));
+                const auto stamp=GetTickCount64();
+                check("Dual fallback rejects stale queue and malformed report",
+                    !reader::publish(r.pin,bytes,78,stamp,stamp+51) && !reader::publish(r.pin,bytes,2,stamp,stamp));
+                // Real Windows OVERLAPPED read / cancel / drain, but no HID.
+                const auto pipe=std::wstring(L"\\\\.\\pipe\\YMCC.SonyFixture.")+
+                    std::to_wstring(GetCurrentProcessId())+L"."+std::to_wstring(stamp);
+                io.device=CreateNamedPipeW(pipe.c_str(),PIPE_ACCESS_INBOUND|FILE_FLAG_FIRST_PIPE_INSTANCE|FILE_FLAG_OVERLAPPED,
+                    PIPE_TYPE_BYTE|PIPE_READMODE_BYTE|PIPE_WAIT|PIPE_REJECT_REMOTE_CLIENTS,1,4096,4096,0,nullptr);
+                HANDLE client=io.device!=INVALID_HANDLE_VALUE ? CreateFileW(pipe.c_str(),GENERIC_WRITE,0,nullptr,
+                    OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr) : INVALID_HANDLE_VALUE;
+                io.ovEvent=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+                io.buf.resize(78);io.bound=client!=INVALID_HANDLE_VALUE && io.ovEvent;
+                reader::work=true;r.floor=GetTickCount64();
+                reader::pump();
+                check("Dual fallback posts one pending read",io.bound && io.readPending);
+                DWORD written{};
+                bool delivered=client!=INVALID_HANDLE_VALUE && WriteFile(client,bytes,78,&written,nullptr) &&
+                    written==78 && WaitForSingleObject(io.ovEvent,1000)==WAIT_OBJECT_0;
+                reader::pump();
+                check("Dual fallback real completion publishes held button",delivered && sd::last.direct &&
+                    sd::last.pad.wButtons==XINPUT_GAMEPAD_A && io.readPending);
+                // A native UP delivered while a fallback DOWN is already in
+                // flight retires that DOWN rather than replaying it after UP.
+                if(delivered)delivered=WriteFile(client,bytes,78,&written,nullptr) && written==78;
+                bytes[5]=8;emit();reader::pump();
+                if(reader::work && io.closing && io.ovEvent) {
+                    WaitForSingleObject(io.ovEvent,1000);reader::pump();
+                }
+                check("Dual raw neutral wins over queued fallback down",delivered &&
+                    !sd::last.direct && !sd::last.pad.wButtons && !reader::work);
+                if(client!=INVALID_HANDLE_VALUE)CloseHandle(client);
+                check("Dual fallback delivery evidence counts first successful frame only",
+                    reader::completedSessions.load()==1);
+                check("Dual reader event routing excludes high-rate packets",
+                    nativeLifecycleEventIsBase("sony-dual-reader") && nativeLifecycleEventIsBase("sony-dual-ui") &&
+                    nativeLifecycleEventIsBase("sony-dual-virtual") && nativeLifecycleEventIsBase("sony-dual-foreground") &&
+                    nativeLifecycleEventIsBase("sony-dual-output-summary") && !nativeLifecycleEventIsBase("sony-dual-report"));
+                check("Dual fallback terminal resources released",reader::stop() &&
+                    io.device==INVALID_HANDLE_VALUE && !io.ovEvent && !io.readPending && !io.closing);
+                emit();
+                r.pin.sequence=sd::rawSequence;r.pin.revision=sd::last.revision;
+                const auto oldEpoch=g_inputHostEpochMirror.exchange(94);
+                r.pin.epoch=94;
+                const auto current=GetTickCount64();
+                sd::last.generation=0;sd::publishedRevision=0;
+                check("Dual virtual post-PREPARE binds new cache generation on exact proof",
+                    reader::publish(r.pin,bytes,78,current,current) && sd::publishedRevision==r.pin.revision &&
+                    sd::last.generation==generation && sd::last.direct);
+                reader::removed(reinterpret_cast<HANDLE>(99));
+                check("Dual unrelated removal does not retire token",r.pin.owner());
+                reader::removed(r.pin.raw);
+                check("Dual unplug cannot resurrect a pending report",!sd::publishedRevision && !sd::available &&
+                    !reader::publish(r.pin,bytes,78,current,current));
+                g_inputHostEpochMirror=oldEpoch;
+                emit();
+                r.pin.epoch=0;r.pin.sequence=sd::rawSequence;r.pin.revision=sd::last.revision;
+                const auto pendingPipe=pipe+L".cancel";
+                io.device=CreateNamedPipeW(pendingPipe.c_str(),PIPE_ACCESS_INBOUND|FILE_FLAG_FIRST_PIPE_INSTANCE|FILE_FLAG_OVERLAPPED,
+                    PIPE_TYPE_BYTE|PIPE_READMODE_BYTE|PIPE_WAIT|PIPE_REJECT_REMOTE_CLIENTS,1,4096,4096,0,nullptr);
+                client=io.device!=INVALID_HANDLE_VALUE ? CreateFileW(pendingPipe.c_str(),GENERIC_WRITE,0,nullptr,
+                    OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr) : INVALID_HANDLE_VALUE;
+                io.ovEvent=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+                io.buf.resize(78);io.bound=client!=INVALID_HANDLE_VALUE && io.ovEvent;
+                reader::work=true;r.floor=GetTickCount64();reader::pump();
+                check("Dual pending cancellation starts with a live operation",io.readPending);
+                if(!reader::stop() && io.ovEvent)WaitForSingleObject(io.ovEvent,1000);
+                check("Dual cancellation drains exact OVERLAPPED before freeing storage",
+                    reader::stop() && io.device==INVALID_HANDLE_VALUE && !io.ovEvent && !io.readPending && io.buf.empty());
+                if(client!=INVALID_HANDLE_VALUE)CloseHandle(client);
+                {
+                    namespace ph=ymcc::sonydual::prehidden;
+                    const auto oldPolicy=g_externalPriorityPolicyEnabled.exchange(true);
+                    const auto oldMask=g_externalPrioritySourceMask.exchange(0);
+                    const auto priorityEpoch=g_externalPriorityRevision.load();
+                    const auto bt=std::wstring(LR"(\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002054c_pid&0ce6#TEST#{4d1e55b2-f16f-11cf-88cb-001111000030})");
+                    auto other=bt;other.replace(other.find(L"054c"),4,L"045e");
+                    auto longPid=bt;longPid.insert(longPid.find(L"0ce6")+4,L"0");
+                    const wchar_t* mirror=LR"(\\?\hid#vid_054c&pid_0ce6&mi_03#TEST)";
+                    check("Dual DSX observed Bluetooth spelling, not USB mirror or partial product",
+                        ph::looksLikeDual(bt.c_str()) && !ph::looksLikeDual(other.c_str()) &&
+                        !ph::looksLikeDual(longPid.c_str()) && !ph::looksLikeDual(mirror));
+                    check("Dual DSX probe label does not confer USB source authority",
+                        sd::pathHint(bt)==0x0ce6 && sd::pathHint(mirror)==0x0ce6 &&
+                        !sd::pathHint(longPid) && !sd::pathHint(other));
+                    sd::Probe stage{};
+                    auto diagnose=[&](std::vector<std::string> ids,unsigned length){
+                        size_t i{};
+                        return sd::physical(0x0ce6,length,[&]{return i<ids.size()?ids[i++]:std::string{};},&stage);
+                    };
+                    check("Dual probe incomplete parent distinct from unsupported transport",
+                        diagnose({},64)==L::none && stage==sd::Probe::parent &&
+                        diagnose({"ROOT\\VIRTUAL"},64)==L::none && stage==sd::Probe::transport);
+                    const std::vector<std::string> usb{"USB\\VID_054C&PID_0CE6&MI_03\\A",
+                        "USB\\VID_054C&PID_0CE6\\A","USB\\ROOT_HUB30\\A","PCI\\A"};
+                    check("Dual probe length gate does not widen MI_03",
+                        diagnose(usb,78)==L::none && stage==sd::Probe::length &&
+                        diagnose(usb,64)==L::usb && stage==sd::Probe::physical);
+                    for(const auto* pid:{L"05c4",L"09cc",L"0ce6",L"0df2"}) {
+                        auto exact=bt;exact.replace(exact.find(L"0ce6"),4,pid);
+                        check("Dual DSX discovery exact family",ph::looksLikeDual(exact.c_str()));
+                    }
+                    auto scan=[&](unsigned count,bool complete=true) {
+                        ph::Discovery d;
+                        d.visit(other.c_str());d.visit(mirror);
+                        for(unsigned i=0;i<count;++i)d.visit(bt.c_str());
+                        d.finish(complete);
+                    };
+                    scan(2);check("Dual DSX multiple interfaces cannot seed",!ph::offered && ph::discoveryState==3);
+                    scan(1,false);check("Dual DSX incomplete scan cannot seed",!ph::offered && ph::discoveryState==4);
+                    g_externalPriorityPolicyEnabled=false;scan(1);
+                    check("Dual DSX disabled policy not offered",!ph::offered);
+                    g_externalPriorityPolicyEnabled=true;scan(1);
+                    const auto ticket=ph::ticket.load();scan(1);
+                    check("Dual DSX matching singleton scan stable",ph::offered && ticket && ph::ticket==ticket);
+                    auto observed=dualId;observed.sourcePath=W2U(bt);
+                    HidHideVisibilitySnapshot visible;
+                    visible.valid=visible.cloaking=true;visible.inverseRaw="off";
+                    visible.applications={L"YMCC",L"C:\\Tools\\DSX.Engine.Tray.Windows.EXE"};
+                    visible.hidden={L"HID\\UNRELATED\\A",U2W(observed.deviceInstanceId),U2W(observed.baseContainerDeviceInstanceId)};
+                    const auto baseline=visible;
+                    const auto writes=mutations;
+                    auto pin=reader::Pin{};
+                    pin.readOnly=ticket;pin.power=3;pin.priorityEpoch=priorityEpoch;pin.intent=intent;
+                    pin.generation=generation;pin.publication=sd::last.publication;
+                    reader::removed(raw->header.hDevice);pin.sequence=sd::rawSequence;
+                    unsigned opens{},queries{};
+                    bool allowed=true,resolveOk=true;
+                    auto attempt=[&]() -> std::string_view {
+                        return ph::start(pin,bt,"YMCC",
+                            [&](const auto&,auto& out){out=observed;return resolveOk;},
+                            [&](auto& out){out=visible;++queries;return true;},
+                            [&](const auto&){++opens;return allowed;});
+                    };
+                    resolveOk=false;
+                    check("Dual DSX unresolved physical chain denies before snapshot",attempt()=="physical-unproven" && queries==0);
+                    resolveOk=true;observed.dualLink=L::usb;
+                    check("Dual DSX matching virtual USB cannot substitute",attempt()=="physical-unproven");
+                    observed.dualLink=L::bluetooth;observed.sourcePath+="other";
+                    check("Dual DSX re-resolved interface must match",attempt()=="physical-unproven");
+                    observed.sourcePath=W2U(bt);
+                    for(int mode=0;mode<9;++mode) {
+                        visible=baseline;
+                        if(mode==0)visible.cloaking=false;
+                        if(mode==1)visible.inverseRaw="on";
+                        if(mode==2)visible.inverseRaw.clear();
+                        if(mode==3)visible.applications.pop_back();
+                        if(mode==4)visible.applications.front()=L"other";
+                        if(mode==5)visible.hidden.pop_back();
+                        if(mode==6)visible.hidden[1]+=L"unrelated";
+                        if(mode==7)visible.valid=false;
+                        if(mode==8)visible.applications.back()+=L".other.exe";
+                        check("Dual DSX no incomplete, unrelated or inverted visibility loan",attempt()=="visibility-unproven" && !opens);
+                    }
+                    visible=baseline;
+                    // A path may survive a reconnect, or two present-interface
+                    // inventories can finish in reverse order. Use the actual
+                    // discovery and admission code; OS leaves never open a HID.
+                    {
+                        const auto savedGeneration=g_hidResolveCacheGeneration.load();
+                        unsigned nResolve=0,nQueries=0,nOpens=0;
+                        auto admit=[&](reader::Pin p) -> std::string_view {
+                            return ph::start(p,bt,"YMCC",
+                                [&](const auto&,auto& out){++nResolve;out=observed;return true;},
+                                [&](auto& out){++nQueries;out=baseline;return true;},
+                                [&](const auto&){++nOpens;return true;});
+                        };
+                        const auto currentPin=[&]{
+                            auto p=pin;p.generation=g_hidResolveCacheGeneration.load();
+                            p.readOnly=ph::ticket.load();return p;
+                        };
+                        const auto untouched=[&](unsigned expected){
+                            return nResolve==expected && nQueries==expected && nOpens==expected &&
+                                writes==mutations && !fg::outstanding && !sd::publishedRevision && !sd::virtualRevision;
+                        };
+                        check("Dual DSX inventory baseline only after exact proof",admit(pin)=="opened" && untouched(1));
+                        ph::Discovery oldTree;oldTree.visit(bt.c_str());
+                        ++g_hidResolveCacheGeneration;
+                        const auto forgedFresh=currentPin();
+                        check("Dual DSX inventory old pin retired on generation",!pin.current());
+                        check("Dual DSX inventory old hint cannot lend a newer generation",
+                            !forgedFresh.current() && !ph::eligible());
+                        const auto oldResult=admit(forgedFresh);
+                        check("Dual DSX inventory stale observation refused before any probe",oldResult=="retired" && untouched(1));
+                        oldTree.finish(true);
+                        check("Dual DSX inventory pre-change enumeration cannot seed",!currentPin().current());
+                        // Keep the assertions independent of earlier failed opens.
+                        nResolve=nQueries=nOpens=0;
+                        scan(1);
+                        const auto renewed=currentPin();
+                        check("Dual DSX inventory same path new ticket after reconnect",
+                            renewed.readOnly && renewed.readOnly!=pin.readOnly && !forgedFresh.current() && renewed.current());
+                        check("Dual DSX inventory new confirmation is usable",admit(renewed)=="opened" && untouched(1));
+                        scan(1);
+                        check("Dual DSX inventory stable current rescan has no churn",ph::ticket==renewed.readOnly && renewed.current());
+                        for(unsigned mode=0;mode<4;++mode) {
+                            const auto label="Dual DSX inventory overlap "+std::to_string(mode)+" ";
+                            ph::Discovery delayed;delayed.visit(bt.c_str());
+                            scan(mode==0?0u:mode==1?2u:1u,mode<=1);
+                            if(mode==3)scan(0);
+                            const auto withdrawn=ph::ticket.load();const auto status=ph::discoveryState.load();
+                            delayed.finish(true);
+                            check((label+"older success cannot undo newer rejection").c_str(),
+                                !ph::offered && ph::ticket==withdrawn && ph::discoveryState==status && !currentPin().current());
+                            const auto result=admit(currentPin());
+                            check((label+"cannot resolve or open after ambiguity").c_str(),result=="retired" && untouched(1));
+                            nResolve=nQueries=nOpens=0;
+                            scan(1);
+                            check((label+"next clean inventory can recover").c_str(),admit(currentPin())=="opened" && untouched(1));
+                        }
+                        ph::Discovery lateEmpty;
+                        ph::Discovery newer;newer.visit(bt.c_str());newer.finish(true);
+                        const auto stable=currentPin();
+                        lateEmpty.finish(true);
+                        check("Dual DSX inventory late empty cannot interrupt a later confirmed pad",
+                            ph::offered && ph::ticket==stable.readOnly && stable.current() && ph::discoveryState==2);
+                        scan(0);
+                        ph::Discovery staleFirst;staleFirst.visit(bt.c_str());
+                        scan(2);staleFirst.finish(true);
+                        check("Dual DSX inventory initial ambiguity fences an older success with no prior grant",
+                            !ph::offered && !ph::eligible() && ph::discoveryState==3);
+                        scan(1);
+                        auto cross=currentPin();
+                        const auto crossResult=std::string_view(ph::start(cross,bt,"YMCC",
+                            [&](const auto&,auto& out){out=observed;return true;},
+                            [&](auto& out){out=baseline;++g_hidResolveCacheGeneration;return true;},
+                            [&](const auto&){++nOpens;return true;}));
+                        check("Dual DSX inventory retirement inside proof cannot reopen with cached hint",
+                            crossResult=="retired" && !currentPin().current() && nOpens==1 && !fg::outstanding && writes==mutations);
+                        g_hidResolveCacheGeneration=savedGeneration;
+                        scan(0);scan(1);pin.readOnly=ph::ticket.load();
+                        check("Dual DSX inventory restore original synthetic session",pin.current() && !opens);
+                    }
+                    check("Dual DSX disappearing device during visibility check cannot open",
+                        std::string_view(ph::start(pin,bt,"YMCC",
+                            [&](const auto&,auto& out){out=observed;return true;},
+                            [&](auto& out){out=visible;scan(0);return true;},
+                            [&](const auto&){++opens;return true;}))=="retired" && !opens);
+                    scan(1);pin.readOnly=ph::ticket.load();
+                    allowed=false;
+                    check("Dual DSX failed open has no input or duty",attempt()=="open-failed" && !sd::available && !fg::outstanding);
+                    allowed=true;
+                    check("Dual DSX exact two hidden paths start read only, not a pad yet",
+                        attempt()=="opened" && opens==2 && !sd::available && !sd::publishedRevision);
+                    const auto dsxPipe=pipe+L".dsx";
+                    io.device=CreateNamedPipeW(dsxPipe.c_str(),PIPE_ACCESS_INBOUND|FILE_FLAG_FIRST_PIPE_INSTANCE|FILE_FLAG_OVERLAPPED,
+                        PIPE_TYPE_BYTE|PIPE_READMODE_BYTE|PIPE_WAIT|PIPE_REJECT_REMOTE_CLIENTS,1,4096,4096,0,nullptr);
+                    client=io.device!=INVALID_HANDLE_VALUE ? CreateFileW(dsxPipe.c_str(),GENERIC_WRITE,0,nullptr,
+                        OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr) : INVALID_HANDLE_VALUE;
+                    r.pin=pin;r.reports=0;
+                    io.ovEvent=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+                    io.buf.resize(78);io.bound=client!=INVALID_HANDLE_VALUE && io.ovEvent;
+                    reader::work=true;r.floor=GetTickCount64();reader::pump();
+                    auto deliver=[&](BYTE key) {
+                        bytes[5]=key;
+                        const bool ok=io.readPending && client!=INVALID_HANDLE_VALUE && WriteFile(client,bytes,78,&written,nullptr)
+                            && written==78 && WaitForSingleObject(io.ovEvent,1000)==WAIT_OBJECT_0;
+                        reader::pump();return ok;
+                    };
+                    check("Dual DSX first actual neutral completion without Raw Input",
+                        deliver(8) && sd::last.readOnly==pin.readOnly && !sd::last.device && !sd::last.pad.wButtons);
+                    {
+                        const auto focus=g_focusIsolationPrepared.exchange(true);
+                        const auto barrier=g_inputReleaseRequired.exchange(false);
+                        const auto ui=[&] {
+                            ++sd::taps::visit;
+                            ExternalPriorityGamepadUiScope scope;
+                            if(!scope.sony || !scope.dual.readOnly || g_curW)return WORD{0xffff};
+                            return sd::taps::take(scope.dual.revision,scope.dual.tick,
+                                {sonyDualUiWindowEpoch(),g_summonGeneration,1},GetTickCount64());
+                        };
+                        check("Dual tap DSX read-only baseline",!ui());
+                        check("Dual tap DSX short cross through pending read",deliver(0x28) && deliver(8) &&
+                            ui()==XINPUT_GAMEPAD_A && !ui() && !sd::last.pad.wButtons);
+                        check("Dual tap DSX no grant or write",!sd::publishedRevision && !sd::virtualRevision &&
+                            !sd::feedback::attached && !fg::outstanding && !sd::desktop::preferred() &&
+                            !sd::candidate("dualsense-edge",false,true,false,intent));
+                        check("Dual tap DSX short direction through pending read",deliver(6) && deliver(8) &&
+                            ui()==XINPUT_GAMEPAD_DPAD_LEFT && !ui() && !sd::last.device);
+                        for(bool click:{true,false}) {
+                            const auto label=std::string("Dual pad-click DSX ")+(click?"touchpad ":"trigger ");
+                            bytes[click?7:6]=click?2:4;
+                            check((label+"modified baseline cannot arm").c_str(),deliver(8) && !ui() &&
+                                !sd::taps::pending.revision && !sd::last.surface.full && !sd::last.surface.click &&
+                                !sd::last.surface.triggers.pressed && !sd::publishedRevision);
+                            bytes[click?7:6]=0;
+                            check((label+"no inferred press across release").c_str(),deliver(0x28) && deliver(8) && !ui());
+                            check((label+"next clean tap survives once").c_str(),deliver(0x28) && deliver(8) &&
+                                ui()==XINPUT_GAMEPAD_A && !ui() && !sd::publishedRevision && !sd::virtualRevision);
+                        }
+                        sd::taps::pending={};g_focusIsolationPrepared=focus;g_inputReleaseRequired=barrier;
+                    }
+                    const auto savedClock=g_gpdPreHostFixtureTick;
+                    {
+                        const auto oldFrame=sd::last;const auto oldCount=r.reports;
+                        const auto oldSessions=reader::completedSessions.load();
+                        g_gpdPreHostFixtureTick=r.floor+51;
+                        check("Dual reader gap prehidden expires without borrowing a Raw handle",
+                            deliver(0x28) && !sd::fresh(sd::last,GetTickCount64(),generation,3) &&
+                            !sd::publishedRevision && reader::work && io.readPending && r.reports==oldCount);
+                        g_gpdPreHostFixtureTick+=8;
+                        check("Dual reader gap prehidden post-discard held cannot arm",
+                            deliver(0x28) && !sd::fresh(sd::last,GetTickCount64(),generation,3) && !sd::publishedRevision);
+                        g_gpdPreHostFixtureTick+=8;
+                        bytes[6]=8;bytes[9]=2; // validated ID 1: R2 bit and low pressure
+                        check("Dual reader gap grip prehidden does not advance early",
+                            deliver(8) && r.pin.gap && sd::last.revision==oldFrame.revision && r.reports==oldCount &&
+                            !sd::fresh(sd::last,GetTickCount64(),generation,3) && !sd::publishedRevision && !sd::virtualRevision);
+                        bytes[6]=bytes[9]=0;
+                        bytes[7]=2;g_gpdPreHostFixtureTick+=8;
+                        check("Dual pad-click DSX held during a gap cannot rearm",
+                            deliver(8) && r.pin.gap && sd::last.revision==oldFrame.revision && r.reports==oldCount &&
+                            !sd::publishedRevision && !sd::virtualRevision);
+                        bytes[7]=0;
+                        g_gpdPreHostFixtureTick+=8;
+                        check("Dual reader gap prehidden new neutral is only a read-only source",
+                            deliver(8) && sd::last.revision>oldFrame.revision && !sd::last.device &&
+                            sd::last.readOnly==oldFrame.readOnly && !sd::last.pad.wButtons && !sd::publishedRevision &&
+                            sd::fresh(sd::last,GetTickCount64(),generation,3) &&
+                            !sd::candidate("dualsense-edge",false,true,false,intent) && !fg::source(sd::last.revision) &&
+                            reader::completedSessions==oldSessions && writes==mutations);
+                    }
+                    const auto rev=sd::last.revision;
+                    check("Dual DSX new button retains same binding",deliver(0x28) && rev==sd::last.revision);
+                    {ExternalPriorityGamepadUiScope scope;
+                        check("Dual DSX control YMCC without fake slot",scope.sony && scope.slot()==4 && g_curW==XINPUT_GAMEPAD_A);}
+                    check("Dual DSX mouse proof, no virtual or foreground grant",
+                        sd::currentReport(rev,sd::last.tick,GetTickCount64()) && !sd::publishedRevision &&
+                        !sd::candidate("dualsense-edge",false,true,false,intent) && !fg::source(rev) &&
+                        !sd::desktop::preferred() && !sd::desktop::begin(rev));
+                    auto borrowed=sd::last;
+                    check("Dual DSX stale frame discarded",!sd::fresh(borrowed,borrowed.tick+51,generation,3));
+                    g_externalPrioritySourceMask=1;
+                    check("Dual DSX other external slot wins",!r.pin.current() && !sd::currentReport(rev,borrowed.tick,GetTickCount64()));
+                    g_externalPrioritySourceMask=0;
+                    ++g_externalPriorityRevision;
+                    check("Dual DSX old policy loses grant",!r.pin.current());
+                    g_externalPriorityRevision=priorityEpoch;
+                    g_gpdPreHostFixtureTick=savedClock;
+                    bytes[5]=8;emit();reader::pump();
+                    if(reader::work && io.closing && io.ovEvent){WaitForSingleObject(io.ovEvent,1000);reader::pump();}
+                    check("Dual DSX raw return retires direct reader and cannot replay down",
+                        !reader::work && !sd::last.direct && !sd::last.readOnly && !sd::last.pad.wButtons && !r.pin.owner());
+                    if(client!=INVALID_HANDLE_VALUE)CloseHandle(client);
+                    scan(0);
+                    check("Dual DSX withdrawal cannot resurrect reader or modify hidden paths",
+                        !ph::offered && !pin.current() && visible.hidden==baseline.hidden && writes==mutations && !fg::outstanding);
+                    check("Dual DSX coarse lifecycle events only",nativeLifecycleEventIsBase("sony-dual-prehidden") &&
+                        nativeLifecycleEventIsBase("sony-dual-probe") && !nativeLifecycleEventIsBase("sony-dual-report"));
+                    g_externalPriorityPolicyEnabled=oldPolicy;g_externalPrioritySourceMask=oldMask;
+                }
+            }
+            {
+                const auto machine=g_machineIdentity;
+                const auto mode=g_mousePolicyMode.exchange(2);
+                const auto priority=g_externalPriorityPolicyEnabled.exchange(true);
+                const auto backend=g_desktopMouseBackendSelected.exchange(true);
+                for(int board=0;board<3;++board) {
+                    g_machineIdentity.resolved=true;
+                    g_machineIdentity.family=board==0?YmccFamily::AsusRogAllyXClassic:board==1?YmccFamily::Gpd:YmccFamily::MsiClaw;
+                    g_machineIdentity.product=board==0?"RC72LA":board==1?"G1618-05":"MS-1T91";
+                    g_machineIdentity.manufacturer=board==0?"ASUSTeK COMPUTER INC.":board==1?"GPD":"MICRO-STAR INTERNATIONAL CO., LTD.";
+                    g_machineIdentity.deviceClass=board==0?"HandheldCompanion.Devices.ROGAllyX":
+                        board==1?"HandheldCompanion.Devices.GPDWin5":"HandheldCompanion.Devices.Claw";
+                    const auto tag="Dual desktop "+g_machineIdentity.product+" ";
+                    emit();
+                    check((tag+"requires exclusive input and a new proof").c_str(),nativeDesktopMouseSupported() &&
+                        nativeDesktopMouseState()==1 && !nativeDesktopMouseClaimOutput() && fg::source(sd::last.revision));
+                    namespace dm=ymcc::desktopMouse;
+                    namespace desk=ymcc::sonydual::desktop;
+                    const auto rev=sd::last.revision;
+                    const auto before=mutations;
+                    const auto verify=[&](const char* key,bool ok){check((tag+key).c_str(),ok);};
+                    g_externalPriorityPolicyEnabled=false;
+                    verify("priority off preserves original gate",!desk::preferred() && !desk::begin(rev));
+                    g_externalPriorityPolicyEnabled=true;
+                    g_externalPrioritySourceMask=1;
+                    verify("external Xbox wins",!desk::preferred() && !desk::begin(rev));
+                    g_externalPrioritySourceMask=0;
+                    g_realStickTest.virtualTargetEnabled=true;
+                    verify("virtual intent wins",!desk::preferred());
+                    g_realStickTest.virtualTargetEnabled=false;
+                    g_nativeDesktopMouseRequest.store(std::make_shared<NativeDesktopMouseRequest>());
+                    verify("no XUSB borrowing",!desk::begin(rev) && !nativeDesktopMouseClaimOutput());
+                    g_nativeDesktopMouseRequest.store({});
+                    fg::lease.lastAttempt=0; // independent machines, no previous hide
+                    ymcc::mousePolicy::Context autoDesk{};
+                    autoDesk.desktopOnly=autoDesk.exclusiveDesktop=autoDesk.desktopDeckKnown=true;
+                    autoDesk.identityKnown=autoDesk.powerReady=true;autoDesk.exclusiveInput=1;
+                    const auto automatic=[&]{return ymcc::mousePolicy::decide(ymcc::mousePolicy::Mode::Auto,autoDesk).on;};
+                    autoDesk.xboxFseActive=true;
+                    verify("Auto FSE blocks desktop",!automatic());
+                    autoDesk.xboxFseActive=false;autoDesk.game=true;
+                    verify("Auto game blocks desktop",!automatic());
+                    autoDesk.game=false;autoDesk.ymcc=true;
+                    verify("YMCC presentation blocks desktop",!automatic());
+                    autoDesk.ymcc=false;
+                    verify("fresh exact source only",automatic() && !desk::begin(rev+1) && desk::begin(rev));
+                    g_nativeDesktopMouseVisibilityEpoch.fetch_add(1);
+                    Sleep(80);emit();fg::maintain();
+                    verify("unpaid XUSB return blocks Sony",!fg::outstanding && mutations==before && !nativeDesktopMouseClaimOutput());
+                    g_nativeDesktopMouseVisibilityEpoch.fetch_add(1);
+                    Sleep(80);emit();fg::maintain();
+                    verify("verified hide still requires post-hide report",mutations==before+1 && fg::lease.confirmed &&
+                        fg::lease.mouse && desk::owing && state.hidden.size()==2 && !nativeDesktopMouseClaimOutput());
+                    Sleep(80);emit();fg::maintain();
+                    check((tag+"verified Sony can claim without XUSB").c_str(),
+                        nativeDesktopMouseState()==2 && nativeDesktopMouseClaimOutput() && !g_nativeDesktopMouseRequest.load());
+                    const auto session=g_desktopMouseFeedSession.fetch_add(2)+2;
+                    g_desktopMouseFeeding=true;
+                    g_desktopMousePower.generation=3;
+                    g_desktopMouseContext.exclusiveDesktop=true;
+                    dm::Mapper mapper;
+                    std::vector<dm::Event> events;
+                    const auto send=[&](dm::Event e){events.push_back(e);return 1;};
+                    dm::Frame offered;
+                    const auto sample=[&](BYTE b){
+                        bytes[5]=b;emit();
+                        // The report can arrive after the Xbox probe's start timestamp.
+                        desktopMouseOfferInput(1,false,{}, {},sd::last.tick-1,true,3,
+                            g_xinputTopologyEpoch.load(),g_xinputSlotIdentityEpoch.load(),session);
+                        auto batch=g_desktopMouseInbox.take();
+                        if(batch.size!=1 || batch.interrupted)return false;
+                        offered=batch.frames[0];
+                        return offered.source.kind==dm::SonyDualHid && offered.source.binding==rev &&
+                            desktopMouseSourceCurrent(offered) && mapper.frame(offered,dm::defaults(),false,send);
+                    };
+                    verify("held startup waits for neutral",sample(0x28) && events.empty());
+                    verify("neutral then Cross is a left click",sample(8) && sample(0x28) && events.size()==1 &&
+                        events[0].kind==dm::Event::Down && events[0].action==dm::LeftClick);
+                    auto wrong=offered;wrong.source.kind=dm::Xbox;wrong.source.slot=0;
+                    verify("no Xbox on Sony ticket",!desktopMouseSourceCurrent(wrong));
+                    wrong.source.kind=dm::MsiDinput;
+                    verify("no MSI on Sony ticket",!desktopMouseSourceCurrent(wrong));
+                    ++g_externalPriorityRevision;
+                    verify("retired priority rejects queued click",!desktopMouseSourceCurrent(offered) && !nativeDesktopMouseClaimOutput());
+                    --g_externalPriorityRevision;
+                    ++g_xinputTopologyEpoch;
+                    verify("topology invalidates claim",!desktopMouseSourceCurrent(offered) && !nativeDesktopMouseClaimOutput());
+                    --g_xinputTopologyEpoch;
+                    g_powerGeneration=4;
+                    verify("power revokes claim",!desktopMouseSourceCurrent(offered) && !nativeDesktopMouseClaimOutput());
+                    g_powerGeneration=3;
+                    ++g_sharedPowerSuspendSerial;
+                    verify("suspend revokes queued frame",!desktopMouseSourceCurrent(offered) && !nativeDesktopMouseClaimOutput());
+                    --g_sharedPowerSuspendSerial;
+                    verify("unpaid visibility denies JoyXoff",!desktopMouseJoyLaunchAllowed());
+                    if(board==1) {
+                        // A true ordinary UI demand can arrive during a mouse
+                        // click. No gap, second hide or remaining click authority.
+                        const auto n=snapshots;
+                        nativeDesktopMouseReturn();
+                        Sleep(80);emit();fg::observe(rev,true,GetTickCount64());fg::maintain();
+                        verify("same Sony UI takes verified hide without gap",fg::outstanding && fg::lease.confirmed &&
+                            !fg::lease.mouse && !desk::owing && state.hidden.size()==2 && mutations==before+1 &&
+                            snapshots==n+1 && fg::lease.revision==rev && !desktopMouseSourceCurrent(offered));
+                        fg::withdraw();
+                    }
+                    if(board==0) {
+                        fg::lease.checkAt=0;state.cloaking=false;
+                        Sleep(80);emit();fg::maintain();
+                        verify("readback loss revokes and returns without a repeated hide",!desktopMouseSourceCurrent(offered) &&
+                            !nativeDesktopMouseClaimOutput() && !fg::outstanding && !desk::preferred() && mutations==before+2);
+                        state.cloaking=true;
+                    }
+                    sd::publishedRevision=0;
+                    verify("disconnect invalidates queued frame",!desktopMouseSourceCurrent(offered) && !nativeDesktopMouseClaimOutput());
+                    verify("held release exactly once",mapper.reset(send) && mapper.reset(send) && events.size()==2 &&
+                        events.back().kind==dm::Event::Up && events.back().action==dm::LeftClick);
+                    g_desktopMouseFeeding=false;g_desktopMousePower={};g_desktopMouseContext={};
+                    nativeDesktopMouseReturn();fg::maintain();
+                    verify("confirmed return preserves other hidden records",!fg::outstanding && !desk::owing && !desk::pending.load() &&
+                        mutations==before+2 && state.hidden==foreign && !fspath::exists(fg::Marker::path()));
+                    sd::publishedRevision=rev;bytes[5]=8;emit();
+                    if(board==2) {
+                        fg::lease.lastAttempt=0;
+                        state.hidden.push_back(U2W(dualId.deviceInstanceId));
+                        verify("fresh request before hidden status known",desk::begin(rev));
+                        Sleep(80);emit();fg::maintain();
+                        verify("third-party hide never becomes a desktop grant",!desk::owing && !desk::preferred() &&
+                            !fg::outstanding && !nativeDesktopMouseClaimOutput() && mutations==before+2 && state.hidden.size()==2);
+                        nativeDesktopMouseReturn();state.hidden=foreign;
+                        fg::lease.lastAttempt=0;Sleep(80);emit();
+                        verify("second mouse session starts without stale grant",desk::begin(rev) && !nativeDesktopMouseClaimOutput());
+                        fg::maintain();
+                        const auto k=mutations;
+                        state.inverseRaw="on";Sleep(80);emit();fg::observe(rev,true,GetTickCount64());
+                        fg::maintain();
+                        verify("changed visibility cannot transfer to UI",k==before+3 && mutations==before+4 &&
+                            !desk::owing && !fg::outstanding && state.hidden==foreign && !nativeDesktopMouseClaimOutput());
+                        fg::withdraw();nativeDesktopMouseReturn();state.inverseRaw="off";
+                    }
+                }
+                g_machineIdentity=machine;g_externalPriorityPolicyEnabled=priority;
+                g_desktopMouseBackendSelected=backend;g_mousePolicyMode=mode;
+            }
+            // Real foreground owner and marker with the existing visibility
+            // seam. Only the physical collection is replaced by a local pipe.
+            {
+                namespace sr=ymcc::sonydual::reader;
+                using Mutation=InputHostVirtualIntentMutation;
+                const auto savedClock=g_gpdPreHostFixtureTick;
+                const auto prior=sd::last;
+                const auto priorSequence=sd::rawSequence;
+                const auto previousId=sd::identity;
+                const auto previousPin=sr::state.pin;
+                const auto previousSessions=sr::completedSessions.load();
+                const auto priorPublished=sd::publishedRevision.load();
+                const auto priorAvailable=sd::available.load();
+                const auto priorLight=Mutation::lightRevision.load();
+                const auto committed=fg::disabledCommits.load();
+                const auto originalVisibility=g_msiNativeForegroundTestIo.visibility;
+                const auto priorMask=g_externalPrioritySourceMask.exchange(0);
+                const auto priorPriority=g_externalPriorityPolicyEnabled.exchange(true);
+                g_gpdPreHostFixtureTick=GetTickCount64()+2000;
+                unsigned caseId=0;
+                for(unsigned pid:{0x05c4u,0x09ccu,0x0ce6u,0x0df2u})for(bool bt:{false,true}){
+                    ++caseId;
+                    const auto tag="Dual OFF "+std::to_string(pid)+(bt?" BT ":" USB ");
+                    auto verify=[&](const char* label,bool ok){check((tag+label).c_str(),ok);};
+                    auto id=dualId;id.productId=static_cast<USHORT>(pid);
+                    id.dualLink=bt?sd::Link::bluetooth:sd::Link::usb;
+                    char family[48]{};
+                    sprintf_s(family,bt?"_VID&0002054C_PID&%04X":"VID_054C&PID_%04X",pid);
+                    id.deviceInstanceId=std::string(bt?"HID\\{00001124-0000-1000-8000-00805F9B34FB}":"HID\\")+family+"\\A";
+                    id.baseContainerDeviceInstanceId=std::string(bt?"BTHENUM\\{00001124-0000-1000-8000-00805F9B34FB}":"USB\\")+family+"\\A";
+                    g_msiNativeForegroundTestIo.visibility=[&](const std::wstring& path,bool hide) {
+                        if(path!=U2W(id.deviceInstanceId))return false;
+                        ++mutations;
+                        if(hide)state.hidden.push_back(path);else std::erase(state.hidden,path);
+                        return true;
+                    };
+                    // Existing worker, visibility leaves only. A first query that returned no
+                    // snapshot must not exclude this pad until the UI closes. Negative readbacks,
+                    // attempts that reached a write, and stale tickets are different cases.
+                    for(const std::string fault:{"recovered","unavailable","inverse","off","unlisted","foreign",
+                            "hidden-later","failed-write","light","intent","policy","expired","left","left-in-query","busy-query"}) {
+                        if(fault!="recovered" && (pid!=0x0ce6u || !bt))continue;
+                        const auto savedSnapshot=g_msiNativeForegroundTestIo.snapshot;
+                        const auto savedWrite=g_msiNativeForegroundTestIo.visibility;
+                        auto test=[&](const char* label,bool ok){
+                            check((tag+"first snapshot "+fault+" "+label).c_str(),ok);
+                        };
+                        const auto savedState=state;
+                        const auto priorPolicy=g_externalPriorityRevision.load();
+                        const auto oldIntent=g_inputHostVirtualIntentRevision.load();
+                        const auto oldLight=Mutation::lightRevision.load();
+                        unsigned queries=0,writes=0;
+                        const auto hidden=U2W(id.deviceInstanceId);
+                        const bool known=fault=="inverse" || fault=="off" || fault=="unlisted" || fault=="foreign";
+                        const bool writeFailed=fault=="failed-write";
+                        g_msiNativeForegroundTestIo.snapshot=[&](HidHideVisibilitySnapshot& out) {
+                            ++queries;out=state;
+                            if(queries==1 && known) {
+                                if(fault=="inverse")out.inverseRaw="on";
+                                if(fault=="off")out.cloaking=false;
+                                if(fault=="unlisted")out.applications.clear();
+                                if(fault=="foreign")out.hidden.push_back(hidden);
+                                return true;
+                            }
+                            if(queries==1 && !writeFailed){
+                                if(fault=="busy-query")g_gpdPreHostFixtureTick+=220;
+                                out={};return false;
+                            }
+                            if(queries==2 && fault=="unavailable"){out={};return false;}
+                            if(queries==2 && fault=="hidden-later")out.hidden.push_back(hidden);
+                            if(queries==2 && fault=="left-in-query")fg::withdraw();
+                            return true;
+                        };
+                        g_msiNativeForegroundTestIo.visibility=[&](const std::wstring& path,bool hide){
+                            ++writes;
+                            if(path!=hidden || writeFailed)return false;
+                            if(hide)state.hidden.push_back(path);else std::erase(state.hidden,path);
+                            return true;
+                        };
+                        g_gpdPreHostFixtureTick+=2200;
+                        sd::last=prior;sd::identity=id;sd::last.pid=pid;sd::last.link=id.dualLink;
+                        sd::last.device=raw->header.hDevice;sd::last.direct=false;sd::last.readOnly=0;
+                        sd::last.generation=generation;sd::available=true;
+                        const auto rev=sd::last.revision=10000+caseId;
+                        sd::publishedRevision=rev;
+                        auto beat=[&](unsigned delta,bool visible=true){
+                            g_gpdPreHostFixtureTick+=delta;sd::last.tick=GetTickCount64();
+                            fg::observe(rev,visible,GetTickCount64());fg::maintain();
+                        };
+                        beat(0);
+                        test("no duty on initial refusal",queries==(writeFailed?2u:1u) && writes==(writeFailed?1u:0u) &&
+                            !fg::outstanding && !fg::lease.owed && !fg::lease.confirmed && state.hidden==foreign &&
+                            !fspath::exists(fg::Marker::path()));
+                        for(unsigned i=0;i<9;++i)beat(100);
+                        test("no early probe",queries==(writeFailed?2u:1u) && !fg::outstanding);
+                        if(fault=="intent")g_inputHostVirtualIntentRevision+=2;
+                        if(fault=="policy")++g_externalPriorityRevision;
+                        if(fault=="light")++Mutation::lightRevision;
+                        const bool left=fault=="left";
+                        beat(fault=="expired"?1700:100,!left);
+                        const bool ok=fault=="recovered" || fault=="busy-query";
+                        const bool second=ok || fault=="unavailable" || fault=="hidden-later" || fault=="left-in-query";
+                        const auto count=ok?3u:second || writeFailed?2u:1u;
+                        test("only a fresh positive query may acquire",queries==count && writes==(ok || writeFailed?1u:0u) &&
+                            bool(fg::outstanding)==ok && fg::lease.owed==ok && fg::lease.confirmed==ok &&
+                            hidHideContainsPath(state.hidden,id.deviceInstanceId)==ok && fspath::exists(fg::Marker::path())==ok);
+                        const bool withdrawn=left || fault=="left-in-query";
+                        for(unsigned i=0;i<16;++i)beat(100,!withdrawn);
+                        test("no retry loop or repeated write",queries==count && writes==(ok || writeFailed?1u:0u) &&
+                            bool(fg::outstanding)==ok);
+                        beat(100,false);
+                        test("release only own collection",state.hidden==foreign && writes==(ok?2u:writeFailed?1u:0u) &&
+                            !fg::lease.owed && !fg::outstanding && !fspath::exists(fg::Marker::path()));
+                        g_externalPriorityRevision=priorPolicy;g_inputHostVirtualIntentRevision=oldIntent;
+                        Mutation::lightRevision=oldLight;state=savedState;
+                        g_msiNativeForegroundTestIo.snapshot=savedSnapshot;g_msiNativeForegroundTestIo.visibility=savedWrite;
+                    }
+                    const auto changes=mutations,reads=snapshots;
+                    g_gpdPreHostFixtureTick+=2200;
+                    sd::last=prior;sd::identity=id;sd::last.pid=pid;sd::last.link=id.dualLink;
+                    sd::last.device=raw->header.hDevice;sd::last.direct=false;sd::last.readOnly=0;
+                    sd::last.generation=generation;sd::last.tick=GetTickCount64();
+                    const auto revision=sd::last.revision=500+caseId;
+                    sd::available=true;sd::publishedRevision=revision;
+                    fg::observe(revision,true,GetTickCount64());fg::maintain();
+                    verify("owns initial collection",fg::lease.confirmed && fg::outstanding && mutations==changes+1 &&
+                        state.hidden.size()==2 && snapshots==reads+2);
+                    auto& r=sr::state;auto& io=r.io;
+                    r.pin={};r.pin.raw=sd::last.device;r.pin.id=id;r.pin.power=3;r.pin.revision=revision;
+                    r.pin.intent=g_inputHostVirtualIntentRevision.load();r.pin.generation=generation;
+                    r.pin.sequence=sd::rawSequence;r.pin.publication=sd::last.publication;
+                    const auto channel=std::wstring(L"\\\\.\\pipe\\YMCC.SonyOff.")+
+                        std::to_wstring(GetCurrentProcessId())+L"."+std::to_wstring(caseId);
+                    io.device=CreateNamedPipeW(channel.c_str(),PIPE_ACCESS_INBOUND|FILE_FLAG_FIRST_PIPE_INSTANCE|FILE_FLAG_OVERLAPPED,
+                        PIPE_TYPE_BYTE|PIPE_READMODE_BYTE|PIPE_WAIT|PIPE_REJECT_REMOTE_CLIENTS,1,4096,4096,0,nullptr);
+                    HANDLE feed=io.device==INVALID_HANDLE_VALUE?INVALID_HANDLE_VALUE:CreateFileW(channel.c_str(),
+                        GENERIC_WRITE,0,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+                    io.ovEvent=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+                    const DWORD n=bt?78:64;
+                    io.buf.resize(n);io.bound=feed!=INVALID_HANDLE_VALUE && io.ovEvent;
+                    sr::work=true;r.floor=GetTickCount64();r.reports=0;sr::pump();
+                    fg::lease.readerTried=true;sr::confirmUi(fg::lease.ordinary,id);
+                    auto packet=[&](BYTE key) {
+                        BYTE frame[78]{};frame[0]=1;
+                        frame[1]=frame[2]=frame[3]=frame[4]=128;
+                        frame[(bt||sd::ds4(pid))?5:8]=key;
+                        DWORD written{};
+                        return io.readPending && feed!=INVALID_HANDLE_VALUE && WriteFile(feed,frame,n,&written,nullptr) &&
+                            written==n && WaitForSingleObject(io.ovEvent,1000)==WAIT_OBJECT_0;
+                    };
+                    auto step=[&](BYTE key) {
+                        const bool ok=packet(key);g_gpdPreHostFixtureTick+=8;sr::pump();return ok;
+                    };
+                    verify("pending reader supplies initial UP",step(8) && r.pin.ordinary.revision==revision &&
+                        sd::last.direct && !sd::last.pad.wButtons && r.reports==1);
+                    const auto tick=sd::last.tick;
+                    const auto oldIntent=r.pin.intent;
+                    {
+                        const Mutation edit(false);
+                        verify("queued DOWN stays on original operation",packet(0x28));
+                        sr::pump();
+                        verify("no report and no cancellation while writing",r.reports==1 && sd::last.tick==tick &&
+                            io.readPending && sr::work && !io.closing && !sd::last.pad.wButtons);
+                        fg::disabledPublished();
+                    }
+                    g_gpdPreHostFixtureTick+=8;sr::pump();sr::pump();
+                    verify("prior DOWN discarded through empty queue",io.readPending && sr::work && !r.pin.discardUntilPending &&
+                        r.pin.intent==oldIntent+2 && r.reports==1 && !sd::last.pad.wButtons && sd::last.tick==tick);
+                    verify("first fresh press reaches the same UI",step(0x28) && sd::last.revision==revision &&
+                        sd::last.pad.wButtons==XINPUT_GAMEPAD_A && r.reports==2);
+                    verify("fresh release reaches the same UI",step(8) && !sd::last.pad.wButtons && r.reports==3);
+                    for(int i=0;i<6;++i)step(8);
+                    fg::observe(revision,true,GetTickCount64());fg::maintain();
+                    verify("no hide churn and no extra query",fg::outstanding && fg::lease.confirmed && fg::lease.settingsKept==1 &&
+                        fg::lease.intent==oldIntent+2 && snapshots==reads+2 && mutations==changes+1 && state.hidden.size()==2);
+                    const auto stamp=r.pin.ordinary;
+                    const auto deny=[&]{return stamp.check(revision,oldIntent+2,GetTickCount64())==fg::Continuation::retire;};
+                    ++g_externalPriorityRevision;verify("policy change rejected",deny());--g_externalPriorityRevision;
+                    ++g_sharedPowerSuspendSerial;verify("suspend rejected",deny());--g_sharedPowerSuspendSerial;
+                    g_externalPrioritySourceMask=1;verify("external Xbox owner rejected",deny());g_externalPrioritySourceMask=0;
+                    g_controllerFrontendIsolationEnabled=false;verify("isolation off rejected",deny());g_controllerFrontendIsolationEnabled=true;
+                    fg::withdraw();verify("Steam light or UI return rejected",deny());fg::observe(revision,true,GetTickCount64());
+                    verify("wrong revision rejected",stamp.check(revision+1,oldIntent+2,GetTickCount64())==fg::Continuation::retire);
+                    verify("expired heartbeat rejected",stamp.check(revision,oldIntent+2,GetTickCount64()+351)==fg::Continuation::retire);
+                    if(caseId==1){const Mutation interrupted(false);}
+                    if(caseId==2){const Mutation nested(false);const Mutation inner(false);fg::disabledPublished();}
+                    if(caseId==3){const Mutation malformed(true);}
+                    if(caseId==4){const Mutation enabled(true);}
+                    if(caseId==5){const Mutation reset;}
+                    if(caseId==6){const Mutation off(false);fg::disabledPublished();fg::withdraw();}
+                    if(caseId==7){const Mutation off(false);fg::disabledPublished();g_gpdPreHostFixtureTick+=51;}
+                    if(caseId==8){const Mutation off(false);fg::disabledPublished();sr::removed(sd::last.device);}
+                    sr::pump();
+                    if(io.closing && io.ovEvent){WaitForSingleObject(io.ovEvent,1000);sr::pump();}
+                    verify("interrupted or retired writer cannot rescue reader",!sr::work && !io.readPending &&
+                        io.device==INVALID_HANDLE_VALUE && !sd::publishedRevision);
+                    if(feed!=INVALID_HANDLE_VALUE)CloseHandle(feed);
+                    fg::withdraw();fg::maintain();
+                    verify("exactly one return with unrelated hidden records intact",!fg::outstanding &&
+                        !fg::lease.owed && mutations==changes+2 && state.hidden==foreign &&
+                        snapshots==reads+4 && !fspath::exists(fg::Marker::path()));
+                }
+                // A short RawInput return can cancel an already productive hidden
+                // reader and then go quiet again without changing HID generation.
+                const auto savedProcess=g_inputHostProcess;
+                const auto savedEpoch=g_inputHostEpoch;
+                const auto savedMirror=g_inputHostEpochMirror.load();
+                const auto savedRun=g_inputHostRunId;
+                const auto savedPrepared=g_inputHostPrepared,savedNeutral=g_inputHostNeutralized;
+                const auto savedMatch=g_inputHostRequestedPersonaMatchesBound.load();
+                const auto savedJournal=g_hidHideVisibilityJournal;
+                const auto savedSnapshot=g_msiNativeForegroundTestIo.snapshot;
+                const auto savedLease=sd::lease;
+                const auto savedHost=sd::host.load(),savedVirtual=sd::virtualRevision.load();
+                const bool savedVerified=sd::visibilityVerified.load();
+                const auto yieldMachine=g_machineIdentity;
+                const auto yieldMode=g_mousePolicyMode.load();
+                const auto yieldBackend=g_desktopMouseBackendSelected.load();
+                for(unsigned fault=0;fault<=8;++fault)
+                for(unsigned pid:{0x05c4u,0x09ccu,0x0ce6u,0x0df2u})for(bool bt:{false,true})for(int lane=0;lane<5;++lane){
+                    const bool hosted=lane==1,mouse=lane>=2;
+                    if(hosted && sd::ds4(pid))continue;
+                    if(fault && (pid!=0x0ce6u || (mouse && (fault!=2 || !bt))))continue;
+                    if(mouse){
+                        g_mousePolicyMode=2;g_desktopMouseBackendSelected=true;
+                        g_machineIdentity.resolved=true;
+                        g_machineIdentity.family=lane==2?YmccFamily::AsusRogAllyXClassic:lane==3?YmccFamily::Gpd:YmccFamily::MsiClaw;
+                        g_machineIdentity.product=lane==2?"RC72LA":lane==3?"G1618-05":"MS-1T91";
+                        g_machineIdentity.manufacturer=lane==2?"ASUSTeK COMPUTER INC.":lane==3?"GPD":"MICRO-STAR INTERNATIONAL CO., LTD.";
+                        g_machineIdentity.deviceClass=lane==2?"HandheldCompanion.Devices.ROGAllyX":
+                            lane==3?"HandheldCompanion.Devices.GPDWin5":"HandheldCompanion.Devices.Claw";
+                    }
+                    const auto tag="Dual yield "+std::to_string(pid)+(bt?" BT ":" USB ")+
+                        (mouse?"mouse "+g_machineIdentity.product+" ":hosted?"Edge ":"UI ")+
+                        (fault?"fault-"+std::to_string(fault)+" ":"");
+                    auto verify=[&](const char* label,bool ok){check((tag+label).c_str(),ok);};
+                    auto id=dualId;id.productId=static_cast<USHORT>(pid);id.dualLink=bt?L::bluetooth:L::usb;
+                    char family[48]{};
+                    sprintf_s(family,bt?"_VID&0002054C_PID&%04X":"VID_054C&PID_%04X",pid);
+                    id.deviceInstanceId=std::string(bt?"HID\\{00001124-0000-1000-8000-00805F9B34FB}":"HID\\")+family+"\\A";
+                    id.baseContainerDeviceInstanceId=std::string(bt?"BTHENUM\\{00001124-0000-1000-8000-00805F9B34FB}":"USB\\")+family+"\\A";
+                    const auto revision=uint64_t(800+(++caseId));
+                    const auto epoch=hosted?revision+1000:0;
+                    const auto changes=mutations;
+                    g_gpdPreHostFixtureTick+=2200;
+                    sd::last=prior;sd::identity=id;sd::last.pid=pid;sd::last.link=id.dualLink;
+                    sd::last.device=raw->header.hDevice;sd::last.direct=false;sd::last.readOnly=0;
+                    sd::last.generation=generation;sd::last.tick=GetTickCount64();sd::last.revision=revision;
+                    sd::available=true;sd::publishedRevision=revision;
+                    state.hidden=foreign;
+                    g_msiNativeForegroundTestIo.visibility=[&](const std::wstring& path,bool hide) {
+                        if(hosted || path!=U2W(id.deviceInstanceId))return false;
+                        ++mutations;
+                        if(hide)state.hidden.push_back(path);else std::erase(state.hidden,path);
+                        return true;
+                    };
+                    if(hosted) {
+                        g_inputHostEpoch=epoch;g_inputHostEpochMirror=epoch;g_inputHostProcess=HANDLE(raw);
+                        g_inputHostPrepared=true;g_inputHostNeutralized=true;g_inputHostRequestedPersonaMatchesBound=true;
+                        g_inputHostRunId="sony-yield";sd::lease={id,3,g_inputHostVirtualIntentRevision.load(),0};
+                        sd::host=epoch;sd::visibilityVerified=true;
+                        auto& j=g_hidHideVisibilityJournal;
+                        j={};j.active=true;j.physical=id;j.physicalSources={id};j.transactionId=g_inputHostRunId;
+                        j.hiddenByUs={U2W(id.deviceInstanceId),U2W(id.baseContainerDeviceInstanceId)};
+                        state.hidden=j.hiddenByUs;
+                    }
+                    unsigned probes=0,opens=0;
+                    auto& r=sr::state;auto& io=r.io;
+                    HANDLE feed=INVALID_HANDLE_VALUE;
+                    const DWORD n=bt?78:64;
+                    sr::testPipe=[&](sr::Pin pin){
+                        if(sr::work || !pin.current() || !pin.owner() || !sd::same(id,pin.id) ||
+                           pin.epoch!=epoch || pin.revision!=revision || !oemHidReadCanBind(io,sr::name))return false;
+                        ++opens;
+                        const auto channel=std::wstring(L"\\\\.\\pipe\\YMCC.SonyYield.")+
+                            std::to_wstring(GetCurrentProcessId())+L"."+std::to_wstring(caseId)+L"."+std::to_wstring(opens);
+                        io.device=CreateNamedPipeW(channel.c_str(),PIPE_ACCESS_INBOUND|FILE_FLAG_FIRST_PIPE_INSTANCE|FILE_FLAG_OVERLAPPED,
+                            PIPE_TYPE_BYTE|PIPE_READMODE_BYTE|PIPE_WAIT|PIPE_REJECT_REMOTE_CLIENTS,1,4096,4096,0,nullptr);
+                        feed=io.device==INVALID_HANDLE_VALUE?INVALID_HANDLE_VALUE:CreateFileW(channel.c_str(),
+                            GENERIC_WRITE,0,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+                        io.ovEvent=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+                        io.buf.resize(n);io.bound=feed!=INVALID_HANDLE_VALUE && io.ovEvent;
+                        r.pin=std::move(pin);r.floor=r.opened=GetTickCount64();r.reports=0;sr::work=true;
+                        return io.bound;
+                    };
+                    auto injectUp=[&]{
+                        alignas(RAWINPUT) BYTE rawData[offsetof(RAWINPUT,data.hid.bRawData)+78]{};
+                        auto* sample=reinterpret_cast<RAWINPUT*>(rawData);
+                        sample->header=raw->header;sample->header.dwSize=sizeof(rawData);
+                        sample->data.hid.dwCount=1;sample->data.hid.dwSizeHid=n;
+                        auto* row=sample->data.hid.bRawData;
+                        row[0]=1;row[1]=row[2]=row[3]=row[4]=128;row[bt||sd::ds4(pid)?5:8]=8;
+                        if(!bt && !sd::ds4(pid))row[33]=row[37]=0x80;
+                        sd::capture(sample->header.hDevice,id,sample,sizeof(rawData),generation,DWORD(GetTickCount64()));
+                    };
+                    bool crossing=false;
+                    auto readback=[&](HidHideVisibilitySnapshot& s){
+                        ++probes;s=state;
+                        if(crossing){
+                            crossing=false;
+                            if(fault==1)injectUp();
+                            if(fault==2)s.applications.clear();
+                            if(fault==3)++g_externalPriorityRevision;
+                            if(fault==4)g_gpdPreHostFixtureTick+=200;
+                            if(fault==5)++g_hidResolveCacheGeneration;
+                        }
+                        return true;
+                    };
+                    g_msiNativeForegroundTestIo.snapshot=readback;
+                    auto worker=[&](int elapsed){
+                        g_gpdPreHostFixtureTick+=elapsed;
+                        if(hosted)sd::maintainReaderWith(readback);
+                        else {fg::observe(revision,!mouse,GetTickCount64());fg::maintain();}
+                        sr::pump();
+                    };
+                    bool invalidContacts=false;
+                    BYTE gripMask=0,gripPressure=0,padClick=0;
+                    auto queue=[&](BYTE key){
+                        BYTE row[78]{};row[0]=1;row[1]=row[2]=row[3]=row[4]=128;
+                        row[bt||sd::ds4(pid)?5:8]=key;
+                        row[bt||sd::ds4(pid)?6:9]=gripMask;
+                        row[bt||sd::ds4(pid)?7:10]=padClick;
+                        row[bt||sd::ds4(pid)?8:5]=gripPressure;
+                        if(!bt && !sd::ds4(pid) && !invalidContacts)row[33]=row[37]=0x80;
+                        DWORD written{};
+                        return io.readPending && feed!=INVALID_HANDLE_VALUE && WriteFile(feed,row,n,&written,nullptr) &&
+                            written==n && WaitForSingleObject(io.ovEvent,1000)==WAIT_OBJECT_0;
+                    };
+                    auto step=[&](BYTE key){
+                        const bool sent=queue(key);g_gpdPreHostFixtureTick+=8;sr::pump();return sent;
+                    };
+                    auto handback=[&]{
+                        const bool sent=queue(0x28);
+                        g_gpdPreHostFixtureTick+=8;
+                        injectUp();
+                        sr::pump();
+                        if(io.closing && io.ovEvent){WaitForSingleObject(io.ovEvent,1000);sr::pump();}
+                        if(feed!=INVALID_HANDLE_VALUE){CloseHandle(feed);feed=INVALID_HANDLE_VALUE;}
+                        return sent && !sr::work && !io.readPending && !sd::last.direct && !sd::last.pad.wButtons &&
+                            sd::last.device==raw->header.hDevice && sd::last.revision==revision;
+                    };
+                    if(mouse)verify("requires fresh isolated source",sd::desktop::begin(revision) && !nativeDesktopMouseClaimOutput());
+                    worker(0);worker(70);
+                    if(fault==6)verify("no successful direct sample",opens==1 && io.readPending && !r.reports);
+                    else verify("exact initial direct reader",opens==1 && io.readPending && step(0x28) &&
+                        sd::last.direct && sd::last.pad.wButtons==XINPUT_GAMEPAD_A);
+                    verify("Raw UP retires pending direct DOWN",handback());
+                    const auto observations=probes;
+                    const auto originalMouse=fg::lease.mouse;
+                    worker(20);
+                    verify("no eager reopening",opens==1 && !sr::work && probes==observations);
+                    if(fault==7)sr::stop();
+                    crossing=true;
+                    worker(fault==8?260:60);
+                    if(fault==3 && !crossing)--g_externalPriorityRevision;
+                    if(fault==5 && !crossing)--g_hidResolveCacheGeneration;
+                    const bool recovered=opens==2 && probes==observations+1 && sr::work && io.readPending;
+                    if(fault) {
+                        verify("no re-open on crossed proof or invalid history",opens==1 && !sr::work &&
+                            ((fault<=5 && !crossing) || (fault>=6 && (hosted?probes==observations:true))));
+                        crossing=false;
+                        worker(70);
+                        verify("failed proof cannot replay",opens==1 && !sr::work);
+                    } else verify("second silence rechecks visibility and restores same reader",recovered);
+                    if(!fault && recovered) {
+                        verify("held key cannot restart shortcut",step(0x28) && !sd::last.direct && !sd::last.pad.wButtons && !r.reports);
+                        if(!bt && !sd::ds4(pid)) {
+                            invalidContacts=true;
+                            verify("invalid contact pair cannot serve as neutral",step(8) && !sd::last.direct && !r.reports);
+                            invalidContacts=false;
+                        }
+                        gripMask=4;gripPressure=1;
+                        verify("grip partial L2 cannot end handback",step(8) && r.pin.needNeutral && !r.reports && !sd::last.direct);
+                        gripMask=8;gripPressure=0;
+                        verify("grip digital R2 at zero cannot end handback",step(8) && r.pin.needNeutral && !r.reports && !sd::last.direct);
+                        gripMask=0;padClick=2;
+                        verify("pad-click held cannot end handback",step(8) && r.pin.needNeutral && !r.reports && !sd::last.direct);
+                        padClick=0;
+                        verify("new UP followed by fresh action",step(8) && sd::last.direct && !sd::last.pad.wButtons &&
+                            step(0x48) && sd::last.pad.wButtons==XINPUT_GAMEPAD_B);
+                        if(mouse)verify("same mouse lease proves the resumed input",originalMouse && fg::lease.mouse==originalMouse &&
+                            sd::desktop::owing && nativeDesktopMouseClaimOutput() && sd::desktop::allows(true,revision) &&
+                            !sd::desktop::allows(false,revision));
+                        verify("second return still drops queued DOWN",handback());
+                        const auto count=probes;
+                        worker(75);worker(75);
+                        verify("no open loop",opens==2 && probes==count && !sr::work);
+                    }
+                    sr::testPipe={};
+                    if(hosted) {
+                        sr::stop();
+                        sd::lease=savedLease;sd::host=savedHost;sd::visibilityVerified=savedVerified;
+                        sd::virtualRevision=savedVirtual;g_inputHostProcess=savedProcess;
+                        g_inputHostPrepared=savedPrepared;g_inputHostNeutralized=savedNeutral;
+                        g_inputHostRequestedPersonaMatchesBound=savedMatch;g_inputHostEpoch=savedEpoch;
+                        g_inputHostEpochMirror=savedMirror;g_inputHostRunId=savedRun;
+                        g_hidHideVisibilityJournal=savedJournal;state.hidden=foreign;
+                    } else {
+                        if(mouse)nativeDesktopMouseReturn();
+                        fg::withdraw();fg::maintain();
+                    }
+                    if(mouse){
+                        verify("no mouse authority after return",!sd::desktop::owing && !sd::desktop::pending.load() &&
+                            !nativeDesktopMouseClaimOutput());
+                        g_machineIdentity=yieldMachine;g_mousePolicyMode=yieldMode;g_desktopMouseBackendSelected=yieldBackend;
+                    }
+                    if(feed!=INVALID_HANDLE_VALUE)CloseHandle(feed);
+                    verify("no re-hide, original owner returned",mutations==changes+(hosted?0:2) && state.hidden==foreign &&
+                        !fg::outstanding && !fg::lease.owed && !sr::work && !io.closing && io.device==INVALID_HANDLE_VALUE);
+                    g_msiNativeForegroundTestIo.snapshot=savedSnapshot;
+                }
+                sr::state.pin=previousPin;sr::completedSessions=previousSessions;
+                g_msiNativeForegroundTestIo.visibility=originalVisibility;
+                sd::rawSequence=priorSequence;sd::identity=previousId;sd::last=prior;sd::available=priorAvailable;sd::publishedRevision=priorPublished;
+                g_inputHostVirtualIntentRevision=intent;Mutation::lightRevision=priorLight;fg::disabledCommits=committed;
+                g_externalPrioritySourceMask=priorMask;g_externalPriorityPolicyEnabled=priorPriority;
+                g_gpdPreHostFixtureTick=savedClock;
+            }
+            g_msiNativeForegroundTestIo=oldIo;g_realStickTest.virtualTargetPersona=oldPersona;
+            g_realStickTest.virtualTargetEnabled=oldVirtual;g_controllerFrontendIsolationEnabled=oldEnable;
+            g_inputCaptureStop=oldStop;
+            emit();
+            sd::Frame dual=sd::last;
+            check("Dual actual presentation model names",std::string_view(sd::model(dual.pid))=="DualSense" &&
+                std::string_view(sd::model(0x0df2))=="DualSense Edge" && std::string_view(sd::model(0x09cc))=="DualShock 4");
+            ymcc::DefaultSummonHold hold;
+            unsigned dispatches=0;
+            auto update=[&](uint64_t tick,const sd::Frame* f,uint64_t ordinary){
+                hold.update(tick,{3,sd::summonContinuity(f,ordinary),1,1,1,0},[&]{++dispatches;return true;});
+            };
+            update(1,&dual,15);update(200,&dual,90);update(251,&dual,130);update(500,&dual,200);
+            check("Dual LB+RB completes once across disconnected XInput reads",dispatches==1);
+            hold.release();update(550,&dual,1);++dual.revision;update(810,&dual,1);
+            check("Dual LB+RB cancelled on Sony replacement",dispatches==1);
+            hold.release();update(900,nullptr,20);update(1200,nullptr,21);
+            check("Dual ordinary XInput source change still cancels hold",dispatches==1);
+        }
+        const auto oldHost=g_inputHostEpochMirror.exchange(72);
+        sd::lease=owner;sd::visibilityVerified=true;sd::host=72;
+        sd::feedback::Pending pending;
+        sd::Effects right{};right.mask=4;right.data[0]=0x21;
+        right.data[1]=0x10;right.rumble=true;right.left=90;right.right=70;
+        pending.merge(right);
+        sd::Effects left{};left.mask=8;left.data[11]=0x26;
+        pending.merge(left);
+        const auto packetOut=sd::encodeEffects(0x0ce6,sd::Link::bluetooth,78,3,pending.next);
+        check("Dual coalesced rumble and independent trigger output",packetOut.size==78 &&
+            packetOut.bytes[3]==15 && packetOut.bytes[5]==70 && packetOut.bytes[6]==90 &&
+            packetOut.bytes[13]==0x21 && packetOut.bytes[24]==0x26);
+        pending.issued();
+        sd::feedback::Writer simulated;
+        simulated.state=pending;simulated.lastLive=500;
+        check("Dual missing ACK expires even with no new SUBMIT_FRAME",!simulated.expired(600) &&
+            simulated.expired(601) && simulated.needsRelease(601));
+        simulated.state={};
+        check("Dual idle has no actuator debt",!simulated.needsRelease(601));
+        pending.clearOutput();
+        const auto resetOut=sd::encodeEffects(0x0df2,sd::Link::usb,48,0,pending.next);
+        check("Dual neutral resets owned sides and rumble only",resetOut.size==48 && resetOut.bytes[1]==15 &&
+            !resetOut.bytes[3] && !resetOut.bytes[4] && resetOut.bytes[11]==5 && resetOut.bytes[22]==5);
+        pending.issued();pending.clearOutput();
+        check("Dual no repeated stop after release",!pending.dirty());
+        right.data[0]=0xff;pending.merge(right);
+        check("Dual invalid effects map to side release",pending.next.data[0]==5 && !pending.next.data[1]);
+        {
+            // Device leaf only is synthetic. Exercise the identical raw and direct
+            // decoders, typed wire serializer and the actual Sony lease gate.
+            const auto savedId=sd::identity;
+            const auto savedFrame=sd::last;
+            const auto savedV=sd::virtualRevision.load(),savedP=sd::publishedRevision.load();
+            const auto savedSequence=sd::rawSequence;
+            const auto savedBound=g_inputHostBoundPersona;
+            const auto savedNonce=g_inputHostStartupNonce,savedRun=g_inputHostRunId;
+            const auto savedEpoch=g_inputHostEpoch,savedHostPower=g_inputHostBoundPowerGeneration;
+            g_inputHostBoundPersona="dualsense-edge";g_inputHostStartupNonce="fixture-sony-touch-20261224";
+            g_inputHostRunId="sony-wire-fixture";g_inputHostEpoch=72;g_inputHostBoundPowerGeneration=3;
+            std::ofstream motionFixture(fspath::path(g_yemanccDataDir)/L"sony-motion-frames.jsonl");
+            unsigned motionFrames{};
+            std::ofstream fixture(fspath::path(g_yemanccDataDir)/L"sony-surface-frames.jsonl");
+            unsigned frames=0;
+            for(unsigned product:{0x0ce6u,0x0df2u})for(bool bt:{false,true}) {
+                const auto label=std::string("Dual surface ")+(bt?"BT ":"USB ")+std::to_string(product)+" ";
+                auto need=[&](const char* name,bool ok){check((label+name).c_str(),ok);};
+                const auto link=bt?L::bluetooth:L::usb;
+                const unsigned n=bt?78:64;
+                auto physical=dualId;
+                physical.productId=static_cast<USHORT>(product);physical.dualLink=link;
+                physical.sourcePath=label;
+                raw->data.hid.dwSizeHid=n;
+                memset(bytes,0,78);bytes[0]=bt?0x31:1;
+                auto* a=bytes+(bt?2:1);
+                a[0]=a[1]=a[2]=a[3]=128;a[7]=8;
+                auto point=[&](unsigned offset,int id,int x,int y) {
+                    a[offset]=static_cast<BYTE>(id);a[offset+1]=static_cast<BYTE>(x);
+                    a[offset+2]=static_cast<BYTE>((x>>8)|((y&15)<<4));a[offset+3]=static_cast<BYTE>(y>>4);
+                };
+                auto seal=[&]{if(bt){auto crc=sd::inputCrc(bytes);memcpy(bytes+74,&crc,4);}};
+                auto capture=[&]{seal();sd::capture(raw->header.hDevice,physical,raw,sizeof(packet),generation,GetTickCount());};
+                auto inactive=[&]{a[9]=0;point(32,0x81,4095,4095);point(36,0x82,4095,4095);capture();};
+                auto active=[&]{a[9]=0xf6;point(32,1,151,899);point(36,2,1919,0);capture();};
+                inactive();
+                sd::lease.id=physical;
+                sd::Frame f;
+                need("neutral raw read",sd::read(f) && f.surface.full && f.surface.validContacts && !f.surface.touching());
+                sd::SurfaceGate filter;
+                {
+                    // Physical pressure is not UI trigger state. Keep the
+                    // canonical deadzone and test the actual Edge wire fields.
+                    const auto oldStop=g_inputCaptureStop.exchange(false);
+                    const auto oldMatch=g_inputHostRequestedPersonaMatchesBound.exchange(true);
+                    const auto oldClock=g_gpdPreHostFixtureTick;
+                    g_gpdPreHostFixtureTick=f.tick;
+                    for(unsigned layout=0;layout<(bt?3u:1u);++layout) {
+                        const auto prefix="Dual pressure "+std::to_string(product)+(bt?" BT ":" USB ")+std::to_string(layout)+" ";
+                        auto verify=[&](const char* text,bool ok){check((prefix+text).c_str(),ok);};
+                        InputCaptureGamepadSnapshot src{};
+                        src.live=true;src.primarySlot=4;src.inputSource="sony-dual-hid";
+                        src.readPowerGeneration=3;src.readTopologyGeneration=5;src.readIdentityGeneration=7;
+                        src.readContextStable=true;src.readAttemptSequence=14;src.sonyRevision=f.revision;
+                        src.readStartedTick=src.readCompletedTick=f.tick;
+                        InputFrameSubmission input;
+                        input.ticket={72,3,intent,false};input.physicalSourceAdmitted=true;
+                        input.sample=inputHostFrameSubmissionSample(&src);
+                        sd::TriggerGate guard;
+                        const auto make=[&](BYTE left,BYTE right,unsigned pressed) {
+                            BYTE report[78]{};
+                            report[0]=bt && !layout?0x31:1;
+                            BYTE* body=report+(bt && !layout?2:1);
+                            body[0]=body[1]=body[2]=body[3]=128;body[layout?4:7]=8;
+                            body[layout?5:8]=BYTE(pressed);
+                            body[layout?7:4]=left;body[layout?8:5]=right;
+                            if(!layout){body[32]=body[36]=0x80;}
+                            if(bt && !layout){auto crc=sd::inputCrc(report);memcpy(report+74,&crc,4);}
+                            XINPUT_GAMEPAD current{};
+                            if(!sd::decode(product,link,report,layout==1?10:n,current,&src.sonySurface))
+                                throw std::runtime_error("invalid pressure fixture");
+                            src.pad=inputCanonicalizeGamepad(current);
+                        };
+                        const auto apply=[&](bool ready=true,bool editLeft=false,bool editRight=false,
+                                             std::string_view persona="dualsense-edge",uint64_t age=0){
+                            FocusFrameContent out{};
+                            out.rawLtByte=src.pad.bLeftTrigger;out.rawRtByte=src.pad.bRightTrigger;
+                            out.ltRaw=out.lt=out.rawLtByte/255.f;out.rtRaw=out.rt=out.rawRtByte/255.f;
+                            guard.merge(input,&src,persona,ready,f.tick+age,editLeft,editRight,out);
+                            return out;
+                        };
+                        const auto clean=[](const FocusFrameContent& c){return !c.rawLtByte && !c.rawRtByte && !c.ltRaw && !c.rtRaw;};
+                        const auto arm=[&]{make(0,0,0);apply();};
+                        make(11,9,12);
+                        verify("held on attach",clean(apply()));
+                        make(0,8,8);apply();make(11,9,12);
+                        auto out=apply();
+                        verify("sides release independently",out.rawLtByte==11 && !out.rawRtByte && !out.lt && !out.rt);
+                        arm();
+                        bool roundtrip=true,canonical=true;
+                        for(int l=0;l<256;++l) {
+                            const int r=255-l;
+                            make(BYTE(l),BYTE(r),(l?4:0)|(r?8:0));
+                            auto c=apply();
+                            roundtrip&=c.rawLtByte==l && c.rawRtByte==r && std::lround(c.ltRaw*255)==l && std::lround(c.rtRaw*255)==r;
+                            canonical&=src.pad.bLeftTrigger==(l<=30?0:l) && src.pad.bRightTrigger==(r<=30?0:r) &&
+                                c.lt==src.pad.bLeftTrigger/255.f && c.rt==src.pad.bRightTrigger/255.f;
+                        }
+                        verify("all paired analog levels",roundtrip);
+                        verify("UI and canonical thresholds stay intact",canonical);
+                        make(23,30,0);verify("no press bit no low signal",clean(apply()));
+                        make(23,30,12);out=apply(true,true);
+                        verify("calibrated side untouched",!out.rawLtByte && out.rawRtByte==30);
+                        verify("unblocked opposite side remains valid",!apply().rawLtByte);
+                        arm();make(13,23,12);
+                        verify("transport revoked and held on return",clean(apply(false))&&clean(apply()));
+                        arm();make(13,23,12);input.ticket.neutral=true;
+                        verify("semantic neutral",clean(apply()));input.ticket.neutral=false;
+                        verify("no cached press on return",clean(apply()));
+                        arm();make(13,23,12);++src.readAttemptSequence;
+                        verify("different read denied",clean(apply()));--src.readAttemptSequence;
+                        arm();make(13,23,12);
+                        verify("expired read denied",clean(apply(true,false,false,"dualsense-edge",51)));
+                        arm();make(13,23,12);
+                        verify("other persona denied",clean(apply(true,false,false,"elite")));
+                        arm();make(13,23,12);++input.ticket.intent;
+                        verify("different intent denied",clean(apply()));--input.ticket.intent;
+                        arm();make(13,23,12);src.connectedMask=1;
+                        verify("no borrowing Xbox slot",clean(apply()));src.connectedMask=0;
+                        arm();make(13,23,12);input.sourceNeutralized=true;
+                        verify("source retired",clean(apply()));input.sourceNeutralized=false;
+                        arm();make(13,23,12);src.sonySurface.triggers.known=false;
+                        verify("no data does not restore old values",clean(apply()));
+                        arm();make(0,0,12);verify("no invented pressure",clean(apply()));
+                    }
+                    sd::Surface other{};XINPUT_GAMEPAD pad4{};BYTE d4[64]{};d4[0]=1;d4[5]=8;d4[6]=12;d4[8]=8;d4[9]=12;
+                    check(("Dual pressure DS4 excluded "+label).c_str(),sd::decode(0x09cc,L::usb,d4,64,pad4,&other) && !other.triggers.known);
+                    g_gpdPreHostFixtureTick=oldClock;g_inputCaptureStop=oldStop;g_inputHostRequestedPersonaMatchesBound=oldMatch;
+                }
+                {
+                    // An unrelated chassis sample is deliberately nonzero. The Sony
+                    // wire must replace all six axes, or explicitly be neutral.
+                    const auto title=std::string("Dual IMU ")+(bt?"BT ":"USB ")+std::to_string(product)+" ";
+                    auto verify=[&](const char* text,bool ok){check((title+text).c_str(),ok);};
+                    const auto oldStop=g_inputCaptureStop.exchange(false);
+                    const auto oldMatch=g_inputHostRequestedPersonaMatchesBound.exchange(true);
+                    const auto oldSteam=g_realStickTest.steamControlled;
+                    const bool oldGyro=g_realStickTest.targetGyroEnabled,oldAction=g_realStickTest.motionEnabled;
+                    g_realStickTest.steamControlled=true;g_realStickTest.targetGyroEnabled=true;g_realStickTest.motionEnabled=true;
+                    const short values[]={-32768,32767,-1,8192,-4096,333};
+                    memcpy(a+15,values,sizeof(values));
+                    auto stamp=[&](uint32_t counter) {
+                        memcpy(a+27,&counter,4);capture();
+                        return sd::read(f);
+                    };
+                    InputCaptureGamepadSnapshot src{};
+                    src.live=true;src.primarySlot=4;src.inputSource="sony-dual-hid";
+                    src.readPowerGeneration=3;src.readTopologyGeneration=5;src.readIdentityGeneration=7;
+                    src.readContextStable=true;src.readAttemptSequence=40;
+                    InputFrameSubmission frame;
+                    frame.ticket={72,3,intent,false};frame.physicalSourceAdmitted=true;
+                    auto sync=[&] {
+                        src.sonyRevision=f.revision;src.sonySurface=f.surface;++src.readAttemptSequence;
+                        src.readStartedTick=src.readCompletedTick=f.tick;
+                        frame.sample=inputHostFrameSubmissionSample(&src);
+                    };
+                    FocusFrameContent out{};
+                    sd::motion::Session session{};
+                    const auto apply=[&](bool transport=true,std::string_view persona="dualsense-edge",uint64_t age=0) {
+                        out={};out.imuAdmitted=true;out.gyroX=200;out.gyroY=201;out.gyroZ=202;
+                        out.accelX=1.7;out.accelY=1.8;out.accelZ=1.9;
+                        out.qw=0.7;out.qx=0.5;out.qy=0.3;out.qz=0.1;
+                        sd::motion::compose(session,frame,&src,persona,transport,src.readStartedTick+age,out);
+                        sd::mergeSurface(filter,src.sonySurface,persona,72,src.sonyRevision,src.readStartedTick,
+                            src.readStartedTick+age,transport && !frame.ticket.neutral,out.touchpads,out.screenButtons);
+                    };
+                    const auto zero=[&] {
+                        return !out.imuAdmitted && !out.gyroX && !out.gyroY && !out.gyroZ &&
+                            !out.accelX && !out.accelY && !out.accelZ && out.qw==1 && !out.qx && !out.qy && !out.qz;
+                    };
+                    const auto match=[&] {
+                        return out.imuAdmitted && out.gyroX*16==values[0] && out.gyroY*16==values[1] &&
+                            out.gyroZ*16==values[2] && out.accelX*8192==values[3] &&
+                            out.accelY*8192==values[4] && out.accelZ*8192==values[5] &&
+                            out.qw==1 && !out.qx && !out.qy && !out.qz;
+                    };
+                    verify("baseline physical frame",stamp(0xffffffe0u));sync();apply();
+                    verify("one timestamp is not progression",zero());
+                    verify("valid second physical frame",stamp(0x1000));sync();apply();
+                    verify("same Sony axes and no chassis quaternion",match());
+                    {
+                        const auto savedConfig=g_realStickTest;
+                        const auto savedSource=src;
+                        const auto savedTicket=frame.ticket;
+                        const bool oldAuto=g_controllerAutoCalibrationRequested.exchange(false);
+                        g_realStickTest={};
+                        auto& cfg=g_realStickTest;
+                        cfg.enabled=cfg.virtualTargetEnabled=cfg.motionEnabled=cfg.motionActionEnabled=cfg.targetGyroEnabled=true;
+                        cfg.virtualTargetPersona="dualsense-edge";
+                        cfg.motionTriggerResolved=true;cfg.motionTrigger="lt";cfg.motionMode="on";
+                        cfg.axisInnerDeadzone=cfg.axisAntiDeadzone=0;cfg.gyroWeight=1.0;
+                        const auto prefix=std::string("Dual stick ")+(bt?"BT ":"USB ")+std::to_string(product)+" ";
+                        const auto expect=[&](const char* what,bool ok){check((prefix+what).c_str(),ok);};
+                        namespace sk=ymcc::sonydual::stick;
+                        namespace gm=ymcc::controller_motion;
+                        struct CPU {
+                            gm::RawSixAxes axes{};
+                            int mode{-1};unsigned processed{};
+                        };
+                        static unsigned opens{},closes{};
+                        const gm::Ops operations{
+                            []()->void*{++opens;return new CPU;},
+                            [](void* p){++closes;delete static_cast<CPU*>(p);},
+                            [](void* p,int mode){static_cast<CPU*>(p)->mode=mode;},
+                            [](void*,float,float,float,int){},
+                            [](void* p,float x,float y,float z,float ax,float ay,float az,float){
+                                auto& cpu=*static_cast<CPU*>(p);
+                                ++cpu.processed;cpu.axes={x,y,z,ax,ay,az};
+                            }};
+                        const gm::ReadOps reads{
+                            [](void* p,float* x,float* y,float* z){const auto& a=static_cast<CPU*>(p)->axes;*x=a.gx;*y=a.gy;*z=a.gz;},
+                            [](void* p,float* x,float* y,float* z){const auto& a=static_cast<CPU*>(p)->axes;*x=a.ax;*y=a.ay;*z=a.az;},
+                            [](void* p,float* x,float* y,float){const auto& a=static_cast<CPU*>(p)->axes;*x=a.gx;*y=a.gy;},
+                            [](void* p,float* x,float* y,float){const auto& a=static_cast<CPU*>(p)->axes;*x=a.gz;*y=a.gx;}};
+                        const auto startOpens=opens,startCloses=closes;
+                        const auto base=GetTickCount64();
+                        double seconds=1.0;
+                        uint32_t count=100000;
+                        XINPUT_GAMEPAD press{};
+                        MotionSensorFrame chassis{};
+                        chassis.calibratedGyroZ=-35;chassis.calibratedGyroX=22;
+                        auto next=[&](int pitch,int yaw,int roll,bool chassisLive=true,bool neutral=false) {
+                            const short axes[]={short(pitch*16),short(yaw*16),short(roll*16),0,8192,0};
+                            count+=24024;seconds+=0.008;
+                            memcpy(a+15,axes,sizeof(axes));memcpy(a+27,&count,4);seal();
+                            XINPUT_GAMEPAD p{};
+                            if(!sd::decode(product,link,bytes,n,p,&src.sonySurface))throw std::runtime_error("Sony sample");
+                            src.pad=press;
+                            src.readTopologyGeneration=g_xinputTopologyEpoch.load();
+                            src.readIdentityGeneration=g_xinputSlotIdentityEpoch.load();
+                            src.readStartedTick=src.readCompletedTick=base;++src.readAttemptSequence;
+                            frame.sample=inputHostFrameSubmissionSample(&src);
+                            frame.ticket.neutral=neutral;
+                            const auto triggered=inputCaptureMotionTriggered(press);
+                            if(src.sonyRevision)
+                                return sk::map(frame,&src,triggered,seconds,base,operations,reads);
+                            return inputCaptureProcessMotionContribution(chassis,0.008,chassisLive,triggered,chassisLive,press,false);
+                        };
+                        const auto first=next(0,0,0);
+                        expect("new sensor has no inherited motion",!first.mapped && !first.shortX && !first.shortY);
+                        const auto still=next(0,0,0);
+                        expect("moving chassis cannot move a stationary controller",!still.shortX && !still.shortY);
+                        const auto alone=next(6,-7,9,false);
+                        expect("controller works without Windows sensors",alone.mapped && alone.shortX>0 && alone.shortY>0);
+                        const auto opposite=next(6,-7,9);
+                        expect("only controller contributes",opposite.mapped && opposite.shortX==alone.shortX && opposite.shortY==alone.shortY);
+                        const auto blended=focusIsolationBlendStick({},true,opposite,"right",1.0);
+                        expect("right stick only",blended.useMotion && blended.rxShort>0 && blended.ryShort>0 &&
+                            !blended.lxShort && !blended.lyShort);
+                        expect("current read alone can be submitted",sk::consumed(frame,&src,base));
+                        ++src.readAttemptSequence;
+                        expect("old contribution cannot serve another read",!sk::consumed(frame,&src,base));
+                        --src.readAttemptSequence;
+                        ++frame.ticket.intent;
+                        expect("intent fence",!sk::consumed(frame,&src,base));
+                        --frame.ticket.intent;
+                        expect("age fence",sk::consumed(frame,&src,base+50) && !sk::consumed(frame,&src,base+51));
+                        press.bLeftTrigger=255;
+                        expect("on mode pressed blocks",!next(6,-7,9).mapped);
+                        cfg.motionMode="off";
+                        expect("hold trigger",next(6,-7,9).mapped);
+                        press={};
+                        expect("release hold",!next(6,-7,9).mapped);
+                        cfg.motionMode="toggle";
+                        press.bLeftTrigger=255;
+                        expect("toggle starts on edge",next(6,-7,9).mapped && next(6,-7,9).mapped);
+                        press={};next(6,-7,9);
+                        press.bLeftTrigger=255;expect("toggle second press stops",!next(6,-7,9).mapped);
+                        cfg.motionMode="on";press={};
+                        cfg.steeringAxis="yaw";auto yaw=next(0,7,0);
+                        expect("yaw sign",yaw.mapped && yaw.shortX<0 && !yaw.shortY);
+                        cfg.invertHorizontal=true;
+                        expect("horizontal inversion",next(0,7,0).shortX==-yaw.shortX);
+                        cfg.invertHorizontal=false;cfg.steeringAxis="roll";
+                        cfg.outputAxis="x";const auto xOnly=next(6,-7,9);
+                        expect("X-only",xOnly.shortX>0 && xOnly.shortY==0);
+                        cfg.outputAxis="xy";
+                        const auto left=focusIsolationBlendStick({},true,next(6,-7,9),"left",1);
+                        expect("left stick only",left.lxShort>0 && left.lyShort>0 && !left.rxShort && !left.ryShort);
+                        cfg.velocityMode="velocity";
+                        const auto velocity=next(6,-7,9);
+                        expect("velocity has its own delta",velocity.mapped && velocity.velocityMode && velocity.shortX>0);
+                        count-=24024;
+                        expect("duplicate cannot integrate velocity",!next(6,-7,9).mapped &&
+                            !cfg.velocityAccumulatedX && !cfg.velocityAccumulatedY);
+                        cfg.velocityMode="default";
+                        const auto paused=next(6,-7,9,true,true);
+                        expect("no motion during UI ownership",!paused.mapped);
+                        sk::retire();
+                        expect("private CPU session closes exactly once",opens==startOpens+1 && closes==startCloses+1);
+                        cfg.motionInput="player-space";
+                        expect("player starts from new baseline",!next(3,5,7).mapped);
+                        auto player=next(3,5,7);
+                        expect("player projection",player.mapped && player.shortX<0 && player.shortY>0);
+                        cfg.motionInput="world-space";
+                        expect("world starts from new baseline",!next(3,5,7).mapped);
+                        auto world=next(3,5,7);
+                        expect("world projection",world.mapped && world.shortX<0 && world.shortY>0);
+                        cfg.motionInput="joystick-steering";
+                        expect("steering starts from new baseline",!next(3,5,7).mapped);
+                        expect("level steering ignores rotations",next(3,5,7).shortX==0);
+                        cfg.motionInput="local-space";
+                        const auto savedSession=session;
+                        session={};
+                        apply();
+                        expect("local mode never supplies raw axes",zero() && session.stickRequested==1 &&
+                            !session.selected && !session.stickAccepted && !session.stickShortReports);
+                        src.sonySurface.full=false;apply();
+                        expect("short report visible without false ACK",zero() && session.stickRequested==2 &&
+                            session.stickShortReports==1 && !session.stickAccepted);
+                        frame.ticket.neutral=true;apply();frame.ticket.neutral=false;
+                        apply(false);apply(true,"xbox-elite-v2");apply(true,"dualsense-edge",51);
+                        expect("unowned frames excluded from summary",session.stickRequested==2 && !session.selected);
+                        session=savedSession;
+                        sk::retire();
+                        count=0xfffffff0u-24024;
+                        expect("baseline before clock wrap",!next(6,-7,9).mapped);
+                        expect("forward clock wrap",next(6,-7,9).mapped);
+                        count-=24025;
+                        expect("older device report rejected",!next(6,-7,9).mapped);
+                        expect("fresh clock after old report recovers",next(6,-7,9).mapped);
+                        seconds+=0.051;
+                        expect("long pause skips integration",!next(6,-7,9).mapped && next(6,-7,9).mapped);
+                        for(int test=0;test<14;++test) {
+                            src=savedSource;frame.ticket=savedTicket;
+                            next(3,5,7);next(3,5,7);
+                            src.sonySurface.motion.clock+=24024;++src.readAttemptSequence;
+                            if(test==0)cfg.targetGyroEnabled=false;
+                            if(test==1)cfg.steamControlled=true;
+                            if(test==2)cfg.motionEnabled=false;
+                            if(test==3)cfg.motionActionEnabled=false;
+                            if(test==4)cfg.motionTriggerResolved=false;
+                            if(test==5)src.sonySurface.full=false;
+                            if(test==6)src.readContextStable=false;
+                            if(test==7)src.sonyRevision++;
+                            if(test==8)src.readPowerGeneration++;
+                            if(test==9)src.readTopologyGeneration++;
+                            if(test==10)sd::visibilityVerified=false;
+                            if(test==11)frame.ticket.host++;
+                            if(test==12)src.readIdentityGeneration++;
+                            if(test==13)src.primarySlot=0;
+                            frame.sample=inputHostFrameSubmissionSample(&src);
+                            seconds+=0.008;
+                            const auto denied=sk::map(frame,&src,true,seconds,base,operations,reads);
+                            expect(("fenced read "+std::to_string(test)).c_str(),!denied.mapped && !sk::active);
+                            sd::visibilityVerified=true;
+                            cfg.steamControlled=false;cfg.targetGyroEnabled=cfg.motionEnabled=true;
+                            cfg.motionTriggerResolved=cfg.motionActionEnabled=true;
+                        }
+                        sk::retire();
+                        expect("all private CPU sessions retired",opens==closes);
+                        g_realStickTest=savedConfig;g_controllerAutoCalibrationRequested=oldAuto;
+                        src=savedSource;frame.ticket=savedTicket;frame.sample=inputHostFrameSubmissionSample(&src);
+                        memcpy(a+15,values,sizeof(values));
+                    }
+                    apply();verify("duplicate sensor clock cannot move twice",zero());
+                    frame.ticket.neutral=true;apply(false);
+                    verify("YMCC owns all motion",zero());
+                    frame.ticket.neutral=false;
+                    g_realStickTest.targetGyroEnabled=false;apply();
+                    verify("gyro switch off clears foreign sample",zero());
+                    g_realStickTest.targetGyroEnabled=true;
+                    verify("second baseline",stamp(0x2000));sync();apply();verify("after UI establishes a baseline",zero());
+                    const auto saveImu=[&]{
+                        const unsigned seq=++motionFrames;
+                        const auto id="dual-imu-"+std::to_string(seq);
+                        const auto digest=inputHostCanonicalFrameHash(0,0.f,0.f,0.f,0.f,0.f,0.f);
+                        const auto proof=out.imuAdmitted?sd::motion::proof:inputCaptureMotionProofId(false);
+                        const auto typed=focusIsolationBuildTypedSubmitText(out,id,seq,seq,seq,digest,proof);
+                        const auto compact=focusIsolationBuildTypedSubmitText(out,id,seq,seq,seq,digest,proof,true);
+                        const auto j=json::parse(typed);
+                        verify("typed, compact and fallback same IMU",j["imu"]==json::parse(compact)["imu"] &&
+                            j["imu"]==focusIsolationAssembleFrame(out)["imu"]);
+                        motionFixture<<typed<<'\n'<<compact<<'\n';
+                    };
+                    saveImu();
+                    verify("new clock with same device",stamp(0x3000));sync();apply();verify("wire live",match());
+                    saveImu();
+                    frame.ticket.neutral=true;apply();verify("neutral clears in-flight motion",zero());saveImu();
+                    frame.ticket.neutral=false;
+                    verify("direct baseline",stamp(0x4000));sync();apply();
+                    // Use the real hidden read decoder, not an artificial gyro source.
+                    sd::reader::Pin pin;
+                    pin.raw=sd::last.device;pin.sequence=sd::rawSequence;pin.revision=sd::last.revision;
+                    pin.id=physical;pin.generation=generation;pin.epoch=72;pin.power=3;pin.intent=intent;
+                    pin.publication=sd::last.publication;
+                    const uint32_t clock=0x5000;
+                    memcpy(a+27,&clock,4);seal();
+                    const auto sampledAt=GetTickCount64();
+                    verify("hidden direct full sample",sd::reader::publish(pin,bytes,n,sampledAt,sampledAt) &&
+                        sd::read(f) && f.direct);
+                    sync();apply();verify("hidden direct sample uses same physical pair",match());saveImu();
+                    const auto baselineSrc=src;const auto baselineFrame=frame;
+                    const auto baselineClock=session.clock;
+                    // Bypass neither user switches nor the real frame ownership checks.
+                    for(int which=0;which<22;++which) {
+                        src=baselineSrc;frame=baselineFrame;session.clock=baselineClock;
+                        src.sonySurface.motion.clock+=512;
+                        const auto oldPublished=sd::publishedRevision.load();
+                        if(which==0)src.sonySurface.full=false;
+                        if(which==1)src.sonySurface.motion.clock=clock-1;
+                        if(which==2)src.sonySurface.motion={};
+                        if(which==3)src.sonyRevision++;
+                        if(which==4)src.readAttemptSequence++;
+                        if(which==5)src.readTopologyGeneration++;
+                        if(which==6)src.readPowerGeneration++;
+                        if(which==7)src.readContextStable=false;
+                        if(which==8)src.primarySlot=0;
+                        if(which==9)src.neptuneRevision=1;
+                        if(which==10)frame.ticket.host++;
+                        if(which==11)frame.ticket.intent++;
+                        if(which==12)frame.rejected=true;
+                        if(which==13)frame.sourceNeutralized=true;
+                        if(which==14)frame.physicalSourceAdmitted=false;
+                        if(which==15)g_realStickTest.motionEnabled=false;
+                        if(which==16)g_realStickTest.steamControlled=false;
+                        if(which==17)sd::publishedRevision=0;
+                        if(which==18)sd::visibilityVerified=false;
+                        apply(which!=19,which==20?"steamdeck":"dualsense-edge",which==21?51:0);
+                        verify(("gate "+std::to_string(which)+" no mixed motion").c_str(),zero());
+                        g_realStickTest.steamControlled=true;g_realStickTest.motionEnabled=true;
+                        sd::publishedRevision=oldPublished;sd::visibilityVerified=true;
+                    }
+                    src=baselineSrc;frame=baselineFrame;
+                    // New source must not inherit another device's advancing clock.
+                    session.clock=baselineClock;session.clock.revision++;
+                    src.sonySurface.motion.clock+=512;apply();
+                    verify("new source requires baseline",zero());
+                    g_realStickTest.targetGyroEnabled=oldGyro;g_realStickTest.motionEnabled=oldAction;
+                    g_realStickTest.steamControlled=oldSteam;
+                    g_inputHostRequestedPersonaMatchesBound=oldMatch;g_inputCaptureStop=oldStop;
+                    memset(a+15,0,16);inactive();sd::read(f);
+                }
+                auto compose=[&](bool live=true,std::string_view persona="dualsense-edge",uint64_t age=0,
+                                 bool screen=false,uint64_t epoch=72) {
+                    FocusFrameContent c{};
+                    if(screen){c.touchpads.present=true;c.touchpads.left={true,false,123,456,0};c.screenButtons=1;}
+                    sd::mergeSurface(filter,f.surface,persona,epoch,f.revision,f.tick,f.tick+age,live,c.touchpads,c.screenButtons);
+                    return c;
+                };
+                auto save=[&](const FocusFrameContent& c) {
+                    const auto i=++frames;
+                    auto text=focusIsolationBuildTypedSubmitText(c,"sony-surface-"+std::to_string(i),i,i,i,
+                        inputHostCanonicalFrameHash(0,0.f,0.f,0.f,0.f,0.f,0.f),"pair-unproven-safe-zero");
+                    auto parsed=json::parse(text);
+                    const auto legacy=focusIsolationAssembleFrame(c);
+                    need("typed and legacy surface agree",parsed.value("screenButtons",0)==legacy.value("screenButtons",0) &&
+                        parsed.value("touchpads",json{})==legacy.value("touchpads",json{}));
+                    fixture<<text<<'\n';
+                };
+                auto empty=[](const FocusFrameContent& c){return !c.touchpads.present && !c.screenButtons;};
+                need("neutral starts empty",empty(compose()));
+                active();
+                need("raw source held and mask",sd::read(f) && f.surface.buttons==(product==0x0ce6?2:62));
+                const auto live=compose();
+                need("two fingers one click",live.touchpads.left.down && live.touchpads.right.down &&
+                    live.touchpads.left.click && !live.touchpads.right.click && live.touchpads.right.x==32767 &&
+                    live.touchpads.right.y==32767 && live.screenButtons==f.surface.buttons);
+                save(live);
+                a[32]=0x81;capture();
+                need("right finger remains",sd::read(f) && !f.surface.first.down && f.surface.second.down);
+                const auto rightOnly=compose();
+                need("shared click follows surviving contact",rightOnly.touchpads.right.click && !rightOnly.touchpads.left.click);
+                save(rightOnly);
+                auto isolated=compose(false);
+                need("UI takeover clears all",empty(isolated));
+                save(isolated);
+                need("held contact and mute cannot leak on exit",empty(compose()));
+                inactive();need("lift after UI",sd::read(f) && empty(compose()));
+                active();need("repress after UI",sd::read(f) && compose().touchpads.left.down);
+                auto virtualFinger=compose(true,"dualsense-edge",0,true);
+                need("screen contact wins without splicing",virtualFinger.touchpads.left.x==123 &&
+                    !virtualFinger.touchpads.left.click && !virtualFinger.touchpads.right.down &&
+                    virtualFinger.screenButtons==(f.surface.buttons|1));
+                need("screen exit requires physical lift",!compose().touchpads.present);
+                need("source expiry",empty(compose(true,"dualsense-edge",51)));
+                need("wrong target",empty(compose(true,"steamdeck")) && empty(compose(true,"elite")));
+                need("epoch retired",empty(compose(true,"dualsense-edge",0,false,73)));
+                sd::visibilityVerified=false;
+                need("hide lost",empty(compose()));sd::visibilityVerified=true;
+                auto p=sd::reader::Pin{};
+                p.raw=sd::last.device;p.sequence=sd::rawSequence;p.revision=sd::last.revision;
+                p.id=physical;p.generation=generation;p.epoch=72;p.power=3;p.intent=intent;
+                p.publication=sd::last.publication;
+                const auto tick=GetTickCount64();
+                need("hidden direct completion same surface",sd::reader::publish(p,bytes,n,tick,tick) && sd::read(f) &&
+                    f.direct && f.surface.buttons==live.screenButtons && f.surface.first.x==live.touchpads.left.x);
+                point(36,1,1919,0);capture();
+                need("duplicate finger ids no ghost",sd::read(f) && !f.surface.validContacts && !f.surface.touching());
+                point(32,1,1920,1079);point(36,2,0,0);capture();
+                need("out of bounds never clamp onto game",sd::read(f) && !f.surface.validContacts && !f.surface.touching());
+                active();
+                sd::Surface extra=sd::last.surface;XINPUT_GAMEPAD decoded{};
+                if(bt) {
+                    bytes[74]^=1;
+                    need("bad CRC cannot retain extra buttons",!sd::decode(product,link,bytes,n,decoded,&extra) && !extra.full);
+                    bytes[0]=1;bytes[5]=8;
+                    need("simple padded report ignores old bytes",sd::decode(product,link,bytes,n,decoded,&extra) && !extra.full);
+                } else {
+                    bytes[5]=8;
+                    need("DS4 does not inherit DualSense layout",sd::decode(0x09cc,link,bytes,n,decoded,&extra) && !extra.full);
+                }
+                need("all x pixels roundtrip", [&]{
+                    point(36,0x82,0,0);
+                    for(int x=0;x<1920;++x) {
+                        point(32,3,x,0);
+                        const auto d=sd::decodeSurface(product,a);
+                        if(!d.validContacts || (int(d.first.x+32767)*1919+32767)/65534!=x)return false;
+                    }
+                    return true;
+                }());
+                need("all y pixels roundtrip", [&]{
+                    for(int y=0;y<1080;++y) {
+                        point(32,3,0,y);
+                        const auto d=sd::decodeSurface(product,a);
+                        if(!d.validContacts || (int(32767-d.first.y)*1079+32767)/65534!=y)return false;
+                    }
+                    return true;
+                }());
+            }
+            motionFixture.flush();check("Dual IMU exported 16 full and compact pairs",motionFrames==16 && motionFixture.good());
+            fixture.flush();check("Dual surface exported 12 synthetic Host envelopes",frames==12 && fixture.good());
+            g_inputHostBoundPersona=savedBound;g_inputHostStartupNonce=savedNonce;g_inputHostRunId=savedRun;
+            g_inputHostEpoch=savedEpoch;g_inputHostBoundPowerGeneration=savedHostPower;
+            sd::lease=owner;sd::last=savedFrame;sd::identity=savedId;
+            sd::rawSequence=savedSequence;sd::publishedRevision=savedP;sd::virtualRevision=savedV;
+            raw->data.hid.dwSizeHid=78;memset(bytes,0,78);
+            bytes[0]=1;bytes[1]=bytes[2]=bytes[3]=bytes[4]=128;bytes[5]=8;
+        }
+        emit();
+        sd::Frame bus;
+        check("Dual active session reads physical source",sd::read(bus));
+        InputCaptureGamepadSnapshot sample{};
+        sample.live=true;sample.primarySlot=4;sample.inputSource="sony-dual-hid";
+        sample.readPowerGeneration=3;sample.readAttemptSequence=23;sample.readTopologyGeneration=5;
+        sample.readIdentityGeneration=7;sample.readContextStable=true;
+        sample.readStartedTick=sample.readCompletedTick=bus.tick;sample.sonyRevision=bus.revision;
+        const auto submitted=inputHostFrameSubmissionSample(&sample);
+        namespace fsu=ymcc::input::frameSubmission;
+        fsu::Current ctx{72,3,intent,0,5,7,true,false,true};
+        fsu::Ticket ticket{72,3,intent,false};
+        auto liveAllowed=[&]{return fsu::decide(ticket,submitted,ctx,GetTickCount64())==fsu::Verdict::Allowed;};
+        check("Dual real standard binding and issue verdict",submitted.sonyRevision && liveAllowed());
+        auto wrong=submitted;wrong.sonyRevision=0;
+        check("Dual leased target denies stale Xbox sample",fsu::source(wrong,ctx,GetTickCount64())==fsu::Verdict::SourceRetired);
+        sd::visibilityVerified=false;sd::virtualRevision=0;
+        check("Dual hidden path drift revokes issue and reader",!liveAllowed() && !sd::read(bus));
+        sd::visibilityVerified=true;
+        check("Dual reverified path can read same source",sd::read(bus));
+        sample.connectedMask=1;
+        check("Dual XInput mask disallowed",!inputCaptureBindStandardInput(&sample).known());
+        sample.connectedMask=0;sample.primarySlot=0;
+        check("Dual XInput slot disallowed",!inputCaptureBindStandardInput(&sample).known());
+        {
+            namespace fb=ymcc::sonydual::feedback;
+            const auto oldBinding=g_inputHostGameMotorBindingGeneration.exchange(1);
+            const auto oldMatched=g_inputHostRequestedPersonaMatchesBound.exchange(true);
+            const auto oldCaptureStop=g_inputCaptureStop.exchange(false);
+            const auto oldRev=sd::publishedRevision.exchange(41);
+            const auto oldVirtualRev=sd::virtualRevision.exchange(41);
+            // A successful edit of the *same* Edge profile bumps both sides
+            // of the existing intent fence, without starting a new Host.
+            {
+                const auto origin=sd::last;
+                const auto previous=sd::lease;
+                const auto tick=g_gpdPreHostFixtureTick;
+                const auto oldLight=InputHostVirtualIntentMutation::lightRevision.load();
+                const bool oldVirtual=g_realStickTest.virtualTargetEnabled;
+                g_realStickTest.virtualTargetEnabled=true;
+                const auto oldPersona=g_realStickTest.virtualTargetPersona;
+                g_realStickTest.virtualTargetPersona="dualsense-edge";
+                g_gpdPreHostFixtureTick=GetTickCount64()+500;
+                sd::last.tick=GetTickCount64();sd::last.revision=41;
+                sd::publishedRevision=sd::virtualRevision=41;
+                const auto priorJournal=g_hidHideVisibilityJournal;
+                const auto priorRun=g_inputHostRunId;
+                auto& ledger=g_hidHideVisibilityJournal;
+                g_inputHostRunId="sony-edit";
+                ledger={};ledger.active=true;ledger.transactionId=g_inputHostRunId;
+                ledger.physical=dualId;ledger.physicalSources={dualId};
+                ledger.hiddenByUs={U2W(dualId.deviceInstanceId),U2W(dualId.baseContainerDeviceInstanceId)};
+                HidHideVisibilitySnapshot visible{};
+                visible.valid=visible.cloaking=true;visible.inverseRaw="off";
+                visible.hidden=ledger.hiddenByUs;visible.applications={hidHideCurrentModulePath()};
+                namespace edit=ymcc::sonydual::refresh;
+                bool context=true;
+                unsigned observed=0;
+                auto commit=[&] {
+                    return edit::renewLocked([&](const auto&){return context;},
+                        [&](auto& result){++observed;result=visible;return true;});
+                };
+                check("Dual refresh pre-edit source",sd::read(bus));
+                {
+                    const InputHostVirtualIntentMutation mutation;
+                    check("Dual refresh changing settings cannot publish",!sd::read(bus));
+                    edit::propose(intent);
+                    check("Dual refresh writer cannot issue",!commit() && !observed);
+                }
+                context=false;
+                check("Dual refresh no query without live Host",!commit() && !observed);
+                context=true;
+                check("Dual refresh exact visibility reverified",commit() && observed==1 && !edit::requested);
+                check("Dual refresh previous report cannot cross publication",!sd::read(bus));
+                const auto priorSequence=sd::rawSequence;
+                const auto freshClick=[&] {
+                    const auto saved=bytes[5];bytes[5]=0x28;
+                    ++g_gpdPreHostFixtureTick;
+                    sd::capture(raw->header.hDevice,dualId,raw,sizeof(packet),generation,static_cast<DWORD>(GetTickCount64()));
+                    bytes[5]=saved;
+                };
+                freshClick();
+                check("Dual refresh new physical read after gyro edit controls the same Edge",sd::read(bus) &&
+                    bus.pad.wButtons==XINPUT_GAMEPAD_A && sd::host==72);
+                check("Dual refresh new intent replaces old admission only",sd::lease.intent==intent+2 &&
+                    sd::virtualCurrent(bus.revision,bus.tick,GetTickCount64()));
+                check("Dual refresh no carried sample revision",sd::publishedRevision!=41 && sd::virtualRevision!=41);
+                const auto editOnce=[&] {
+                    const auto before=g_inputHostVirtualIntentRevision.load();
+                    const InputHostVirtualIntentMutation mutation;
+                    edit::propose(before);
+                };
+                // Several slider updates can land before the next maintenance tick.
+                const auto priorRevision=bus.revision;
+                editOnce();editOnce();editOnce();
+                check("Dual refresh coalesced changes use one new proof",commit() && observed==2 &&
+                    sd::lease.intent==intent+8 && !sd::read(bus) && !sd::publishedRevision);
+                freshClick();
+                check("Dual refresh coalesced changes consume the next actual HID only",
+                    sd::read(bus) && bus.revision!=priorRevision && !sd::virtualCurrent(priorRevision,bus.tick,GetTickCount64()));
+                const auto edited=sd::last;const auto reopened=sd::lease;
+                const auto rawCount=sd::rawSequence;
+                auto resetEdit=[&] {
+                    sd::last=edited;sd::lease=reopened;sd::identity=dualId;
+                    sd::publishedRevision=sd::virtualRevision=edited.revision;
+                    sd::available=sd::visibilityVerified=true;sd::rawSequence=rawCount;
+                    g_inputHostVirtualIntentRevision=reopened.intent;edit::reset();observed=0;
+                };
+                for(int cause=0;cause<13;++cause) {
+                    resetEdit();
+                    editOnce();
+                    if(cause==0)++g_inputHostEpochMirror;
+                    if(cause==1)++g_hidResolveCacheGeneration;
+                    if(cause==2)++g_powerGeneration;
+                    if(cause==3)sd::identity.sourcePath="replacement";
+                    if(cause==4)sd::last.readOnly=7;
+                    if(cause==5)g_externalPriorityVirtualSuspended=true;
+                    if(cause==6)g_inputHostRequestedPersonaMatchesBound=false;
+                    if(cause==7)g_inputHostPowerAdmissionRevoked=true;
+                    if(cause==8)g_externalPrioritySourceMask=1;
+                    if(cause==9)sd::last.device=reinterpret_cast<HANDLE>(9);
+                    if(cause==10)sd::last.pid=0x09cc;
+                    if(cause==11){sd::reader::removed(sd::last.device);freshClick();}
+                    if(cause==12){const InputHostVirtualIntentMutation offOn;}
+                    check(("Dual refresh owner mismatch "+std::to_string(cause)).c_str(),
+                        !commit() && !observed && !sd::read(bus) && sd::lease.intent==reopened.intent);
+                    if(cause==0)--g_inputHostEpochMirror;
+                    if(cause==1)--g_hidResolveCacheGeneration;
+                    if(cause==2)--g_powerGeneration;
+                    g_externalPriorityVirtualSuspended=false;g_inputHostRequestedPersonaMatchesBound=true;
+                    g_inputHostPowerAdmissionRevoked=false;g_externalPrioritySourceMask=0;
+                }
+                resetEdit();
+                {const InputHostVirtualIntentMutation outer;editOnce();}
+                check("Dual refresh overlapping publishers cannot bridge revocation",!edit::requested && !commit() && !observed);
+                resetEdit();
+                {const InputHostVirtualIntentMutation off;}
+                editOnce();
+                check("Dual refresh OFF then ON cannot use republish",!edit::requested && !commit() && !observed);
+                resetEdit();editOnce();
+                check("Dual refresh mutation during query invalidates handoff",!edit::renewLocked(
+                    [](const auto&){return true;},[&](auto& s){s=visible;editOnce();return true;}) &&
+                    sd::lease.intent==reopened.intent && !sd::read(bus));
+                check("Dual refresh later proof can consume only newest change",commit() && observed==1 &&
+                    sd::lease.intent==reopened.intent+4);
+                resetEdit();editOnce();
+                visible.inverseRaw="on";
+                check("Dual refresh failed readback revokes visibility",!commit() && !sd::visibilityVerified && !sd::read(bus));
+                visible.inverseRaw="off";
+                check("Dual refresh second full proof recovers only new input",commit() && !sd::read(bus) && observed==2);
+                freshClick();
+                check("Dual refresh after reproof new report usable",sd::read(bus));
+                resetEdit();editOnce();
+                visible.hidden.pop_back();
+                check("Dual refresh no unbounded query or automatic hide",!commit() && !commit() && !commit() &&
+                    !sd::visibilityVerified && !sd::read(bus) && observed==2);
+                resetEdit();
+                sd::rawSequence=priorSequence;
+                g_hidHideVisibilityJournal=priorJournal;g_inputHostRunId=priorRun;edit::reset();
+                sd::last=origin;sd::lease=previous;sd::publishedRevision=sd::virtualRevision=41;
+                g_inputHostVirtualIntentRevision=intent;
+                InputHostVirtualIntentMutation::lightRevision=oldLight;
+                g_realStickTest.virtualTargetEnabled=oldVirtual;g_realStickTest.virtualTargetPersona=oldPersona;
+                g_gpdPreHostFixtureTick=tick;
+            }
+            // Simulate real pending Windows reads on an inert endpoint. Advance
+            // the same clock the BUS and the reader use, not the HID timestamp.
+            {
+                namespace sr=ymcc::sonydual::reader;
+                auto& r=sr::state;auto& io=r.io;
+                const auto oldTick=g_gpdPreHostFixtureTick;
+                const auto before=sd::last;const auto beforeId=sd::identity;
+                const auto pinned=sd::lease;
+                const auto cached=r.pin;
+                const auto wasAvailable=sd::available.load();
+                const auto sessionCount=sr::completedSessions.load();
+                g_gpdPreHostFixtureTick=GetTickCount64()+1000;
+                for(bool bt:{false,true})for(int test=0;test<11;++test) {
+                    const auto name=std::string("Dual reader gap ")+(bt?"BT ":"USB ")+std::to_string(test)+" ";
+                    const auto verify=[&](const char* what,bool ok){check((name+what).c_str(),ok);};
+                    auto id=dualId;
+                    if(!bt){
+                        id.dualLink=L::usb;id.sourcePath="usb-fixture";
+                        id.deviceInstanceId="HID\\VID_054C&PID_0CE6&MI_03\\TEST";
+                        id.baseContainerDeviceInstanceId="USB\\VID_054C&PID_0CE6\\TEST";
+                    }
+                    sd::identity=id;sd::lease.id=id;sd::last=before;
+                    sd::last.link=id.dualLink;sd::last.direct=false;sd::last.revision=41;
+                    sd::last.tick=GetTickCount64();sd::available=true;
+                    sd::publishedRevision=41;sd::virtualRevision=41;sd::visibilityVerified=true;
+                    r.pin={};r.pin.id=id;r.pin.power=3;r.pin.epoch=72;r.pin.generation=generation;
+                    r.pin.intent=intent;r.pin.sequence=sd::rawSequence;r.pin.raw=sd::last.device;
+                    r.pin.revision=41;r.pin.publication=sd::last.publication;
+                    const auto readPath=std::wstring(L"\\\\.\\pipe\\YMCC.SonyTiming.")+
+                        std::to_wstring(GetCurrentProcessId())+L"."+std::to_wstring(test)+(bt?L"bt":L"usb");
+                    io.device=CreateNamedPipeW(readPath.c_str(),PIPE_ACCESS_INBOUND|FILE_FLAG_FIRST_PIPE_INSTANCE|FILE_FLAG_OVERLAPPED,
+                        PIPE_TYPE_BYTE|PIPE_READMODE_BYTE|PIPE_WAIT|PIPE_REJECT_REMOTE_CLIENTS,1,4096,4096,0,nullptr);
+                    HANDLE feed=io.device==INVALID_HANDLE_VALUE?INVALID_HANDLE_VALUE:CreateFileW(readPath.c_str(),
+                        GENERIC_WRITE,0,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+                    const DWORD n=bt?78:64;
+                    io.ovEvent=CreateEventW(nullptr,TRUE,FALSE,nullptr);io.buf.resize(n);
+                    io.bound=feed!=INVALID_HANDLE_VALUE && io.ovEvent;sr::work=true;
+                    r.floor=r.opened=GetTickCount64();r.reports=0;sr::pump();
+                    BYTE heldBits=0,pressure=0;
+                    const auto queue=[&](BYTE key,bool malformed=false) {
+                        BYTE report[78]{};report[0]=bt?0x31:1;
+                        BYTE* body=report+(bt?2:1);
+                        body[0]=body[1]=body[2]=body[3]=128;body[7]=key;
+                        body[8]=heldBits;body[4]=body[5]=pressure;
+                        body[32]=body[36]=0x80;
+                        if(bt){auto crc=sd::inputCrc(report);memcpy(report+74,&crc,4);}
+                        if(malformed) {if(bt)report[77]^=1;else body[7]=0x0f;}
+                        DWORD count{};
+                        return io.readPending && feed!=INVALID_HANDLE_VALUE && WriteFile(feed,report,n,&count,nullptr) &&
+                            count==n && WaitForSingleObject(io.ovEvent,1000)==WAIT_OBJECT_0;
+                    };
+                    const auto step=[&](BYTE key,unsigned delay,bool invalid=false){
+                        bool ok=queue(key,invalid);g_gpdPreHostFixtureTick+=delay;sr::pump();return ok;
+                    };
+                    sd::Frame input;
+                    verify("live initial real completion",step(8,8) && sd::read(input) && input.direct && !input.pad.wButtons);
+                    if(test==0 || test==1) {
+                        const auto prior=sd::last.tick;
+                        const bool bad=step(0x28,8,true);
+                        verify("isolated bad report is discarded without republishing or terminating",
+                            bad && sr::work && io.readPending && sd::last.tick==prior && !sd::last.pad.wButtons && r.reports==1);
+                        if(test==0) {
+                            verify("first valid successor still controls Edge",step(0x28,8) && sd::read(input) &&
+                                input.pad.wButtons==XINPUT_GAMEPAD_A && input.revision==41 && r.reports==2);
+                            const auto light=InputHostVirtualIntentMutation::lightRevision.load();
+                            {
+                                const InputHostVirtualIntentMutation mutation;
+                                sr::pump();
+                                sd::refresh::propose(intent);
+                                verify("settings fence discards live report",!sd::read(input));
+                            }
+                            verify("same Edge edit retains only the direct-reader origin",
+                                sd::last.device && !sd::last.generation && !sd::publishedRevision &&
+                                !sd::virtualRevision && !sd::read(input));
+                            if(io.closing && io.ovEvent){WaitForSingleObject(io.ovEvent,1000);sr::pump();}
+                            const auto savedJournal=g_hidHideVisibilityJournal;
+                            const auto previousRun=g_inputHostRunId;
+                            g_inputHostRunId="sony-edit-direct";
+                            auto& hide=g_hidHideVisibilityJournal;
+                            hide={};hide.active=true;hide.transactionId=g_inputHostRunId;
+                            hide.physical=id;hide.physicalSources={id};
+                            hide.hiddenByUs={U2W(id.deviceInstanceId),U2W(id.baseContainerDeviceInstanceId)};
+                            HidHideVisibilitySnapshot proof{};
+                            proof.valid=proof.cloaking=true;proof.inverseRaw="off";
+                            proof.hidden=hide.hiddenByUs;proof.applications={hidHideCurrentModulePath()};
+                            const auto renewed=sd::refresh::renewLocked([](const auto&){return true;},
+                                [&](auto& v){v=proof;return true;});
+                            verify("settings reproof grants no old input",renewed && !sd::read(input) && !sd::virtualRevision);
+                            auto fresh=r.pin;
+                            fresh.intent=intent+2;fresh.revision=sd::last.revision;
+                            BYTE packetAfterEdit[78]{};packetAfterEdit[0]=bt?0x31:1;
+                            BYTE* body=packetAfterEdit+(bt?2:1);
+                            body[0]=body[1]=body[2]=body[3]=128;body[7]=0x28;
+                            if(bt){auto crc=sd::inputCrc(packetAfterEdit);memcpy(packetAfterEdit+74,&crc,4);}
+                            g_gpdPreHostFixtureTick+=8;const auto tick=GetTickCount64();
+                            verify("old pin rejected after settings change",!sr::publish(r.pin,packetAfterEdit,n,tick,tick));
+                            verify("next exact direct read serves new intent",sr::publish(fresh,packetAfterEdit,n,tick,tick) &&
+                                sd::read(input) && input.revision!=41 && input.pad.wButtons==XINPUT_GAMEPAD_A);
+                            g_hidHideVisibilityJournal=savedJournal;g_inputHostRunId=previousRun;
+                            sd::refresh::reset();sd::lease=pinned;
+                            g_inputHostVirtualIntentRevision=intent;
+                            InputHostVirtualIntentMutation::lightRevision=light;
+                        } else {
+                            step(0x28,8,true);step(0x28,8,true);
+                            verify("corruption burst still terminates",!sr::work && !sd::read(input));
+                        }
+                    } else if(test==10) {
+                        r.pin.epoch=0;
+                        verify("ordinary isolation still returns a stale reader",step(0x28,51) &&
+                            !sr::work && !sd::available && !sd::publishedRevision);
+                    } else if(test==2) {
+                        verify("exact age limit is unchanged",step(0x28,50) && sd::read(input) &&
+                            input.pad.wButtons==XINPUT_GAMEPAD_A && input.revision==41);
+                    } else {
+                        const auto saved=sd::last;
+                        // Multiple completions were queued while the BUS was delayed.
+                        const bool posted=queue(0x28) && queue(8) && queue(0x48);
+                        g_gpdPreHostFixtureTick+=51;sr::pump();
+                        verify("overdue queue loses all input and output authority",posted && !sd::read(input) &&
+                            !sd::virtualRevision && !sd::publishedRevision &&
+                            !sd::currentReport(saved.revision,saved.tick,GetTickCount64()));
+                        verify("one existing read waits beyond the discarded backlog",sr::work && io.readPending && r.reports==1);
+                        if(test==3) {
+                            verify("held key cannot rearm",step(0x28,8) && !sd::read(input) && !sd::publishedRevision);
+                            bool silent=true;
+                            for(unsigned i=0;i<48;++i)
+                                silent&=step(0x28,8) && !sd::read(input) && !sd::publishedRevision && r.reports==1;
+                            verify("long held key with new reports stays blocked without losing the reader",silent);
+                            heldBits=12;pressure=1;
+                            verify("grip two low pressures are not neutral",step(8,8) && r.pin.gap && !sd::read(input) &&
+                                !sd::publishedRevision && !sd::virtualRevision && r.reports==1);
+                            heldBits=4;pressure=0;
+                            verify("grip last digital L2 at zero still blocks",step(8,8) && r.pin.gap && !sd::read(input));
+                            pressure=145;
+                            verify("grip squeeze across threshold cannot become a new press",step(8,8) &&
+                                !sd::read(input) && !sd::publishedRevision && !sd::virtualRevision && r.reports==1);
+                            heldBits=pressure=0;
+                            verify("fresh neutral starts new incarnation",step(8,8) && sd::read(input) && !input.pad.wButtons &&
+                                input.revision>41 && input.direct && !sd::virtualCurrent(41,saved.tick,GetTickCount64()));
+                            verify("next real click is usable",step(0x28,8) && sd::read(input) &&
+                                input.pad.wButtons==XINPUT_GAMEPAD_A && r.reports==3);
+                        } else {
+                            if(test==4)g_inputHostEpochMirror=73;
+                            if(test==5)sr::removed(r.pin.raw);
+                            if(test==7)sd::visibilityVerified=false;
+                            if(test==8)++g_hidResolveCacheGeneration;
+                            if(test==9)++g_inputHostVirtualIntentRevision;
+                            const bool submittedLate=step(8,test==6?220:8);
+                            verify("retirement, removal or deadline never resurrect",submittedLate && !sr::work &&
+                                !sd::read(input) && !sd::publishedRevision);
+                            if(test==9)--g_inputHostVirtualIntentRevision;
+                            if(test==8)--g_hidResolveCacheGeneration;
+                            sd::visibilityVerified=true;g_inputHostEpochMirror=72;
+                        }
+                    }
+                    if(!sr::stop() && io.ovEvent)WaitForSingleObject(io.ovEvent,1000);
+                    verify("real operation settled before handle release",sr::stop() && !io.readPending &&
+                        io.device==INVALID_HANDLE_VALUE && !io.ovEvent && !io.closing);
+                    if(feed!=INVALID_HANDLE_VALUE)CloseHandle(feed);
+                }
+                check("Dual reader gap exactly one first successful read per session",sr::completedSessions==sessionCount+22);
+                XINPUT_GAMEPAD candidate{};sd::Surface expanded{};
+                candidate.bRightTrigger=XINPUT_GAMEPAD_TRIGGER_THRESHOLD-1;
+                check("Dual reader gap grip below-threshold noise without press can recover",sr::neutral(candidate,expanded));
+                candidate.bRightTrigger=XINPUT_GAMEPAD_TRIGGER_THRESHOLD;
+                check("Dual reader gap trigger at threshold cannot unblock",!sr::neutral(candidate,expanded));
+                candidate={};candidate.sThumbLY=XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE;candidate.sThumbLX=1;
+                check("Dual reader gap diagonal stick beyond deadzone cannot unblock",!sr::neutral(candidate,expanded));
+                candidate={};expanded.full=true;
+                check("Dual reader gap invalid full contacts cannot unblock",!sr::neutral(candidate,expanded));
+                expanded.validContacts=true;expanded.first.down=true;
+                check("Dual reader gap held touch cannot unblock",!sr::neutral(candidate,expanded));
+                expanded.first.down=false;expanded.buttons=4;
+                check("Dual reader gap held Edge key cannot unblock",!sr::neutral(candidate,expanded));
+                expanded.buttons=0;expanded.click=true;
+                check("Dual reader gap held click cannot unblock",!sr::neutral(candidate,expanded));
+                sr::completedSessions=sessionCount;sd::last=before;sd::identity=beforeId;
+                r.pin=cached;sd::lease=pinned;sd::available=wasAvailable;
+                sd::publishedRevision=41;sd::virtualRevision=41;sd::visibilityVerified=true;
+                g_gpdPreHostFixtureTick=oldTick;
+            }
+            for(unsigned mode=0;mode<15;++mode){
+                const bool bt=mode!=0 && mode!=12;
+                const std::string label=mode==14?"Dual refresh transient ":mode>=12?(bt?"Dual refresh writer BT ":"Dual refresh writer USB "):
+                    mode==11?"Dual stick mode ":mode==10?"Dual IMU mode ":mode>=8?"Dual visibility "+std::to_string(mode)+" ":
+                    mode>=2?"Dual BT handshake "+std::to_string(mode)+" ":
+                    bt?"Dual physical writer BT ":"Dual physical writer USB ";
+                auto verify=[&](const char* name,bool pass){check((label+name).c_str(),pass);};
+                // Replace only the physical file with an outbound local pipe.
+                // Real ACK validation, coalescing, USB/BT encoding and WriteFile.
+                auto& w=fb::writer;
+                const auto path=std::wstring(L"\\\\.\\pipe\\YMCC.SonyOutput.")+
+                    std::to_wstring(GetCurrentProcessId())+L"."+std::to_wstring(GetTickCount64())+(bt?L".bt":L".usb");
+                w.io.device=CreateNamedPipeW(path.c_str(),PIPE_ACCESS_OUTBOUND|FILE_FLAG_FIRST_PIPE_INSTANCE|FILE_FLAG_OVERLAPPED,
+                    PIPE_TYPE_BYTE|PIPE_READMODE_BYTE|PIPE_WAIT|PIPE_REJECT_REMOTE_CLIENTS,1,4096,4096,0,nullptr);
+                HANDLE client=w.io.device==INVALID_HANDLE_VALUE?INVALID_HANDLE_VALUE:CreateFileW(path.c_str(),GENERIC_READ,
+                    0,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+                w.io.ovEvent=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+                w.io.bound=client!=INVALID_HANDLE_VALUE && w.io.ovEvent;
+                w.io.buf.resize(78);w.length=bt?78:48;w.pid=bt?0x0ce6:0x0df2;w.link=bt?L::bluetooth:L::usb;
+                w.intent=intent;w.power=3;w.epoch=72;w.state={};w.bluetooth={};w.failed=false;
+                if(bt && mode>=2 && mode<8 && (mode&1))w.pid=0x0df2;
+                w.sequence=0;w.reports=w.completed=w.stops=w.lastLive=0;fb::attached=w.io.bound;
+                verify("local endpoint",w.io.bound);
+                InputFrameSubmission f;
+                f.ticket=ticket;f.sample=submitted;f.sample.sonyRevision=41;f.physicalSourceAdmitted=true;
+                auto current=sample;
+                current.primarySlot=4;current.sonyRevision=41;current.sonySurface.full=true;
+                auto send=[&](const json& receipt,bool accepted=true){
+                    current.readStartedTick=current.readCompletedTick=f.sample.window.readStartedTick=f.sample.window.readCompletedTick=GetTickCount64();
+                    fb::accepted(f,accepted,receipt,&current);
+                    return fb::finish(w,500);
+                };
+                auto pendingBytes=[&]()->DWORD{
+                    DWORD count{};
+                    return PeekNamedPipe(client,nullptr,0,nullptr,&count,nullptr)?count:MAXDWORD;
+                };
+                auto packet=[&](unsigned seq,BYTE mask,BYTE right,BYTE left,BYTE motorR,BYTE motorL){
+                    BYTE raw[78]{};DWORD size{};
+                    if(pendingBytes()!=w.length || !ReadFile(client,raw,w.length,&size,nullptr) || size!=w.length)return false;
+                    if(bt){
+                        uint32_t crc{};memcpy(&crc,raw+74,4);
+                        if(raw[0]!=0x31 || raw[1]!=((seq&15)<<4) || raw[2]!=16 || crc!=sd::reportCrc(raw,0xa2))return false;
+                    }else if(raw[0]!=2)return false;
+                    const auto* body=raw+(bt?3:1);
+                    return body[0]==mask && !body[1] && body[2]==motorR && body[3]==motorL &&
+                        body[10]==right && body[21]==left && !body[38] && !body[44];
+                };
+                // Matches the output of SonyDualManagedProtocolTests.cs.
+                auto ack=json::parse(R"({"ok":true,"sonyDualEffects":{"binding":1,"source":41,"revision":2,"mask":12,"effects":"21212121212121212121212222222222222222222222"}})");
+                auto wrongBinding=ack;wrongBinding["sonyDualEffects"]["binding"]=2u;
+                auto wrongSource=ack;wrongSource["sonyDualEffects"]["source"]=40u;
+                if(mode==14) {
+                    const auto savedClock=g_gpdPreHostFixtureTick;
+                    const auto savedLease=sd::lease;
+                    const auto savedLight=InputHostVirtualIntentMutation::lightRevision.load();
+                    const auto savedFrame=sd::last;
+                    const auto savedSequence=sd::rawSequence;
+                    g_gpdPreHostFixtureTick=GetTickCount64()+1000;
+                    sd::last.revision=41;sd::last.tick=GetTickCount64();
+                    sd::publishedRevision=sd::virtualRevision=41;
+                    const auto priorJournal=g_hidHideVisibilityJournal;
+                    const auto priorRun=g_inputHostRunId;
+                    auto& ledger=g_hidHideVisibilityJournal;
+                    g_inputHostRunId="sony-edit";
+                    ledger={};ledger.active=true;ledger.transactionId=g_inputHostRunId;
+                    ledger.physical=dualId;ledger.physicalSources={dualId};
+                    ledger.hiddenByUs={U2W(dualId.deviceInstanceId),U2W(dualId.baseContainerDeviceInstanceId)};
+                    HidHideVisibilitySnapshot visible{};
+                    visible.valid=visible.cloaking=true;visible.inverseRaw="off";
+                    visible.hidden=ledger.hiddenByUs;visible.applications={hidHideCurrentModulePath()};
+                    namespace edit=ymcc::sonydual::refresh;
+                    bool context=true;
+                    unsigned observed=0;
+                    auto commit=[&] {
+                        return edit::renewLocked([&](const auto&){return context;},
+                            [&](auto& result){++observed;result=visible;return true;});
+                    };
+                    verify("output active before error",send(ack) && packet(0,12,0x21,0x22,0,0));
+                    { const InputHostVirtualIntentMutation mutation; edit::propose(intent); }
+                    visible.valid=false;
+                    verify("first proof unavailable, release not replay",!commit() && !sd::visibilityVerified &&
+                        !fb::attached && packet(1,12,5,5,0,0) && !fb::returnTicket.after && !fb::returnTicket.ackRevision);
+                    visible.valid=true;
+                    verify("reproof still cannot actuate",commit() && observed==2 && !fb::attached &&
+                        fb::returnTicket.after && !fb::currentReturn(fb::returnTicket,72));
+                    g_gpdPreHostFixtureTick+=8;
+                    sd::capture(raw->header.hDevice,dualId,raw,raw->header.dwSize,generation,static_cast<DWORD>(GetTickCount64()));
+                    sd::Frame again{};
+                    verify("fresh input rearmed only",sd::read(again) && !fb::attached);
+                    fb::returnTicket.acknowledge(f);
+                    verify("old ACK cannot restore closed writer",!fb::returnTicket.ackRevision);
+                    f.ticket.intent=intent+2;f.sample.sonyRevision=again.revision;
+                    f.sample.window.readStartedTick=f.sample.window.readCompletedTick=again.tick;
+                    fb::returnTicket.acknowledge(f);
+                    unsigned opens=0;
+                    const auto consume=[&] {
+                        fb::reconcile(72,true,[]{return true;},[&](auto& v){v=visible;return true;},
+                            [&](const auto& t){if(fb::currentReturn(t,72))++opens;return false;});
+                    };
+                    consume();consume();
+                    verify("only one checked reopen attempt",opens==1 && !fb::returnTicket.epoch && !fb::attached);
+                    if(client!=INVALID_HANDLE_VALUE)CloseHandle(client);
+                    sd::last=savedFrame;sd::rawSequence=savedSequence;sd::lease=savedLease;edit::reset();
+                    sd::publishedRevision=sd::virtualRevision=41;sd::visibilityVerified=true;
+                    g_hidHideVisibilityJournal=priorJournal;g_inputHostRunId=priorRun;
+                    g_inputHostVirtualIntentRevision=intent;InputHostVirtualIntentMutation::lightRevision=savedLight;
+                    g_gpdPreHostFixtureTick=savedClock;
+                    continue;
+                }
+                if(mode==12 || mode==13) {
+                    // An established writer must send its release and receive
+                    // one feedback-free ACK before it can serve new effects.
+                    const auto savedClock=g_gpdPreHostFixtureTick;
+                    const auto savedLease=sd::lease;
+                    const auto savedLight=InputHostVirtualIntentMutation::lightRevision.load();
+                    g_gpdPreHostFixtureTick=GetTickCount64()+1000;
+                    current.primarySlot=4;
+                    current.readContextStable=true;
+                    f.sample.window.readContextStable=true;
+                    verify("owned before republish",send(ack) && packet(0,12,0x21,0x22,0,0));
+                    {
+                        const InputHostVirtualIntentMutation mutation;
+                        fb::pump();
+                        verify("editing releases once",fb::finish(w,500) && packet(1,12,5,5,0,0) && !fb::eligible(f));
+                    }
+                    sd::lease.id.productId=w.pid;sd::lease.id.dualLink=w.link;
+                    sd::lease.after=GetTickCount64();sd::lease.intent=intent+2;
+                    sd::publishedRevision=sd::virtualRevision=42;
+                    f.ticket.intent=intent+2;
+                    current.sonyRevision=f.sample.sonyRevision=42;
+                    auto next=ack;next["sonyDualEffects"]["source"]=42u;
+                    const auto empty=json::object();
+                    verify("same-tick ACK cannot authorize",send(empty) && w.intent==intent);
+                    g_gpdPreHostFixtureTick+=8;
+                    verify("old queued effects cannot cross",!fb::eligible(f) && send(ack) && send(next) &&
+                        w.intent==intent && !pendingBytes());
+                    verify("rejected ACK cannot authorize",send(empty,false) && w.intent==intent);
+                    f.ticket.neutral=true;
+                    verify("UI ACK cannot authorize",send(empty) && w.intent==intent);
+                    f.ticket.neutral=false;
+                    ++current.readAttemptSequence;
+                    verify("unrelated read cannot authorize",send(empty) && w.intent==intent);
+                    --current.readAttemptSequence;
+                    verify("clean ACK alone arms same writer without effects",send(empty) && w.intent==intent+2 &&
+                        fb::eligible(f) && !pendingBytes() && !w.state.owned && !w.state.motor);
+                    verify("old source stays rejected",send(ack) && !pendingBytes());
+                    verify("new physical effect on later ACK",send(next) && packet(2,12,0x21,0x22,0,0));
+                    f.ticket.neutral=true;
+                    verify("release after new effect",send(empty) && packet(3,12,5,5,0,0));
+                    verify("clean writer terminal",fb::close() && !w.io.readPending && !w.io.closing && !fb::attached);
+                    if(client!=INVALID_HANDLE_VALUE)CloseHandle(client);
+                    sd::publishedRevision=sd::virtualRevision=41;sd::lease=savedLease;
+                    g_inputHostVirtualIntentRevision=intent;InputHostVirtualIntentMutation::lightRevision=savedLight;
+                    g_gpdPreHostFixtureTick=savedClock;
+                    continue;
+                }
+                if(mode==8 || mode==9) {
+                    namespace sr=ymcc::sonydual::reader;
+                    auto& r=sr::state;
+                    auto& io=r.io;
+                    const auto previousClock=g_gpdPreHostFixtureTick;
+                    const auto previousFrame=sd::last;
+                    const auto previousJournal=g_hidHideVisibilityJournal;
+                    const auto previousRun=g_inputHostRunId;
+                    g_gpdPreHostFixtureTick=GetTickCount64()+1000;
+                    g_inputHostRunId="sony-visibility";
+                    auto& j=g_hidHideVisibilityJournal;
+                    j={};j.active=true;j.transactionId=g_inputHostRunId;
+                    j.physical=dualId;j.physicalSources={dualId};
+                    j.hiddenByUs={U2W(dualId.deviceInstanceId),U2W(dualId.baseContainerDeviceInstanceId)};
+                    HidHideVisibilitySnapshot s{};
+                    s.valid=s.cloaking=true;s.inverseRaw="off";
+                    s.hidden=j.hiddenByUs;s.applications={hidHideCurrentModulePath()};
+                    sd::last.tick=GetTickCount64();sd::last.revision=41;sd::last.direct=true;
+                    sd::publishedRevision=41;sd::virtualRevision=41;
+                    r.pin={};r.pin.id=dualId;r.pin.power=3;r.pin.epoch=72;r.pin.generation=generation;
+                    r.pin.intent=intent;r.pin.sequence=sd::rawSequence;r.pin.raw=sd::last.device;
+                    r.pin.revision=41;r.pin.publication=sd::last.publication;
+                    const auto readPath=path+L".rx";
+                    io.device=CreateNamedPipeW(readPath.c_str(),PIPE_ACCESS_INBOUND|FILE_FLAG_FIRST_PIPE_INSTANCE|FILE_FLAG_OVERLAPPED,
+                        PIPE_TYPE_BYTE|PIPE_READMODE_BYTE|PIPE_WAIT|PIPE_REJECT_REMOTE_CLIENTS,1,4096,4096,0,nullptr);
+                    HANDLE feed=io.device==INVALID_HANDLE_VALUE ? INVALID_HANDLE_VALUE : CreateFileW(readPath.c_str(),
+                        GENERIC_WRITE,0,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+                    io.ovEvent=CreateEventW(nullptr,TRUE,FALSE,nullptr);io.buf.resize(78);
+                    io.bound=feed!=INVALID_HANDLE_VALUE && io.ovEvent;sr::work=true;
+                    r.floor=GetTickCount64();sr::pump();
+                    verify("actual pending read and active trigger before visibility loss",
+                        io.readPending && send(ack) && packet(0,12,0x21,0x22,0,0));
+                    unsigned reads{},opens{};
+                    bool context=true;
+                    auto cycle=[&](bool intact,uint64_t epoch=72) {
+                        fb::reconcile(epoch,intact,[&]{return context;},
+                            [&](auto& v){++reads;v=s;return true;},
+                            [&](const fb::ReturnTicket& grant){++opens;return fb::currentReturn(grant,epoch);});
+                    };
+                    cycle(false,73);
+                    verify("unrelated Host observation cannot revoke",sd::visibilityVerified && fb::attached && !reads);
+                    cycle(false);
+                    if(io.closing && io.ovEvent){WaitForSingleObject(io.ovEvent,1000);sr::pump();}
+                    verify("loss sends only release and cancels pending reader",packet(1,12,5,5,0,0) &&
+                        !fb::attached && !sd::visibilityVerified && !sr::work && !io.readPending && io.device==INVALID_HANDLE_VALUE);
+                    verify("dormant pointer cannot act as a sample",sd::last.device && !sd::last.generation &&
+                        !sd::publishedRevision && !sd::virtualRevision && !sd::read(bus) &&
+                        !sd::fresh(sd::last,GetTickCount64(),generation,3) && !r.pin.owner());
+                    if(feed!=INVALID_HANDLE_VALUE)CloseHandle(feed);
+                    if(client!=INVALID_HANDLE_VALUE)CloseHandle(client);
+                    auto& duty=fb::returnTicket;
+                    verify("restore pending only for clean IO",duty.epoch==72 && !duty.ackRevision);
+                    cycle(false);context=false;cycle(true);
+                    verify("no full query on persistent loss or retired context",!reads && !opens);
+                    context=true;s.inverseRaw="on";cycle(true);
+                    verify("slim visibility cannot override inverse",!sd::visibilityVerified && reads==1 && !opens);
+                    s.inverseRaw="off";s.applications.clear();cycle(true);
+                    verify("missing application requires full reproof",!sd::visibilityVerified && reads==2 && !opens);
+                    s.applications={hidHideCurrentModulePath()};s.hidden.pop_back();cycle(true);
+                    verify("root still missing",!sd::visibilityVerified && reads==3 && !opens);
+                    s.hidden=j.hiddenByUs;cycle(true);cycle(true);
+                    verify("verified visibility alone never reopens feedback",sd::visibilityVerified && reads==4 &&
+                        !opens && !fb::attached && duty.after && !sd::read(bus));
+                    auto rearmed=r.pin;
+                    rearmed.revision=sd::last.revision;
+                    g_gpdPreHostFixtureTick+=64;
+                    bytes[5]=8;
+                    const auto fresh=GetTickCount64();
+                    verify("new read with exact origin restores input only",
+                        sr::publish(rearmed,bytes,78,fresh,fresh) && sd::read(bus) && bus.revision!=41 && !fb::attached);
+                    f.sample.sonyRevision=sd::last.revision;f.sample.window.readStartedTick=duty.after;
+                    duty.acknowledge(f);
+                    verify("old read cannot confirm mailbox disarm",!duty.ackRevision);
+                    f.sample.window.readStartedTick=fresh;f.ticket.neutral=true;duty.acknowledge(f);
+                    verify("UI neutral not a live source",!duty.ackRevision);
+                    f.ticket.neutral=false;f.rejected=true;duty.acknowledge(f);
+                    verify("rejected submit cannot arm recovery",!duty.ackRevision);
+                    f.rejected=false;duty.acknowledge(f);
+                    verify("new accepted source can request recovery",fb::currentReturn(duty,72));
+                    const auto held=duty;
+                    ++duty.generation;
+                    verify("topology change blocks automatic output",!fb::currentReturn(duty,72));
+                    duty=held;++duty.intent;
+                    verify("intent change blocks automatic output",!fb::currentReturn(duty,72));
+                    duty=held;duty.raw=reinterpret_cast<HANDLE>(408);
+                    verify("different handle blocks same model",!fb::currentReturn(duty,72));
+                    duty=held;
+                    if(mode==9)s.hidden.clear();
+                    cycle(true);
+                    verify("single reopen only after second complete proof",reads==5 && opens==(mode==8?1u:0u) &&
+                        !duty.epoch && sd::visibilityVerified==(mode==8));
+                    for(unsigned i=0;i<12;++i)cycle(mode==8);
+                    verify("steady state does not poll or open again",reads==5 && opens==(mode==8?1u:0u));
+                    sd::visibilityVerified=true;sd::last=previousFrame;sd::publishedRevision=41;sd::virtualRevision=41;
+                    sd::available=true;g_inputHostRunId=previousRun;g_hidHideVisibilityJournal=previousJournal;
+                    g_gpdPreHostFixtureTick=previousClock;
+                    continue;
+                }
+                if(mode>=2) {
+                    const auto previousClock=g_gpdPreHostFixtureTick;
+                    g_gpdPreHostFixtureTick=1000000;
+                    const json idle=json::object();
+                    auto off=ack;
+                    off["sonyDualEffects"]["revision"]=1u;
+                    off["sonyDualEffects"]["effects"]="05000000000000000000000500000000000000000000";
+                    auto btReport=[&](bool extended) {
+                        BYTE data[78]{};
+                        data[0]=extended?0x31:1;
+                        auto a=data+(extended?2:1);
+                        a[0]=a[1]=a[2]=a[3]=128;a[extended?7:4]=8;
+                        if(extended) {
+                            a[32]=0x81;a[36]=0x82;
+                            const auto checkValue=sd::inputCrc(data);memcpy(data+74,&checkValue,4);
+                        }
+                        XINPUT_GAMEPAD pad{};
+                        return sd::decode(w.pid,L::bluetooth,data,78,pad,&current.sonySurface) &&
+                            current.sonySurface.full==extended;
+                    };
+                    if(mode==11) {
+                        const auto config=g_realStickTest;
+                        g_realStickTest={};auto& cfg=g_realStickTest;
+                        cfg.enabled=cfg.virtualTargetEnabled=cfg.motionActionEnabled=cfg.motionEnabled=cfg.targetGyroEnabled=true;
+                        cfg.steamControlled=false;cfg.motionTriggerResolved=false;
+                        verify("unresolved trigger never primes",btReport(false) && send(idle) && !pendingBytes());
+                        cfg.motionTriggerResolved=true;
+                        f.ticket.neutral=true;
+                        verify("UI never primes local motion",send(idle) && !pendingBytes());f.ticket.neutral=false;
+                        verify("local motion requests enhanced input without effects",send(idle) &&
+                            w.bluetooth.requested && packet(0,0,0,0,0,0));
+                        verify("local motion no repeated writes",send(idle) && !pendingBytes() && w.reports==1);
+                        g_gpdPreHostFixtureTick+=24;
+                        verify("full input confirms mode",btReport(true) && send(idle) && w.bluetooth.observed &&
+                            !pendingBytes() && !w.state.owned && !w.state.motor);
+                        g_realStickTest=config;
+                        verify("local motion no actuator cleanup",fb::close() && !w.stops);
+                        if(client!=INVALID_HANDLE_VALUE)CloseHandle(client);
+                        g_gpdPreHostFixtureTick=previousClock;
+                        continue;
+                    }
+                    if(mode==10) {
+                        const bool oldSteam=g_realStickTest.steamControlled;
+                        const bool oldGyro=g_realStickTest.targetGyroEnabled,oldMotion=g_realStickTest.motionEnabled;
+                        g_realStickTest.steamControlled=true;g_realStickTest.targetGyroEnabled=true;
+                        g_realStickTest.motionEnabled=false;
+                        verify("gyro off never requests mode",btReport(false) && send(idle) && !pendingBytes());
+                        g_realStickTest.motionEnabled=true;f.ticket.neutral=true;
+                        verify("UI never requests motion mode",send(idle) && !pendingBytes());
+                        f.ticket.neutral=false;
+                        current.readAttemptSequence++;
+                        verify("different read cannot request enhanced input",send(idle) && !pendingBytes());
+                        current.readAttemptSequence--;
+                        verify("denied ACK cannot request enhanced input",send(idle,false) && !pendingBytes());
+                        verify("Steam motion without game rumble requests enhanced input once",
+                            send(idle) && w.bluetooth.requested && packet(0,0,0,0,0,0));
+                        verify("no repeats or actuator writes",send(idle) && !pendingBytes() && w.reports==1);
+                        g_gpdPreHostFixtureTick+=24;
+                        verify("mode confirmed only by enhanced input",btReport(true) && send(idle) &&
+                            w.bluetooth.observed && !pendingBytes() && !w.state.owned && !w.state.motor);
+                        g_realStickTest.steamControlled=oldSteam;g_realStickTest.targetGyroEnabled=oldGyro;
+                        g_realStickTest.motionEnabled=oldMotion;
+                        verify("close motion-only writer without reset effects",fb::close() && !w.stops);
+                        if(client!=INVALID_HANDLE_VALUE)CloseHandle(client);
+                        g_gpdPreHostFixtureTick=previousClock;
+                        continue;
+                    }
+                    verify("simple packet idle and release never change mode",btReport(false) &&
+                        send(idle) && send(off) && !w.bluetooth.requested && !pendingBytes());
+                    current.primarySlot=0;
+                    verify("not a fabricated slot",send(ack) && !pendingBytes());
+                    current.primarySlot=4;current.sonyRevision=42;
+                    verify("a different snapshot cannot arm",send(ack) && !pendingBytes());
+                    current.sonyRevision=41;current.readContextStable=false;
+                    verify("unstable read cannot arm",send(ack) && !pendingBytes());
+                    current.readContextStable=true;f.ticket.neutral=true;
+                    verify("UI neutral cannot arm",send(ack) && !pendingBytes());
+                    f.ticket.neutral=false;
+                    verify("rejected frame cannot arm",send(ack,false) && !pendingBytes());
+                    sd::visibilityVerified=false;
+                    verify("no visibility proof cannot arm",send(ack) && !pendingBytes());
+                    sd::visibilityVerified=true;
+                    verify("no wrong binding or source",send(wrongBinding) && send(wrongSource) && !pendingBytes());
+                    f.gameMotorBinding=1;f.gameMotorReply.valid=true;f.gameMotorReply.compatibility=2;
+                    verify("motor zero alone does not prime",send(idle) && !pendingBytes());
+                    f.gameMotorReply.left=90;f.gameMotorReply.right=70;
+                    const bool requested=send(mode==6?idle:ack);
+                    BYTE init[78]{};DWORD got{};
+                    const bool delivered=pendingBytes()==78 && ReadFile(client,init,78,&got,nullptr) && got==78;
+                    uint32_t crc{};memcpy(&crc,init+74,4);
+                    verify("only mode tag and CRC, no LED, trigger, audio or motor",requested && delivered &&
+                        init[0]==0x31 && init[1]==0 && init[2]==0x10 &&
+                        std::all_of(init+3,init+74,[](BYTE x){return !x;}) && crc==sd::reportCrc(init,0xa2));
+                    verify("first actual effect pending, not counted as owned",w.bluetooth.waiting() &&
+                        !w.state.owned && !w.state.motor && w.state.wantsActuation() && w.reports==1 && !w.stops);
+                    f.gameMotorBinding=0;f.gameMotorReply={};
+                    g_gpdPreHostFixtureTick+=8;
+                    verify("simple updates never flood",send(idle) && !pendingBytes() && w.reports==1);
+                    if(mode==2 || mode==6) {
+                        verify("early full input waits for settling",btReport(true) && send(idle) && !pendingBytes());
+                        g_gpdPreHostFixtureTick+=8;
+                        verify("first game output follows confirmed input even without repeated effect",send(idle) &&
+                            w.bluetooth.observed && (mode==6?packet(1,3,0,0,70,90):packet(1,15,0x21,0x22,70,90)));
+                        verify("no replay on later empty live frames",send(idle) && !pendingBytes());
+                        verify("downgrade sends release not new feedback",btReport(false) && send(idle) &&
+                            (mode==6?packet(2,3,0,0,0,0):packet(2,15,5,5,0,0)));
+                        ack["sonyDualEffects"]["revision"]=3u;
+                        verify("simple downgrade cannot retrigger or reprime",send(ack) && !pendingBytes() && w.reports==3);
+                    } else if(mode==3) {
+                        f.ticket.neutral=true;
+                        verify("intervening UI clears not-yet-owned effect without cleanup I/O",
+                            send(idle) && !pendingBytes() && !w.state.dirty());
+                        f.ticket.neutral=false;g_gpdPreHostFixtureTick+=16;
+                        verify("no effect after returning from UI",btReport(true) && send(idle) && !pendingBytes());
+                    } else if(mode==4) {
+                        g_gpdPreHostFixtureTick+=93;
+                        verify("after 101 ms even full input cannot replay the pending edge",btReport(true) &&
+                            send(idle) && w.bluetooth.expired && !pendingBytes() && !w.state.dirty());
+                        ack["sonyDualEffects"]["revision"]=3u;
+                        verify("new effect after full report remains usable",send(ack) && packet(1,12,0x21,0x22,0,0));
+                        f.ticket.neutral=true;
+                        verify("paid after delayed recovery",send(idle) && packet(2,12,5,5,0,0));
+                    } else if(mode==5) {
+                        auto stop=off;stop["sonyDualEffects"]["revision"]=3u;
+                        f.gameMotorBinding=1;f.gameMotorReply.valid=true;f.gameMotorReply.compatibility=1;
+                        verify("stop supersedes pending first effect",send(stop) && !pendingBytes() && !w.state.dirty());
+                        f.gameMotorBinding=0;f.gameMotorReply={};g_gpdPreHostFixtureTick+=16;
+                        verify("cancelled effects stay silent on a later full report",btReport(true) && send(idle) && !pendingBytes());
+                    } else {
+                        g_gpdPreHostFixtureTick+=96;
+                        verify("simple timeout clears pending edge",send(idle) && !pendingBytes() && w.bluetooth.expired && !w.state.dirty());
+                        ack["sonyDualEffects"]["revision"]=4u;
+                        verify("timeout never retries on repeated activity",send(ack) && !pendingBytes() && w.reports==1);
+                    }
+                    verify("all I/O drained without duplicate cleanup",fb::close() && !fb::attached &&
+                        !w.io.readPending && !w.io.closing && w.reports==w.completed && !w.state.owned && !w.state.motor);
+                    if(client!=INVALID_HANDLE_VALUE)CloseHandle(client);
+                    g_gpdPreHostFixtureTick=previousClock;
+                    continue;
+                }
+                verify("wrong binding and source stay silent",send(wrongBinding) && send(wrongSource) && pendingBytes()==0);
+                f.gameMotorBinding=1;f.gameMotorReply.valid=true;f.gameMotorReply.compatibility=1;
+                f.gameMotorReply.left=90;f.gameMotorReply.right=70;
+                verify("accepted effects and rumble",send(ack) && packet(0,15,0x21,0x22,70,90));
+                f.gameMotorReply={};f.gameMotorBinding=0;
+                verify("duplicate ACK stays silent",send(ack) && pendingBytes()==0);
+                f.ticket.neutral=true;
+                verify("UI neutral pays both effects and vibration",send(ack) && packet(1,15,5,5,0,0));
+                verify("repeated neutral quiet",send(ack) && pendingBytes()==0);
+                f.ticket.neutral=false;
+                ack["sonyDualEffects"]["revision"]=3u;
+                verify("rearm after neutral",send(ack) && packet(2,12,0x21,0x22,0,0));
+                sd::publishedRevision=42;fb::pump();
+                verify("source loss pays release only",fb::finish(w,500) && packet(3,12,5,5,0,0));
+                verify("retired source cannot actuate",send(ack) && pendingBytes()==0);
+                sd::publishedRevision=41;
+                verify("rejected submit cannot actuate",send(ack,false) && pendingBytes()==0);
+                verify("terminal cleanup",fb::close() && !fb::attached && !w.io.readPending && w.completed==4 &&
+                    w.io.device==INVALID_HANDLE_VALUE && !w.io.ovEvent);
+                if(client!=INVALID_HANDLE_VALUE)CloseHandle(client);
+            }
+            g_inputHostGameMotorBindingGeneration=oldBinding;g_inputHostRequestedPersonaMatchesBound=oldMatched;
+            g_inputCaptureStop=oldCaptureStop;sd::publishedRevision=oldRev;sd::virtualRevision=oldVirtualRev;
+        }
+        sd::identity.sourcePath="other";
+        check("Dual never follows replacement",!sd::read(bus));
+        sd::retire();check("Dual stop revokes prior frame",!liveAllowed());
+        ticket.neutral=true;check("Dual cleanup neutral remains admissible",liveAllowed());
+        g_inputHostEpochMirror=oldHost;
+        sd::last={};sd::identity={};sd::publishedRevision=0;sd::available=false;
+        g_padConnected=connected;g_externalPriorityPolicyEnabled=savedPriority;
+        g_powerGeneration=savedPower;g_powerLifecycle=savedPhase;g_hardwareWriteGate=savedGate;g_inputReady=savedReady;
+        sd::Frame f{};f.device=reinterpret_cast<HANDLE>(1);f.tick=10;f.power=5;f.generation=4;
+        check("Dual expiry, unplug and resume",sd::fresh(f,100,4,5) && !sd::fresh(f,261,4,5) &&
+            !sd::fresh(f,100,5,5) && !sd::fresh(f,100,4,6));
+    }
     const std::string mainRoot="USB\\VID_0DB0&PID_1902\\5&3AF6909B&0&4";
     const std::string returnRoot="USB\\VID_0DB0&PID_1901\\00006F64096B22E7";
     auto source=[&](){HidHidePhysicalIdentity s;s.resolved=true;s.vendorId=0x0db0;s.productId=0x1901;s.usagePage=1;s.usage=5;
@@ -1701,7 +4622,8 @@ int wmain(int argc,wchar_t** argv) {
             {YmccFamily::AsusRogAllyXClassic,"ASUSTEK COMPUTER INC.","RC72LA",Profile::Rog},
             {YmccFamily::MsiClaw,"MICRO-STAR INTERNATIONAL CO., LTD.","MS-1T91",Profile::Msi},
             {YmccFamily::OneXPlayer,"ONE-NETBOOK TECHNOLOGY CO., LTD.","ONEXPLAYER",Profile::Unsupported},
-            {YmccFamily::ValveSteamDeck,"Valve","Jupiter",Profile::Unsupported}
+            {YmccFamily::ValveSteamDeck,"Valve","Jupiter",Profile::Unsupported},
+            {YmccFamily::ValveSteamDeck,"Valve","Galileo",Profile::Unsupported}
         };
         for(const auto& machine:machines){
             g_gpdPreHostFixtureTick=now;
@@ -1723,6 +4645,52 @@ int wmain(int argc,wchar_t** argv) {
                     !msiNativeForegroundUiEligible() && g_steamLightGamepadLeaseState.load()==lease &&
                     lease->acknowledgedDeadline==now+2984 && !steamLightGamepadFallbackRequired();
             };
+            // Inject only the presentation result, not a live foreground
+            // window or Steam. Exercise the production Sony UI demand with
+            // this board's real light lease, ticket, power and fallback.
+            {
+                namespace fg=ymcc::sonydual::foreground;
+                const auto oldFse=g_focusIsolationNonSteamFse.load();
+                const auto oldVirtual=g_realStickTest.virtualTargetEnabled;
+                const auto oldDemand=fg::demand.load();
+                const auto oldHeartbeat=fg::heartbeat.load();
+                const auto oldPublished=ymcc::sonydual::publishedRevision.load();
+                const auto label=std::string("Dual FSE ")+machine.board+" ";
+                auto verify=[&](const char* key,bool ok){check((label+key).c_str(),ok);};
+                const uint64_t source=810;
+                g_realStickTest.virtualTargetEnabled=false;
+                ymcc::sonydual::publishedRevision=source;
+                fg::withdraw();
+                auto sample=[&](uint64_t delta){
+                    g_gpdPreHostFixtureTick=now+delta;fg::ui(source);
+                    return fg::recent(source,g_gpdPreHostFixtureTick);
+                };
+                verify("Steam ACK prevents ordinary hide",!sample(200) && retained());
+                lease->fallback=true;
+                verify("failed Steam route requests exact ordinary owner",sample(240));
+                lease->fallback=false;
+                verify("renewed light lease withdraws ordinary",!sample(280) && retained());
+                g_focusIsolationNonSteamFse=true;
+                verify("non-Steam Xbox shell cannot borrow Steam lease",sample(320) &&
+                    !g_focusLightIsolationTicket.load() && !focusLightNoGameQualified(GetTickCount64()));
+                g_controllerFrontendIsolationEnabled=false;
+                verify("preference off withdraws shell demand",!sample(360));
+                g_controllerFrontendIsolationEnabled=true;
+                verify("preference on reoffers current Sony only",sample(400));
+                g_realStickTest.virtualTargetEnabled=true;
+                verify("virtual handoff drops native demand",!sample(440));
+                g_realStickTest.virtualTargetEnabled=false;
+                g_focusIsolationNonSteamFse=false;
+                g_focusLightIsolationTicket.store(proof);
+                verify("return to Steam suppresses native demand",!sample(480) && retained());
+                auto startedGame=std::make_shared<NativeGameValveSnapshot>(*observation);
+                startedGame->game.pid=81;
+                g_gameValveObservation.store(startedGame);
+                verify("game start revokes light",sample(520) && !focusLightIsolationCurrent());
+                g_gameValveObservation.store(observation);g_focusLightIsolationTicket.store(proof);
+                g_focusIsolationNonSteamFse=oldFse;g_realStickTest.virtualTargetEnabled=oldVirtual;
+                fg::demand=oldDemand;fg::heartbeat=oldHeartbeat;ymcc::sonydual::publishedRevision=oldPublished;
+            }
             g_gpdPreHostFixtureTick=now+594;
             {
                 const Mutation same(!focusLightDisabledRepublish(off,false,false));
@@ -1733,6 +4701,51 @@ int wmain(int argc,wchar_t** argv) {
             g_gpdPreHostFixtureTick=now+602;
             check("light OFF refresh: 22->24 keeps the exact ticket, ACK and physical veto",
                 !g_inputHostVirtualIntentWriters && g_inputHostVirtualIntentRevision==24 && retained());
+            if(machine.family==YmccFamily::ValveSteamDeck){
+                const auto savedIntent=g_steamLightGamepadIntent.load();
+                auto on=std::make_shared<SteamLightGamepadIntent>();
+                on->enabled=true;on->proof=proof;on->lease=lease;on->session=g_focusSessionSequence;
+                on->deadline=now+2984;
+                g_steamLightGamepadIntent.store(on);
+                const auto busyProbe=[&](){
+                    bool deferred=false;
+                    // The fixture thread owns the actual nonrecursive transaction
+                    // mutex. Never wait for it on the failing reader thread.
+                    std::lock_guard<InputHostMutex> owner(g_inputHostMx);
+                    bool accepted=true;
+                    std::thread reader([&]{accepted=focusLightIsolationCurrent(&deferred);});
+                    reader.join();
+                    return !accepted && deferred;
+                };
+                const bool firstBusy=busyProbe();
+                g_gpdPreHostFixtureTick+=19;
+                check("Deck ACK: transient Host reader cannot authorize or release",firstBusy && busyProbe() &&
+                    lease->hostBusyWindows==1 && retained() && g_steamLightGamepadIntent.load()==on);
+                g_gpdPreHostFixtureTick+=13;
+                check("Deck ACK: repeated contention cannot slide the bound",!busyProbe() && !g_focusLightIsolationTicket.load());
+                const auto rejects=[&](){
+                    g_focusLightIsolationTicket.store(proof);lease->hostBusyUntil=0;
+                    return !busyProbe() && !g_focusLightIsolationTicket.load();
+                };
+                lease->acknowledgedDeadline=g_gpdPreHostFixtureTick;
+                check("Deck ACK: expired proof cannot defer OFF",rejects());
+                lease->acknowledgedDeadline=now+2984;
+                lease->fallback=true;
+                check("Deck ACK: fallback always wins",rejects());
+                lease->fallback=false;
+                ++g_xinputTopologyEpoch;
+                check("Deck ACK: topology change wins during contention",rejects());
+                --g_xinputTopologyEpoch;
+                auto positive=std::make_shared<NativeGameValveSnapshot>(*observation);
+                positive->game.pid=71;g_gameValveObservation.store(positive);
+                check("Deck ACK: positive game always wins",rejects());
+                g_gameValveObservation.store(observation);
+                g_machineIdentity.family=YmccFamily::Gpd;
+                check("Deck ACK: other chassis cannot defer OFF",rejects());
+                g_machineIdentity.family=machine.family;
+                g_steamLightGamepadIntent.store(savedIntent);
+                g_focusLightIsolationTicket.store(proof);
+            }
             {
                 const Mutation same(!focusLightDisabledRepublish(off,false,false));
                 const Mutation transition(!focusLightDisabledRepublish(off,true,false));

@@ -213,7 +213,9 @@ struct FakeScalePorts {
     std::uint64_t totalBudget(){return 9000;}
     void pause(){clock+=75;}
     bool waitForGameReturn(){return requestedRefresh&&requestedReapply&&game.pid&&game.created;}
-    int returnAfter=-1,returnWaits=0;
+    int returnAfter=-1,returnWaits=0,returnChecks=0;
+    bool menuOwned=false,returnAccepted=false;
+    ScaleInvoke returnGameOnce(){++returnChecks;return {menuOwned,menuOwned&&returnAccepted};}
     bool revokeWhileWaiting=false;
     void pauseForGameReturn(){
         clock+=300;
@@ -393,6 +395,15 @@ static void scaleChecks(){
             "late exact foreground takes a fresh profile receipt and invokes only once");
         else require(r.reason=="target-not-foreground"&&p.clock==4200&&!p.observes&&!p.invokes&&!p.stops&&!p.refreshes,
             "no UIA reads, focus requests or activation for a foreign foreground");
+    }
+    for(bool arrived:{false,true}){
+        FakeScalePorts p;p.requestedRefresh=p.requestedReapply=true;p.foreground=false;
+        p.menuOwned=p.returnAccepted=true;p.returnAfter=arrived?2:-1;
+        p.sequence={off,count,count,on};p.refreshResult.refreshed=true;
+        const auto r=ensureScaling(p);
+        require(p.returnChecks==1&&r.gameReturn.attempted&&r.gameReturn.accepted,"one initial menu handoff only");
+        if(arrived)require(r.ok&&p.invokes==1&&p.refreshes==1,"handoff requires real game foreground then one activation");
+        else require(!r.ok&&!p.invokes&&!p.observes&&r.reason=="target-not-foreground","accepted request without foreground never authorizes scale");
     }
     {FakeScalePorts p;p.requestedRefresh=p.requestedReapply=true;p.foreground=false;p.revokeWhileWaiting=true;
      require(!ensureScaling(p).ok&&p.returnWaits==1&&!p.observes&&!p.invokes,"revocation ends initial foreground grace");}

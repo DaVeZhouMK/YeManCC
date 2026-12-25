@@ -1079,7 +1079,10 @@ class Runtime {
             // the original stop path; optional logging cannot skip its return.
             const DWORD stopPid=process?GetProcessId(process):0;
             const auto stopStarted=GetTickCount64();const bool stopHadJob=job!=nullptr;
-            DWORD stopWait=WAIT_FAILED,stopWaitError=0,stopExitCode=0;bool stopExitKnown=false;
+            DWORD stopWait=WAIT_FAILED,stopWaitError=0,stopExitCode=0,stopQueryError=0;bool stopExitKnown=false;
+            // Capture only the existing Job observation. No follow-up queries.
+            bool jobQueryFailed=false,jobClosedBeforeQuery=false;
+            DWORD jobQueryError=0;
             std::string stopBirth;
             if(process){FILETIME born{},exited{},kernel{},user{};
                 if(GetProcessTimes(process,&born,&exited,&kernel,&user)){
@@ -1097,8 +1100,15 @@ class Runtime {
                         detail["loaderStopWait"]=stopWait;detail["loaderStopWaitError"]=stopWaitError;
                         detail["loaderStopRootExited"]=stopWait==WAIT_OBJECT_0;detail["loaderStopExitKnown"]=stopExitKnown;
                         if(stopExitKnown)detail["loaderStopExitCode"]=stopExitCode;
+                        else if(stopWait==WAIT_OBJECT_0)detail["loaderStopExitQueryErrorV1"]=stopQueryError;
+                        detail["loaderStopHadJobV1"]=stopHadJob;
                         detail["loaderStopJobEmptyConfirmed"]=stopHadJob&&jobEmpty;
                         detail["loaderStopBindingDestroyed"]=ownedBindingDestroyed_.load();
+                        if(stopHadJob&&!jobEmpty)try{
+                            detail.emplace("loaderStopJobObservationV1",jobQueryFailed?"query-failed":
+                                jobClosedBeforeQuery?"closed-before-query":"deadline");
+                            if(jobQueryFailed)detail.emplace("loaderStopJobQueryError",jobQueryError);
+                        }catch(...){}
                     }
                     bindingDiagnostic(std::move(detail),"diagnostic");
                 }catch(...){}
@@ -1120,10 +1130,18 @@ class Runtime {
                     // before the bounded process wait. Do not wait on a live child first.
                     if(CloseHandle(job))job=nullptr;
                 }
+#ifndef YMCC_DECKY_RUNTIME_LEGACY_FIXTURE
+                jobClosedBeforeQuery=!job;
+#endif
                 const auto until=GetTickCount64()+1500;
                 while(job){
                     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info{};
-                    if(!QueryInformationJobObject(job,JobObjectBasicAccountingInformation,&info,sizeof(info),nullptr))break;
+                    if(!QueryInformationJobObject(job,JobObjectBasicAccountingInformation,&info,sizeof(info),nullptr)){
+#ifndef YMCC_DECKY_RUNTIME_LEGACY_FIXTURE
+                        jobQueryError=GetLastError();jobQueryFailed=true;
+#endif
+                        break;
+                    }
                     if(!info.ActiveProcesses){empty=true;break;}
                     Sleep(5); // Bounded owned-process shutdown only, never idle status polling.
                     if(GetTickCount64()>=until)break;
@@ -1134,6 +1152,7 @@ class Runtime {
 #ifndef YMCC_DECKY_RUNTIME_LEGACY_FIXTURE
                 stopWait=returned;stopWaitError=returned==WAIT_FAILED?GetLastError():ERROR_SUCCESS;
                 stopExitKnown=returned==WAIT_OBJECT_0&&GetExitCodeProcess(process,&stopExitCode)!=FALSE;
+                if(returned==WAIT_OBJECT_0&&!stopExitKnown)stopQueryError=GetLastError();
 #else
                 (void)returned;
 #endif
@@ -1779,13 +1798,15 @@ class Runtime {
             }
             if(process&&loaderStarted&&loaderWasHealthy&&GetTickCount64()-loaderStarted>=LoaderCrashBudget::stableUptimeMs){crashBudget.healthy(GetTickCount64()-loaderStarted);loaderRecovery.reset();}
             if(process&&WaitForSingleObject(process,0)==WAIT_OBJECT_0){
-                DWORD code=0;GetExitCodeProcess(process,&code);lastLoaderExit=code;
+                DWORD code=0;const bool exitKnown=GetExitCodeProcess(process,&code)!=FALSE;
+                [[maybe_unused]] const DWORD exitQueryError=exitKnown?0:GetLastError();lastLoaderExit=code;
                 const auto uptime=GetTickCount64()-loaderStarted;
                 const bool retry=crashBudget.exited(uptime,loaderWasHealthy);
 #ifndef YMCC_DECKY_RUNTIME_LEGACY_FIXTURE
                 try {
                 bindingDiagnostic({{"scope","loader-exit"},{"bootstrapStage","loader-exited"},{"pid",GetProcessId(process)},
-                    {"error",code},{"loaderUptimeMs",uptime},{"crashFailures",crashBudget.failures()},
+                    {"loaderExitKnownV1",exitKnown},{exitKnown?"error":"loaderExitQueryError",exitKnown?code:exitQueryError},
+                    {"loaderUptimeMs",uptime},{"crashFailures",crashBudget.failures()},
                     {"tempPathUnits",temporary.path().wstring().size()},{"tempShortRoot",temporary.usedShortRoot()}},"diagnostic");
                 }catch(...){} // Optional exit diagnostics cannot bypass Loader cleanup.
 
@@ -2346,13 +2367,15 @@ class Runtime {
             }
 #endif
             if(process&&result==WAIT_OBJECT_0+processIndex){
-                DWORD code=0;GetExitCodeProcess(process,&code);lastLoaderExit=code;
+                DWORD code=0;const bool exitKnown=GetExitCodeProcess(process,&code)!=FALSE;
+                [[maybe_unused]] const DWORD exitQueryError=exitKnown?0:GetLastError();lastLoaderExit=code;
                 const auto uptime=GetTickCount64()-loaderStarted;
                 const bool retry=crashBudget.exited(uptime,loaderWasHealthy);
 #ifndef YMCC_DECKY_RUNTIME_LEGACY_FIXTURE
                 try {
                 bindingDiagnostic({{"scope","loader-exit"},{"bootstrapStage","loader-exited"},{"pid",GetProcessId(process)},
-                    {"error",code},{"loaderUptimeMs",uptime},{"crashFailures",crashBudget.failures()},
+                    {"loaderExitKnownV1",exitKnown},{exitKnown?"error":"loaderExitQueryError",exitKnown?code:exitQueryError},
+                    {"loaderUptimeMs",uptime},{"crashFailures",crashBudget.failures()},
                     {"tempPathUnits",temporary.path().wstring().size()},{"tempShortRoot",temporary.usedShortRoot()}},"diagnostic");
                 }catch(...){} // Optional exit diagnostics cannot bypass Loader cleanup.
 

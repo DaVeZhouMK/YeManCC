@@ -14,3 +14,22 @@
 .mouse-mode-notice{display:flex;align-items:center;gap:9px;color:#dbeaf8;pointer-events:none;filter:drop-shadow(0 2px 3px #0009);white-space:nowrap;font:13px 'Segoe UI','Microsoft YaHei UI',sans-serif}
 .mouse-mode-notice svg{width:40px;height:40px;flex:none;opacity:.86;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
 .mouse-mode-notice strong{font-weight:500}
+
+/* The independent notification surface receives the same persisted theme.
+   Retain the user's opacity and thermal warning color. */
+:root:is([data-theme="red-black"],[data-theme="cyberpunk"]) .shortcut-notice {
+  border-radius:var(--radius-card);
+  border-inline-start-color:var(--accent);
+}
+:root:is([data-theme="red-black"],[data-theme="cyberpunk"]) .shortcut-notice-track {border-radius:1px}
+:root[data-theme="red-black"] .shortcut-notice-track {
+  mask-image:repeating-linear-gradient(118deg,#000 0 5.5px,transparent 5.5px 8px);
+}
+:root[data-theme="red-black"] .shortcut-notice:not(.shortcut-notice--thermal) .shortcut-notice-track i {background:var(--counter)}
+
+:root[data-theme="blue-black"] .shortcut-notice {
+  --notice-base:#0a111b;
+  background-image:linear-gradient(140deg,rgb(123 181 232 / calc(var(--notice-opacity) * .09)),transparent 58%);
+  box-shadow:inset 0 1px rgb(211 237 255 / calc(var(--notice-opacity) * .1)),
+             0 8px 24px rgb(0 0 0 / calc(var(--notice-opacity) * .25));
+}

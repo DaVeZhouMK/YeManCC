@@ -11734,8 +11734,21 @@ static LibraryExeCandidate scoreLibraryExecutable(const fs::path& gameDirectory,
     // Exact helper/crash names can return before the first local-program check.
     const bool localProgram=localProgramObservation ? *localProgramObservation :
         custom_steam_library::libraryLocalProgramExecutable(executable.wstring());
-    const bool explicitCompanion=translationCompanion||supplementalContent||localProgram;
-    if(explicitCompanion) {
+    // These bundled utilities may repeat the game's PE identity. Keep them
+    // visible for manual review, but never promote them by name or PE score.
+    const auto stemLower = asciiLower(toUtf8(executable.stem().wstring()));
+    const bool crashUtility = stemLower=="crashuploader.publish" || stemLower=="parfait_crash_handler" ||
+        stemLower=="bootstrappercrashhandler" || stemLower=="a1hangcaptureworker" ||
+        stemLower=="crashlogsgenerator" || stemLower=="codcrashhandler";
+    const bool bundledUtility = crashUtility || stemLower=="ffmpeg" || stemLower=="ffprobe" || stemLower=="cefsubprocess";
+    const bool explicitCompanion=translationCompanion||supplementalContent||localProgram||bundledUtility;
+    if(bundledUtility) {
+        item.role=crashUtility?"crash-handler":"helper";
+        item.primaryEvidenceSource="exact-bundled-utility";
+        item.identityConfidence=0.2;
+        item.identityConfidenceBand="low";
+        item.reasons.push_back("exact-bundled-utility");
+    } else if(explicitCompanion) {
         item.role=(supplementalContent||localProgram)?"tool":"helper";
         item.primaryEvidenceSource=localProgram?"local-program-executable":(supplementalContent?"supplemental-content":"translation-companion");
         item.identityConfidence=0.2;item.identityConfidenceBand="low";
@@ -11820,7 +11833,6 @@ static LibraryExeCandidate scoreLibraryExecutable(const fs::path& gameDirectory,
     // client deterministically, then keep min-cpu/win32 as lower-ranked
     // alternates instead of forcing manual confirmation.
     const auto relativeLower = asciiLower(toUtf8(executable.lexically_relative(gameDirectory).wstring()));
-    const auto stemLower = asciiLower(toUtf8(executable.stem().wstring()));
     if (stemLower == "aces" && relativeLower == "win64\\aces.exe") {
         item.score += 8;
         item.reasons.push_back("preferred-win64-client");
@@ -11831,6 +11843,7 @@ static LibraryExeCandidate scoreLibraryExecutable(const fs::path& gameDirectory,
         item.score -= 2;
         item.reasons.push_back("legacy-win32-client");
     }
+    if (bundledUtility) item.score = (std::min)(item.score, -70);
     return item;
 }
 
@@ -12052,10 +12065,33 @@ static json scanOneGameDirectory(
                 (item.size >= 5u * 1024u * 1024u || item.score >= 58);
         });
         const bool uniquePlausibleMain = mainCandidateCount == 1 && top.role == "main-game" && top.score >= 58;
+        // A Unity player can have a generic name and ship helper EXEs inside
+        // its own data tree. Use layout only to resolve an otherwise undecided
+        // native install, never as a title match or a global PID rule.
+        const auto nativeUnityPlayer = [&] {
+            if (nativeSteamAppId <= 0 || !scanComplete || ec || directoryKind ||
+                top.depth != 0 || top.score < 55 || top.size < 256 * 1024 ||
+                top.size == uintmax_t(-1) || isReparsePoint(gameDirectory) || isReparsePoint(top.path)) return false;
+            const auto data = gameDirectory / (top.path.stem().wstring() + L"_Data");
+            const auto player = gameDirectory / L"UnityPlayer.dll";
+            const auto managers = data / L"globalgamemanagers";
+            std::error_code error;
+            if (!fs::is_directory(data,error) || isReparsePoint(data) ||
+                !fs::is_regular_file(player,error) || isReparsePoint(player) ||
+                !fs::is_regular_file(managers,error) || isReparsePoint(managers)) return false;
+            return std::all_of(candidates.begin()+1,candidates.end(),[&](const auto& other) {
+                return other.depth > 0 && pathWithin(other.path,data) && other.score < top.score;
+            });
+        };
         if (top.role == "main-game" &&
             ((top.score >= 70 && (margin >= 18 || top.score >= 115)) || uniquePlausibleMain)) {
             selected = top;
             selectionSource = "automatic-high-confidence";
+            status = "ready";
+        } else if (top.role == "main-game" && nativeUnityPlayer()) {
+            candidates.front().reasons.push_back("native-steam-unity-player-layout");
+            selected = top;
+            selectionSource = "native-steam-unity-layout";
             status = "ready";
         }
         if (!selected && mainCandidateCount == 0 &&
@@ -12083,7 +12119,8 @@ static json scanOneGameDirectory(
     // Finalize scan status before deriving PID tags or whitelist suggestions.
     if (ec) scanComplete = false;
     if (!scanComplete && selectionSource != "manual" && status == "ready") status = "scan-incomplete-needs-review";
-    const bool primaryEligibleForGameTarget = selected.has_value() && status == "ready" && selected->role == "main-game";
+    const bool primaryEligibleForGameTarget = selected.has_value() && status == "ready" &&
+        selected->role == "main-game" && selectionSource != "native-steam-unity-layout";
     const auto primaryRule = selected ? normalizedExecutableRule(selected->path) : std::string{};
     json candidateJson = json::array();
     const size_t exposed = (std::min)(candidates.size(), static_cast<size_t>(12));

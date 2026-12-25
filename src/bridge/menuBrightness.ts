@@ -41,7 +41,7 @@ function brightnessIdentity(game = target()) {
 
 // The plan is the global setting. Journal its original value before the first
 // override, including across direct game switches and renderer restarts.
-type BrightnessRetry = { source: Level['source']; prior: number; target: number; base: number; override: number | undefined }
+type BrightnessRetry = { source: Level['source']; prior: number; target: number; base: number; override: number | undefined; journal?: 'create' | 'verify' }
 type QueuedRetry = { request: BrightnessRetry | 'restore'; ownsContext: () => boolean }
 function reconcile(edit?: { view: View; value: number }, retrying?: QueuedRetry) {
   cancelRestoreRetry()
@@ -114,8 +114,13 @@ function reconcile(edit?: { view: View; value: number }, retrying?: QueuedRetry)
     }
     const base = saved ?? level.value
     const retryOverride = retrying?.request !== 'restore' ? retrying?.request : undefined
-    if (retryOverride && (level.source !== retryOverride.source || saved !== retryOverride.base ||
-        override !== retryOverride.override || (level.value !== retryOverride.prior && level.value !== retryOverride.target))) throw Error()
+    if (retryOverride) {
+      // No plan write was sent if the journal failed. A changed plan or a
+      // peer's journal must not be mistaken for our own partial activation.
+      const expectedSaved = retryOverride.journal === 'create' ? undefined : retryOverride.base
+      if (level.source !== retryOverride.source || saved !== expectedSaved || override !== retryOverride.override ||
+          (level.value !== retryOverride.prior && (retryOverride.journal !== undefined || level.value !== retryOverride.target))) throw Error()
+    }
     const operation = power.operationKey
     if (edit) {
       const old = edit.view
@@ -132,7 +137,13 @@ function reconcile(edit?: { view: View; value: number }, retrying?: QueuedRetry)
       }
     }
     const value = edit?.value ?? override ?? base
-    if (override !== undefined && saved === undefined) saveRestoreBrightness(level.source, base)
+    if (override !== undefined && saved === undefined) {
+      saveRestoreBrightness(level.source, base, journal => {
+        if (edit) return
+        canRetry = retryCurrent
+        retryRequest = { source: level.source, prior: level.value, target: value, base, override, journal }
+      })
+    }
     // The plan value can be stored even if Windows failed to activate the plan.
     const needsActivation = override !== undefined && saved !== undefined && confirmedOverride[level.source] !== value
     // A matching plan does not prove activation or the boot preference.

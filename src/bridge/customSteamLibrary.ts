@@ -3,16 +3,9 @@ import { invoke, on, IpcRemoteError } from '@/bridge/ipc';
 import { reportFrontendError } from '@/robust/frontendDiagnostics';
 import { beginSharedPowerLifecycleReadback, captureSharedPowerPublicationPermit, getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot } from './powerLifecycleState';
 
-/**
- * Preparation gate for the Custom Steam Library integration.
- *
- * The first-level Steam page now exposes the tested entry bubble.  The old
- * standalone menu route remains hidden and is intentionally kept until the
- * user confirms its removal.
- */
-export const CUSTOM_STEAM_LIBRARY_INTEGRATION_ENABLED = true;
+import { CUSTOM_STEAM_LIBRARY_INTEGRATION_ENABLED } from './customSteamLibraryRoute';
+export { CUSTOM_STEAM_LIBRARY_INTEGRATION_ENABLED, CUSTOM_STEAM_LIBRARY_ROUTE } from './customSteamLibraryRoute';
 export const CUSTOM_STEAM_LIBRARY_PROTOCOL_VERSION = 1;
-export const CUSTOM_STEAM_LIBRARY_ROUTE = '/custom-steam-library';
 export const CUSTOM_STEAM_LIBRARY_TITLE = 'Steam自定义游戏库';
 export const CUSTOM_STEAM_LIBRARY_CLASS = 'YeManSteamLibraryWorkspace';
 /** Canonical installed child directory under the YeManCC program root. */
@@ -672,6 +665,8 @@ export async function launchCustomSteamLibrary(permit = captureSharedPowerPublic
       '--protocol=' + CUSTOM_STEAM_LIBRARY_PROTOCOL_VERSION,
       '--parent-pid=' + parentPid,
       '--input-owner=parent',
+      ...(globalThis.document?.documentElement?.lang === 'ja' ? ['--ui-lang=ja'] :
+          globalThis.document?.documentElement?.lang === 'en' ? ['--ui-lang=en'] : []),
       '--workspace-launch-scope=' + powerScope.join(':'),
     ], MUTATION_ACK_MS, false, { ...permit.wire, mutationTicket })) : undefined);
     if (generation !== sessionGeneration) return superseded();

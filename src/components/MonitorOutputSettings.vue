@@ -22,8 +22,8 @@ import {isGamepadActivation} from '@/gamepad/activationEvidence'
 import { focusGamepadElement, setGamepadFocused } from '@/gamepad/focus';
 import { gamepadTargetInCurrentLayer, isControlAvailable } from '@/gamepad/controlScope';
 import { nearestSpatialTarget } from '@/gamepad/spatial';
-import { GAMEPAD_MAPPING_APPEARANCES, GAMEPAD_MAPPING_SCALE, HUD_DEFAULT_TEMPLATE_SCALES, HUD_TEXT_SCALE_MAX, HUD_TEMPLATES, switchMonitorHudTemplate, resetMonitorHudTemplate, type HudTemplateId, HUD_CROSSHAIRS, HUD_VISIBILITIES, HUD_UNDERLAY_PRESETS, HUD_DATA_PRESETS, type HudDataPresetId, HUD_METRICS, HUD_LAYOUTS, HUD_FONTS, HUD_FPS_FONTS, isHorizontalHudLayout, isVerticalHudLayout, selectableMonitorOutput, monitorOutputChoice, RTSS_MONITOR_TEMPLATES, MONITOR_OUTPUTS, makeHudFixture, hudFromUniformSnapshot, normalizeMonitorOutput, type HudMetricId, type HudAppearance, type HudData } from '@/bridge/monitorHudModel';
-import { readMonitorOutputPreferences, saveMonitorEditorChanges, type MonitorEditorChange, saveMonitorHudChoice, onMonitorOutputApplying, onMonitorOutputPreferencesChanged, readMonitorOutputRuntime, monitorOutputCoordinator, onMonitorHudAvailability } from '@/bridge/monitorOutput';
+import { GAMEPAD_MAPPING_APPEARANCES, GAMEPAD_MAPPING_SCALE, HUD_DEFAULT_TEMPLATE_SCALES, HUD_TEXT_SCALE_MAX, HUD_TEMPLATES, switchMonitorHudTemplate, resetMonitorHudTemplate, type HudTemplateId, HUD_LANGUAGES, HUD_CROSSHAIRS, HUD_VISIBILITIES, HUD_UNDERLAY_PRESETS, HUD_DATA_PRESETS, type HudDataPresetId, HUD_METRICS, HUD_LAYOUTS, HUD_FONTS, HUD_FPS_FONTS, isHorizontalHudLayout, isVerticalHudLayout, selectableMonitorOutput, monitorOutputChoice, RTSS_MONITOR_TEMPLATES, MONITOR_OUTPUTS, makeHudFixture, hudFromUniformSnapshot, normalizeMonitorOutput, type HudMetricId, type HudAppearance, type HudData } from '@/bridge/monitorHudModel';
+import { readMonitorOutputPreferences, saveRtssOsdBlock, saveMonitorEditorChanges, type MonitorEditorChange, saveMonitorHudChoice, onMonitorOutputApplying, onMonitorOutputPreferencesChanged, readMonitorOutputRuntime, monitorOutputCoordinator, onMonitorHudAvailability } from '@/bridge/monitorOutput';
 import { hudLayoutFields, monitorEditorContext, monitorHudChoiceContext, matchesMonitorHudChoice, MonitorUnderlayChanged, MonitorVisibilityChanged, type MonitorHudChoice } from '@/bridge/monitorHudModel';
 import { captureRtssOverlayPower, setRtssZoom } from '@/bridge/yeman';
 import { readPersistedMonitorOutput } from '@/bridge/settingsRepository';
@@ -35,6 +35,8 @@ import { createHudAgeLease } from '@/bridge/monitorHudFreshness';
 const emit=defineEmits<{(event:'close',origin:KeyFeedbackScope|null):void;(event:'edit',origin:KeyFeedbackScope|null):void;(event:'ready'):void}>();
 const props = withDefaults(defineProps<{ previewOnly?: boolean; overviewOnly?: boolean; editorVariant?:'a'|'b'|'c' }>(), { previewOnly: false, editorVariant:'a' });
 const prefs = reactive(normalizeMonitorOutput());
+const osdBlockPreference = ref(true);
+const osdBlocked = computed(() => prefs.enabled || osdBlockPreference.value);
 const loading = ref(true), editBusy = ref(false), outputChoiceBusy = ref(false), status = ref('读取监控配置…'), failed = ref(false);
 const templateSwitching=ref(false);
 const busy = computed(() => editBusy.value || outputChoiceBusy.value || templateSwitching.value);
@@ -82,6 +84,18 @@ const hwReadError = '未能读取 HWiNFO 设置。';
 const hwPending = ref(false), hwProbing = ref(false), hwFeedback = ref('');
 const hwSavingAvailable = computed(() => hwSettings.value?.sensorSavingAvailable===true);
 const hwSaving = computed(() => confirmedHwSaving(hwSettings.value));
+const hwSavingHint = computed(() => {
+  const state = hwSettings.value;
+  if (!state?.linked || hwPending.value || hwSaving.value !== null || !state.runtimePeriodMs) return '';
+  if (state.sensorPolicy === 'unconfirmed-sensor-publishing') {
+    const rows = state.cStateRows ?? 0;
+    return Number.isSafeInteger(rows) && rows > 0
+      ? 'HWiNFO 仍在更新 ' + rows + ' 项 C-State 驻留率，节能未完全生效。'
+      : 'HWiNFO 仍在更新应停用的传感器，节能未完全生效。';
+  }
+  if (state.sensorPolicy === 'unconfirmed-sensor-preference-drift') return '传感器配置已变化，请重新选择开启或关闭节能。';
+  return '';
+});
 const hwPeriodOverride = computed(() => {
   const state = hwSettings.value;
   if(state?.linked===false)return '已关闭';
@@ -351,6 +365,7 @@ let previewAge: ReturnType<typeof createHudAgeLease> | null = null;
 let projectSnapshot: (() => void) | null = null;
 let offPreviewPower: (() => void) | undefined;
 const outputMode=computed(()=>monitorStyle(prefs.ymcc.layout));
+const backdropKey=computed(()=>outputMode.value==='steamOs'?'steamBackdrop':'retroBackdrop');
 const fixedLayout = computed(()=>outputMode.value!=='desktop');
 watch(() => hudLayoutFields(prefs.ymcc).clock, () => { projectSnapshot?.(); });
 function stopSnapshotView() {
@@ -465,6 +480,8 @@ async function refresh() {
   if (refreshUsesPower() && !permit) return;
   refreshPending = false;
   const epoch = ++readEpoch, masterAtRead = masterRevision;
+  let savedOsdBlock = true;
+  const observeOsd = (blocked:boolean) => { savedOsdBlock=blocked; };
   const sameRead = () => active && epoch === readEpoch;
   const current = () => sameRead() && (permit?.current() ?? true);
   let saved: MonitorOutputPreferences | undefined;
@@ -477,7 +494,7 @@ async function refresh() {
       saved = permit ? selectableMonitorOutput(await readPersistedMonitorOutput({
         ...permit.wire,
         check: () => { if (!current()) throw Error('监控配置读取已取消'); },
-      })) : await readMonitorOutputPreferences();
+      }, observeOsd)) : await readMonitorOutputPreferences(undefined, observeOsd);
       if (!current()) return;
       runtime = await readMonitorOutputRuntime(saved, permit);
     } catch (error) {
@@ -491,6 +508,7 @@ async function refresh() {
     if (saved) {
       const selected = selectableMonitorOutput(saved);
       if (masterAtRead !== masterRevision) selected.enabled = prefs.enabled;
+      else osdBlockPreference.value = savedOsdBlock;
       adoptSaved(selected);
     }
     if (!runtime) throw Error(failure ?? '监控运行状态未确认');
@@ -609,6 +627,7 @@ async function applyOutputChoice(accepted: () => void, matches: (value: MonitorO
     }, owner);
     if (!current()) return;
     if (!matches(saved)) throw Error('监控设置保存回读不一致');
+    if (saved.enabled !== enabled) osdBlockPreference.value = true;
     // A failed apply must keep the acknowledged preference available for retry.
     adoptSaved(saved);
     await applyMonitorOutput(saved, owner);
@@ -678,6 +697,33 @@ function commitHudChoice(choice: MonitorHudChoice, accepted?: () => void, admit?
   hudChoiceWork = work;
   return work;
 }
+function commitOsdBlock(blocked:boolean, accepted:()=>void) {
+  if(!active || props.previewOnly || prefs.enabled || templateControlsDisabled.value || blocked===osdBlocked.value)return;
+  const owner=captureEditorOwner();
+  if(!owner)return;
+  const epoch=feedbackEpoch, revision=masterRevision;
+  const current=()=>active && epoch===feedbackEpoch && revision===masterRevision && !prefs.enabled && owner.current();
+  ++readEpoch;
+  outputChoiceBusy.value=true;
+  const work=(async()=>{
+    try {
+      await liveEdits.flush();
+      if(!current())return;
+      const saved=await saveRtssOsdBlock(blocked,current,owner.receipt);
+      if(!current())return;
+      osdBlockPreference.value=saved;
+      await nextTick();
+      if(current() && osdBlocked.value===blocked)accepted();
+    } catch(error) {
+      if(current()){status.value=String(error instanceof Error?error.message:error);failed.value=true;}
+      if(active)refreshPending=true;
+    } finally {
+      outputChoiceBusy.value=false;
+    }
+  })().finally(()=>{if(outputChoiceWork===work)outputChoiceWork=undefined;});
+  outputChoiceWork=work;
+  return work;
+}
 function commitMaster(enabled:boolean, accepted:()=>void) {
   if (!active || templateControlsDisabled.value || (prefs.enabled===enabled && !failed.value)) return;
   const change=monitorMasterChange(enabled);
@@ -703,6 +749,10 @@ function chooseVisibility(value: string | number, accepted: () => void) {
     }, 'visibility').finally(()=>{if(outputChoiceWork===work)outputChoiceWork=undefined;});
   outputChoiceWork=work;
   return work;
+}
+function chooseLanguage(value: string | number, accepted: () => void) {
+  const option=HUD_LANGUAGES.find(item=>item.value===value);
+  if(option)void commitHudChoice({key:'language',value:option.value},accepted);
 }
 function chooseCrosshair(value: string | number, accepted: () => void) {
   const kind = HUD_CROSSHAIRS.find(item => item.value === value)?.value;
@@ -952,7 +1002,7 @@ function toggleMetric(id: HudMetricId, event: MouseEvent) {
   if (!active || templateControlsDisabled.value) return;
   return feedbackOnSwitch(event, !prefs.ymcc.fields[id], () => prefs.ymcc.fields[id], (value, accepted) => field(id, value, accepted));
 }
-function appearance(key: keyof Pick<HudAppearance, 'textScale'|'underlayOpacity'|'scale'|'saturation'|'opacity'|'radius'|'gap'>, value: number, immediate = false) {
+function appearance(key: keyof Pick<HudAppearance, 'retroBackdrop'|'steamBackdrop'|'textScale'|'underlayOpacity'|'scale'|'saturation'|'opacity'|'radius'|'gap'>, value: number, immediate = false) {
   if (!active || busy.value || templateSwitching.value) return;
   liveChange(key, { update: p => { p.ymcc[key] = value; }, matches: p => p.ymcc[key] === value }, {immediate});
 }
@@ -984,6 +1034,7 @@ function rtssCommit(value: number, immediate = true) {
 function observeMaster(value:MonitorOutputPreferences) {
  if(!active||!props.overviewOnly||props.previewOnly)return;
  ++masterRevision;
+ if(prefs.enabled!==value.enabled)osdBlockPreference.value=true;
  prefs.enabled=value.enabled;
 }
 const offMasterApply=props.overviewOnly&&!props.previewOnly?onMonitorOutputApplying((_,intent)=>{
@@ -991,6 +1042,12 @@ const offMasterApply=props.overviewOnly&&!props.previewOnly?onMonitorOutputApply
 }):undefined;
 const offPlacementPreferences=onMonitorOutputPreferencesChanged(value=>{
  observeMaster(value);
+ // Language is shared across A/B and can be changed by the mirrored menu
+ // without advancing either a layout or a drag revision.
+ if(active && !props.previewOnly && value.ymccLanguage){
+   prefs.ymccLanguage=value.ymccLanguage;
+   prefs.ymcc.language=value.ymccLanguage;
+ }
  if((value.ymccTemplateRevision??0)>(prefs.ymccTemplateRevision??0))Object.assign(prefs,normalizeMonitorOutput(value));
  if((value.ymcc.dragRevision??0)>(prefs.ymcc.dragRevision??0)){
    const {dragX,dragY,dragLocked,dragRevision}=value.ymcc;Object.assign(prefs.ymcc,{dragX,dragY,dragLocked,dragRevision});
@@ -1131,12 +1188,18 @@ const shortLabels:Partial<Record<HudMetricId,string>>={cpuCores:'核心负载图
 </script>
 <template>
 <div v-if="overviewOnly" class="mhome" @pointerdown.capture="releasePointerFocus" ref="editorElement" data-gp-scope="monitor-output" data-gp-spatial="nearest">
- <Toggle class="monitor-master" :model-value="prefs.enabled" label="监控总开关" :disabled="templateControlsDisabled || previewOnly" :commit="commitMaster"/>
+ <div class="pair monitor-masters">
+  <Toggle class="monitor-master" :model-value="prefs.enabled" label="监控总开关" :disabled="templateControlsDisabled || previewOnly" :commit="commitMaster"/>
+  <Toggle class="monitor-rtss-block" :model-value="osdBlocked" :label="osdBlocked?'RTSS监控已屏蔽':'RTSS监控未屏蔽'"
+    :disabled="prefs.enabled || templateControlsDisabled || previewOnly" :commit="commitOsdBlock"/>
+ </div>
  <div class="bar"><b>监控模板</b><SegButton :model-value="editingTemplate" :commit="(v,e)=>chooseTemplate(v as HudTemplateId,e)" :options="HUD_TEMPLATES" full color="accent" :disabled="templateControlsDisabled"/></div>
  <div class="box"><b>监控输出</b><SegButton :model-value="outputMode" :commit="chooseMode" :options="modes" full color="accent" :disabled="templateControlsDisabled"/>
  <label v-if="!fixedLayout" class="bar stylepick"><b>监控样式</b><Dropdown :model-value="prefs.ymcc.layout" :commit="chooseHudLayout" :disabled="templateControlsDisabled" :options="customLayouts" aria-label="监控样式" width="100%"/></label>
  <Slider v-else :key="editingTemplate+outputMode" :edit-scope="monitorSliderScope" :disabled="templateControlsDisabled" :model-value="Math.round(prefs.ymcc.scale*100)" @update:model-value="v=>appearance('scale',v/100)" @commit="v=>appearance('scale',v/100,true)" :label="outputMode==='steamOs'?'横板大小':'复古模板大小'" unit="%" :min="20" :max="120" :step="5"/>
- <div class="pair"><label>监控出现<Dropdown :model-value="displayMode" aria-label="显示模式" :options="displayModes" :commit="chooseVisibility" :disabled="templateControlsDisabled" retry-current width="100%"/></label>
+ <Slider v-if="fixedLayout" label="黑色底板可见度" unit="%" :min="0" :max="100" :step="1" :model-value="Math.round((prefs.ymcc[backdropKey]??(backdropKey==='steamBackdrop'?1:40/255))*100)" :key="editingTemplate+backdropKey" :edit-scope="monitorSliderScope" :disabled="templateControlsDisabled" @update:model-value="v=>appearance(backdropKey,v/100)" @commit="v=>appearance(backdropKey,v/100,true)"/>
+ <div class="pair monitor-options"><label>监控出现<Dropdown :model-value="displayMode" aria-label="显示模式" :options="displayModes" :commit="chooseVisibility" :disabled="templateControlsDisabled" retry-current width="100%"/></label>
+ <label>监控语言<Dropdown class="monitor-language" aria-label="监控语言" :model-value="prefs.ymcc.language??'en'" :options="HUD_LANGUAGES" :commit="chooseLanguage" :disabled="templateControlsDisabled" width="100%"/></label>
  <label>屏幕准星<Dropdown :model-value="prefs.ymcc.crosshair??'none'" :commit="chooseCrosshair" :options="HUD_CROSSHAIRS" :disabled="templateControlsDisabled" width="100%"/></label></div>
  <div class="pair monitor-switches">
  <Toggle :model-value="readDragLock(prefs)" label="锁定拖动" :disabled="templateControlsDisabled" :commit="lock"/>
@@ -1157,6 +1220,7 @@ const shortLabels:Partial<Record<HudMetricId,string>>={cpuCores:'核心负载图
  <div class="pair poll" :class="{offline:hwLink===false}"><label>监控刷新率<Dropdown :model-value="hwPeriodOverride || !hwSettings ? 'custom' : hwSettings.preset" :options="hwOptions" aria-label="监控刷新率" width="100%" :disabled="loading||busy||hwPending||!hwLink" :retry-current="retryHwPreset" :commit="chooseHwPreset"/></label>
  <label class="monitor-hw-saving">监控节能<button class="eco" type="button" aria-label="监控节能" data-key-feedback-own-cue :aria-pressed="hwSaving??undefined" :disabled="!hwLink||templateControlsDisabled||hwPending" @click="ecoClick"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 18C-1 6 14 8 20 3c1 13-5 19-15 15ZM3 21l11-10"/></svg>{{hwLink===false?'已关闭':hwPending?'读取中':hwSaving===null?'重新检测':hwSaving?'已开启':'已关闭'}}</button></label></div>
  <small v-if="hwFeedback||failed" role="alert">{{hwFeedback||status}}</small>
+ <small v-else-if="hwSavingHint" role="status">{{hwSavingHint}}</small>
  <div v-if="hwLink&&hwSavingAvailable&&hwSaving===null&&!hwPending" class="pair monitor-hw-actions"><button v-for="v in [true,false]" class="action-btn" data-key-feedback-own-cue :disabled="templateControlsDisabled" @click="chooseHwSaving(v,captureKeyFeedbackAction($event,v?'ToggleOn':'ToggleOff')??(()=>{}))">{{v?'开启节能':'关闭节能'}}</button></div>
  <div class="pair cpu-alerts">
    <button type="button" role="switch" :aria-checked="throttleOn" aria-label="CPU 降频通知" class="cpu-entry"
@@ -1204,7 +1268,7 @@ const shortLabels:Partial<Record<HudMetricId,string>>={cpuCores:'核心负载图
  <Slider v-if="scaledMetric" :key="scaledMetric.value" :edit-scope="monitorSliderScope" :model-value="Math.round((prefs.ymcc.valueScales?.[scaledMetric.value]??1)*100)" @update:model-value="v=>valueScale(scaledMetric!.value,v/100)" @commit="v=>valueScale(scaledMetric!.value,v/100,true)" :min="50" :max="300" :step="5" label="文字大小" unit="%" :disabled="templateControlsDisabled"/></div>
  </template>
  <small v-if="failed" role="alert">{{status}}</small>
- <div class="pair foot"><button :disabled="templateControlsDisabled" data-key-feedback-own-cue @click="resetTemplate">恢复 {{editingTemplate}} 模板默认值</button><button data-key-feedback-own-cue @click="closeWing"><em>B</em> 收起</button></div>
+ <div class="pair foot"><button :disabled="templateControlsDisabled" data-key-feedback-own-cue @click="resetTemplate">{{ '恢复 ' + editingTemplate + ' 模板默认值' }}</button><button data-key-feedback-own-cue @click="closeWing"><em>B</em> 收起</button></div>
  </div></Teleport>
 </div>
 <div v-else ref="editorElement" class="monitor-output-settings sectioned-monitor monitor-header-layout monitor-template-workspace" :style="editorHeight?{height:editorHeight+'px'}:undefined"  :data-editor-variant="editorVariant" data-gp-scope="monitor" data-gp-spatial="nearest" :data-preview-only="previewOnly"><input ref="underlayInput" type="file" accept="image/png,image/jpeg,image/webp" hidden @change="importUnderlay"/><SettingsSections :layout-variant="editorVariant" :sections="prefs.output === 'ymcc' ? [{id:'output',title:'基础设置',description:'监控显隐与提示',icon:'monitor'},{id:'appearance',title:(prefs.ymccTemplate??'A')+'模板 外观',description:'位置、字体与背景',icon:'layers'},{id:'fields',title:(prefs.ymccTemplate??'A')+'模板 显示数据',description:'选择需要关注的指标',icon:'grid'}] : [{id:'output',title:'输出设置',description:'选择监控输出方式',icon:'monitor'}]" label="监控" @section-change="retireFieldsPresentation"><template #top><header class="monitor-compact-heading">
@@ -1248,7 +1312,8 @@ const shortLabels:Partial<Record<HudMetricId,string>>={cpuCores:'核心负载图
       </div>
       <div v-if="prefs.output === 'ymcc'" class="monitor-top-choices">
        <label class="monitor-visibility-choice"><span>显示模式</span><Dropdown :model-value="displayMode" :options="displayModes" aria-label="显示模式" color="accent" :disabled="loading || busy" :gp-row="1" :gp-col="0" retry-current :commit="chooseVisibility" /></label>
-       <label class="monitor-crosshair-choice"><span class="monitor-crosshair-label">屏幕准星<span class="monitor-crosshair-swatch"><MonitorCrosshair :kind="prefs.ymcc.crosshair ?? 'none'" /></span></span><Dropdown :model-value="prefs.ymcc.crosshair ?? 'none'" :options="HUD_CROSSHAIRS" aria-label="屏幕准星" color="accent" :disabled="loading || busy" :gp-row="1" :gp-col="1" :commit="chooseCrosshair" /></label>
+       <label class="monitor-visibility-choice"><span>监控语言</span><Dropdown :model-value="prefs.ymcc.language??'en'" :options="HUD_LANGUAGES" aria-label="监控语言" color="accent" :disabled="loading || busy" :gp-row="1" :gp-col="1" :commit="chooseLanguage" /></label>
+       <label class="monitor-crosshair-choice"><span class="monitor-crosshair-label">屏幕准星<span class="monitor-crosshair-swatch"><MonitorCrosshair :kind="prefs.ymcc.crosshair ?? 'none'" /></span></span><Dropdown :model-value="prefs.ymcc.crosshair ?? 'none'" :options="HUD_CROSSHAIRS" aria-label="屏幕准星" color="accent" :disabled="loading || busy" :gp-row="1" :gp-col="2" :commit="chooseCrosshair" /></label>
       </div>
       <button v-if="prefs.output!=='ymcc'&&prefs.gamepadStatusEnabled" type="button" class="action-btn monitor-drag-lock" :aria-pressed="prefs.ymcc.dragLocked===true" :disabled="loading||busy" data-gp-row="1" data-gp-col="0" data-key-feedback-own-cue @click="toggleDragLock"><InlineIcon :name="prefs.ymcc.dragLocked?'lock':'unlock'"/>{{prefs.ymcc.dragLocked?'拖动已锁定 · 点击解锁':'可拖动 · 点击锁定'}}</button>
       <p v-if="failed" class="monitor-feedback monitor-feedback--failed" role="alert">{{ status }}</p>
@@ -1707,7 +1772,7 @@ const shortLabels:Partial<Record<HudMetricId,string>>={cpuCores:'核心负载图
 .monitor-overview-rtss h3{font-size:16px}
 .monitor-overview-rtss :deep(.slider){margin-top:14px}
 .monitor-overview-error{margin:8px 0 0;color:var(--danger);font-size:13px;overflow-wrap:anywhere}
-.monitor-top-choices{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start;gap:12px;margin-top:6px}
+.monitor-top-choices{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));align-items:start;gap:10px;margin-top:6px}
 .monitor-overview .monitor-top-choices>label,.monitor-output-settings.sectioned-monitor .monitor-top-choices>label{display:grid;grid-template-columns:minmax(0,1fr);align-items:center;gap:5px;margin:0;min-width:0;min-height:0;font-size:14px;white-space:normal}
 .monitor-top-choices>label>span{display:flex;align-items:center;min-height:24px;white-space:nowrap}
 .monitor-overview .monitor-top-choices :deep(.dd),.monitor-output-settings.sectioned-monitor .monitor-top-choices :deep(.dd){width:100%;max-width:none;min-width:0}
@@ -1742,8 +1807,14 @@ const shortLabels:Partial<Record<HudMetricId,string>>={cpuCores:'核心负载图
 .foot button{justify-content:center;font-size:14px}
 em{font-style:normal;background:#fa4753;color:white;border-radius:50%;width:21px;line-height:21px}
 .mhome{gap:14px}
-.mhome :deep(.monitor-master .toggle-label){font-size:15px;font-weight:700}
+.mhome .monitor-masters{grid-template-columns:minmax(0,.91fr) minmax(0,1.09fr);gap:16px}
+.mhome :deep(.monitor-masters .toggle-label){font-size:15px;font-weight:700}
+.mhome :deep(.monitor-rtss-block .toggle-label){font-size:14px}
 .mhome .box{gap:12px}
+.mhome .monitor-options{grid-template-columns:minmax(0,1.15fr) minmax(0,.85fr) minmax(0,1fr)}
+.mhome .monitor-options :deep(.dd-trigger){padding-inline:9px;gap:5px}
+.mhome:lang(en) .monitor-masters{grid-template-columns:minmax(0,1.1fr) minmax(0,1fr)}
+.mhome:lang(en) .monitor-options{grid-template-columns:minmax(0,1.2fr) minmax(0,.87fr) minmax(0,1fr)}
 .mhome .hwbox{display:flex;gap:10px;align-items:stretch;margin:0}
 .hw-buttons button{white-space:nowrap;height:56px;display:flex;align-items:center;justify-content:center;gap:8px;background:#192432;border:1px solid #303e4d;color:var(--text);border-radius:8px;font:inherit;font-weight:600;cursor:pointer}
 .hw-buttons .hw-data[aria-checked=true]{background:#10344f;border-color:#1875ad}

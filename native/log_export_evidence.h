@@ -44,7 +44,9 @@ inline void addBootModeStartupEvidence(EvidenceJson& availability, const Evidenc
            !oneOf(row.at("claim"),{"none","submitted","confirmed"})||
            !oneOf(row.at("outcome"),{"running","active-marked","power-retired","refused-before-write","already-claimed","deferred","failed","stopped"}))return;
         const auto& stage=row.at("stage");
-        if(!oneOf(stage,{"queue","identity","settings","initial-performance","claim","steam-startup",
+        if(stage=="claim:active-unconfirmed" && (row.at("outcome")!="already-claimed" || row.at("claim")!="none" ||
+            row.at("sourceRevision").is_null() || row.at("mode").is_null()))return;
+        if(!oneOf(stage,{"queue","identity","settings","initial-performance","claim","claim:active-unconfirmed","steam-startup",
             "capture:settings","capture:preferences","capture:owners","apply:settings",
             "apply-capture:settings","apply-capture:preferences","apply-capture:owners",
             "apply:input-mode","apply:snapshot","apply:publish","active-boot"})){
@@ -388,6 +390,7 @@ inline void addPriorSnapshotCopyFailure(EvidenceJson& receipt,const EvidenceJson
             if(baseSize==15){
                 const char* boundary=entry=="monitor-detail.log"?"monitorWriterBoundary":
                     entry=="virtual-gamepad.log"?"virtualGamepadWriterBoundary":
+                    entry=="virtual-gamepad-frames.log"?"virtualGamepadFramesWriterBoundary":
                     entry=="virtual-gamepad-samples.log"?"virtualGamepadSamplesWriterBoundary":
                     entry=="gyro-motion-samples.log"?"gyroMotionSamplesWriterBoundary":
                     entry=="focus-trace.log"?"focusTraceWriterBoundary":
@@ -512,6 +515,11 @@ inline EvidenceJson snapshotCopyEvidence(const CopyEvidence& value) {
         {"destinationCreated",value.destinationCreated},{"copyComplete",value.copyComplete},
         {"sourceStabilityProven",false},{"durableWriteProven",false},{"resourceReturnProven",false}};
     if(value.writerBoundaryField&&value.writerBoundaryState)result[value.writerBoundaryField]=value.writerBoundaryState;
+    if(value.copyComplete && value.writerSizeUtc100ns && value.writerBoundaryState &&
+       std::string_view(value.writerBoundaryState)=="captured-under-writer-lock")try {
+        result["writerSizeClockV1"]={{"tickMs",std::to_string(value.writerSizeTickMs)},
+            {"utc100ns",std::to_string(value.writerSizeUtc100ns)}};
+    }catch(...){/* Optional clock evidence must not interrupt export. */}
     if(value.tdpFlush.observed)try {
         result["tdpFlushAtSourceOpen"]={{"schema",1},{"flushReturned",value.tdpFlush.flushed},
             {"pendingRowsBefore",value.tdpFlush.pendingRowsBefore},{"failureObservationsBefore",value.tdpFlush.failuresBefore},
@@ -565,14 +573,7 @@ inline EvidenceJson bufferedLogEvidence(const char* file,const ymcc::logging::Bu
             {"reopenedBelowLimit",value.rotation.reopenedBelowLimit},
             {"reopenedAtOrAboveLimit",value.rotation.reopenedAtOrAboveLimit}}},
         {"first",failure(value.first)},{"last",failure(value.last)}};
-    const auto& r=value.rotation;
-    if(r.replaced||r.belowLimit||r.sizeErrors||r.replaceErrors){
-        EvidenceJson error=nullptr;
-        if(r.lastErrorStage)error={{"stage",r.lastErrorStage},{"attemptTickMs",r.lastErrorTick},
-            {"code",r.lastErrorCode?EvidenceJson(r.lastErrorCode):EvidenceJson(nullptr)}};
-        result["rotationCallsV1"]={{"replaced",r.replaced},{"belowLimit",r.belowLimit},
-            {"sizeErrors",r.sizeErrors},{"replaceErrors",r.replaceErrors},{"lastError",std::move(error)}};
-    }
+    value.rotation.addCalls(result,"rotationCallsV1");
     return result;
 }
 inline EvidenceJson rendererExportCounter(const EvidenceJson& args,const char* key) {
@@ -753,7 +754,7 @@ inline bool jsonLinesEvidenceName(std::string name) {
     name=canonicalLogEvidenceName(std::move(name));
     for(const auto* exact:{"input-capture.jsonl","native-lifecycle.log","model-adaptation.log","virtual-adaptation.log","virtual-adaptation-session.jsonl","model-adaptation-session.jsonl","model-adaptation-signals-session.jsonl","native-detail.log","monitor-detail.log","tdp.log","tdp-detail.log",
         "frontend-errors.log","frontend-trace.log","frontend-trace-detail.log","webview-failures.log","fan-api.log",
-        "fan-lifecycle.log","gyro-motion.log","gyro-motion-samples.log","virtual-gamepad.log","virtual-gamepad-samples.log","focus-trace.log","hardware-coordinator.log",
+        "fan-lifecycle.log","gyro-motion.log","gyro-motion-samples.log","virtual-gamepad.log","virtual-gamepad-samples.log","virtual-gamepad-frames.log","focus-trace.log","hardware-coordinator.log",
         "input-host-fatal.log","input-host-rejects.log","input-host-cost.log","input-host-signal.log","input-host-report-chain.log","input-host-xbox-sdk.log","physical-source-reader.log",
         "recovery-service.log","steam-original-recovery.jsonl","fan-host-fault.log","yeman-fan-host-runtime.log","sleep-facts.log",
         "battery-charge-client.log","battery-charge-host.log","msi-controller-visibility.log"})if(name==exact)return true;

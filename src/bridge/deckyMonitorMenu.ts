@@ -1,7 +1,7 @@
 import {invoke} from './ipc'
 import {captureRtssOverlayPower} from './yeman'
 import {confirmSharedPowerPublication} from './powerLifecycleState'
-import {HUD_TEMPLATES,HUD_CROSSHAIRS,HUD_VISIBILITIES,GAMEPAD_MAPPING_APPEARANCES,GAMEPAD_MAPPING_SCALE,
+import {HUD_TEMPLATES,HUD_LANGUAGES,HUD_CROSSHAIRS,HUD_VISIBILITIES,GAMEPAD_MAPPING_APPEARANCES,GAMEPAD_MAPPING_SCALE,
  monitorEditorContext,monitorHudChoiceContext,switchMonitorHudTemplate,selectMonitorStyle,monitorStyle,setCpuAlert,
  type MonitorOutputPreferences as Prefs,type MonitorHudChoice} from './monitorHudModel'
 import {monitorMasterChange,confirmedHwSaving,cpuLimits,customLayouts,modes,pollingOptions,type HwSettings} from './monitorOverview'
@@ -52,6 +52,7 @@ export async function projectMonitorMenu(scope:MenuScope):Promise<MenuView>{
    mode!=='desktop'?{id:'scale',label:mode==='steamOs'?'横板大小':'复古模板大小',value:Math.round(p.ymcc.scale*100),min:20,max:120,step:5}:
     {id:'layout',label:'监控样式',value:p.ymcc.layout,options:customLayouts},
    {id:'visibility',label:'监控出现',value:p.ymccVisibility??'always',options:[{value:'off',label:'关闭'},...HUD_VISIBILITIES]},
+   {id:'language',label:'监控语言',value:p.ymcc.language??'en',options:HUD_LANGUAGES},
    {id:'crosshair',label:'屏幕准星',value:p.ymcc.crosshair??'none',options:HUD_CROSSHAIRS},
    {id:'drag',label:'锁定拖动',value:!!p.ymcc.dragLocked},
    {id:'popup',label:'弹出提示',value:p.popupEnabled},
@@ -126,6 +127,7 @@ export async function projectMonitorMenu(scope:MenuScope):Promise<MenuView>{
     break
    case 'style':if(value==='steamOs'||value==='retro'||value==='desktop')await edit(v=>selectMonitorStyle(v,value),v=>monitorStyle(v.ymcc.layout)===value);break
    case 'visibility':await choice({key,from:p.ymccVisibility??'always',value:HUD_VISIBILITIES.find(o=>o.value===value)!.value});break
+   case 'language':await choice({key,value:HUD_LANGUAGES.find(o=>o.value===value)!.value});break
    case 'crosshair':await choice({key,value:HUD_CROSSHAIRS.find(o=>o.value===value)!.value});break
    case 'layout':await choice({key,value:customLayouts.find(o=>o.value===value)!.value});break
    case 'drag':await edit(v=>{v.ymcc.dragLocked=value===true;v.ymcc.dragRevision=Math.max((v.ymcc.dragRevision??0)+1,Date.now())},v=>v.ymcc.dragLocked===value);break

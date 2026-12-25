@@ -75,7 +75,7 @@ export function beginTdpObservation(detail: Omit<TdpObservationContext, 'operati
   return { context, state, emit, emitLifecycle };
 }
 export function tdpDiagnosticDeliveryFailures(): number { return failedLogDeliveries; }
-export function observePerformanceReceipt(event: 'performance.wake-restore' | 'performance.auto-cpu' | 'performance.float-cpu', detail: Record<string, unknown>): void {
+export function observePerformanceReceipt(event: 'performance.wake-restore' | 'performance.auto-cpu' | 'performance.manual-cpu' | 'performance.float-cpu', detail: Record<string, unknown>): void {
   try { sendDiagnostic([{ event, detail }]); }
   catch { delivery.senderExceptionRows = add(delivery.senderExceptionRows, 1); failedRows(1); }
 }

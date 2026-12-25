@@ -13,6 +13,8 @@ static std::atomic<ULONGLONG> g_sgStaticScanRevision{1};
 // with the revision; never hold this lock across power checks or window calls.
 static std::mutex g_sgStaticScanCancelMutex;
 static ULONGLONG g_sgStaticScanPowerCancelRevision=0;
+static ULONGLONG g_sgStaticScanKernelCancelRevision=0;
+static bool g_sgStaticScanArmedWake=false;
 static ULONGLONG g_sgStaticScanArmedRevision=0;
 // Only the scheduler worker publishes operation entry. The UI can return
 // the deduplication key for a revoked arm that never entered an operation.
@@ -69,6 +71,7 @@ static void sgStaticScanCancel(const char* reason) {
         std::lock_guard lock(g_sgStaticScanCancelMutex);
         revision=g_sgStaticScanRevision.fetch_add(1,std::memory_order_acq_rel)+1;
         g_sgStaticScanPowerCancelRevision=cause==kStaticWakeCancelSettingOff?0:revision;
+        g_sgStaticScanKernelCancelRevision=cause==kStaticWakeCancelKernelEntry?revision:0;
     }
     if(g_hwnd)PostMessageW(g_hwnd,WM_SG_STATIC_SCAN,cause,static_cast<LPARAM>(revision));
 }
@@ -123,6 +126,24 @@ static void sgPostStaticScanArm(WPARAM cause) {
     ymcc::sleeppower::SharedPowerV1 power;
     if(g_hwnd&&g_sgStaticScanPreference.load(std::memory_order_acquire)==1&&captureSharedPowerLifecycle(power))
         sgPostStaticScanArmBound(cause,revision,power);
+}
+// Window thread only. A confirmed button return can follow a committed S4
+// Ready and its late 506 without another Ready publication. Replace only the
+// unspent wake timer canceled directly by that entry, never startup/manual work.
+template<class Current>
+static void sgStaticScanResumeButtonDelay(ULONGLONG generation,ULONGLONG serial,Current current) {
+    const auto revision=g_sgStaticScanRevision.load(std::memory_order_acquire);
+    if(!g_sgStaticScanArmedWake||revision<=g_sgStaticScanArmedRevision||
+       revision-g_sgStaticScanArmedRevision!=1||
+       g_sgStaticScanArmedPower.generation!=generation||g_sgStaticScanArmedPower.suspendSerial!=serial||
+       g_sgStaticScanStartedRevision.load(std::memory_order_acquire)>=g_sgStaticScanArmedRevision)return;
+    {
+        std::lock_guard lock(g_sgStaticScanCancelMutex);
+        if(g_sgStaticScanKernelCancelRevision!=revision)return;
+    }
+    ymcc::sleeppower::SharedPowerV1 power;
+    if(current()&&captureSharedPowerLifecycle(power)&&power.generation==generation&&power.suspendSerial==serial)
+        sgPostStaticScanArmBound(2,revision,power);
 }
 static void sgStaticScanSchedule(bool startup) {
     sgPostStaticScanArm(startup?1:2);
@@ -455,6 +476,7 @@ static void sgStaticScanMessage(WPARAM cause,LPARAM ticket) {
     g_sgStaticScanBeforeArm=beforeArm;
     g_sgStaticScanDelay=std::move(next);g_sgStaticScanArmedRevision=armed;g_sgStaticScanArmedPower=power;
     g_sgStaticScanArmedContinuation=std::move(queued.continuation);
+    g_sgStaticScanArmedWake=wake||replacesPendingWake;
     try {sgRecordFact("static-wake-delay-armed",{{"trigger",cause==1?"startup":cause==kStaticWakeRestoreCompleted?"restore-completed":"confirmed-wake-or-enable"},
         {"delayMs",60000},{"generation",power.generation},{"suspendSerial",power.suspendSerial},
         {"periodic",false},{"mandatoryEvidence",true}});} catch(...) {}

@@ -1,4 +1,5 @@
 // Dedicated inert renderer: no App, gamepad, acquisition, or settings imports.
+import { presentationText } from './locale/status';
 import { invoke, on, isNativeRuntime } from './bridge/ipc';
 import { createMonitorNoticeCard, updateMonitorNoticeSlider } from './bridge/monitorNoticeCard';
 import { createMonitorNoticeState, noticeAppearance } from './bridge/monitorShortcutNotice';
@@ -13,7 +14,10 @@ const trusted=isNativeRuntime&&Number.isSafeInteger(hudId)&&hudId>0&&/^[a-zA-Z0-
 const root=document.getElementById('notice')!,identity={hudId,nonce};
 let disposed=false,seq=0,viewport:HudViewport|undefined,occupied:NoticeRect[]=[],raf=0;
 let appearance=noticeAppearance(null), sliderUpdatedInPlace=false;
-const state=createMonitorNoticeState({now:Date.now,setTimer:(fn,ms)=>setTimeout(fn,ms),clearTimer:id=>clearTimeout(id as ReturnType<typeof setTimeout>),changed:value=>{
+const state=createMonitorNoticeState({now:Date.now,setTimer:(fn,ms)=>setTimeout(fn,ms),clearTimer:id=>clearTimeout(id as ReturnType<typeof setTimeout>),changed:receipt=>{
+ const en=document.documentElement.lang==='ja'?'ja':document.documentElement.lang==='en';
+ const value=receipt&&en ? {...receipt,title:presentationText(receipt.title,en),message:presentationText(receipt.message,en),
+   ...(receipt.value ? {value:{...receipt.value,text:presentationText(receipt.value.text,en)}} : {})} : receipt;
  const existing=root.firstElementChild as HTMLElement|null;
  sliderUpdatedInPlace=!!(value&&existing&&updateMonitorNoticeSlider(existing,value));
  if(sliderUpdatedInPlace)return;
@@ -26,9 +30,10 @@ function schedule(){if(disposed||raf)return;raf=requestAnimationFrame(()=>{raf=0
 function acceptViewport(raw:unknown){if(!validHudViewport(raw))return;viewport=raw;lane.invalidate();schedule();}
 const offViewport=on<HudViewport&{id:number}>('desktopHud.viewport',value=>{if(value.id===hudId)acceptViewport(value);});
 const offHide=on('monitorNotice.hide',()=>state.clear());
-interface NoticeFrame {type:string;protocol:number;hudId:number;nonce:string;seq:number;expiresAt:number;feedback:ShortcutActionFeedback;appearance:unknown;occupied?:NoticeRect[];reuseLayout?:boolean;}
+interface NoticeFrame {lang?:string;type:string;protocol:number;hudId:number;nonce:string;seq:number;expiresAt:number;feedback:ShortcutActionFeedback;appearance:unknown;occupied?:NoticeRect[];reuseLayout?:boolean;}
 const offFrame=on<NoticeFrame>('monitorNotice.frame',raw=>{
  if(!trusted||disposed||raw?.type!=='monitor-notice'||raw.protocol!==1||raw.hudId!==hudId||raw.nonce!==nonce||!Number.isSafeInteger(raw.seq)||raw.seq<=seq||raw.expiresAt!==raw.feedback?.expiresAtUnixMs)return;
+ document.documentElement.lang=raw.lang==='ja'?'ja':raw.lang==='en'?'en':'zh-CN';
  appearance=noticeAppearance(raw.appearance);document.documentElement.dataset.theme=appearance.theme;
  (root.firstElementChild as HTMLElement|null)?.style.setProperty('--notice-opacity',String(appearance.opacity));
  occupied=Array.isArray(raw.occupied)?raw.occupied.slice(0,8).filter((r:NoticeRect)=>r&&[r.x,r.y,r.width,r.height].every(Number.isFinite)&&r.width>0&&r.height>0):[];

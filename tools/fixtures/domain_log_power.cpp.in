@@ -11,7 +11,7 @@ using json = nlohmann::json;
 namespace fspath = std::filesystem;
 static fspath::path root, desktopPath;
 static std::mutex g_domainLogMx;
-static ymcc::logging::BufferedDomainLog g_domainLogStreams[5];
+static ymcc::logging::BufferedDomainLog g_domainLogStreams[6];
 enum class Edge { none, desktop, copy, promotion };
 static Edge edge;
 static bool live = true;

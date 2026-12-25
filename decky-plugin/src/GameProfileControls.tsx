@@ -1,3 +1,5 @@
+/** @jsx localizedElement */
+import { localizedElement } from './language';
 import type {MirrorSnapshot} from './mirrorClient';
 declare const SP_REACT:any;declare const DFL:any;const React=SP_REACT;
 export function GameProfileControls(props:{gear?:boolean;fallbackFocus?:any;snapshot:MirrorSnapshot|null;disabled:boolean;pending:boolean;change:(value:'dedicated'|'global'|'restore',snapshot:MirrorSnapshot)=>void}) {

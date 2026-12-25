@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
-import {spawnSync} from 'node:child_process';
+import {trackChild} from './monitor_native_publication.mjs';
 import {resolveHwinfoInput,withHwinfoFixtureOutput,retireMonitorScratch,withFinalCheck,monitorReportJson} from './hwinfo_fixture_output.mjs';
 import {createFixtureCaseScratch} from '../boot_modes_fixture/harness.mjs';
 import {monitorWorkspaceMsvc} from './monitor_workspace_msvc.mjs';
@@ -27,13 +27,14 @@ export function adaptCurrentGpuCases(harness){
 }
 
 export function runFoldedCorpus(explicit,kind,body){
+const child=trackChild();
  return withHwinfoFixtureOutput(explicit,kind,(owner,_env,measure)=>{
   const scratch=createFixtureCaseScratch(owner);
   return withFinalCheck(()=>{
    const task=scratch.root.replaceAll('\\','/');
    const {vc,env}=monitorWorkspaceMsvc(task);
    const invoke=(exe,args,cwd=task)=>{
-    const r=spawnSync(exe,args,{cwd,env,windowsHide:true,timeout:60000,maxBuffer:8*1024*1024,encoding:'utf8'});
+    const r=child.run(exe,args,{cwd,env,windowsHide:true,timeout:60000,maxBuffer:8*1024*1024,encoding:'utf8'});
     assert.ifError(r.error);
     assert.equal(r.status,0,(r.stdout+r.stderr).split('\n').filter(line=>/error |FAIL|assertion/i.test(line)).join('\n').slice(0,1500)||(r.stdout+r.stderr).slice(-1000));
     return r.stdout;
@@ -71,6 +72,6 @@ export function runFoldedCorpus(explicit,kind,body){
     }
    };
    return body({task,out:task,generated,run,bytes,save});
-  },()=>retireMonitorScratch(scratch,measure));
- });
+  },()=>{if(!child.pending())retireMonitorScratch(scratch,measure);});
+ },{retainScratch:child.pending});
 }

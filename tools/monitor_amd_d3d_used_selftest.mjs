@@ -1,6 +1,6 @@
 // Actual frozen/current native parser + publisher, using original archived
 // HWiNFO rows and synthetic boundaries only. No mappings, app, or hardware IO.
-import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import crypto from 'node:crypto';import {spawnSync} from 'node:child_process';
+import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import crypto from 'node:crypto';import {trackChild} from './fixtures/monitor_native_publication.mjs';
 import {resolveHwinfoBaseline,resolveHwinfoInput,withHwinfoFixtureOutput,retireMonitorScratch,withFinalCheck,monitorReportJson} from './fixtures/hwinfo_fixture_output.mjs';
 import {monitorWorkspaceMsvc} from './fixtures/monitor_workspace_msvc.mjs';
 import {createFixtureCaseScratch} from './boot_modes_fixture/harness.mjs';
@@ -13,9 +13,10 @@ const baseline=currentOnly?null:resolveHwinfoInput(path.join(input,'native-befor
 const generator='tools/monitor_memory_publication_selftest.mjs';
 const explicit=process.env.YMCC_AMD_USED_OUT;
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
+const child=trackChild();
 await withHwinfoFixtureOutput(explicit,'amd-d3d-used',async(task,_env,measure)=>{
 const pins=Object.fromEntries(['native/main.cpp',generator,'native/monitor_gpu_selection.h','native/monitor_memory_network.h','native/monitor_gpu_memory_evidence.h'].map(f=>[f,sha(fs.readFileSync(f))]));
-const generation=spawnSync(process.execPath,[generator,'--emit-source'],{encoding:'utf8',windowsHide:true,timeout:30000,maxBuffer:4194304});
+const generation=child.run(process.execPath,[generator,'--emit-source'],{env:_env,encoding:'utf8',windowsHide:true,timeout:30000,maxBuffer:4194304});
 assert.equal(generation.status,0,generation.stderr);
 const harness=String.raw`
 #include <cstdlib>
@@ -99,7 +100,7 @@ for(const side of currentOnly?['uncached','after']:['before','uncached','after']
  }
  const file=out+'/'+side;fs.writeFileSync(file+'.cpp',prefix+'\n#define MODERN '+(side==='before'?0:1)+'\n#define CACHE_ENABLED '+(side==='uncached'?0:1)+'\n'+harness);
  const run=(cmd,args,timeout)=>{
-   const r=spawnSync(cmd,args,{cwd:out,env,encoding:'utf8',windowsHide:true,timeout,maxBuffer:4194304});
+   const r=child.run(cmd,args,{cwd:out,env,encoding:'utf8',windowsHide:true,timeout,maxBuffer:4194304});
    assert.ifError(r.error);
    assert.equal(r.status,0,side+' '+(r.stdout+r.stderr).slice(-2200));
  };
@@ -107,7 +108,7 @@ for(const side of currentOnly?['uncached','after']:['before','uncached','after']
  run(file+'.exe',[file+'.json',rows],15000);
  results[side]=JSON.parse(fs.readFileSync(file+'.json','utf8'));
  assert(results[side].ok);
- },()=>retireMonitorScratch(scratch,measure));
+ },()=>{if(!child.pending())retireMonitorScratch(scratch,measure);});
 }
 assert.deepEqual(results.after.cases,results.uncached.cases,'cache must never change the corrected values');if(!currentOnly)assert.equal(results.before.cases['local-AMD-original-rows'].gpuMemoryUsedMb,100);assert.equal(results.after.cases['local-AMD-original-rows'].gpuMemoryUsedMb,14.734375);
 const work=Object.fromEntries(Object.entries(results).map(([name,r])=>[name,r.twoHundredParserPayloadAllocations]));for(const [f,pin]of Object.entries(pins))assert.equal(crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex'),pin,'changed tested header '+f);
@@ -126,4 +127,4 @@ if(explicit){
  fs.writeFileSync(path.join(task,'NATIVE-RESULT.json'),monitorReportJson(result),{flag:'wx'});
 }
 console.log(JSON.stringify(result,null,2));
-});
+},{retainScratch:child.pending});

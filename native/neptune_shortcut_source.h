@@ -1,6 +1,6 @@
 #pragma once
 
-// Only the existing WM_INPUT lane mutates a session. Readers include the
+// Only the serialized Neptune publication lane mutates a session. Readers include the
 // shortcut worker under the OEM mutex, so never take the HID/cache locks here.
 namespace neptuneShortcut {
 using namespace ymcc::neptune_source;

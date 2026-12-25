@@ -6,7 +6,7 @@
 #ifdef YMCC_ROTATION_EXPORT_FIXTURE
 using json = ymcc::logexport::EvidenceJson;
 static std::mutex g_domainLogMx, g_tdpObservationMx;
-static ymcc::logging::BufferedDomainLog g_domainLogStreams[5], g_tdpObservationStreams[2];
+static ymcc::logging::BufferedDomainLog g_domainLogStreams[6], g_tdpObservationStreams[2];
 static json capturedAvailability() {
     json availability;
     #include "buffered_domain_export_statement.inc"
@@ -68,9 +68,10 @@ int wmain(int argc, wchar_t** argv) {
     const auto sync = [](const auto& cb) { cb(); return true; };
     if (!sample.observe(sync,capture,writer) || !sample.observed || captures != 1) return 14;
     const auto atOpen = sample.asJson<ymcc::logexport::EvidenceJson>(63);
-    const auto gyroOpen = sample.asJson<ymcc::logexport::EvidenceJson>(64,true);
+    const auto gyroOpen = sample.asJson<ymcc::logexport::EvidenceJson>(64,ymcc::logging::SampleOpenActivity::Lane::Gyro);
     if(gyroOpen.at("scope")!="gyro-motion-samples.log;writer-cumulative-after-source-open;not-durability" ||
        gyroOpen.at("listIndex")!=64 || gyroOpen.at("calls")!=5 || gyroOpen.at("scope")==atOpen.at("scope")) return 21;
+    if (atOpen.at("rotationAtOpenV1") != counts || gyroOpen.at("rotationAtOpenV1") != counts) return 28;
     if (atOpen.at("streamAcceptedLines") != 4 || atOpen.at("calls") != 5 ||
         atOpen.at("listIndex") != 63 || atOpen.at("flushReturned") != true) return 15;
     if (sample.observe([](const auto& cb){cb(); return false;},capture,writer) ||
@@ -85,10 +86,10 @@ int wmain(int argc, wchar_t** argv) {
     // Give every sink a distinct count so a swapped export index is observable.
     ymcc::logging::BufferedDomainLog* others[] = {
         &g_domainLogStreams[0], &g_domainLogStreams[1], &g_domainLogStreams[2],
-        &g_tdpObservationStreams[0], &g_tdpObservationStreams[1], &g_domainLogStreams[3]};
-    constexpr unsigned expected[] = {1,2,3,6,7,8};
+        &g_tdpObservationStreams[0], &g_tdpObservationStreams[1], &g_domainLogStreams[3], &g_domainLogStreams[5]};
+    constexpr unsigned expected[] = {1,2,3,6,7,8,9};
     constexpr const char* names[] = {"gyro-motion.log", "virtual-gamepad.log", "focus-trace.log",
-        "tdp.log", "tdp-detail.log", "gyro-motion-samples.log"};
+        "tdp.log", "tdp-detail.log", "gyro-motion-samples.log","virtual-gamepad-frames.log"};
     for (size_t i=0; i<std::size(others); ++i) {
         const auto sinkPath = path.wstring() + L".slot-" + std::to_wstring(i);
         if (std::filesystem::exists(sinkPath)) return 10;
@@ -102,10 +103,10 @@ int wmain(int argc, wchar_t** argv) {
     const auto tick = std::stoull(wrapper.at("domainSnapshotTickMs").get<std::string>());
     const auto& slots = wrapper.at("sinks");
     if (tick < before || tick > after || wrapper.at("writerPid") != GetCurrentProcessId() ||
-        slots.size() != 7 || slots.at(6) != evidence ||
+        slots.size() != 8 || slots.at(6) != evidence ||
         slots.at(1).at("rotationObservationsV1").at("attempts") != 0) return 7;
     for (size_t i=0; i<std::size(others); ++i) {
-        const auto& slot = slots.at(i);
+        const auto& slot = slots.at(i==6?7:i);
         const auto& counters = slot.at("appendActivityV1");
         if (slot.at("file") != names[i] || counters.at("calls") != expected[i] ||
             counters.at("streamAcceptedLines") != expected[i] || slot.at("pendingRows") != expected[i])
@@ -114,9 +115,11 @@ int wmain(int argc, wchar_t** argv) {
     }
     const auto closed = capturedAvailability();
     const auto& finalSlots = closed.at("bufferedNativeLogEvidence").at("sinks");
-    for (size_t i=0; i<std::size(others); ++i)
-        if (finalSlots.at(i).at("pendingRows") != 0 ||
-            finalSlots.at(i).at("appendActivityV1") != slots.at(i).at("appendActivityV1")) return 13;
+    for (size_t i=0; i<std::size(others); ++i) {
+        const auto index=i==6?7:i;
+        if (finalSlots.at(index).at("pendingRows") != 0 ||
+            finalSlots.at(index).at("appendActivityV1") != slots.at(index).at("appendActivityV1")) return 13;
+    }
     std::cout << availability.dump() << '\n';
 #else
     std::cout << evidence.dump() << '\n';

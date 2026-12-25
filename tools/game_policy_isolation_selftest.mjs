@@ -751,9 +751,10 @@ async function pageFixture(file, initial = base()) {
   const radialAvailability=load('src/radial/availability.ts');
   const radialTestingState=load('src/radial/testingState.ts',{'./availability':radialAvailability});
   const shortcutSequenceStub={parseKeyboardSequence:()=>null};
-  const shortcutRulesSeed=load('src/bridge/controllerShortcutRules.ts',{'./controllerPersona':personas,'./controllerKeyboardSequence':shortcutSequenceStub,'../radial/testingState':radialTestingState});
+  const shortcutDefaults=load('src/bridge/controllerDefaultTable.ts');
+  const shortcutRulesSeed=load('src/bridge/controllerShortcutRules.ts',{'./controllerDefaultTable':shortcutDefaults,'./controllerPersona':personas,'./controllerKeyboardSequence':shortcutSequenceStub,'../radial/testingState':radialTestingState});
   const keyboardSequence=load('src/bridge/controllerKeyboardSequence.ts',{'./controllerShortcutRules':shortcutRulesSeed});
-  const controllerShortcutRules=load('src/bridge/controllerShortcutRules.ts',{'./controllerPersona':personas,'./controllerKeyboardSequence':keyboardSequence,'../radial/testingState':radialTestingState});
+  const controllerShortcutRules=load('src/bridge/controllerShortcutRules.ts',{'./controllerDefaultTable':shortcutDefaults,'./controllerPersona':personas,'./controllerKeyboardSequence':keyboardSequence,'../radial/testingState':radialTestingState});
   const mousePresentation=load('src/bridge/mouseModePresentation.ts');
   const imports = {
     '@/bridge/gyroPresetModel':load('src/bridge/gyroPresetModel.ts'),'@/bridge/settingsBaseline':baseline,

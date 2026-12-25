@@ -136,7 +136,38 @@ async function checkColdSourceReentry(){
 }
 
 /** Same original case: a fault-retired source owner has no sleep receipt to resume. */
+async function checkSourceHeartbeatRelease(){
+ for(const edge of ['released','pending','foreign','unconfirmed','uncertain','second-failure'] as const){
+  const f=await fixture(),owner=f.life as any,snapshot=f.host.snapshot.bind(f.host);
+  try{
+   owner.sourceSessionGeneration=41;
+   f.host.factoryType='HandheldCompanion.Devices.OneXPlayer3';
+   const source=edge==='foreign'?42:41;
+   f.host.snapshot=()=>({...snapshot(),sourceFanMode:true,sourceFanOwnerEntered:true,sourceFanGeneration:source,
+     sourceFanClosed:!f.host.opened,sourceFanClosePending:edge==='pending',sourceFanAutomaticReturned:edge!=='unconfirmed',
+     hardwareWritesObserved:true,recoveryClaimEvidence:{sourceFanGeneration:source,
+       oemReleaseActionKind:'proven-by-source-auto-register-and-terminal-close',oemReleaseActionClass:'release-action-proven'}});
+   f.host.heartbeat=async()=>{
+     f.host.generation=f.host.attempt=0;f.host.powerState='Unknown';f.host.stateName='AwaitingControl';
+     f.host.opened=f.host.events=false;f.host.lease=null;
+     if(edge==='uncertain')throw new FanApiError('timeout',0,'FAN_HTTP_RESULT_UNKNOWN');
+     throw new FanApiError('session retired',409,'HC_SESSION_UNAVAILABLE');
+   };
+   const begin=f.host.calls.length;
+   for(let round=0;round<(edge==='second-failure'?2:1);round++){
+    await settled(f.life.heartbeat());
+    for(let i=0;i<2 && owner.recoveryIntent;i++){
+     if(owner.recoveryRetryTimer){clearTimeout(owner.recoveryRetryTimer);owner.recoveryRetryTimer=null;}
+     await owner.runRecoveryTick(owner.recoveryToken);
+    }
+   }
+   const calls=f.host.calls.slice(begin).filter(c=>['open','events','acquire','enable','resume'].includes(c));
+   assert.deepEqual(calls,edge==='released'||edge==='second-failure'?['open','events','acquire','enable']:[],edge);
+  }finally{f.host.snapshot=snapshot;await f.cleanup();}
+ }
+}
 async function checkSettledSourceRecovery(){
+ await checkSourceHeartbeatRelease();
  const f=await fixture(),owner=f.life as any,snapshot=f.host.snapshot.bind(f.host);
  f.host.factoryType='HandheldCompanion.Devices.OneXPlayerX2MiniPro';
  f.host.generation=0;f.host.attempt=0;f.host.powerState='Unknown';f.host.stateName='AwaitingControl';

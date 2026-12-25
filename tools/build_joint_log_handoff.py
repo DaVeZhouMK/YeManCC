@@ -456,7 +456,7 @@ def warning_handoff(source, verifier):
     state = witness.get('state', 'not-run')
     replay = view['parseWitnesses'] = dict(state=state)
     if state == 'verified':
-        replay.update(select(witness, ('countsByState', 'scope')))
+        replay.update(select(witness, ('countsByState', 'scope', 'leadingNulRunsV1')))
         examples = []
         locator = ('inputIndex', 'itemIndex', 'archiveSha256', 'file', 'archiveEntryOccurrence')
         name_keys = {tuple(item[key] for key in locator): item['fullMemberNameSha256']
@@ -709,6 +709,151 @@ def named_asset_other_writer_retention(inputs, named_copies):
     return dict(comparedNamedCopyExamples=len(named_copies['examples']), examples=examples)
 
 
+def capture_diagnostics(row, item, verifier):
+    # The outer gate already checked the bound summary, input IDs and report
+    # projections. Older replay versions did not verify process-level totals.
+    if (verifier.get('archiveIntegrity',{}).get('state') != 'verified' or
+            row['laneAssessmentV1']['memberReads'] != 'reported-complete'):
+        return
+    def checked(key):
+        check = verifier.get(key,{})
+        return (check.get('state') == 'verified' and type(check.get('replayVersion')) is int
+                and check['replayVersion'] == 3)
+    samples = verifier.get('periodicSampleCounts',{})
+    if samples.get('state') == 'verified':
+        counts = samples.get('writersByArchiveV1',{}).get(item.get('archiveSha256'))
+        if counts:
+            row['periodicWritersV1'] = counts
+            health=[w for w in samples.get('writerHealthWindowsV1',())
+                    if w['inputIndex']==item['inputIndex'] and w['archiveSha256']==item['archiveSha256']]
+            if len(health)==1:
+                row['writerHealthV1']=health[0]
+            events=samples.get('virtualEventWritersByArchiveV1',{}).get(item.get('archiveSha256'))
+            if events:
+                row['virtualEventWriterV1']=events
+            frames = samples.get('virtualFrameSnapshotsV1',{}).get(item.get('archiveSha256'))
+            if frames:
+                row['virtualFrameSnapshotsV1'] = frames
+    if checked('neptuneStreams'):
+        admissions=verifier['neptuneStreams'].get('gyroStatusAdmissionsByArchiveV1',{}).get(item.get('archiveSha256'))
+        if admissions:
+            row['gyroStatusAdmissionsV1']=admissions
+            boundary=verifier['neptuneStreams'].get('gyroAdmissionQueuesV1',{}).get(item.get('archiveSha256'))
+            if boundary:
+                row['gyroAdmissionQueueV1']=boundary
+            conflict=verifier['neptuneStreams'].get('gyroAdmissionConflictsV1',{}).get(item.get('archiveSha256'))
+            if conflict and conflict.get('state')==admissions.get('state'):
+                row['gyroAdmissionConflictV1']=conflict
+            comparison=verifier['neptuneStreams'].get('gyroAdmissionPairsV1')
+            if comparison:
+                pairs=[p for p in comparison['pairs'] if p['inputIndex']==item['inputIndex']
+                       and p['archiveSha256']==item['archiveSha256']]
+                if pairs:
+                    row['gyroAdmissionPairsV1']=dict(comparison,pairs=pairs)
+        volume=verifier['neptuneStreams'].get('captureVolumeByArchiveV1',{}).get(item.get('archiveSha256'))
+        if volume:
+            row['inputCaptureVolumeV1']=volume
+        io_view = verifier['neptuneStreams'].get('captureIoByArchiveV1',{}).get(item.get('archiveSha256'))
+        if io_view:
+            row['inputCaptureIoV1'] = io_view
+            windows=[w for w in verifier['neptuneStreams'].get('captureIoWindowsV1',())
+                     if w['inputIndex']==item['inputIndex'] and w['archiveSha256']==item['archiveSha256']]
+            if len(windows)==1:
+                row['inputCaptureIoProgressV1']=windows[0]['progress']
+        notices = verifier['neptuneStreams'].get('captureQueueNoticesV1',{}).get(item.get('archiveSha256'))
+        if notices:
+            row['captureQueueNoticesV1'] = notices
+        queues = [w for w in verifier['neptuneStreams'].get('queueWindowsV1',())
+                  if w['inputIndex'] == item['inputIndex'] and w['archiveSha256'] == item['archiveSha256']]
+        if len(queues) == 1:
+            row['inputCaptureQueueV1'] = select(queues[0], ('snapshot','progress','detailGatesV1','scope'))
+    motion = item.get('neptuneMotionV1')
+    controller = verifier.get('neptuneStreams',{}).get('controllerSamplesV1',{}).get(item.get('archiveSha256'))
+    context = verifier.get('neptuneStreams',{}).get('sampleContextV1',{}).get(item.get('archiveSha256'))
+    if (motion or controller or context) and checked('neptuneStreams'):
+        motion = motion or {}
+        deck = row['neptuneMotionV1'] = select(motion, ('statusRows','selectionRows','motionAndHostRows','exportTimingV1',
+            'excludedStatusRowsByWriterV1','incompleteMembersV1','processPackingV1'))
+        deck['scope'] = ('Retained capture rows and status rows are different streams. Missing keys do not prove loss. '
+                         'Packing counts process queue offers, not file writes or hardware packets. Snapshot attribution is separate.')
+        if context:
+            deck['sampleContextV1'] = context
+        if controller:
+            deck['controllerSamplesV1'] = controller
+        clock = verifier['neptuneStreams'].get('legacyClockV1',{}).get(item.get('archiveSha256'))
+        if clock:
+            deck['legacyClockV1'] = clock
+        crossing = verifier['neptuneStreams'].get('crossingKeysV1',{}).get(item.get('archiveSha256'))
+        if crossing:
+            deck['crossingKeysV1'] = crossing
+        reasons = verifier['neptuneStreams'].get('selectionByConditionV1',{}).get(item.get('archiveSha256'))
+        if reasons:
+            deck['selectionByConditionV1'] = reasons
+            periods = verifier['neptuneStreams'].get('selectionTimingV1',{}).get(item.get('archiveSha256'))
+            if periods:
+                deck['selectionTimingV1'] = periods
+                deck['scope']+=' Host flags are local handle/run indicators only, not verified OS liveness.'
+                binding=verifier['neptuneStreams'].get('gyroHostBindingBySelectionV1',{}).get(item.get('archiveSha256'))
+                if binding:
+                    deck['gyroHostBindingBySelectionV1']=binding
+                triggers=verifier['neptuneStreams'].get('motionTriggerGateBySelectionV1',{}).get(item.get('archiveSha256'))
+                if triggers:
+                    deck['motionTriggerGateBySelectionV1']=triggers
+                    deck['scope']+=' Trigger branches are sampled local decisions, not button edges or output delivery.'
+                missing=verifier['neptuneStreams'].get('neptuneNoSnapshotV1',{}).get(item.get('archiveSha256'))
+                if missing:
+                    deck['neptuneNoSnapshotV1']=missing
+                gates=verifier['neptuneStreams'].get('neptunePairGateBySelectionV1',{}).get(item.get('archiveSha256'))
+                if gates:
+                    deck['neptunePairGateBySelectionV1']=gates
+                    deck['scope']+=' Controller pair gate before submission, not delivery or game input.'
+                plans = verifier['neptuneStreams'].get('neutralPlanBySelectionV1',{}).get(item.get('archiveSha256'))
+                if plans:
+                    deck['neutralPlanBySelectionV1'] = plans
+                    deck['scope'] += ' Neutral plans are pre-submit flags, not final frames, ACKs or game delivery.'
+                deck['scope'] += ' Selection timing uses status ticks versus export start, not copy or completion time.'
+        frames = verifier['neptuneStreams'].get('frameMotionSourceV1',{}).get(item.get('archiveSha256'))
+        if frames:
+            deck['frameMotionSourceV1'] = frames
+        sequence = verifier['neptuneStreams'].get('captureSequencesV1',{}).get(item.get('archiveSha256'))
+        if sequence:
+            deck['captureSequencesV1'] = sequence
+        if 'snapshot' in motion:
+            deck['snapshot'] = select(motion['snapshot'], ('state','providerKnown','operationBindingV1',
+                'writerIdentityVerified','unscopedSampleObserved','captureEpoch','sampleCurrent','rawCurrent',
+                'reportsWithMotion','currentZeroRun','lastNonzeroRelationV1'))
+            if 'batchMotionV1' in motion['snapshot']:
+                deck['snapshot']['batchMotionV1'] = select(motion['snapshot']['batchMotionV1'],
+                    ('state','multiReportBatches','earlierValid','earlierInvalid','earlierMotion','motionBeforeZeroTail'))
+                deck['scope'] += (' Snapshot counts are session evidence, not status rows. '
+                                  'An operation match alone does not verify writer identity.')
+        if 'reports' in motion:
+            deck['reports'] = select(motion['reports'], ('keyLimitExceeded','captureKeys','statusKeys','matchedKeys',
+                'statusKeysWithoutRetainedCapture','retainedRowsV1','captureContextRangeV1','duplicateMembersExcluded'))
+            window = verifier['neptuneStreams'].get('statusMatchTimingV1',{}).get(item.get('archiveSha256'))
+            if window:
+                deck['reports']['statusMatchTimingV1'] = window
+            matches = verifier['neptuneStreams'].get('matchedCaptureEvidenceV1',{}).get(item.get('archiveSha256'))
+            if matches and matches['matchedKeys'] == deck['reports'].get('matchedKeys'):
+                deck['reports']['matchedCaptureEvidenceV1'] = matches
+            members = motion['reports'].get('adjacentCaptureBytesV1',{}).get('members',{})
+            if members:
+                deck['reports']['captureMembersV1'] = {name:select(counts,('rows','packedRows','additionalCopies',
+                    'identicalAdjacentRows')) for name,counts in members.items()}
+    ops = item.get('monitorWriterV1',{}).get('fileOperations')
+    if ops and checked('monitorWriterWitnesses'):
+        result = row['monitorFileOperationsV1'] = select(ops, ('status',))
+        if ops.get('status') == 'reported':
+            result.update(select(ops, ('fileFailures','observed','atomicSnapshot','durableDeliveryProven',
+                'written','rotations','accepted','droppedIo','droppedGate','first','last','scope')))
+            windows = [w for w in verifier['monitorWriterWitnesses'].get('fileWindowsV1',())
+                       if w['inputIndex'] == item['inputIndex'] and w['archiveSha256'] == item['archiveSha256']]
+            if len(windows) == 1:
+                result['windowV1'] = select(windows[0], ('comparison','ordinal','previousInputIndex',
+                    'previousOrdinal','exportStartGapMs','delta','exportOverlapProven',
+                    'renameAttemptMsFromExportStart','renameAttemptMsFromPreviousStart'))
+
+
 def build_handoff(summary_raw, verifier_raw):
     verifier = evidence_json_loads(verifier_raw)
     summary_binding = dict(byteLength=len(summary_raw), sha256=hashlib.sha256(summary_raw).hexdigest())
@@ -769,6 +914,10 @@ def build_handoff(summary_raw, verifier_raw):
             view['foregroundWaitLanesV1'] = dict(select(waits, ('state', 'scope', 'countsByState')),
                 byArchiveSha256={sha: sources[sha] for item in lane['inputs']
                                  if (sha := item.get('archiveSha256')) in sources})
+            if waits.get('state')=='verified' and waits.get('updateRowsByArchiveV1'):
+                updates=waits['updateRowsByArchiveV1']
+                view['updateWriterRowsV1']={sha:updates[sha] for item in lane['inputs']
+                                            if (sha:=item.get('archiveSha256')) in updates}
         if (fan := verifier.get('fanKeepaliveLeaseBoundaryWitnesses')) is not None:
             sources = fan.get('byArchiveSha256', {})
             view['fanKeepaliveLeaseBoundariesV1'] = dict(select(fan, ('state', 'scope', 'countsByState')),
@@ -809,6 +958,28 @@ def build_handoff(summary_raw, verifier_raw):
             if view['archiveCoverage']['reportCoverage']['state'] == 'verified':
                 row['laneAssessmentV1'] = archive_lane_assessment(row)
                 row['warningProjectionV1'] = input_warning_projection(row, view['coverageWarnings']['parseWitnesses'])
+                capture_diagnostics(row,item,verifier)
+                replay = verifier['auditedZipInputs'].get('nativeBuildReplayV1',{})
+                if (replay.get('state') == 'verified' and verifier.get('archiveIntegrity',{}).get('state') == 'verified'
+                        and row['laneAssessmentV1']['memberReads'] == 'reported-complete'):
+                    build = replay.get('byArchiveSha256',{}).get(row.get('archiveSha256'))
+                    if build and build['running'] == item.get('runningNativeBuildV1'):
+                        row['nativeBuildV1'] = build
+                        loaders=verifier['auditedZipInputs'].get('deckyLoaderReplayV1',{})
+                        if loaders.get('state')=='verified':
+                            loader=loaders.get('byArchiveSha256',{}).get(row['archiveSha256'])
+                            if loader and loader.get('archiveSha256')==row['archiveSha256']:
+                                row['deckyLoaderV1']=loader
+                        modes=verifier['auditedZipInputs'].get('deckyModeReadReplayV1',{})
+                        if modes.get('state')=='verified':
+                            mode_view=modes.get('byArchiveSha256',{}).get(row['archiveSha256'])
+                            if mode_view:
+                                row['deckyModeReadVolumeV1']=mode_view
+                        actions = verifier['auditedZipInputs'].get('losslessActionReplayV1',{})
+                        if actions.get('state') == 'verified':
+                            action = actions.get('byArchiveSha256',{}).get(row['archiveSha256'])
+                            if action:
+                                row['losslessActionV1'] = action
             export = item.get('ordinaryExportEvidence')
             if export is not None:
                 row['export'] = export_handoff(export, view['ordinaryExportVerification'])

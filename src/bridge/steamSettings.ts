@@ -13,6 +13,9 @@ function monitorWriteScope(): SharedPowerWriteScope {
 // One native entry for monitor + desktop mouse; the sleep Overlay-off strategy is retired. Native owns
 // serialization/account binding and never edits Steam files while it is live.
 export const steamSettings = {
+  setControllerToast(controllerToast:{enabled:boolean;pid:number;birth:string;account:number},power:SteamMonitorPowerWire){
+    return invoke<{ok:boolean;via?:string;enabled?:boolean}>('steam.settings.set',{controllerToast,...power},{timeoutMs:15000});
+  },
   get<T>(scope:'monitor'|'mouse',signal?:AbortSignal,power?:SteamMonitorPowerWire):Promise<T>{
     return invoke<T>('steam.settings.get',{scope,...power},signal?{signal}:undefined);
   },

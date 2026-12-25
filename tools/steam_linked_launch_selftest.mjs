@@ -202,7 +202,11 @@ function fixture(){
   const bridge=evaluate('src/bridge/yeman.ts',{'./api':api,'./ipc':{invoke,on},'./frameRateModel':evaluate('src/bridge/frameRateModel.ts'),
     './tdpRuntimeState':evaluate('src/bridge/tdpRuntimeState.ts'),'./gamingHomePolicy':evaluate('src/bridge/gamingHomePolicy.ts'),
     './tdpStaticDiagnostics':{},'./rtssOverlay':{},'./settingsRepository':{setSettingsDirectory(){}},'./tdpCircuitBreaker':{},
-    './controllerShortcutRules':{OEM_EMPTY_SNAPSHOT:{}}},options.rtssProcessIoOnly?state:null);
+    './controllerDefaultTable':evaluate('src/bridge/controllerDefaultTable.ts'),
+    './controllerShortcutEditorApi':{
+      oemKeysGet(){throw Error('Unexpected OEM read during Steam launch');},
+      syncSummonShortcutRules(){throw Error('Unexpected shortcut sync during Steam launch');},
+    }},options.rtssProcessIoOnly?state:null);
   if(defaultLinkedLaunch)fixtureCleanups.add(()=>assert.equal(state.subscriptions.size,0,'owned IPC listeners must be released'));
   return {state,bridge};
 }

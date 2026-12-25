@@ -8,6 +8,7 @@ import { equalSettingsDocuments } from './settingsBaseline';
 import { steamSettings, type SteamMonitorState } from './steamSettings';
 import { createMonitorOutputCoordinator, type AppliedMonitorOutput, type OutputAck, type MonitorOutputCurrent } from './monitorOutputCoordinator';
 import { captureRtssOsdIntent } from './rtssOsdIntent';
+import { monitorMasterOn, rtssOsdBlocked } from './rtssOsdPolicy';
 import { captureSharedPowerPublicationPermit, confirmSharedPowerPublication } from './powerLifecycleState';
 import { normalizeMonitorAlerts, normalizeMonitorOutput, switchMonitorHudTemplate, type HudTemplateId, selectableMonitorOutput, type RtssMonitorTemplate, type MonitorOutputPreferences } from './monitorHudModel';
 import { applyMonitorHudChoice, matchesMonitorHudChoice, monitorEditorContext, monitorHudChoiceContext, readMonitorHudVisibility, MonitorUnderlayChanged, type MonitorHudChoice } from './monitorHudModel';
@@ -61,8 +62,26 @@ export function registerYmccHudOutputAdapter(next: YmccHudOutputAdapter): () => 
 }
 // Only the caller's current display transaction may share this read. Actions
 // omit it and obtain their original fresh preferences before applying.
-export async function readMonitorOutputPreferences(readRtss:()=>Promise<UnifiedSettings['rtss']>=()=>readSettingsSection('rtss')): Promise<MonitorOutputPreferences> {
-  const section = await readRtss(); return selectableMonitorOutput(section.monitorOutput);
+export async function readMonitorOutputPreferences(readRtss:()=>Promise<UnifiedSettings['rtss']>=()=>readSettingsSection('rtss'),
+  observeOsd?: (blocked:boolean)=>void): Promise<MonitorOutputPreferences> {
+  const section = await readRtss();
+  observeOsd?.(rtssOsdBlocked(section));
+  return selectableMonitorOutput(section.monitorOutput);
+}
+// This write does not select an output, reapply a HUD, or start RTSS. Only a
+// successful armed edge lets Native reuse its existing OSD-off operation.
+export async function saveRtssOsdBlock(blocked:boolean, current:()=>boolean, power?:MonitorTemplatePower) {
+  const check=()=>{power?.check();if(!current())throw Error('监控配置已更改，请重新操作');};
+  const actual=await updateSettingsWithReceipt(settings=>{
+    check();
+    if(monitorMasterOn(settings.rtss))throw Error('监控配置已更改，请重新操作');
+    settings.rtss.osdBlocked=blocked;
+  },settings=>({enabled:monitorMasterOn(settings.rtss),blocked:rtssOsdBlocked(settings.rtss)}),
+  power?{...power,check,confirm:()=>confirmMonitorSettingsPublication(power)}:undefined);
+  if(power)await confirmMonitorSettingsPublication(power);
+  check();
+  if(actual.enabled || actual.blocked!==blocked)throw Error('监控设置保存回读不一致');
+  return actual.blocked;
 }
 function mergeMonitorPreferences(previous:unknown,next:MonitorOutputPreferences){
   const raw=previous&&typeof previous==='object'&&!Array.isArray(previous)?previous as Record<string,unknown>:{};
@@ -138,7 +157,7 @@ function monitorBootDelta(before: unknown, next: unknown, global: unknown): read
     const {ymcc,...rest} = p;
     // Creating a partial flat mirror would hide an existing legacy bank.
     if (target && target.ymcc === undefined && (globalBank === 'B' || target.ymccTemplates?.[globalBank])) return rest;
-    if (bank !== globalBank) return { ...rest, ymcc: { visibility: ymcc.visibility, dragLocked: ymcc.dragLocked } };
+    if (bank !== globalBank) return { ...rest, ymcc: { visibility: ymcc.visibility, language: ymcc.language, dragLocked: ymcc.dragLocked } };
     return p;
   };
   return [view(prior), view(saved)];

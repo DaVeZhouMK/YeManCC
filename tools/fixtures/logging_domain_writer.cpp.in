@@ -30,7 +30,7 @@ static BOOL domainProcessTimes(HANDLE process,LPFILETIME creation,LPFILETIME exi
 static std::wstring root;
 static std::wstring yemancc_data_dir(){++pathQueries;return root;}
 static std::mutex g_domainLogMx;
-static ymcc::logging::BufferedDomainLog g_domainLogStreams[5];
+static ymcc::logging::BufferedDomainLog g_domainLogStreams[6];
 static std::atomic<bool> g_domainLogEnabled[2]={false,false};
 static unsigned long long kLogMaxBytes=4*1024*1024;
 static std::string nativeLifecycleTimestamp(){return "producer-time-"+std::to_string(++timeQueries);}
