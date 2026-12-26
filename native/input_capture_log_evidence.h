@@ -211,7 +211,7 @@ public:
         std::uint64_t extraDrained=0,extraCleared=0,extraReset=0,neptuneSlotsEvicted=0;
         std::uint64_t resets=0,resetRows=0,resetEvictions=0,resetContext=0;
         std::uint64_t contextPending=0,contextDrained=0,contextCleared=0;
-        std::uint64_t gyroStatusDue=0,evictingBatches=0,peakEvictedSlots=0;
+        std::uint64_t gyroStatusDue=0,gyroLastGateOffOrdinal=0,evictingBatches=0,peakEvictedSlots=0;
         unsigned tailCopies=0;
         std::array<std::uint64_t,captureDrainNames.size()> failures{};
         std::array<std::uint64_t,static_cast<unsigned>(CaptureAppendResult::NotAttempted)> noticeFailures{};
@@ -327,7 +327,11 @@ public:
     }
     // Capture thread, only at the existing one-second admission point.
     // Not an append, device read, or evidence that the domain gate stayed on.
-    std::uint64_t noteGyroStatusDue() noexcept {return addAtomic(gyroStatusDue_,1);}
+    std::uint64_t noteGyroStatusDue(bool domainEnabled) noexcept {
+        const auto ordinal=addAtomic(gyroStatusDue_,1);
+        if(!domainEnabled)gyroLastGateOffOrdinal_.store(ordinal,std::memory_order_release);
+        return ordinal;
+    }
     // Startup already owns the queue mutex. This is a queue boundary,
     // not the later file reset result and not a user clear.
     void resetQueued(std::uint64_t rows,std::uint64_t evictions) noexcept {
@@ -365,6 +369,9 @@ public:
         view.resetContext=resetContext_;
         view.evictingBatches=evictingBatches_;
         view.peakEvictedSlots=peakEvictedSlots_;
+        // Observe the published ordinal before its upper bound. A gate
+        // change between this producer sample and append is still possible.
+        view.gyroLastGateOffOrdinal=gyroLastGateOffOrdinal_.load(std::memory_order_acquire);
         view.gyroStatusDue=gyroStatusDue_.load(std::memory_order_relaxed);
         view.contextPending=contextSlotsDropped_;
         view.contextDrained=contextDrained_;
@@ -406,6 +413,7 @@ private:
     std::uint64_t resets_=0,resetRows_=0,resetEvictions_=0,resetContext_=0;
     std::uint64_t clears_=0,queuedRemoved_=0,evictionsRemoved_=0,contextCleared_=0;
     std::atomic<std::uint64_t> takenSkipped_{0},noticesSkipped_{0},gyroStatusDue_{0};
+    std::atomic<std::uint64_t> gyroLastGateOffOrdinal_{0};
     std::atomic<std::uint64_t> active_{0};
     std::array<std::atomic<std::uint64_t>,captureDrainNames.size()> failures_{};
     std::array<std::atomic<std::uint64_t>,static_cast<unsigned>(CaptureAppendResult::NotAttempted)> noticeFailures_{};
@@ -439,6 +447,7 @@ inline nlohmann::json describeCaptureQueueExport(const CaptureQueueExportSnapsho
         {"drainCounterSaturated",d.batches==limit||d.rows==limit||d.evictions==limit},
         {"queuedRows",view.queuedRows},{"capacityRows",view.capacityRows},{"pendingSignal",view.pendingSignal},
         {"sensorDetailEnabledV1",view.sensorDetailEnabled},{"gyroStatusDueV1",d.gyroStatusDue},
+        {"gyroLastGateOffOrdinalV1",d.gyroLastGateOffOrdinal},
         {"evictionsSinceLastDrainOrReset",view.evictionsSinceLastDrainOrReset},{"counterSaturationProtected",false},
         {"neptuneExtraCopiesDroppedV1",d.extraCopiesDropped},
         {"neptuneSlotsEvictedV1",d.neptuneSlotsEvicted},

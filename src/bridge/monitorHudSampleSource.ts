@@ -9,6 +9,7 @@ export interface HudSampleSourceDeps {
   subscribeSnapshot(listener:(value:MonitorSnapshotView|null)=>void):()=>void;
   subscribeTdp(listener:(value:TdpRuntimeSnapshot)=>void):()=>void;
   cpuName?(): string;
+  displayGame?(): {pid:number;processCreated:string}|null;
   subscribeGameLogo?(listener:(image:string)=>void):()=>void;
   readOnce():Promise<MonitorSnapshotView|null>;acquire(need:HudNativeDemand):()=>void;now():number;
   // Capability supplied by the existing sole publisher, never Object.freeze.
@@ -61,11 +62,17 @@ export function createHudSampleSource(deps:HudSampleSourceDeps){
   return {
     sample:():HudData=>{
       const now=deps.now(),cpuName=deps.cpuName?.()??'';
-      if(cachedData!==null&&cachedCpuName===cpuName&&cachedSnapshot===snapshot&&cachedTdp===tdp&&cachedTdpStatus===tdp?.status&&cachedTdpProof===tdp?.proof&&cachedTdpMode===tdp?.mode&&cachedTdpWatts===tdp?.watts&&
+      // A hardware-only delivery has no FPS proof. Pass the current game
+      // identity separately so a renderer can keep its own digits, not data.
+      const game=demand.fps && snapshot?.fpsActive ? deps.displayGame?.() : null;
+      const digitTarget=game ? [snapshot!.session,game.pid,game.processCreated].join('|') :
+        demand.fps && snapshot?.fpsActive && snapshot.fpsFocusGrace && cachedData?.hardwareSession===snapshot.session
+          ? cachedData?.digitTarget : undefined;
+      if(cachedData!==null&&cachedData.digitTarget===digitTarget&&cachedCpuName===cpuName&&cachedSnapshot===snapshot&&cachedTdp===tdp&&cachedTdpStatus===tdp?.status&&cachedTdpProof===tdp?.proof&&cachedTdpMode===tdp?.mode&&cachedTdpWatts===tdp?.watts&&
         (cachedAt===now||(cachedReusable&&Number.isFinite(now)&&now>=cachedAt&&now<cachedUntil))&&cachedLogo===logo&&cachedLogoEnabled===logoEnabled&&cachedClockEnabled===clockEnabled)return cachedData;
       cachedTdpStatus=tdp?.status;cachedTdpProof=tdp?.proof;cachedTdpMode=tdp?.mode;cachedTdpWatts=tdp?.watts;
       cachedCpuName=cpuName;cachedSnapshot=snapshot;cachedTdp=tdp;cachedAt=now;cachedLogo=logo;cachedLogoEnabled=logoEnabled;cachedClockEnabled=clockEnabled;
-      cachedData={...hudFromUniformSnapshot(snapshot,now,tdp,clockEnabled,cpuName,clockSeconds),...(logoEnabled&&logo?{gameLogo:logo}:{})};
+      cachedData={digitTarget,...hudFromUniformSnapshot(snapshot,now,tdp,clockEnabled,cpuName,clockSeconds),...(logoEnabled&&logo?{gameLogo:logo}:{})};
       cachedReusable=Number.isFinite(now)&&deps.canReuseSnapshot?.(snapshot)===true;
       const period=clockSeconds?1000:60000;
       cachedUntil=clockEnabled?now-now%period+period:Infinity;

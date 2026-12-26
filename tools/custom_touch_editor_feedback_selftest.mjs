@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {spawnSync} from 'node:child_process';
+import {trackChild} from './fixtures/monitor_native_publication.mjs';
 import {createHash} from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -19,20 +19,21 @@ else{
 }
 
 function execute(output){
+ const child=trackChild();
  return withHwinfoFixtureOutput(null,'native-scratch',out=>{
-  try{run(out,output);}
+  try{run(out,output,child.run);}
   catch(error){
-   if(output)for(const leaf of ['compile.log','run.log','results.json']){
+   if(output&&!child.pending())for(const leaf of ['compile.log','run.log','results.json']){
     const file=path.join(out,leaf);
     if(fs.existsSync(file)&&!fs.existsSync(path.join(output,leaf)))
      publishFreshFixtureReport(output,leaf,fs.readFileSync(file,'utf8'));
    }
    throw error;
   }
- },{logCleanup:()=>{}});
+ },{logCleanup:()=>{},retainScratch:child.pending});
 }
 
-function run(out,output){
+function run(out,output,spawnSync){
 const {vc,env}=monitorWorkspaceMsvc(out);
 const sha=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const native=path.join(root,'native');

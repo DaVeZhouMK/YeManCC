@@ -40,7 +40,9 @@ if not exist "%OUTDIR%\app.res" (
 )
 cl /nologo /std:c++20 /utf-8 /EHsc /MT /O2 /bigobj /DNDEBUG /DUNICODE /D_UNICODE /c steam_original_recovery_engine.cpp /I"%~dp0." /I"..\deps\json" /Fo"%OUTDIR%\steam_original_recovery_engine.obj"
 if not "%ERRORLEVEL%"=="0" goto :fail
-cl /nologo /std:c++20 /utf-8 /EHsc /MT /O2 /bigobj /DNDEBUG /DUNICODE /D_UNICODE "%OUTDIR%\main-fi-test.obj" "%OUTDIR%\dsu_server.obj" "%OUTDIR%\steam_original_recovery_engine.obj" "%OUTDIR%\app.res" /Fe"%OUTDIR%\YeManCC-fanlog-selftest.exe" /link /SUBSYSTEM:WINDOWS /MACHINE:x64 "..\deps\webview2\build\native\x64\WebView2LoaderStatic.lib" "%WINDOWSAPPLIB%" user32.lib gdi32.lib shell32.lib shlwapi.lib ole32.lib oleaut32.lib dwmapi.lib winhttp.lib advapi32.lib shcore.lib version.lib psapi.lib PowrProf.lib ws2_32.lib
+call "%~dp0build_presentmon.bat" "%OUTDIR%"
+if not "%errorlevel%"=="0" goto :fail
+cl /nologo /std:c++20 /utf-8 /EHsc /MT /O2 /bigobj /DNDEBUG /DUNICODE /D_UNICODE "%OUTDIR%\main-fi-test.obj" "%OUTDIR%\dsu_server.obj" "%OUTDIR%\steam_original_recovery_engine.obj" "%OUTDIR%\app.res" /Fe"%OUTDIR%\YeManCC-fanlog-selftest.exe" "%OUTDIR%\presentmon\ymcc_presentmon.lib" /link /SUBSYSTEM:WINDOWS /MACHINE:x64 "..\deps\webview2\build\native\x64\WebView2LoaderStatic.lib" "%WINDOWSAPPLIB%" user32.lib gdi32.lib shell32.lib shlwapi.lib ole32.lib oleaut32.lib dwmapi.lib winhttp.lib advapi32.lib shcore.lib version.lib psapi.lib PowrProf.lib ws2_32.lib tdh.lib
 if errorlevel 1 goto :fail
 REM Same as the faultinject build: no embedded admin manifest, so the test entries can run
 REM from a non-elevated shell.

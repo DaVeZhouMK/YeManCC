@@ -17,11 +17,15 @@ export function claimedPeerBuildEnv(dir,dotnetRoot,inherited=process.env){
   DOTNET_CLI_USE_MSBUILD_SERVER:'0',MSBUILDDISABLENODEREUSE:'1',TEMP:dir,TMP:dir,TMPDIR:dir,
   NUGET_PACKAGES:path.join(dir,'packages'),NUGET_HTTP_CACHE_PATH:path.join(dir,'nuget-http'),
   NUGET_SCRATCH:path.join(dir,'nuget-scratch'),NUGET_PLUGINS_CACHE_PATH:path.join(dir,'nuget-plugins')};
- const blocked=new Set([...Object.keys(overrides),'MSBuildSDKsPath','MSBUILD_EXE_PATH','DOTNET_HOST_PATH'].map(key=>key.toUpperCase()));
+ const blocked=new Set([...Object.keys(overrides),'MSBuildSDKsPath','MSBUILD_EXE_PATH','DOTNET_HOST_PATH',
+  'BaseOutputPath','OutputPath','OutDir','BaseIntermediateOutputPath','IntermediateOutputPath',
+  'MSBuildProjectExtensionsPath','ArtifactsPath','UseArtifactsOutput','RestorePackagesPath','RestoreOutputPath',
+  'PublishDir','PackageOutputPath','CompilerGeneratedFilesOutputPath','MSBuildDebugPath','MSBUILDLOGTASKINPUTS',
+  'DOTNET_BUNDLE_EXTRACT_BASE_DIR','NUGET_FALLBACK_PACKAGES'].map(key=>key.toUpperCase()));
  return {...Object.fromEntries(Object.entries(inherited).filter(([key])=>!blocked.has(key.toUpperCase()))),...overrides};
 }
 
-export function buildClaimedPeer(out,dotnetRoot,sources,stageTimeout=(cap)=>cap){
+export function buildClaimedPeer(out,dotnetRoot,sources,stageTimeout=(cap)=>cap,runSync=spawnSync){
  const dir=path.join(out,'managed-peer'),dotnet=path.join(dotnetRoot,'dotnet.exe');
  const pin=filename=>{const bytes=fs.readFileSync(filename);return {path:filename,bytes:bytes.length,sha256:crypto.createHash('sha256').update(bytes).digest('hex')};};
  const tool=pin(dotnet);
@@ -39,7 +43,7 @@ export function buildClaimedPeer(out,dotnetRoot,sources,stageTimeout=(cap)=>cap)
  const run=(name,args)=>{
   const timeoutMs=stageTimeout(60000,'managed-'+name);
   const started=performance.now();
-  const r=spawnSync(dotnet,args,{env,cwd:dir,encoding:'utf8',windowsHide:true,timeout:timeoutMs});
+  const r=runSync(dotnet,args,{env,cwd:dir,encoding:'utf8',windowsHide:true,timeout:timeoutMs});
   write(name+'-timing.json',JSON.stringify({timeoutMs,elapsedMs:performance.now()-started,exit:r.status,error:r.error?.message})+'\n');
   write(name+'.log',(r.stdout??'')+'\n'+(r.stderr??''));
   assert(!r.error&&r.status===0,name+' failed: '+path.join(dir,name+'.log'));

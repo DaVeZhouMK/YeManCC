@@ -1155,7 +1155,7 @@ template<class ReadStatus> Result confirmSettingsReadback(const Request& request
         }
         if(!status.contains("monitorInputsConfirmed")||status["monitorInputsConfirmed"]!=true){
             if(saving.has_value())result.sensorPolicy="unconfirmed-monitor-inputs";
-            throw Error(16,"HWiNFO shared memory, PresentMon or averaging configuration could not be confirmed");
+            throw Error(16,"HWiNFO shared memory, disabled internal PresentMon or averaging configuration could not be confirmed");
         }
         if(saving.has_value()){
             result.sensorPolicy=*saving?"budget-on":"budget-off";

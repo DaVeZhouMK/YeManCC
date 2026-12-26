@@ -1378,8 +1378,48 @@ await check('旧专属无controls时修改实际AC档位会自动重新下发',a
  ac.tdpMax-=1;await f.setEntry({displayName:'Legacy',enabled:true,ac,dc});await flushRuntime(f);assert.notEqual(f.ownerLease,before);assert.equal(await f.ownerLease(),true);f.runtime.stopGamePolicyRuntime();
 });
 await check('自动AC/DC切换保留自动控制且旧供电owner失效',async()=>{
+ for(const side of ['ac','dc'])for(const change of ['same','unknown','opposite']){
+  let ack;
+  const ports={beforeTdpWrite:()=>{throw Error('simulated TDP mismatch')},
+   onFloatReceipt:(accept,watts)=>{ack=()=>accept({requested:watts,accepted:watts});}};
+  const bank=fixture({side,mode:'auto',ports}),events=[];
+  const stop=bank.schedule.onContinuousPerformanceApplied(signature=>events.push(signature));
+  try{
+   const receipt=await bank.schedule.restorePerformanceScheduleIfConfigured(side,{withReceipt:true,restoreRemembered:true});
+   assert.equal(receipt.application.cpu,'applied');
+   assert.equal(receipt.application.tdp.ok,false);
+   assert.equal(events.length,0);
+   assert.equal(typeof ack,'function');
+   if(change!=='same')bank.sourceMode.value=change==='unknown'?null:side==='ac'?'dc':'ac';
+   bank.sourceMode.value=side;
+   const count=bank.hardwareWrites.length;
+   ack();ack();
+   assert.equal(events.length,Number(change==='same'),side+' '+change+' stale float confirmation');
+   assert.equal(bank.hardwareWrites.length,count);
+  }finally{stop();}
+ }
  const f=fixture({mode:'auto'});f.runtime.startGamePolicyRuntime();await flushRuntime(f);const ac=f.ownerLease;assert.equal(f.ownerSide,'ac');
+ // A missing source has no side-specific callback. Known changes continue
+ // to be handled by the existing power listeners, never a per-tick AC/DC probe.
+ const writes=f.hardwareWrites.length;
+ f.sourceMode.value=null;
+ assert.equal(ac.isCurrent(),false,'AC lease still authorized while unknown');
+ assert.equal(await ac(),false,'async AC lease still authorized while unknown');
+ assert.equal(f.hardwareWrites.length,writes);
  f.sourceMode.value='dc';for(const callback of f.powerListeners)callback();await flushRuntime(f);assert.equal(await ac(),false);assert.equal(f.ownerSide,'dc');assert.equal(await f.ownerLease(),true);
+ const dc=f.ownerLease;
+ f.sourceMode.value=null;
+ assert.equal(dc.isCurrent(),false,'DC lease still authorized while unknown');
+ assert.equal(await dc(),false);
+ f.sourceMode.value='dc';
+ assert.equal(await dc(),true,'confirmed DC did not recover after unknown');
+ f.sourceMode.value='ac';
+ for(const callback of f.powerListeners)callback();
+ await flushRuntime(f);
+ assert.equal(dc.isCurrent(),false);
+ assert.equal(await dc(),false);
+ assert.equal(f.ownerSide,'ac');
+ assert.equal(await f.ownerLease(),true);
  f.runtime.stopGamePolicyRuntime();
 });
 await check('全局自动→专属手动停止自动写入，删除专属后恢复全局自动',async()=>{

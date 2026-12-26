@@ -632,11 +632,18 @@ inline Json record(const std::string& event,const Json& detail) {
             (*scope=="qam-open"&&(*source=="open-or-legacy"||*source=="probe-result"))||
             (*scope=="steam-menu-completion"&&(*source=="ymcc-quick-access"||*source=="ymcc-steam-button")))){
             result["source"]=*source;
+            // The producer's opening hint is independent of the request
+            // result. Never promote a page probe to a manual gesture.
+            if(*scope=="steam-menu-completion"&&detail.contains("attempted")&&detail["attempted"]==true){
+                const auto hint=detail.find("manualOpen");
+                if(hint!=detail.end()&&hint->is_boolean())result["manualOpen"]=*hint;
+            }
             const auto wait=detail.find("readSlotWaitMs"),coalesced=detail.find("readCoalesced"),inFlight=detail.find("readInFlight");
             if(detail.contains("attempted")&&detail["attempted"]==true&&wait!=detail.end()&&wait->is_number_unsigned()&&
                *wait<=60000u&&coalesced!=detail.end()&&coalesced->is_boolean()&&inFlight!=detail.end()&&inFlight->is_boolean()){
                 result["readSlotWaitMs"]=*wait;result["readCoalesced"]=*coalesced;result["readInFlight"]=*inFlight;
-                if(*scope=="steam-menu-completion"&&*source=="ymcc-quick-access"&&
+                // Both allowlisted menu sources can reuse a healthy read on close.
+                if(*scope=="steam-menu-completion"&&
                    detail.contains("readReusedHealthy")&&detail["readReusedHealthy"]==true)result["readReusedHealthy"]=true;
             }
         }

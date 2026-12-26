@@ -130,6 +130,49 @@ class LogZipDeltaTests(unittest.TestCase):
             for name, value in members:
                 archive.writestr(name, value)
 
+    def test_pair_runtime_marker_conflict_precedes_lane_reads(self):
+        from log_lane_audit import RUNNING_NATIVE_SCOPE, NATIVE_BUILD_MARKER
+        name='gyro-motion-samples.log'
+        def make(path,n,marker,birth='92',stale=False):
+            op=dict(schema=1,id=f'37-{n*10}-{n}',writerPid=37,writerProcessCreation100ns='92',
+                    ordinal=str(n),startedTickMs=str(n*10),
+                    scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+            if stale:
+                op.update(id='37-10-1',ordinal='1',startedTickMs='10')
+            members=[(name,b'{}\n'*n)]
+            if marker:
+                build=dict(schemaVersion=1,evidenceScope=RUNNING_NATIVE_SCOPE,markerKnown=True,
+                    writerPid=37,writerProcessCreation100ns=birth,compiledMarker=NATIVE_BUILD_MARKER+marker*64)
+                members.append(('log-export-availability.json',json.dumps(dict(
+                    exportOperation=op,runningNativeBuild=build,notes='private-text'))))
+            self.archive(path,n*10,n,members)
+        make(self.a,1,'a')
+        make(self.b,2,'b')
+        for source in (True,False):
+            with self.assertRaisesRegex(ValueError,'running-marker-conflict'):
+                measure(self.a,self.b,[name],compare_source_open=source)
+            with patch.object(measurement,'_member',side_effect=AssertionError):
+                with self.assertRaisesRegex(ValueError,'running-marker-conflict'):
+                    measure(self.a,self.b,[name],compare_source_open=source)
+        for marker,birth,stale,expected in [('a','92',False,'same-reported-marker'),
+                (None,'92',False,'unverified'),('b','93',False,'unverified'),('b','92',True,'unverified')]:
+            make(self.b,2,marker,birth,stale)
+            reads=[]
+            original=ZipFile.read
+            def count_read(archive,member,*args,**kwargs):
+                if getattr(member,'filename',member)=='log-export-availability.json':
+                    reads.append(archive)
+                return original(archive,member,*args,**kwargs)
+            with patch.object(ZipFile,'read',count_read):
+                result=measure(self.a,self.b,[name],compare_source_open=True)
+            self.assertEqual(len(reads),2 if marker else 1)
+            self.assertEqual(len(set(reads)),len(reads))
+            self.assertEqual(result['runningMarkerComparisonV1']['state'],expected)
+            self.assertNotIn('private-text',json.dumps(result))
+        make(self.b,2,'b')
+        with self.assertRaisesRegex(ValueError,'running-marker-conflict'):
+            measure(self.a,self.b,[name],recover_first_rotation=True)
+
     def test_rejects_same_size_restored_mtime_drift(self):
         name = 'native-detail.log'
         for mode in ('snapshot', 'delta'):
@@ -345,6 +388,70 @@ class LogZipDeltaTests(unittest.TestCase):
         member, duplicate = report['members']
         self.assertEqual(member['rowsByReportedWriter'], {'export-writer-unresolved': 1})
         self.assertEqual(duplicate['state'], 'ambiguous-member')
+
+    def test_shortcut_edge_receipts_separate_writer_hook_and_action(self):
+        name='native-lifecycle.log'
+        base=dict(event='oem-shortcut-edge-delivery',pid=37,writerProcessCreation100ns='92',
+                  source='recorded-keyboard-chord',current=True,consumed=True,keyUp=False,
+                  hookDecisionKnown=True,hookDecision='suppressed',actionExecutionProven=False,keys='private')
+        def line(**kw):
+            return json.dumps(dict(base,**kw)).encode()+b'\r\n'
+        prefix=line(writerProcessCreation100ns='93')
+        rows=[line(),line(keyUp=True,hookDecision='prefix-buffered'),line(source='recorded-mouse-edge'),
+              line(source='private',hookDecision='private'),line(current=1,keyUp=None,hookDecisionKnown=1),
+              line(pid=40),line(pid=True),line(schema=2,scope='keyboard-action-admission',accepted=True)]
+        self.archive(self.a,10,1,[(name,prefix)])
+        self.archive(self.b,20,2,[(name,prefix+b''.join(rows))])
+        both=measure_snapshot(self.b,[name])['members'][0]['shortcutEdgeVolumeV1']
+        delta=measure(self.a,self.b,[name])['members'][0]['shortcutEdgeVolumeV1']
+        self.assertEqual(sum(g['rows'] for g in both['groups']),9)
+        self.assertEqual(sum(g['bytes'] for g in delta['groups']),sum(map(len,rows)))
+        self.assertNotIn('private',json.dumps(both))
+        self.assertNotIn('same-pid-other-birth',json.dumps(delta))
+        own={g['source']:g for g in delta['groups'] if g['reportedWriter']=='export-writer'}
+        self.assertEqual(len(own),4)
+        g=own['recorded-keyboard-chord']
+        self.assertEqual(g['direction'],{'down':1,'up':1,'unknown':1})
+        self.assertEqual(g['hookDecision'],{'suppressed':1,'prefix-buffered':1,'unknown':1})
+        self.assertEqual(g['current'],{'true':2,'unknown':1})
+        self.assertEqual(g['consumed'],{'true':3})
+        self.assertEqual((g['first']['line'],g['last']['line']),(2,6))
+        self.assertEqual(g['last']['rawLineSha256'],sha256(rows[4]).hexdigest())
+        self.assertNotIn('hookDecision',own['keyboard-action-admission'])
+        self.assertFalse(delta['actionExecutionProven'])
+
+    def test_shortcut_failures_are_not_hook_edges_or_action_counts(self):
+        name='native-lifecycle.log.1'
+        def line(**fields):
+            return json.dumps(dict(event='oem-shortcut-edge-delivery',pid=37,
+                writerProcessCreation100ns='92',**fields)).encode()+b'\n'
+        def admission(stage,value):
+            return line(schema=2,scope='keyboard-action-admission',stage=stage,accepted=value)
+        source='explicit-keyboard-function'
+        reason='post-or-fifo-full-original-input-retained'
+        rows=[line(source=source,keyUp=True,consumed=False,current=True),
+              line(source=source,reason=reason,count=17),line(source=source,reason=reason,count=True),
+              line(reason='post-failed-live-sampling-retained',count=2**32),
+              line(reason='message-receipt-capacity-refused-live-sampling-retained',count=3),
+              admission('serial-queue-submit',True),admission('keyboard-worker-submit',False),
+              admission('keyboard-worker-context',False),admission('private-stage',1),
+              line(reason='queued-power-scope-retired',ok=False),
+              line(source=source,reason='private-reason',count=100)]
+        self.archive(self.a,10,1,[(name,b''.join(rows))])
+        view=measure_snapshot(self.a,[name])['members'][0]['shortcutEdgeVolumeV1']
+        groups={g['source']:g for g in view['groups']}
+        self.assertEqual(sum(g['rows'] for g in groups.values()),len(rows))
+        self.assertEqual(groups[source]['direction'],{'up':1})
+        failures=groups['delivery-summary']
+        self.assertNotIn('direction',failures)
+        self.assertEqual(failures['rows'],4)
+        self.assertEqual(failures['invalidCountRows'],2)
+        self.assertEqual(failures['reportedCounts'],{reason:17,'message-receipt-capacity-refused-live-sampling-retained':3})
+        self.assertEqual(groups['delivery-refusal']['reasons'],{'queued-power-scope-retired':1})
+        self.assertEqual(groups['keyboard-action-admission']['byStage'],{
+            'serial-queue-submit':{'true':1},'keyboard-worker-submit':{'false':1},
+            'keyboard-worker-context':{'false':1},'unknown':{'unknown':1}})
+        self.assertNotIn('private',json.dumps(view))
 
     def test_native_gate_volume_keeps_same_writer_on_off_and_conflicts_separate(self):
         name = 'native-lifecycle.log'
@@ -987,6 +1094,168 @@ class LogZipDeltaTests(unittest.TestCase):
             self.archive(self.b,21,2,[(name,prefix+suffix),(name.upper(),suffix)])
             self.assertEqual(measure(self.a,self.b,[name])['members'][0]['state'],'ambiguous-member')
 
+    def test_neptune_no_snapshot_reasons_by_writer_prefix_and_clock(self):
+        name='gyro-motion-samples.log'
+        def row(reason='motion-unobserved',tick=99,pid=37):
+            data=dict(event='gyro-status-second',writerEnvelopeSchema=1,writerPid=pid,
+                      writerProcessCreation100ns='92',sourceFamily='neptune-hid',
+                      neptuneSampleCurrent=False,processorReady=False,sampleTickMs=tick)
+            if reason is not None:
+                data['neptuneSelectionV1']=reason
+            return json.dumps(data).encode()+b'\r\n'
+        lines=[row(),row(),row(tick=100),row(tick=101),row(tick=True),row(None),
+               row('provider-mismatch'),row('private-label'),row(pid=38)]
+        self.archive(self.b,100,1,[(name,b''.join(lines))])
+        member,=measure_snapshot(self.b,[name],neptune_prefix_bytes={name:len(lines[0])})['members']
+        groups=member['gyroFrequencyV1']['neptuneStatusV1']['groups']
+        self.assertNotIn('private-label',json.dumps(groups))
+        index={(g['reportedWriter'],g['selectionState']):g for g in groups}
+        self.assertNotIn('selectionReasonsV1',index['export-writer','invalid-selection'])
+        reasons=index['export-writer','no-current-sample']['selectionReasonsV1']
+        self.assertEqual(set(reasons),{'motion-unobserved','provider-mismatch','unreported'})
+        motion=reasons['motion-unobserved']
+        self.assertEqual(motion['matchedPrefix']['rows'],1)
+        actual=motion['outsidePrefix']
+        self.assertEqual(actual['tickVsExportStart'],dict(before=1,tied=1,after=1,unknown=1))
+        self.assertEqual(actual['bytes'],sum(map(len,lines[1:5])))
+        self.assertEqual(actual['first']['line'],2)
+        self.assertEqual(actual['first']['byteOffset'],len(lines[0]))
+        self.assertEqual(actual['first']['rawLineSha256'],measurement.hashlib.sha256(lines[1]).hexdigest())
+        other=index['other-writer','no-current-sample']['selectionReasonsV1']
+        self.assertEqual(other['motion-unobserved']['outsidePrefix']['tickVsExportStart'],{'unknown':1})
+
+    def test_neptune_selection_reason_does_not_borrow_later_branch(self):
+        name='gyro-motion-samples.log'
+        base=dict(event='gyro-status-second',writerEnvelopeSchema=1,writerPid=37,
+                  writerProcessCreation100ns='92',sourceFamily='neptune-hid',
+                  neptuneSampleCurrent=False,processorReady=False,sampleTickMs=99,
+                  neptuneSelectionV1='motion-unobserved',neptunePairGateV1='no-snapshot',
+                  neptuneProcessorPathV1='no-snapshot')
+        rows=[dict(base,neptunePairGateV1='admitted'),dict(base,neptuneProcessorPathV1=['private']),
+              dict(base,sampleTickMs=True),dict(base),dict(base,neptuneProcessorPathV1='session-reset'),
+              dict(base),dict(base),dict(base,processorReady=True)]
+        del rows[5]['neptunePairGateV1']
+        lines=[json.dumps(r).encode()+b'\n' for r in rows]
+        self.archive(self.b,100,1,[(name,b''.join(lines))])
+        member,=measure_snapshot(self.b,[name])['members']
+        groups=member['gyroFrequencyV1']['neptuneStatusV1']['groups']
+        buckets={g['processorReadiness']:g['selectionReasonsV1']['motion-unobserved']['outsidePrefix']
+                 for g in groups}
+        b=buckets['not-ready']
+        self.assertEqual(b['first']['line'],1)
+        self.assertEqual(b['branchStatesV1'],{'conflict':1,'invalid':1,'unqualified':1,
+                                              'no-snapshot':2,'session-reset':1,'incomplete':1})
+        for n,state in enumerate(('conflict','invalid','unqualified','no-snapshot','session-reset','incomplete')):
+            ref=b['firstByBranchStateV1'][state]
+            self.assertEqual(ref['line'],n+1)
+            self.assertEqual(ref['rawLineSha256'],measurement.hashlib.sha256(lines[n]).hexdigest())
+        self.assertEqual(buckets['ready']['branchStatesV1'],{'conflict':1})
+        self.assertNotIn('private',json.dumps(buckets))
+
+    def test_selected_neptune_bus_clock_never_borrows_status_age(self):
+        from ai_log_reader import selected_bus_clock
+        base=dict(powerGeneration=1,frameReadV1=dict(attempt=2,topology=3),capturedTickMs=80,ageMs=20)
+        self.assertEqual(selected_bus_clock(base,100),dict(state='unreported'))
+        for stamps,expected in [([80,80],'both-equal-capture'),([80,81],'capture-in-nonzero-window'),
+                                ([79,80],'capture-in-nonzero-window'),([81,81],'capture-before-window'),
+                                ([76,79],'capture-after-window')]:
+            clock=selected_bus_clock(dict(base,busTicksV1=stamps),100)
+            self.assertEqual(clock['captureRelationV1'],expected)
+        for bad in (True,None,'80',80.0,0):
+            self.assertEqual(selected_bus_clock(dict(base,busTicksV1=[80,80],capturedTickMs=bad),100)
+                             ['captureRelationV1'],'unqualified')
+        for ticks in ([90,90],[90,94],[99,100]):
+            result=selected_bus_clock(dict(base,busTicksV1=ticks),100)
+            self.assertEqual((result['readSpanMs'],result['completionToStatusMs']),(ticks[1]-ticks[0],100-ticks[1]))
+        for ticks in (None,[],[1],[1,2,3],[True,2],[0,1],[1,2**64],['private',1]):
+            self.assertEqual(selected_bus_clock(dict(base,busTicksV1=ticks),100),dict(state='invalid'))
+        for ticks in ([91,90],[100,101]):
+            self.assertEqual(selected_bus_clock(dict(base,busTicksV1=ticks),100),dict(state='out-of-order'))
+        for change in (dict(powerGeneration=0),dict(frameReadV1=None),dict(frameReadV1=dict(attempt=True,topology=3))):
+            self.assertEqual(selected_bus_clock(dict(base,busTicksV1=[90,90],**change),100),dict(state='unqualified'))
+
+    def test_gyro_selected_age_is_not_windows_age_or_frame_latency(self):
+        name='gyro-motion-samples.log'
+        def line(t,age,read=None,bus=None,**extra):
+            receipt=dict(sequence=3,revision=1,powerGeneration=4,rawGeneration=7,
+                         capturedTickMs=t-age,ageMs=age)
+            if bus is not None:
+                receipt['busTicksV1']=bus
+            if read is not None:
+                receipt['frameReadV1']=read
+            row=dict(event='gyro-status-second',writerEnvelopeSchema=1,writerPid=37,
+                writerProcessCreation100ns='92',sourceFamily='neptune-hid',neptuneSampleCurrent=True,
+                neptuneReceiptV1=receipt,sampleTickMs=t,processorReady=True,gyroReceiptAgeMs=9999)
+            return json.dumps(dict(row,**extra)).encode()+b'\n'
+        key=dict(topology=4,attempt=2**53+1)
+        lines=[line(95,15),line(100,0),line(110,16,key,[101,104]),line(110,10,dict(key,attempt=True),[101,104]),
+               line(115,1,'private'),line(120,60,key,writerPid=38),line(130,2,key,neptuneSampleCurrent=False)]
+        self.archive(self.b,100,1,[(name,b''.join(lines))])
+        member,=measure_snapshot(self.b,[name],neptune_prefix_bytes={name:len(lines[0])})['members']
+        groups=member['gyroFrequencyV1']['neptuneStatusV1']['groups']
+        own,=[g for g in groups if 'selectedReceiptTimingV1' in g]
+        by_region=own['selectedReceiptTimingV1']
+        self.assertEqual(by_region['matched-prefix']['before']['maxAgeMs'],15)
+        self.assertEqual(by_region['outside-prefix']['tied']['minAgeMs'],0)
+        late=by_region['outside-prefix']['after']
+        self.assertEqual((late['rows'],late['minAgeMs'],late['maxAgeMs']),(3,1,16))
+        self.assertEqual(late['captureVsExportStart'],dict(before=1,tied=1,after=1))
+        self.assertEqual(late['frameReadStates'],dict(reported=1,invalid=2))
+        self.assertEqual(late['busClockStatesV1'],dict(reported=1,unqualified=1,unreported=1))
+        self.assertEqual(late['busCaptureRelationV1'],{'capture-before-window':1})
+        self.assertEqual(late['busClockRangesV1'],dict(readSpanMs=dict(min=3,max=3),completionToStatusMs=dict(min=6,max=6)))
+        self.assertEqual(late['maxAgeWitness']['busClockV1']['readCompletedTick'],104)
+        self.assertEqual(late['maxAgeWitness']['frameReadV1'],dict(state='reported',**key))
+        self.assertEqual(late['maxAgeWitness']['rawLineSha256'],measurement.hashlib.sha256(lines[2]).hexdigest())
+        self.assertNotIn('private',json.dumps(by_region))
+
+    def test_gyro_action_branch_is_scoped_to_writer_selection_and_tick(self):
+        name='gyro-motion-samples.log'
+        base=dict(event='gyro-status-second',writerEnvelopeSchema=1,writerPid=37,
+                  writerProcessCreation100ns='92',sourceFamily='neptune-hid',
+                  neptuneSampleCurrent=False,processorReady=False,sampleTickMs=99,
+                  neptuneSelectionV1='motion-unobserved',neptunePairGateV1='no-snapshot',
+                  neptuneProcessorPathV1='no-snapshot',motionEnabled=True,
+                  motionTriggerGateV1='action-disabled',motionTriggered=False)
+        rows=[base,dict(base,sampleTickMs=100),dict(base,sampleTickMs=101),
+              dict(base,motionTriggered=True),dict(base,motionTriggerGateV1=['private']),
+              dict(base,writerPid=38),dict(base,sampleTickMs=True),dict(base,writerEnvelopeSchema=True),
+              dict(base,neptuneSelectionV1='frame-unavailable',motionTriggerGateV1='steam-controlled'),
+              dict(base,motionEnabled=False),dict(base,motionTriggerGateV1='toggle',mode='toggle',
+                  triggerResolved=True,triggerPressed=False,motionTriggered=True)]
+        del rows[9]['motionTriggerGateV1']
+        lines=[json.dumps(r).encode()+b'\n' for r in rows]
+        self.archive(self.b,100,1,[(name,b''.join(lines))])
+        member,=measure_snapshot(self.b,[name],neptune_prefix_bytes={name:len(lines[0])})['members']
+        groups=member['gyroFrequencyV1']['neptuneStatusV1']['groups']
+        own,= [g for g in groups if g['reportedWriter']=='export-writer']
+        self.assertEqual(own['triggerDecisionsV1']['matched-prefix'],{'before':{'action-disabled':1}})
+        buckets=own['selectionReasonsV1']['motion-unobserved']['outsidePrefix']['triggerDecisionsV1']
+        self.assertEqual(buckets,{'tied':{'action-disabled':1},'after':{'action-disabled':1},
+            'unknown':{'unqualified':1},'before':{'conflict':1,'invalid':1,'unreported':1,'toggle-on':1}})
+        unresolved,=[g for g in groups if g['reportedWriter']=='writer-unresolved']
+        self.assertEqual(unresolved['rows'],1)
+        self.assertEqual(own['triggerDecisionsV1']['outside-prefix']['before']['steam-controlled'],1)
+        self.assertNotIn('private',json.dumps(groups))
+        self.assertTrue(all('triggerDecisionsV1' not in g for g in groups if g is not own))
+
+    def test_gyro_alias_volume_is_not_native_status_evidence(self):
+        name='gyro-motion-samples.log'
+        row=dict(kind='gyro-status-second',writerEnvelopeSchema=1,writerPid=37,
+                 writerProcessCreation100ns='92',sourceFamily='neptune-hid',sampleTickMs=88,
+                 neptuneSampleCurrent=False,neptuneSelectionV1='motion-unobserved',processorReady=False)
+        canonical=json.dumps(dict(row,event='gyro-status-second')).encode()+b'\n'
+        alias=json.dumps(row).encode()+b'\r\n'
+        self.archive(self.b,100,1,[(name,canonical+alias)])
+        member,=measure_snapshot(self.b,[name])['members']
+        view=member['gyroFrequencyV1']
+        group,=view['groups']
+        self.assertEqual((group['rows'],group['bytes']),(2,len(canonical+alias)))
+        self.assertEqual(group['aliasStatusV1']['first']['byteOffset'],len(canonical))
+        self.assertEqual(group['aliasStatusV1']['bytes'],len(alias))
+        self.assertEqual(view['neptuneStatusV1']['groups'][0]['rows'],1)
+        self.assertEqual(sum(group['hostBindingV1'].values()),1)
+
     def test_gyro_neptune_suffix_keeps_only_complete_target_rows(self):
         name='gyro-motion-samples.log'
         receipt=dict(sequence=0,revision=4,powerGeneration=1,rawGeneration=2,capturedTickMs=80,ageMs=20)
@@ -1062,6 +1331,73 @@ class LogZipDeltaTests(unittest.TestCase):
         for member in result['members']:
             self.assertEqual(member['sourceOpenComparisonV1']['state'],'suffix-writer-unqualified')
         self.assertNotIn('sourceOpenComparisonV1',measure(self.a,self.b,names)['members'][0])
+
+    def test_decky_manual_open_hint_is_not_menu_success(self):
+        name='decky-sidebar.log'
+        base=dict(event='connection-check',scope='steam-menu-completion',source='ymcc-quick-access',
+                  diagnosticSchema=2,processPid=37,writerProcessCreation100ns='92',
+                  attempted=True,connectionRequested=False)
+        rows=[base,dict(base,manualOpen=True),dict(base,manualOpen=False,connectionRequested=True),
+              dict(base,manualOpen=1),dict(base,manualOpen=True,readReusedHealthy=True,
+                  readSlotWaitMs=0,readInFlight=False,readCoalesced=False),
+              dict(base,manualOpen=True,source='probe-result',scope='qam-open')]
+        data=[json.dumps(r).encode()+b'\n' for r in rows]
+        self.archive(self.a,10,1,[(name,b''.join(data))])
+        groups=measure_snapshot(self.a,[name])['members'][0]['deckyModeReadVolumeV1']['menuConnectionChecksV1']['groups']
+        by={g['source']:g for g in groups}
+        own=by['ymcc-quick-access']
+        self.assertEqual(own['manualOpenHintV1']['states'],
+                         {'unreported':1,'reported-true':1,'reported-false':1,'invalid':1,'conflict':1})
+        self.assertEqual(own['manualOpenHintV1']['firstByState']['reported-true']['rawLineSha256'],
+                         sha256(data[1]).hexdigest())
+        self.assertEqual(own['outcomes'],{'requested':1,'not-requested':3,'conflicting-reuse':1})
+        self.assertEqual(by['probe-result']['manualOpenHintV1']['states'],{'invalid':1})
+
+    def test_decky_menu_reuse_requires_observer_tuple(self):
+        name='decky-sidebar.log'
+        base=dict(event='connection-check',scope='steam-menu-completion',diagnosticSchema=2,
+                  processPid=37,writerProcessCreation100ns='92',attempted=True,connectionRequested=False,
+                  readSlotWaitMs=0,readInFlight=False,readCoalesced=False,readReusedHealthy=True)
+        rows=[]
+        for source in ('ymcc-steam-button','ymcc-quick-access'):
+            row=dict(base,source=source)
+            rows.extend([row,dict(row,readSlotWaitMs=1),dict(row,readSlotWaitMs=False),
+                         dict(row,readInFlight=True),dict(row,readCoalesced=True),
+                         {k:v for k,v in row.items() if k!='readReusedHealthy'}])
+        self.archive(self.a,10,1,[(name,b''.join(json.dumps(r).encode()+b'\n' for r in rows))])
+        view=measure_snapshot(self.a,[name])['members'][0]['deckyModeReadVolumeV1']
+        groups=view['menuConnectionChecksV1']['groups']
+        self.assertEqual(len(groups),2)
+        for g in groups:
+            self.assertEqual(g['outcomes'],{'reported-healthy-reuse':1,'conflicting-reuse':4,'not-requested':1})
+
+    def test_decky_slot_eligibility_excludes_reuse_and_preserves_maximum_locator(self):
+        name='decky-sidebar.log'
+        base=dict(event='connection-check',scope='steam-menu-completion',source='ymcc-quick-access',
+                  diagnosticSchema=2,processPid=37,writerProcessCreation100ns='92',
+                  attempted=True,connectionRequested=False)
+        slot=dict(base,readSlotWaitMs=0,readInFlight=False,readCoalesced=False)
+        peak=dict(slot,readSlotWaitMs=3719,readCoalesced=True)
+        rows=[base,slot,dict(slot,readReusedHealthy=True),peak,dict(peak,readSlotWaitMs=60000,readInFlight=True),
+              dict(peak,readSlotWaitMs=True),dict(peak,readSlotWaitMs=60001),dict(base,readInFlight=False),
+              dict(slot,readSlotWaitMs=600,readCoalesced=True),peak,dict(peak,readReusedHealthy=True)]
+        lines=[json.dumps(r).encode()+b'\r\n' for r in rows]
+        self.archive(self.a,10,1,[(name,b''.join(lines[:3]))])
+        self.archive(self.b,20,2,[(name,b''.join(lines))])
+        for i,item in enumerate((measure_snapshot(self.b,[name]),measure(self.a,self.b,[name]))):
+            group,=item['members'][0]['deckyModeReadVolumeV1']['menuConnectionChecksV1']['groups']
+            slot_view=group['slotEligibilityV1']
+            self.assertEqual(sum(slot_view['states'].values()),group['rows'])
+            self.assertEqual(slot_view['states']['invalid'],3)
+            self.assertEqual(slot_view['states']['conflicting-reuse'],1)
+            self.assertEqual(slot_view['states'].get('unreported',0),1-i)
+            self.assertEqual(slot_view['states'].get('healthy-reuse',0),1-i)
+            self.assertEqual(slot_view['states']['reported'],5-i)
+            joined=slot_view['byFlags']['coalesced-idle']
+            self.assertEqual((joined['rows'],joined['maxMs']),(3,3719))
+            self.assertEqual(joined['maximum']['line'],4)
+            self.assertEqual(joined['maximum']['rawLineSha256'],sha256(lines[3]).hexdigest())
+            self.assertEqual(slot_view['byFlags']['coalesced-in-flight']['maxMs'],60000)
 
     def test_decky_read_outcomes_require_same_row_context_and_bounded_labels(self):
         name='decky-sidebar.log'
@@ -1567,6 +1903,102 @@ class LogZipDeltaTests(unittest.TestCase):
             self.assertNotIn('samplePrefixOverlapV1',result)
         self.assertEqual(measurement._sample_prefix_overlap(b'\n'*65537,name,name,('37','92'))[
             'samplePrefixOverlapV1']['state'],'row-budget-exceeded')
+
+    def test_capture_prev_rotation_and_snapshot_keep_physical_clocks(self):
+        name='input-capture.jsonl'
+        def line(kind,**kw):
+            return json.dumps(dict(kind=kind,writerPid=37,writerProcessCreation100ns='92',**kw)).encode()+b'\r\n'
+        prefix=b'\xef\xbb\xbf'+line('sample',t=9)
+        imu=line('controller-family-imu',family='neptune-hid',t=21,capturedAt=20,sampleAgeMs=1,
+                 rawGeneration=3,powerGeneration=1,neptuneRevSeqV1=[1,2],neptuneCopiesV1=7)
+        notice=line('sample-queue-drop',t=19,dropped=5,reason='diagnostic-writer-backlog')
+        self.archive(self.a,10,1,[(name,prefix)])
+        for suffix in ('','.prev','.1'):
+            files=[(name+suffix,prefix+imu)]
+            if suffix:
+                files.append((name,notice))
+            self.archive(self.b,20,2,files)
+            row,=measure(self.a,self.b,[name],recover_first_rotation=True)['members']
+            if suffix:
+                self.assertEqual(row['state'],'exact-prefix-in-first-rotation')
+                active,=row['laterActive']['physicalVolumeV1']['groups']
+                self.assertEqual((active['kind'],active['tickVsExportStart']),('sample-queue-drop','before'))
+                row=row['rotatedSuffix']
+            group,=row['physicalVolumeV1']['groups']
+            self.assertEqual((group['rows'],group['bytes'],group['first']['member']),(1,len(imu),name+suffix))
+            self.assertEqual((group['first']['line'],group['first']['byteOffset']),(2,len(prefix)))
+            self.assertEqual(group['tickVsExportStart'],'after')
+            self.assertEqual(group['capturedAtVsExportStartV1']['tied']['rows'],1)
+            self.assertEqual(group['imuIdentityV1']['keyed-packed']['packingV1']['extraCopies'],6)
+            tied=group['imuIdentityV1']['keyed-packed']['packedCaptureClockV1']['tied']
+            self.assertEqual(tied,dict(rows=1,bytes=len(imu),first=group['first'],representedOffers=7,
+                                       extraCopies=6,rowsByCopies={'7':1}))
+            snapshot,=measure_snapshot(self.b,[name+suffix])['members']
+            self.assertIn(group,snapshot['physicalVolumeV1']['groups'])
+            self.assertEqual(snapshot['physicalVolumeV1']['unclassifiedCompleteBytes'],0)
+        for extra in (name+'.1',name+'.PREV',name+'.previous'):
+            self.archive(self.b,20,2,[(name+'.prev',prefix+imu),(extra,notice)])
+            row,=measure(self.a,self.b,[name],recover_first_rotation=True)['members']
+            self.assertEqual(row['rotationRecovery'],'ambiguous-member')
+        self.archive(self.b,20,2,[(name,prefix+imu+b'{')])
+        snapshot,=measure_snapshot(self.b,[name])['members']
+        self.assertEqual(snapshot['physicalVolumeV1']['unterminatedTailBytes'],1)
+        self.archive(self.b,20,2,[(name+'.prev',prefix+imu)])
+        recovered,=measure(self.a,self.b,[name],recover_first_rotation=True)['members']
+        self.assertEqual(recovered['laterActive']['state'],'active-member-missing')
+        self.assertEqual(recovered['rotatedSuffix']['deltaBytes'],len(imu))
+        self.archive(self.b,20,2,[(name,b'{"kind":"sample","pid":37,"writerProcessCreation100ns":"92"}\n')])
+        snapshot,=measure_snapshot(self.b,[name])['members']
+        self.assertEqual(snapshot['rowsByReportedWriter'],{'writer-unresolved':1})
+        self.archive(self.b,20,2,[(name,prefix),(name.upper(),imu)])
+        self.assertEqual(measure_snapshot(self.b,[name])['members'][0]['state'],'ambiguous-member')
+
+    def test_capture_longer_prior_rotation_separates_already_retained_rows(self):
+        name='input-capture.jsonl'
+        def line(t):
+            return json.dumps(dict(kind='sample',writerPid=37,writerProcessCreation100ns='92',t=t)).encode()+b'\n'
+        a,b,c,d=map(line,(1,2,3,4))
+        self.archive(self.a,10,1,[(name,a),(name+'.prev',a+b+c),(name+'.1',a+b)])
+        for suffix in (d,b''):
+            self.archive(self.b,20,2,[(name,a+b+c+suffix)])
+            result,=measure(self.a,self.b,[name],recover_first_rotation=True)['members']
+            self.assertEqual(result['deltaBytes'],len(b+c+suffix))
+            overlap=result['captureFamilyOverlapV1']
+            self.assertEqual(overlap['previousMembers'],[name+'.prev'])
+            self.assertEqual(overlap['alreadyRetainedDeltaBytes'],len(b+c))
+            self.assertEqual(overlap['remainingBytes'],len(suffix))
+            self.assertEqual(overlap['remainingLines'],int(bool(suffix)))
+            groups=overlap['remainingVolumeV1']['groups']
+            if suffix:
+                self.assertEqual(len(groups),1)
+                self.assertEqual(groups[0]['first']['line'],4)
+                self.assertEqual(groups[0]['first']['byteOffset'],len(a+b+c))
+                self.assertEqual(groups[0]['first']['rawLineSha256'],sha256(d).hexdigest())
+            else:
+                self.assertEqual(groups,[])
+        self.archive(self.b,20,2,[(name,a+b+c+d)])
+        for previous in (a+b[:-1],a+c):
+            self.archive(self.a,10,1,[(name,a),(name+'.prev',previous)])
+            row,=measure(self.a,self.b,[name],recover_first_rotation=True)['members']
+            self.assertNotIn('captureFamilyOverlapV1',row)
+        self.archive(self.a,10,1,[(name,a),(name+'.prev',a+b),(name+'.1',a+b)])
+        row,=measure(self.a,self.b,[name],recover_first_rotation=True)['members']
+        self.assertEqual(row['captureFamilyOverlapV1']['previousMembers'],[name+'.1',name+'.prev'])
+        self.archive(self.a,10,1,[(name,a),(name+'.prev',a+b),(name+'.PREV',a+b+c)])
+        row,=measure(self.a,self.b,[name],recover_first_rotation=True)['members']
+        self.assertEqual(row['captureFamilyOverlapV1']['state'],'partial')
+        self.assertNotIn('remainingVolumeV1',row['captureFamilyOverlapV1'])
+        self.archive(self.a,10,1,[(name,a),(name+'.prev',a+b)])
+        self.archive(self.b,20,2,[(name,a+b+b'[]\n'+d)])
+        with patch.object(measurement,'_log_json_object',wraps=measurement._log_json_object) as parse:
+            row,=measure(self.a,self.b,[name],recover_first_rotation=True)['members']
+        self.assertEqual(parse.call_count,3)
+        remaining=row['captureFamilyOverlapV1']['remainingVolumeV1']
+        self.assertEqual(remaining['unclassifiedCompleteBytes'],3)
+        self.assertEqual(remaining['groups'][0]['first']['line'],4)
+        direct,=measure(self.a,self.b,[name])['members']
+        self.assertNotIn('captureFamilyOverlapV1',direct)
+        self.assertEqual(direct['physicalVolumeV1'],row['physicalVolumeV1'])
 
     def test_first_rotation_separates_volumes_and_frequency(self):
         n = 'virtual-gamepad.log'

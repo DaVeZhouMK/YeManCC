@@ -43,7 +43,7 @@ if(upgradeBoundaries&&(cleanupOnly||sectionCacheOnly||serialConfigOnly||sourceMa
 if(inputRuntimePower&&[cleanupOnly,sectionCacheOnly,serialConfigOnly,upgradeBoundaries,sourceMainCandidate].some(Boolean))throw Error('input-runtime-power requires exclusive scope');
 if(caseAt>=0&&(!(cleanupOnly||upgradeBoundaries||inputRuntimePower)||!process.argv[caseAt+1]))throw Error('Exact case requires explicit original scope');
 const selectedCase=caseAt>=0?process.argv[caseAt+1]:null;
-async function runBaseline(evidence,monitorTools){
+async function runBaseline(evidence,monitorTools,execute=spawnSync){
 if(!evidence)throw Error('Set YMCC_BASELINE_EVIDENCE to an owned isolated evidence directory');
 const out=fixtureOutputDirectory(evidence), sourceRoot=path.resolve(root);
 if(out===sourceRoot||out.toLowerCase().startsWith(path.join(sourceRoot,'PowerControl').toLowerCase()+path.sep))throw Error('Evidence directory cannot overwrite configuration sources');
@@ -63,7 +63,7 @@ if(monitorTools){
 }
 const runRecorded=(name,program,args,options)=>{
   const startedAtUtc=new Date().toISOString(),started=performance.now();
-  const value=spawnSync(program,args,{...options,env:processEnvironment});
+  const value=execute(program,args,{...options,env:processEnvironment});
   fs.writeFileSync(path.join(out,name+'-process.json'),JSON.stringify({program,args,cwd:options.cwd,startedAtUtc,endedAtUtc:new Date().toISOString(),elapsedMs:performance.now()-started,pid:value.pid??null,exitCode:value.status,signal:value.signal??null,error:value.error?.message??null,budgetMs:options.timeout,temporaryEnvironment:{TEMP:runtimeTemp,TMP:runtimeTemp,TMPDIR:runtimeTemp}},null,2)+'\n');
   return value;
 };
@@ -473,7 +473,7 @@ async function workspaceTools(){
 }
 // Monitor editor publishes only a compact receipt, not the settings pair.
 async function runMonitorSettingsScope(){
- const {createFixtureCaseScratch}=await import('./boot_modes_fixture/harness.mjs');
+ const {trackChild}=await import('./fixtures/monitor_native_publication.mjs');
  const {bin,cl,includes,libraries}=await workspaceTools();
  const report=evidence?fixtureOutputDirectory(evidence):null;
  if(monitorUnderlay&&report){
@@ -482,10 +482,12 @@ async function runMonitorSettingsScope(){
   console.log(JSON.stringify(result));
   return;
  }
- const scratch=createFixtureCaseScratch(),work=scratch.root;
+ const child=trackChild();
+ let result,reclaimed,slot;
+ await withHwinfoFixtureOutput(null,'settings-monitor',async work=>{
+ slot=work;
  process.env.YMCC_BASELINE_EVIDENCE=work;
- let result, reclaimed;
- try{result=await runBaseline(work,{bin,cl,includes,libraries});}
+ try{result=await runBaseline(work,{bin,cl,includes,libraries},child.run);}
  finally{
   if(evidence===undefined)delete process.env.YMCC_BASELINE_EVIDENCE;
   else process.env.YMCC_BASELINE_EVIDENCE=evidence;
@@ -502,9 +504,14 @@ async function runMonitorSettingsScope(){
   });
   reclaimed={files:0,bytes:0,residual:false};
   for(const {target,runtime} of entries)if(!runtime){reclaimed.bytes+=fs.statSync(target).size;++reclaimed.files;}
-  scratch.remove();reclaimed.residual=fs.existsSync(work);
-  if(!result)console.error('MONITOR_EDITOR_FAILED_SCRATCH_RECLAIMED '+JSON.stringify(reclaimed));
  }
+ },{retainScratch:child.pending,logCleanup:line=>{
+  if(!result&&reclaimed&&line.startsWith('YMCC_FIXTURE_CLEANUP_OK: ')){
+   reclaimed.residual=fs.existsSync(slot);
+   console.error('MONITOR_EDITOR_FAILED_SCRATCH_RECLAIMED '+JSON.stringify(reclaimed));
+  }
+ }});
+ reclaimed.residual=fs.existsSync(slot);
  result.scratchReclaimed=reclaimed;
  if(report){
   plain(fixtureOutputDirectory(report),true);

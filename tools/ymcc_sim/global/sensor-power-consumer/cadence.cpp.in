@@ -24,6 +24,7 @@ static std::vector<json> events;
 static std::function<void(const char*)> fixtureLogHook;
 static void appendNativeLifecycleLog(const char* event,json data){data["event"]=event;events.push_back(std::move(data));if(fixtureLogHook)fixtureLogHook(event);}
 static void appendDomainLog(const char*,const char* event,json data){appendNativeLifecycleLog(event,std::move(data));}
+static void appendDomainLogRecord(const char* domain,const char* event,json&& data){appendDomainLog(domain,event,std::move(data));}
 static std::string W2U(const std::wstring& s){return {s.begin(),s.end()};}
 static std::wstring U2W(const std::string& s){return {s.begin(),s.end()};}
 // PRODUCTION_CONSTANTS
@@ -100,7 +101,22 @@ static MotionConfig g_realStickTest;
 // PRODUCTION_TRIGGER
 static bool admitted(const json& motion,bool held=false){g_realStickTest={};g_realStickTest.motionMode=motion.value("motionMode",std::string("off"));g_realStickTest.motionTrigger=motion.value("motionTrigger",json()).is_string()?motion["motionTrigger"].get<std::string>():"";XINPUT_GAMEPAD pad{};if(held)pad.bLeftTrigger=255;return inputCaptureMotionTriggered(pad);}
 static std::string inputHostPersona(){return "steamdeck";}
+// This Windows-only case passes inert Deck ports into the complete production log expression.
+namespace ymcc::capabilities::deck {inline constexpr int motionProvider=1;}
 static void statusCases(){
+ const UINT64 statusAdmission=1;
+ const char* motionTriggerGate="on";
+ const char* neptuneProcessorPath="other-route";
+ const bool hasHostHandle=true,deckMotionRoute=false,controllerProcessed=false,controllerOutputFinite=false,
+            controllerMotionPair=false,submitNeutral=false,steamDeckUiNeutral=false;
+ const struct {bool neutralCleanup=false;} focusPlan{};
+ struct Frame {bool live,connectedMask,readContextStable;UINT64 neptuneRevision,readAttemptSequence,readTopologyGeneration;
+     UINT64 readPowerGeneration,readStartedTick,readCompletedTick;
+     int inputSource;struct {bool observed;} neptuneMotion;};
+ const Frame* t_commonFrameSource=nullptr;
+ struct Motion {UINT64 sequence,neptuneRevision,capturedAt;struct {UINT64 power,rawGeneration;} context;double gyro[3],accel[3];};
+ const std::optional<Motion> controllerMotion{};
+ const std::optional<std::pair<UINT64,bool>> windowsAgeGate{};
  const XINPUT_GAMEPAD canonicalPad{};const bool motionTriggered=true,motionProcessorReady=true;
  const ULONGLONG statusTick=fixtureTick,gyroReceiptTick=fixtureTick-5,accelReceiptTick=fixtureTick-10;
  const UINT64 gyroSequence=500,accelSequence=200,g_gyroFirstFrameTs=123;
@@ -117,6 +133,8 @@ static void statusCases(){
  const auto status=findEvent("gyro-status-second");
  check(status&&!status->value("triggerPressed",true)&&status->value("triggerResolved",false),"diagnostics distinguish a resolved trigger from an actual press");
  check(status&&status->value("motionTriggered",false)&&status->value("processorReady",false),"diagnostics distinguish trigger admission from processor readiness");
+ check(status && status->at("windowsView").is_null() && status->at("neptuneReceiptV1").is_null() &&
+       !status->contains("neptuneNoSampleReadV1") && status->at("neptuneSelectionV1")=="other-route","Windows-only diagnostics do not synthesize a Deck receipt");
  check(status&&status->value("gyroReceiptAgeMs",999)==5&&status->value("accelReceiptAgeMs",999)==10,"diagnostics retain independent sensor freshness");
 }
 static void activationCases(){
@@ -182,6 +200,17 @@ int main(){try{
  activationCases();
  std::cout<<json{{"status","pass"},{"checks",checks},{"selection","activation"}}.dump()<<std::endl;return 0;
 #endif
+ {
+  reset();auto& sink=*g_inputCaptureSink;
+  sink.OnRawAccel(0.25,0.5,-0.75,50000,2000,1);sink.accelCatchupFloor100ns=50000;
+  sink.OnRawAccel(-1,0,0,49000,2001,1);sink.OnRawAccel(-1,0,0,50000,2002,1);
+  check(sink.accelSequence==1 && sink.accelReceiptTick==2000 && sink.ax==0.25 && !sink.accelMotionEpisode,
+        "queued callback cannot overwrite a newer current reading or trigger motion");
+  sink.OnRawAccel(0.5,0,0,51000,2010,1);
+  check(sink.accelSequence==2 && sink.accelReceiptTick==2010 && sink.ax==0.5,"new callback resumes after acceleration catch-up");
+  sink.SetBindingGeneration(2);sink.OnRawAccel(0.75,0,0,18000,2020,2);
+  check(sink.accelOk && sink.ax==0.75 && !sink.accelCatchupFloor100ns,"binding successor owns its own clock floor");
+ }
  healthy(33);healthy(100);healthy(200);healthy(500);healthy(1000);healthy(20,50);healthy(500,10,"sensorapi");
  healthy(100,10,"winrt","\\\\?\\ACPI#OTHER123#1#{sensor}");healthy(1000,1,"winrt","\\\\?\\ACPI#OTHER123#1#{sensor}");healthy(20,50,"winrt","\\\\?\\ACPI#OTHER123#1#{sensor}");
  reset("winrt",10,"\\\\?\\ACPI#OTHER123#1#{sensor}");for(int i=0;i<33;++i)feed(33);check(findEvent("gyro-judge-locked")==nullptr&&disables==0,"a generic 100Hz-request source degraded to 33Hz cannot inherit the Bosch healthy floor");

@@ -274,6 +274,10 @@ const trainerButtonHint = computed(() => {
   void trainerStateRevision.value;
   if (trainerBusy.value) return '准备并启动中…点击取消';
   const state = getGameTrainerState(detectedGameName(targetGame.value), targetGame.value?.path || '');
+  if (state?.code === 'gcm-install-required') return state.message || '请先在 GCM 安装后重试';
+  if (state?.code === 'editor-not-installed') return '请先在 GCM 安装 DoZerg 角色编辑器';
+  if (state?.identity?.method === 'ymcc-local-editor' && trainerButtonLabel.value === '已发现修改器')
+    return '离线角色编辑器 · 点击启动';
   if (state?.state === 'ready') return trainerButtonLabel.value === '已发现修改器' ? '已就绪 · 点击启动' : '身份待确认 · 打开管理器核对';
   if (state?.state === 'downloading') return '后台下载中 · 点击等待启动';
   if (state?.state === 'queued' || state?.state === 'searching') return '后台准备中 · 点击等待启动';

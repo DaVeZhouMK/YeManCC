@@ -823,6 +823,8 @@ export async function closeJoyxoffIfRunning(permit?: NonNullable<ReturnType<type
 export type MouseBackend = 'ymcc' | 'joyxoff';
 
 export interface MouseModeState {
+  requestedOn?: boolean;
+  desktopInputPending?: boolean;
   mode?: 'auto' | 'on' | 'off';
   policyChanged?: boolean;
   desktopMousePreset?: number;

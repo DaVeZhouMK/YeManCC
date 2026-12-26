@@ -168,6 +168,10 @@ void sgRecordFact(const char* e,const json& d=json::object()){
         'if(name=="s0-resume-auto"||name=="s0-resume-user"){g_sharedPowerSuspendSerial.fetch_add(1);joinRunHook(joinDirectWakeGateHook);}}')
     p = replace_once(p, 'static void sleepRecoveryAutoArm(unsigned long long){}',
         'static unsigned joinAutoArmCalls=0;\nstatic void sleepRecoveryAutoArm(unsigned long long){++joinAutoArmCalls;}')
+    # Abort is a port here; inject the state visible on return, before journal readback.
+    p = 'static void (*joinAfterAbort)()=nullptr;\n'+p
+    abort_tail='++abortCount;sgStopSleepRetry();sgRealWake("resume_suspend",generation,nullptr);g_powerLifecycle=PowerLifecycle::Ready;}'
+    p = replace_once(p, abort_tail, abort_tail[:-1]+'if(auto hook=std::exchange(joinAfterAbort,nullptr))hook();}')
     sender = function('sgRequestSystemSleep')
     wake_age = re.findall(r'^static bool sgExternalDeviceWakeIntentAge\([^;{}]*\);$', source, re.M)
     assert len(wake_age)==1, 'actual wake intent age declaration not unique'

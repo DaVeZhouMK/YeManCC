@@ -1043,6 +1043,38 @@ Check 'edited byte allowance cannot exceed the fixed 200 MiB aggregate cap' {
     Assert ($result.state -eq 'budget-limited') $result.message;Assert ((& $module {$script:networkCalls}) -eq $before)
 }
 
+Check 'manager-only Killing Antidote resource gives an install route then reuses the exact local entry' {
+    $id='GCM/GCM Trainers/The Killing Antidote Trainer [HuaiMaoi].zip'
+    $entry=@{game_name='The Killing Antidote';origin='other';author='坏猫i';gcm_url=$id}
+    Write-Json (Join-Path $settings 'db/gcm_trainers.json') @($entry)
+    & $module { $script:networkMode='exe' }
+    $r=Run-Worker 'antidote' 'thekillingantidote'
+    Assert ($r.state -eq 'unavailable' -and $r.code -eq 'gcm-install-required' -and $r.message -match '坏猫i') $r.message
+    $folder=Join-Path $ValidationRoot 'antidote/library/antidote'
+    New-Pe (Join-Path $folder 'Trainer.exe')
+    Write-Json (Join-Path $folder 'gcm_info.json') @{game_name='renamed';gcm_url=$id;extension='Trainer.exe';origin='other'}
+    $r=Run-Worker 'antidote' 'TheKillingAntidote'
+    Assert ($r.state -eq 'ready' -and $r.gcmResourceId -ceq $id -and !$r.downloaded) $r.message
+}
+Check 'non-ZIP packages stream one inert trainer; broken archives and HTML never install' {
+    # Generated RAR4 (stored + README) and 7z containing a 72-byte inert signature fixture.
+    $rar=[Convert]::FromBase64String('UmFyIRoHAM+QcwAADQAAAAAAAABaC3QAgEUASAAAAEgAAAACVIUxCgAAQVIUMCUAIAAAAEJsb29keSBTcGVsbCB2MS4wIFBsdXMgMTIgVHJhaW5lci5leGVNWgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAUEUAAAAAAAA5TXQAgCoASAAAAEgAAAACVIUxCgAAQVIUMAoAIAAAAFJlYWRNZS50eHRNWgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAUEUAAAAAAAAEsHsAAAcA')
+    $seven=[Convert]::FromBase64String('N3q8ryccAAPnXE/PFQAAAAAAAACIAAAAAAAAABA7CkMAJpZ8G4yrPgN7vaLTiGX///uB4AABBAYAAQkVAAcLAQABIwMBAQVdAACAAAxIAAgKAVSFMQoAAAUBETMAQgBsAG8AbwBkAHkALgBTAHAAZQBsAGwALgBUAHIAYQBpAG4AZQByAC4AZQB4AGUAAAAUCgEAFLYBZX2U3QESCgEA8PEh0H2U3QETCgEAjQUi0H2U3QEVBgEAIID/gQAA')
+    $ctx=@{CancelPath=(Join-Path $ValidationRoot 'not.cancel');Deadline=[DateTime]::UtcNow.AddMinutes(1)}
+    $file=Join-Path $ValidationRoot 'download.part'
+    foreach($bytes in @($rar,$seven)){
+        [IO.File]::WriteAllBytes($file,$bytes)
+        $dst=Join-Path $ValidationRoot ([guid]::NewGuid().ToString('N'));[void][IO.Directory]::CreateDirectory($dst)
+        & $module {param($p,$o,$c)Expand-TrainerPackage $p $o $c} $file $dst $ctx
+        Assert (@(Get-ChildItem -LiteralPath $dst).Count -eq 1 -and (Test-TrainerPe (Join-Path $dst 'Trainer.exe')))
+    }
+    foreach($bytes in @([byte[]]$rar[0..29],[byte[]](80,75,3,4,0,1),[Text.Encoding]::ASCII.GetBytes('<html>denied</html>'))){
+        [IO.File]::WriteAllBytes($file,$bytes)
+        $dst=Join-Path $ValidationRoot ([guid]::NewGuid().ToString('N'));[void][IO.Directory]::CreateDirectory($dst)
+        Expect-Error { & $module {param($p,$o,$c)Expand-TrainerPackage $p $o $c} $file $dst $ctx }
+        Assert (!(Test-Path (Join-Path $dst 'Trainer.exe')))
+    }
+}
 Write-Json (Join-Path $ValidationRoot 'result.json') @{passed=$script:passed;failed=$script:failed;network='mocked';executedTrainers=0}
 Write-Host "Trainer backend: $script:passed passed, $script:failed failed. Evidence: $ValidationRoot"
 if ($script:failed) { exit 1 }

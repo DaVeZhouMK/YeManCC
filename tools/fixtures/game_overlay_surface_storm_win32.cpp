@@ -149,6 +149,9 @@ struct InputCaptureGamepadSnapshot {
  ULONGLONG readCompletedTick=0;
  ymcc::sleeppower::SharedPowerV1 sharedPower;
  ymcc::touchhaptic::SourceToken feedbackSource;
+ unsigned connectedMask=0;std::string inputSource="none";
+ std::uint64_t readPowerGeneration=1,readTopologyGeneration=1,readIdentityGeneration=1,
+  neptuneRawGeneration=4,neptuneRevision=9,neptuneTick=990;
 };
 static std::mutex g_inputCaptureGamepadSnapshotMx;
 static InputCaptureGamepadSnapshot g_inputCaptureGamepadSnapshot;
@@ -220,6 +223,27 @@ static void bringToFront(HWND h,bool maximize,bool outsideSteamFse,const std::fu
 static bool gameOverlayEnabled(){return true;}
 static std::string fixtureManufacturer,fixtureBoard;
 static auto nativeForegroundProfile(){return ymcc::nativeForeground::machineProfile(fixtureManufacturer,fixtureBoard);}
+// Deck game-route ports: only the canonical source, GameValve and virtual
+// transaction are supplied. Route, summon, visibility and return run unchanged.
+#include "virtual_output_status.h"
+#include "../../capabilities/SteamDeckCapability.h"
+namespace ymcc::neptune_source {
+static bool chassis(){using namespace capabilities::deck;return supported(identify(fixtureManufacturer,fixtureBoard,fixtureBoard));}
+}
+namespace ymcc::sonydual {static std::atomic<bool> available{false};}
+static std::atomic<bool> g_externalPriorityPolicyEnabled{},g_externalPriorityVirtualSuspended{};
+static std::atomic<unsigned> g_externalPrioritySourceMask{},g_inputHostVirtualIntentWriters{};
+static std::atomic<std::uint64_t> g_gameRulesEpoch{2},g_xinputSlotIdentityEpoch{1},g_hidResolveCacheGeneration{4},
+ g_inputHostVirtualIntentRevision{},g_inputHostEpochMirror{};
+enum class NativeGameDiscoveryState { Complete,Pending };
+struct DeckGamePort {
+ struct {DWORD pid=0;ULONGLONG processCreated=0;std::wstring path;} game;
+ NativeGameDiscoveryState discoveryState=NativeGameDiscoveryState::Complete;
+ std::uint64_t rulesEpoch=2,qualificationObservedAt=1;
+};
+static std::atomic<std::shared_ptr<const DeckGamePort>> g_gameValveObservation;
+static std::string fixtureDeckPersona="disabled";
+static std::string inputHostConfiguredPersona(){return fixtureDeckPersona;}
 namespace ymcc::bootmode {
 static struct {bool activeKnown=false,active=false;} fixturePlatform;
 static auto readPlatform(){return fixturePlatform;}
@@ -244,7 +268,9 @@ static ymcc::ShortcutWindowVisibility readShortcutWindowVisibility(HWND);
 // identity only at the production admission check, not in the carrier.
 #define GetCurrentProcessId() (fixtureMonitorExternal?0u:(::GetCurrentProcessId)())
 #define gameOverlayTryBegin productionGameOverlayTryBegin
+#define GetTickCount64() summonTick
 #include "overlay-route-consumers.inc"
+#undef GetTickCount64
 #undef gameOverlayTryBegin
 #undef GetCurrentProcessId
 #undef GetForegroundWindow
@@ -910,6 +936,92 @@ int wmain(int argc,wchar_t** argv){
     "old presentation loses all isolation claims after a coalesced suspend in the same generation");
    g_gameOverlay.sharedPowerChanged(sharedPower);
    need(!g_gameOverlay.active()&&GetParent(child)==g_hwnd,"current power consumer retires rather than replaying the invalidated presentation");
+  });
+ }
+ // 225156: the no-activate surface accepted navigation while the same
+ // Steam game kept foreground. Model the ordinary focus grant separately.
+ for(const char* board:{"JUPITER","GALILEO"})for(bool fse:{false,true}){
+  const auto name=std::string("deck-game-foreground/")+board+(fse?"/FSE":"/desktop");
+  test(name.c_str(),[&]{
+   struct Reset {
+    ~Reset(){
+     g_gameOverlay.end("deck-cleanup");useProductionOverlayRoute=fakeCarrierForeground=false;
+     summonForeground=nullptr;ShowWindow(g_hwnd,SW_HIDE);g_focusSession={};g_focusIsolationGameOpen=false;
+     g_gameValveObservation.store({});ymcc::neptune_source::publishedRevision=0;
+     fixtureManufacturer.clear();fixtureBoard.clear();fixtureImage.clear();g_inputReady=false;
+    }
+   } reset;
+   useProductionOverlayRoute=fakeCarrierForeground=true;
+   fixtureManufacturer="VALVE";fixtureBoard=board;fixtureImage=L"C:\\Fixture\\Game.exe";
+   g_focusIsolationGameOpen=true;g_inputReady=true;g_webviewReady=true;g_controllerFrontendIsolationEnabled=true;
+   ymcc::bootmode::fixturePlatform={true,fse};ShowWindow(g_hwnd,SW_HIDE);
+   const auto game=CreateWindowExW(WS_EX_NOACTIVATE,cls.lpszClassName,L"",WS_POPUP|WS_VISIBLE,
+     0,0,1280,800,nullptr,nullptr,cls.hInstance,nullptr);
+   struct Window{HWND window;~Window(){if(window)DestroyWindow(window);}} owned{game};
+   need(game!=nullptr,"create private game root");summonForeground=game;
+   const FocusTargetSnapshot target{game,GetCurrentProcessId(),true,fixtureBirth,fixtureImage,L"FixtureGame",true};
+   DeckGamePort observation;observation.game={target.pid,fixtureBirth,fixtureImage};
+   g_gameValveObservation.store(std::make_shared<DeckGamePort>(observation));
+   sharedPower.flags|=ymcc::sleeppower::kHardwareAllowed;
+   auto& pad=g_inputCaptureGamepadSnapshot;pad={};pad.sharedPower=sharedPower;summonTick=1000;
+   pad.live=pad.readContextStable=true;pad.inputSource="neptune-hid";
+   ymcc::neptune_source::publishedRevision=pad.neptuneRevision;
+   const auto wantsFocus=[&]{return deckNativeGameNeedsForeground(target);};
+   need(wantsFocus(),"fresh slotless Neptune with current game");
+   auto refuse=[&](auto& value,auto replacement,const char* reason){
+    const auto old=value;value=replacement;const bool result=wantsFocus();value=old;need(!result,reason);
+   };
+   auto refuseFlag=[&](auto& value,auto replacement,const char* reason){
+    const auto old=value.exchange(replacement);const bool result=wantsFocus();value=old;need(!result,reason);
+   };
+   for(auto mode:{"steamdeck","dualsense-edge","elite"})refuse(fixtureDeckPersona,mode,"virtual target");
+   refuseFlag(g_inputHostVirtualIntentWriters,1,"intent mutation");
+   refuseFlag(g_inputHostEpochMirror,1,"live Host");
+   refuseFlag(g_controllerFrontendIsolationEnabled,false,"isolation disabled");
+   refuseFlag(g_focusIsolationGameOpen,false,"light session");
+   refuseFlag(g_externalPrioritySourceMask,1,"external XInput");
+   refuseFlag(g_externalPriorityVirtualSuspended,true,"external handover");
+   g_externalPriorityPolicyEnabled=true;
+   need(wantsFocus(),"priority without external pad");
+   refuseFlag(ymcc::sonydual::available,true,"Sony UI override");g_externalPriorityPolicyEnabled=false;
+   refuse(fixtureBoard,"FREMONT","non Deck");
+   refuse(fixtureManufacturer,"GPD","non Valve");
+   refuse(pad.inputSource,"xinput","wrong input provider");
+   refuse(pad.connectedMask,1,"XInput slot");
+   refuse(pad.live,false,"retired sample");
+   refuse(pad.readContextStable,false,"unstable read");
+   refuse(pad.neptuneTick,949,"older than 50ms");
+   refuse(pad.neptuneTick,1001,"future report");
+   refuse(pad.neptuneRevision,8,"replaced reader");
+   refuse(pad.neptuneRawGeneration,3,"re-enumerated HID");
+   refuse(pad.readTopologyGeneration,0,"topology changed");
+   refuse(pad.readIdentityGeneration,0,"identity changed");
+   refuse(pad.readPowerGeneration,0,"power changed");
+   refuse(sharedPower.suspendSerial,1,"same generation suspend");
+   refuse(summonForeground,child,"focus changed");
+   refuse(fixtureBirth,fixtureBirth+1,"PID reuse");
+   refuse(fixtureIdentityUnavailable,true,"unreadable process");
+   refuseFlag(g_gameRulesEpoch,3,"stale game rule");
+   auto rejectGame=[&](auto mutate,const char* why){
+    auto other=observation;mutate(other);
+    refuseFlag(g_gameValveObservation,std::make_shared<const DeckGamePort>(other),why);
+   };
+   rejectGame([](auto& o){o.game={};},"Steam only");
+   rejectGame([](auto& o){++o.game.pid;},"background game");
+   rejectGame([](auto& o){++o.game.processCreated;},"different process birth");
+   rejectGame([](auto& o){o.game.path=L"other";},"different image");
+   rejectGame([](auto& o){o.discoveryState=NativeGameDiscoveryState::Pending;},"game pending");
+   need(wantsFocus(),"negative context did not poison next summon");
+   const auto shows=ordinaryShows,edges=fixtureNativeEdges,returns=focusExternalCalls;
+   need(nativeYmccShortcutSummon(target),"native game summon accepted");
+   need(!g_gameOverlay.active()&&ordinaryShows==shows+1&&fixtureNativeEdges==edges,
+       "native Deck must not leave game foreground under a navigating no-activate carrier");
+   need(!gamepadUiInputEligible(),"no UI navigation before actual focus");
+   summonForeground=g_hwnd;
+   need(gamepadUiInputEligible()&&gamepadUiOutputIsolationEligible()&&!selectedVirtualUiNeutral({}),
+       "main owns input only after foreground without synthesizing a virtual pad");
+   need(nativeYmccShortcutSummon(target)&&!IsWindowVisible(g_hwnd)&&focusExternalCalls==returns+1&&
+        !gamepadUiInputEligible(),"close takes the existing return path once and relinquishes input");
   });
  }
  test("controller-close-releases-retained-hidden-owner",[]{need(gameOverlaySurfaceShow({},binding(),false),"show");returnFailures=2;g_gameOverlay.end("close-fault");const auto old=g_gameOverlaySurface;g_mainWebViewComposition.enabled=false;g_ctrl=nullptr;g_view=nullptr;gameOverlaySurfaceControllerClosed();need(!g_gameOverlaySurface&&!g_gameOverlaySurfaceAttached&&!IsWindow(old),"closed controller permits final hidden owner destruction");child=nullptr;});

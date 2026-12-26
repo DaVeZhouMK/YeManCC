@@ -282,7 +282,12 @@ static void Sleep(DWORD time){
     if(rawReturn)fixtureRaw();
 }
 static std::mutex g_inputHostMx;
-static bool gamepadSerialSubmitCurrentPower(std::function<void()> job){job();return true;}
+static std::atomic<uint64_t> g_inputHostEpochMirror{0};
+static bool refuseSerial=false;
+static unsigned serialAttempts=0;
+static bool gamepadSerialSubmitCurrentPower(std::function<void()> job){
+    ++serialAttempts;if(refuseSerial)return false;job();return true;
+}
 #include "neptune_visibility_start.h"
 namespace neptuneDigital {
 static unsigned primes=0;
@@ -935,12 +940,32 @@ static void doubleController(){
     ns::invalidate();neptuneShortcut::retire();
     g_hidHideVisibilityJournal.active=false;g_inputHostProcess=nullptr;
     nv::DiscoveryBudget budget;
-    for(int i=0;i<20;++i)check(budget.request(powerId,true)==(i<3),"bounded cold discovery");
-    check(!budget.request(powerId,false)&&budget.request(powerId,true),"real return permits later loss recovery");
+    for(int i=0;i<20;++i)check(budget.request(powerId,true,1,1)==(i<3),"bounded cold discovery");
+    check(budget.request(powerId,true,1,2) && !budget.request(powerId,true,1,2),"one follow-up after intent changes");
+    check(budget.request(powerId,true,2,2) && !budget.request(powerId,true,2,2),"one follow-up after late arrival");
+    check(!budget.request(powerId,false,2,2)&&budget.request(powerId,true,2,2),"real return permits later loss recovery");
     nv::recoverNative(powerId+1,g_hidResolveCacheGeneration,g_inputHostVirtualIntentRevision);
     check(!nv::work && !scans,"old power cannot bind");
     duplicate=true;nv::checkNative();check(!nv::work && scans==1,"cold ambiguity refused");
-    duplicate=false;nv::checkNative();check(nv::work&&!cycles&&!nv::isolatedSource(),"OFF gets read only, not a hide receipt");
+    for(int i=0;i<20;++i)nv::checkNative();
+    check(!nv::work && scans==3 && !cycles,"no recurring discovery after three unavailable scans");
+    ++g_hidResolveCacheGeneration;
+    nv::checkNative();check(scans==3,"cache churn cannot rearm discovery");
+    nv::arrived();nv::arrived();
+    for(int i=0;i<20;++i)nv::checkNative();
+    check(scans==4 && !nv::work && !cycles,"coalesced late arrival retries once; ambiguity still blocks");
+    refuseSerial=true;serialAttempts=0;
+    nv::arrived();for(int i=0;i<20;++i)nv::checkNative();
+    check(scans==4 && serialAttempts==2,"permanent queue refusal cannot become steady discovery");
+    ++g_inputHostVirtualIntentRevision;
+    g_inputHostEpochMirror=2;
+    for(int i=0;i<20;++i)nv::checkNative();
+    check(scans==4 && serialAttempts==2,"live predecessor cannot consume the OFF rescan");
+    g_inputHostEpochMirror=0;
+    duplicate=false;nv::checkNative();
+    check(serialAttempts==3 && !nv::work,"OFF-only queue rejection is not a completed probe");
+    refuseSerial=false;nv::checkNative();
+    check(nv::work&&scans==5&&serialAttempts==4&&!cycles&&!nv::isolatedSource(),"late arrival after cold exhaustion remains read-only");
     nv::pump();++tickMs;completed=true;nv::pump();
     check(nv::directSource()&&ns::online()&&!nv::isolatedSource(),"Jupiter OFF no Raw Input: fresh direct reports");
     g_hidHideVisibilityJournal.active=true;g_inputHostProcess=&processId;

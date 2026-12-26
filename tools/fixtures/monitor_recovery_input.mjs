@@ -22,7 +22,7 @@ export function readMonitorRecoveryInput(key,out){
   const temp=out===undefined?monitorMemoryTemp():cwd;
   const script=`
     $ErrorActionPreference='Stop'
-    $zip=[IO.Compression.ZipFile]::OpenRead($env:YMCC_REPLAY_ARCHIVE)
+    $zip=& $env:YMCC_REPLAY_READER $env:YMCC_REPLAY_ARCHIVE
     try {
       $matchesFound=@($zip.Entries | Where-Object FullName -CEQ $env:YMCC_REPLAY_NAME)
       if($matchesFound.Count -ne 1 -or $matchesFound[0].Length -ne [int]$env:YMCC_REPLAY_SIZE){throw 'Invalid replay member'}
@@ -37,7 +37,7 @@ export function readMonitorRecoveryInput(key,out){
   `;
   const data=execFileSync(archivePowerShell,['-NoProfile','-NonInteractive','-Command',script],{
     cwd,windowsHide:true,timeout:15000,maxBuffer:128*1024,
-    env:{...archiveEnvironment(temp),YMCC_REPLAY_NAME:name,YMCC_REPLAY_ARCHIVE:archive,YMCC_REPLAY_SIZE:String(length)}
+    env:{...archiveEnvironment(temp),YMCC_REPLAY_NAME:name,YMCC_REPLAY_READER:resolveHwinfoInput(path.resolve(import.meta.dirname,'./open_recovery_zip.ps1')),YMCC_REPLAY_ARCHIVE:archive,YMCC_REPLAY_SIZE:String(length)}
   });
   if(data.length!==length||createHash('sha256').update(data).digest('hex').toUpperCase()!==digest)
     throw Error('Recovery input hash mismatch: '+name);

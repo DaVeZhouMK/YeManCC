@@ -135,6 +135,17 @@ function Get-YmccDeckyInstallIssueKind($Failure) {
 function Add-YmccInstallIssue([string]$Step, $Failure, [switch]$Core) {
     if (!$script:ymccInstallIssues) { $script:ymccInstallIssues=[ordered]@{} }
     $script:ymccInstallIssues[$Step]=1+[int]$script:ymccInstallIssues[$Step]
+    if ($Step -ceq 'stop-residents') {
+        # Never trust or retain executable names or exception text. A failure
+        # here remains diagnostic, not permission to stop additional processes.
+        try {
+            $script:ymccResidentStopKind=switch -CaseSensitive -Regex ([string]$Failure.Exception.Message) {
+                '^unable to verify a resident updater process path: ' { 'identity-unconfirmed'; break }
+                '^resident YeMan runtime process could not be force-closed before update: ' { 'exit-timeout'; break }
+                default { 'unclassified' }
+            }
+        } catch { }
+    }
     if ($Step -cin @('apply-input','plan-decky','apply-decky')) {
         try {
             $kind=Get-YmccDeckyInstallIssueKind $Failure
@@ -219,7 +230,8 @@ function Restore-YmccOrdinaryUndoRow([string]$Root,$File,$Row,[string]$Target) {
             $data=Resolve-YmccDeckyPath $Root ($File.BaseName+'.bin')
             Assert-YmccOrdinaryPreimage $data $Row.before
             if ((Get-YmccOrdinaryFileHash $Target) -cne $Row.after) { return $false }
-            Set-YmccDeckyAtomic $installRoot $Row.relative $data $null $Row.before
+)YMCCRECOVERY"
+R"YMCCRECOVERY(            Set-YmccDeckyAtomic $installRoot $Row.relative $data $null $Row.before
         } else {
             if ((Get-YmccOrdinaryFileHash $Target) -cne $Row.after) { return $false }
             [IO.File]::Delete($Target)
@@ -231,8 +243,7 @@ function Restore-YmccOrdinaryUndoRow([string]$Root,$File,$Row,[string]$Target) {
 }
 function Restore-YmccOrdinaryDirectory($Row,[string]$Target) {
     $parent=[IO.Path]::GetDirectoryName($Target)
-)YMCCRECOVERY"
-R"YMCCRECOVERY(    $saved=Resolve-YmccDeckyPath $parent ('.ymcc-retired-'+$Row.directoryId)
+    $saved=Resolve-YmccDeckyPath $parent ('.ymcc-retired-'+$Row.directoryId)
     $incoming=Resolve-YmccDeckyPath $parent ('.ymcc-unpublished-'+$Row.directoryId)
     if ([IO.Directory]::Exists($Target)) {
         if ([IO.Directory]::Exists($saved)) { return $false }
@@ -345,7 +356,8 @@ function Recover-YmccOrdinaryUndo([string]$Root) {
         $file=$record.file; $row=$record.row; $target=$record.target
         if (!$blocked.ContainsKey($target)) {
             try {
-                if (!(Restore-YmccOrdinaryUndoRow $Root $file $row $target)) { $conflicts++ }
+)YMCCRECOVERY"
+R"YMCCRECOVERY(                if (!(Restore-YmccOrdinaryUndoRow $Root $file $row $target)) { $conflicts++ }
                 continue
             } catch {
                 # A committed journal cannot retain ordinary undo rows. Keep
@@ -356,8 +368,7 @@ function Recover-YmccOrdinaryUndo([string]$Root) {
             }
         }
         # Preserve the complete remaining history for this exact blocked path.
-)YMCCRECOVERY"
-R"YMCCRECOVERY(        $pending.Add($record)
+        $pending.Add($record)
     }
     return [pscustomobject]@{conflicts=$conflicts;blocked=$blocked;pending=$pending}
 }
@@ -470,7 +481,8 @@ function Copy-YmccManagedFile([string]$Source, [string]$Root, [string]$Relative,
                 $entry.backupIssue=$null
             } catch { $entry.lost=$true; $entry.backupIssue=$_ }
         }
-        $target=Resolve-YmccDeckyPath $Root $relativePath
+)YMCCRECOVERY"
+R"YMCCRECOVERY(        $target=Resolve-YmccDeckyPath $Root $relativePath
         # A crash can leave a successfully published seed, but a hash-only undo
         # row cannot tell it from a competing writer with identical bytes.
         if (!$seedMemReduct -and $ordinaryUndoRoot -and !$entry.retired -and !$entry.undoReady) {
@@ -479,8 +491,7 @@ function Copy-YmccManagedFile([string]$Source, [string]$Root, [string]$Relative,
                 $publishing=$true
                 throw $entry.backupIssue
             }
-)YMCCRECOVERY"
-R"YMCCRECOVERY(            if ($entry.ordinal -gt 4096) { $script:ymccUnresolvedManagedLocks++; throw 'UPDATE_ORDINARY_UNDO_RECORD_LIMIT' }
+            if ($entry.ordinal -gt 4096) { $script:ymccUnresolvedManagedLocks++; throw 'UPDATE_ORDINARY_UNDO_RECORD_LIMIT' }
             if (!$entry.undoKey) { $entry.undoKey=('{0:D10}-{1}' -f $entry.ordinal,[guid]::NewGuid().ToString('N')) }
             try { Write-YmccOrdinaryUndoRecord $ordinaryUndoRoot $target $entry; $entry.undoReady=$true }
             catch { $script:ymccUnresolvedManagedLocks++; throw }
@@ -598,7 +609,8 @@ function Read-YmccPawnioSwapIntent([string]$Path) {
         $id=[Text.Encoding]::ASCII.GetString($bytes)
         if ($id -cnotmatch '\A[0-9a-f]{32}\z') { throw [IO.InvalidDataException]::new('UPDATE_TDP_INTENT_INVALID') }
         return $id
-    } finally { $stream.Dispose() }
+)YMCCRECOVERY"
+R"YMCCRECOVERY(    } finally { $stream.Dispose() }
 }
 function Write-YmccPawnioSwapIntent([string]$Path,[string]$Id) {
     if ($Id -cnotmatch '\A[0-9a-f]{32}\z' -or (Read-YmccPawnioSwapIntent $Path)) { throw 'UPDATE_TDP_INTENT_ALREADY_EXISTS_OR_INVALID' }
@@ -607,8 +619,7 @@ function Write-YmccPawnioSwapIntent([string]$Path,[string]$Id) {
         Write-YmccRecoveryFile $temp ([Text.Encoding]::ASCII.GetBytes($Id))
         if ((Read-YmccPawnioSwapIntent $temp) -cne $Id) { throw 'UPDATE_TDP_INTENT_READBACK_FAILED' }
         [IO.File]::Move($temp,$Path)
-)YMCCRECOVERY"
-R"YMCCRECOVERY(        if ((Read-YmccPawnioSwapIntent $Path) -cne $Id) { throw 'UPDATE_TDP_INTENT_READBACK_FAILED' }
+        if ((Read-YmccPawnioSwapIntent $Path) -cne $Id) { throw 'UPDATE_TDP_INTENT_READBACK_FAILED' }
     } finally { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
 }
 function Clear-YmccPawnioSwapIntent([string]$Path,[string]$Id) {
@@ -741,7 +752,8 @@ function Recover-YmccReverseFileIntent([switch]$ForwardDirectory) {
     if (!$record) { return }
     $target=Resolve-YmccDeckyPath $installRoot $record.relative
     $prefix=if($ForwardDirectory){'.ymcc-retired-'}else{'.ymcc-reverse-'}
-    $saved=Resolve-YmccDeckyPath ([IO.Path]::GetDirectoryName($target)) ($prefix+$record.id)
+)YMCCRECOVERY"
+R"YMCCRECOVERY(    $saved=Resolve-YmccDeckyPath ([IO.Path]::GetDirectoryName($target)) ($prefix+$record.id)
     if (![IO.File]::Exists($target) -and ![IO.Directory]::Exists($target)) {
         if ($ForwardDirectory) {
             if (![IO.Directory]::Exists($saved)) { throw 'UPDATE_FORWARD_SAVED_DIRECTORY_UNAVAILABLE' }
@@ -751,8 +763,7 @@ function Recover-YmccReverseFileIntent([switch]$ForwardDirectory) {
             [IO.File]::Move($saved,$target)
         }
     }
-)YMCCRECOVERY"
-R"YMCCRECOVERY(    # Both old-directory completion and a competing writer can occupy the name.
+    # Both old-directory completion and a competing writer can occupy the name.
     # Do not overwrite it or delete a saved file on this cross-process path.
     Clear-YmccReverseFileIntent $record.id -ForwardDirectory:$ForwardDirectory
 }
@@ -872,7 +883,8 @@ function Write-YmccInstallTrace([string]$Outcome='running', $Failure=$null,
             }
             if ($Failure -and $Failure.Exception) {
                 $exception=$Failure.Exception
-                for ($depth=0; $depth -lt 8 -and $exception.InnerException; $depth++) { $exception=$exception.InnerException }
+)YMCCRECOVERY"
+R"YMCCRECOVERY(                for ($depth=0; $depth -lt 8 -and $exception.InnerException; $depth++) { $exception=$exception.InnerException }
                 $row.hresult=[int]$exception.HResult
                 if ($exception -is [ComponentModel.Win32Exception]) { $row.win32Code=[int]$exception.NativeErrorCode }
             }
@@ -880,10 +892,19 @@ function Write-YmccInstallTrace([string]$Outcome='running', $Failure=$null,
         }
         $bytes=[Text.UTF8Encoding]::new($false,$true).GetBytes(($row | ConvertTo-Json -Compress))
         if ($bytes.Length -gt 4096) { return }
+        # Optional, fixed native diagnostics never change journal eligibility.
+        # Preserve the original bounded record even if extra data cannot fit.
+        try {
+            if ($script:ymccTraceSourceV1 -or $script:ymccResidentStopKind) {
+                if ($script:ymccTraceSourceV1) { $row.upgradeV1=$script:ymccTraceSourceV1 }
+                if ($script:ymccResidentStopKind) { $row.residentStopKindV1=$script:ymccResidentStopKind }
+                $extra=[Text.UTF8Encoding]::new($false,$true).GetBytes(($row | ConvertTo-Json -Compress))
+                if ($extra.Length -le 4096) { $bytes=$extra }
+            }
+        } catch { }
         $parent=Split-Path -Parent $recoveryJournal
         Assert-YmccRecoveryAcl $parent
-)YMCCRECOVERY"
-R"YMCCRECOVERY(        $path=Resolve-YmccDeckyPath $parent ((Split-Path -Leaf $recoveryJournal)+'.install-trace.json')
+        $path=Resolve-YmccDeckyPath $parent ((Split-Path -Leaf $recoveryJournal)+'.install-trace.json')
         $temporary=$path+'.tmp-'+[guid]::NewGuid().ToString('N')
         try {
             Write-YmccRecoveryFile $temporary $bytes

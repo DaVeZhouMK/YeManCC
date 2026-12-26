@@ -2123,7 +2123,12 @@ function paintMediaDownloads(){
   const idleLabel=preparing||state.catalogPending ? '正在准备本轮队列' : drained ? completedLabel : state.total ? `壁纸等待下载 · ${count}` : '等待补齐动态壁纸';
   const label = mediaDownloadReadUnavailable(state) ? '壁纸下载状态暂不可读，等待恢复' : state.enabled === false&&!manual ? '壁纸后台下载已关闭'+(failureReason?' · '+failureReason:'') : completedQueue ? completedLabel : resourcePause ? resources[resourcePause] || wallpaperCapacityDetail(resourcePause) || '后台下载等待恢复' : state.pauseReason&&!(manual&&(state.pauseReason==='game-running'||state.manualSelectedCacheOverride===true&&automaticWallpaperCachePause(state.pauseReason))) ? (wallpaperCapacityDetail(state.pauseReason) || pauses[state.pauseReason] || '壁纸后台下载已暂停，条件恢复后继续')+(/video-selection-expired/.test(state.reason||'')?' · '+failureReason:'') : waiting ? waitingLabel : manual ? `手动补齐中 · ${state.current?.name||(preparing?'正在准备本轮队列':failureReason||'等待下载进程接入')}${preparing&&!active?'':` · ${count}`}` : active ? `${state.activeCount > 1 ? `正在下载 ${state.activeCount} 个` : state.current?.name || '正在准备壁纸'}${state.resumedBytes ? ' · 断点续传' : ''} · ${count}${state.totalBytes ? ` · ${Math.min(100,Math.floor((state.bytes || 0)*100/state.totalBytes))}%` : ''}` : ['deferred','paused'].includes(state.phase) ? `${failureReason || '壁纸后台下载等待恢复'} · ${count}` : idleLabel;
   const labelNode=document.getElementById('media-download-label');
-  const displayLabel=label+(state.checkpointReadable===true&&state.recoveryRequired===true?' · 部分历史记录待确认':'');
+  const steamWait=reason==='media-steam-facts-unavailable'&&!active&&!preparing&&!drained&&
+    !mediaDownloadReadUnavailable(state)&&state.remaining>0&&(manual||state.enabled!==false);
+  const steamHint=steamWait?'请打开 Steam 并登录添加游戏的账号，验证后自动继续':'';
+  const displayLabel=(steamWait&&!resourcePause&&!state.pauseReason
+    ? `${manual?'手动补齐':'后台下载'} · ${steamHint} · ${count}`
+    : label+(steamHint?' · '+steamHint:''))+(state.checkpointReadable===true&&state.recoveryRequired===true?' · 部分历史记录待确认':'');
   if(labelNode.textContent!==libraryText(displayLabel))labelNode.textContent=libraryText(displayLabel);
   const bar = document.getElementById('media-download-bar');
   const retained=lastMediaDownloadDataRoot===normalizedUiPath(snapshot.dataRoot)?lastMediaDownloadDisplay:null;
@@ -7703,7 +7708,7 @@ function wallpaperCapacityDetail(reason){
   return '';
 }
 function sharedWallpaperDownloadFailureDetail(reason){
-  return reason==='media-steam-facts-unavailable'?'Steam 游戏资料暂不可用':wallpaperCapacityDetail(reason);
+  return reason==='media-steam-facts-unavailable'?'Steam 游戏资料暂不可用，请打开 Steam 并确认登录账号':wallpaperCapacityDetail(reason);
 }
 function sharedWallpaperDownloadFeedback(entry={},state={},request){
   if(entry.deleted||entry.deletedSlots?.dynamic)return null;

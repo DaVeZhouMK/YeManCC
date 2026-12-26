@@ -36,24 +36,24 @@ function Assert-PolicyFallback([string]$expectedReason = 'default:corrupt') {
     $readState = $null
     $choices = Get-HWiNFOAcquisitionOverrides ([ref]$readState)
     Assert ($readState -ceq $expectedReason) ('Unexpected policy read status: '+$readState)
-    Assert ($choices.Count -eq 3 -and $choices.PresentMon -eq 1 -and $choices.NvClockMeasuring -eq 0 -and $choices.USBC_PD -eq 0) 'Damaged policy did not use all defaults'
+    Assert ($choices.Count -eq 3 -and $choices.PresentMon -eq 0 -and $choices.NvClockMeasuring -eq 0 -and $choices.USBC_PD -eq 0) 'Damaged policy did not use all defaults'
     Assert ((Invoke-HWiNFORecoveryEntry) -eq 0) 'Invalid settings blocked the explicit recovery'
     $values = Values
-    Assert ($values['Settings/PresentMon'] -eq '1' -and $state.CopyCount -eq 1 -and $state.LaunchCount -eq 1) 'Default recovery did not restore required FPS'
+    Assert ($values['Settings/PresentMon'] -eq '0' -and $state.CopyCount -eq 1 -and $state.LaunchCount -eq 1) 'Default recovery did not restore hardware-only policy'
     Assert ((& $script:ProductionHash $settingsPath) -eq $before) 'Default recovery rewrote the unreadable policy'
 }
 try {
     [IO.File]::WriteAllText('__CAPTURE__', $ast.Extent.Text)
     Test-Case 'missing unified settings retains stable baseline and protects required HWiNFO FPS' {
-        $v=Get-HWiNFOAcquisitionOverrides;Assert ($v.Count -eq 3 -and $v.PresentMon -eq 1 -and $v.NvClockMeasuring -eq 0 -and $v.USBC_PD -eq 0) 'Required FPS configuration missing'
+        $v=Get-HWiNFOAcquisitionOverrides;Assert ($v.Count -eq 3 -and $v.PresentMon -eq 0 -and $v.NvClockMeasuring -eq 0 -and $v.USBC_PD -eq 0) 'Hardware-only policy configuration missing'
         $state.Running.Clear();[IO.File]::Delete($dstPath)
         Assert ((Invoke-HWiNFORecoveryEntry) -eq 0) 'Unconfigured recovery failed'
-        Assert ((Values)['Settings/PresentMon'] -eq '1') 'Default disabled required FPS'
+        Assert ((Values)['Settings/PresentMon'] -eq '0') 'Default enabled duplicate HW capture'
     }
     foreach($doc in @('{}','{"rtss":{}}','{"rtss":{"monitorOutput":{"ymcc":{"fields":{"fps":false}}}}}')) {
         Test-Case ('no acquisition section ignores display-only settings: '+$doc) {
             [IO.File]::WriteAllText($settingsPath,$doc)
-            Assert ((Get-HWiNFOAcquisitionOverrides).PresentMon -eq 1) 'Required FPS configuration was affected by display selection'
+            Assert ((Get-HWiNFOAcquisitionOverrides).PresentMon -eq 0) 'Hardware-only policy configuration was affected by display selection'
         }
     }
     foreach($pm in @($false,$true)) { foreach($snapshot in @($false,$true)) {
@@ -62,7 +62,7 @@ try {
             $before = & $script:ProductionHash $settingsPath
             [IO.File]::WriteAllText($dstPath,"[Settings]${bt}r${bt}nSensorsSM=0${bt}r${bt}nPresentMon=7${bt}r${bt}nSnapshotPolling=7${bt}r${bt}nUnknown=keep${bt}r${bt}n")
             Assert ((Invoke-HWiNFORecoveryEntry) -eq 0) 'Static recovery failed'
-            $v=Values;Assert ($v['Settings/PresentMon'] -eq '1' -and $v['Settings/SnapshotPolling'] -eq [string][int]$snapshot) 'Static flags not written'
+            $v=Values;Assert ($v['Settings/PresentMon'] -eq '0' -and $v['Settings/SnapshotPolling'] -eq [string][int]$snapshot) 'Static flags not written'
             Assert ($v['Settings/SensorsSM'] -eq '1' -and $v['Settings/MinimalizeSensors'] -eq '1' -and $v['Settings/Unknown'] -eq 'keep') 'Shared/background/user config damaged'
             Assert ((& $script:ProductionHash $settingsPath) -eq $before) 'Recovery rewrote the unified document'
             Assert-Order @('stop','exit-confirmed','copy','verify','launch')
@@ -70,9 +70,9 @@ try {
     }}
     Test-Case 'unmanaged optional sampling still repairs a legacy disabled FPS choice' {
         $p=Policy;$p.enabled=$false;Set-Policy $p
-        [IO.File]::WriteAllText($dstPath,"[Settings]${bt}r${bt}nPresentMon=0${bt}r${bt}nSnapshotPolling=1${bt}r${bt}n")
+        [IO.File]::WriteAllText($dstPath,"[Settings]${bt}r${bt}nPresentMon=1${bt}r${bt}nSnapshotPolling=1${bt}r${bt}n")
         Assert ((Invoke-HWiNFORecoveryEntry) -eq 0) 'Existing policy recovery failed'
-        $v=Values;Assert ($v['Settings/PresentMon'] -eq '1' -and $v['Settings/SnapshotPolling'] -eq '1') 'Existing settings were overridden'
+        $v=Values;Assert ($v['Settings/PresentMon'] -eq '0' -and $v['Settings/SnapshotPolling'] -eq '1') 'Existing settings were overridden'
     }
     Test-Case 'saving a static choice does not rewrite or restart a healthy running producer' {
         Set-Policy (Policy);$script:Mode='start';$state.Healthy=$true
@@ -82,23 +82,23 @@ try {
         Assert ((& $script:ProductionHash $dstPath) -eq $before) 'Static save rewrote live INI'
     }
     Test-Case 'unused NVIDIA measured clocks are disabled while ordinary source choices survive' {
-        [IO.File]::WriteAllText($dstPath,"[Settings]${bt}r${bt}nNvClockMeasuring=1${bt}r${bt}nPresentMon=0${bt}r${bt}nPreferAMDADL=1${bt}r${bt}nSnapshotPolling=0${bt}r${bt}n")
+        [IO.File]::WriteAllText($dstPath,"[Settings]${bt}r${bt}nNvClockMeasuring=1${bt}r${bt}nPresentMon=1${bt}r${bt}nPreferAMDADL=1${bt}r${bt}nSnapshotPolling=0${bt}r${bt}n")
         Assert ((Invoke-HWiNFORecoveryEntry) -eq 0) 'Producer optimization failed'
         $v=Values
-        Assert ($v['Settings/NvClockMeasuring'] -eq '0' -and $v['Settings/PresentMon'] -eq '1') 'Unused clock branch or required FPS misconfigured'
+        Assert ($v['Settings/NvClockMeasuring'] -eq '0' -and $v['Settings/PresentMon'] -eq '0') 'Unused clock branch or hardware-only policy misconfigured'
         Assert ($v['Settings/PreferAMDADL'] -eq '1' -and $v['Settings/SnapshotPolling'] -eq '0') 'Unrelated AMD acquisition was changed'
     }
     Test-Case 'unused USB-C observer is disabled without changing FPS or battery source choices' {
-        [IO.File]::WriteAllText($dstPath,"[Settings]${bt}r${bt}nUSBC_PD=1${bt}r${bt}nPresentMon=0${bt}r${bt}nSnapshotPolling=0${bt}r${bt}nPreferAMDADL=1${bt}r${bt}n")
+        [IO.File]::WriteAllText($dstPath,"[Settings]${bt}r${bt}nUSBC_PD=1${bt}r${bt}nPresentMon=1${bt}r${bt}nSnapshotPolling=0${bt}r${bt}nPreferAMDADL=1${bt}r${bt}n")
         Assert ((Invoke-HWiNFORecoveryEntry) -eq 0) 'Port observer optimization failed'
         $v=Values
-        Assert ($v['Settings/USBC_PD'] -eq '0' -and $v['Settings/PresentMon'] -eq '1') 'Unused observer or required FPS misconfigured'
+        Assert ($v['Settings/USBC_PD'] -eq '0' -and $v['Settings/PresentMon'] -eq '0') 'Unused observer or hardware-only policy misconfigured'
         Assert ($v['Settings/SnapshotPolling'] -eq '0' -and $v['Settings/PreferAMDADL'] -eq '1') 'Unrelated AMD acquisition changed'
     }
     Test-Case 'static choices survive elevated full recovery' {
         Set-Policy (Policy);$state.CopyDenied=$true
         Assert ((Invoke-HWiNFORecoveryEntry) -eq 0) 'Elevated static recovery failed'
-        $v=Values;Assert ($v['Settings/PresentMon'] -eq '1' -and $v['Settings/SnapshotPolling'] -eq '1') 'Elevated retry lost static config'
+        $v=Values;Assert ($v['Settings/PresentMon'] -eq '0' -and $v['Settings/SnapshotPolling'] -eq '1') 'Elevated retry lost static config'
         Assert-Order @('unlock','elevate','copy','verify','launch')
     }
     Test-Case 'static failure retains the prior exact INI and never launches' {
@@ -113,7 +113,7 @@ try {
             $doc.rtss.monitorOutput | Add-Member NoteProperty ymcc @{fields=$fields} -Force
             [IO.File]::WriteAllText($settingsPath,($doc | ConvertTo-Json -Depth 8))
             $v=Get-HWiNFOAcquisitionOverrides
-            Assert ($v.PresentMon -eq 1 -and $v.SnapshotPolling -eq 1) 'HUD selections changed static upstream policy'
+            Assert ($v.PresentMon -eq 0 -and $v.SnapshotPolling -eq 1) 'HUD selections changed static upstream policy'
         }
     }
     foreach($bad in @(@{version=2;enabled=$true;presentMon=$true;snapshotPolling=$false},@{version='1';enabled=$true;presentMon=$true;snapshotPolling=$false},@{version=1;enabled='true';presentMon=$true;snapshotPolling=$false},@{version=1;enabled=$true;presentMon=$false;snapshotPolling='1'},@{version=1;enabled=$true;presentMon=$false},@('wrong-shape'),42,'wrong-shape')) {
@@ -124,7 +124,7 @@ try {
     }
     Test-Case 'legacy disabled FPS choice is ignored while optional sampling is applied' {
         Set-Policy (Policy $false $true)
-        Assert ((Get-HWiNFOAcquisitionOverrides).PresentMon -eq 1) 'Legacy FPS-disable survived migration'
+        Assert ((Get-HWiNFOAcquisitionOverrides).PresentMon -eq 0) 'Legacy HW capture preference survived migration'
     }
     Test-Case 'UTF8 BOM and unrelated Unicode settings remain readable and unchanged' {
         Set-Policy (Policy);$text=[IO.File]::ReadAllText($settingsPath)

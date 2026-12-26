@@ -419,6 +419,18 @@ static bool fixturePcRegisterRawInput(bool retry);
 static void fixturePcObserveResumed(const nlohmann::json& event);
 #endif
 #include "main.inert.cpp"
+// The monitor now links a separate PresentMon library in the product.
+// This input-only fixture must never start ETW. Fail on any monitor entry.
+namespace ymcc::pm {
+struct Reader::Impl {};
+Reader::Reader() noexcept { fixtureCountForbiddenIo("unexpected-presentmon-reader"); }
+Reader::~Reader()=default;
+void Reader::reset() noexcept { fixtureCountForbiddenIo("unexpected-presentmon-reset"); }
+void Reader::flushPending() noexcept { fixtureCountForbiddenIo("unexpected-presentmon-flush"); }
+Result Reader::sample(Target,Target,const std::string&,U,bool,double,bool,bool) noexcept {
+    fixtureCountForbiddenIo("unexpected-presentmon-sample");return {};
+}
+}
 
 #if defined(YMCC_FIXTURE_SD_OFF_SOURCE_LOST)
 static void fixtureSdOffSharedPowerEdge(const std::string& edge){

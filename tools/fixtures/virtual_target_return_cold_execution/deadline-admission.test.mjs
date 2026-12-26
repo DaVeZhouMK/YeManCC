@@ -78,7 +78,13 @@ test('managed peer replaces inherited output and cache paths regardless of case'
     NUGET_PLUGINS_CACHE_PATH:path.join(dir,'nuget-plugins'),DOTNET_ROOT:sdk};
   const inherited = Object.fromEntries(Object.keys(paths).flatMap(key => [[key,'C:/outside'],[key.toLowerCase(),'C:/outside']]));
   Object.assign(inherited, {SystemRoot:'C:/Windows', msbuildsdkspath:'C:/outside', dotnet_host_path:'C:/outside'});
+  const redirects = ['OutDir','baseoutputpath','OUTPUTPATH','intermediateoutputpath','BaseIntermediateOutputPath',
+    'MSBuildProjectExtensionsPath','ArtifactsPath','UseArtifactsOutput','RestorePackagesPath','RestoreOutputPath',
+    'PublishDir','PackageOutputPath','CompilerGeneratedFilesOutputPath','MSBuildDebugPath','MSBUILDLOGTASKINPUTS',
+    'DOTNET_BUNDLE_EXTRACT_BASE_DIR','NUGET_FALLBACK_PACKAGES'];
+  for(const key of redirects)inherited[key]='C:/outside';
   const env = claimedPeerBuildEnv(dir, sdk, inherited);
+  for(const key of redirects)assert.equal(env[key], undefined);
   for (const [key, expected] of Object.entries(paths)) {
     assert.deepEqual(Object.keys(env).filter(candidate => candidate.toUpperCase() === key), [key]);
     assert.equal(env[key], expected);
@@ -96,5 +102,6 @@ test('transient managed entry cleans its private scratch on admission failure', 
   assert.ifError(result.error);
   assert.equal(result.status, 1);
   assert.match(result.stderr, /COLD_RETURN_OUTSIDE_WORKSPACE/);
+  assert.match(result.stdout, /YMCC_FIXTURE_CLEANUP_OK: [^\r\n]*[\\/]hwinfo-cold-return-single\r?\n/);
   assert.match(result.stdout, /\{"scratchCleaned":true\}/);
 });

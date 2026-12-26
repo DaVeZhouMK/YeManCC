@@ -1,661 +1,661 @@
-{
-  "schemaVersion": 2,
-  "packageId": "custom-steam-library",
-  "packageType": "green-child",
-  "packageVersion": "0.0.54",
-  "productName": "Steam自定义游戏库",
-  "productNameEnglish": "Custom Steam Library",
-  "entryPoint": "CustomSteamLibrary.exe",
-  "worker": "SteamArtworkLab.exe",
-  "dataRootPolicy": "D:\\YeMan\\CustomSteamLibrary\\data; fallback to appRoot\\data when D: is unavailable",
-  "dataRoot": {
-    "durable": "D:\\YeMan\\CustomSteamLibrary\\data",
-    "fallback": "<appRoot>\\data",
-    "precedence": [
-      "durable",
-      "fallback"
-    ],
-    "legacy": [
-      "D:\\YeMan\\Steam大屏"
-    ]
-  },
-  "mainProgramIntegration": true,
-  "inputOwner": "parent (integration) / host (standalone)",
-  "hostProtocol": {
-    "min": "1.0.0",
-    "max": "1.x",
-    "integrationEnabled": true
-  },
-  "updater": {
-    "adapter": "YeManCC.child-package.v1",
-    "currentMainUpdaterSupported": true,
-    "installMode": "child-overlay",
-    "targetRoot": "C:\\SOFT\\YeMan\\YeManCC\\CustomSteamLibrary",
-    "stagingRoot": ".upgrade\\staging",
-    "rollbackRoot": "backups\\upgrades",
-    "requiredStoppedProcesses": [
-      "CustomSteamLibrary.exe",
-      "SteamArtworkLab.exe"
-    ],
-    "healthHandshake": {
-      "protocol": 1,
-      "mode": "independent-hidden-startup",
-      "requiredBeforeCommit": true,
-      "timeoutSeconds": 60
-    },
-    "unknownPaths": "preserve"
-  },
-  "managedPaths": [
-    "CustomSteamLibrary.exe",
-    "SteamArtworkLab.exe",
-    "run-workspace.bat",
-    "assets/custom-steam-library.ico",
-    "workspace-ui/index.html",
-    "workspace-ui/app.js",
-    "workspace-ui/styles.css",
-    "workspace-ui/controller-keys.css",
-    "CUSTOM-STEAM-LIBRARY-INTEGRATION-CONTRACT.md",
-    "SEPARATION-TASK-CUSTOM-STEAM-LIBRARY.md",
-    "CUSTOM-STEAM-LIBRARY-UPGRADE-CONTRACT.md"
-  ],
-  "preservePaths": [
-    "data/config",
-    "data/games",
-    "data/artwork",
-    "data/cache",
-    "data/state",
-    "data/backups",
-    "logs/scrape-history",
-    "logs/host-crash",
-    "logs/host-exit",
-    "backups/upgrades",
-    ".upgrade"
-  ],
-  "legacyPaths": [
-    "D:\\YeMan\\Steam大屏"
-  ],
-  "generatedAt": "2026-12-24T14:55:51.9646746+08:00",
-  "sourceBuild": {
-    "host": "90908e2d674e223a84c2683968152c06fe6b36bbbfca1d1a8b439b9c8498b246",
-    "worker": "f85cd8370942d37db41f0f5e9b43296fb1f30bb68479b6e3e41797b582df697b",
-    "workerSources": [
-      {
-        "path": "CustomSteamLibrary/assets/custom-steam-library.ico",
-        "sha256": "6bdea618684f30f5ec1d0b53bdab854aa3cbba00fd32ea551ba580d24cbc76af"
-      },
-      {
-        "path": "deps/json/json.hpp",
-        "sha256": "aa3b2db201305507022ad9780b758dacb1a247cd6aaeee420e150e38b5c07ccb"
-      },
-      {
-        "path": "native/custom-steam-library/build_worker.bat",
-        "sha256": "e663ffd1855db0cf266d0cd8b0ab3da5c5a4dd6f8c7e337927bd91272c72b364"
-      },
-      {
-        "path": "native/custom-steam-library/custom_steam_library_config.h",
-        "sha256": "a4cf4d37aef1ee9bd1b1afe15fa01deb46898e6addb49ef88ef6412770e03875"
-      },
-      {
-        "path": "native/custom-steam-library/custom_steam_library_console_video.h",
-        "sha256": "ea0490c5c9af8379c6227e694ba4694023fe762ba4ab972087d567c9f35d1cfe"
-      },
-      {
-        "path": "native/custom-steam-library/custom_steam_library_exclusions.h",
-        "sha256": "fd993bac8e09cb7231676507813b0b0a97c9083a40c6725dfb1b455d21867890"
-      },
-      {
-        "path": "native/custom-steam-library/custom_steam_library_identity_cache.h",
-        "sha256": "eb800edb26156ea6dffb676b9259c65ca719e9dd9468524467f7fdb220e23ee4"
-      },
-      {
-        "path": "native/custom-steam-library/custom_steam_library_inventory.h",
-        "sha256": "581d85486b568569db777db42f4dc68c2911679dcc4661de1d2f8632ee85dd88"
-      },
-      {
-        "path": "native/custom-steam-library/custom_steam_library_launch_binding.h",
-        "sha256": "6c28a9e390d49d653e257902742835b55863d0f7d4309d8c3ccdcd8937d4ea36"
-      },
-      {
-        "path": "native/custom-steam-library/custom_steam_library_launch_file.h",
-        "sha256": "5d6024066d13332d5bf5c950d4606f9cbf87b863478f7472ac8aaf47d888eec2"
-      },
-      {
-        "path": "native/custom-steam-library/custom_steam_library_logo.h",
-        "sha256": "9a56112d308841db42282eef119a45a597cac483cc41fcef2711eca16f6686b0"
-      },
-      {
-        "path": "native/custom-steam-library/custom_steam_library_network_policy.h",
-        "sha256": "1868aa8619e3aeee827cbc0554e2e2ceb2b72bd9587b8abd8a24385f81dab423"
-      },
-      {
-        "path": "native/custom-steam-library/custom_steam_library_opti_catalog.h",
-        "sha256": "864f966377487db2c2deac81f3c23ee15bf3af4e83197a502af07234ceeaa83c"
-      },
-      {
-        "path": "native/custom-steam-library/custom_steam_library_paths.h",
-        "sha256": "c1954e8da66d58f5027b8a002b4246f363ebe15c29bfef287f25521a41168d9b"
-      },
-      {
-        "path": "native/custom-steam-library/custom_steam_library_plan_receipt.h",
-        "sha256": "69518f109ee83440df6e8c0a4d9f61a6441f2fea80e3e2852012e938fe5f2c5e"
-      },
-      {
-        "path": "native/custom-steam-library/custom_steam_library_script_shortcut_index.h",
-        "sha256": "f781952191d9a1d644ee0073316f2daf53e709c2df4578d78bfc8e6c164d070b"
-      },
-      {
-        "path": "native/custom-steam-library/custom_steam_library_title_text.h",
-        "sha256": "7c8f4b48674cdb3078bcd858f5b05077d26a0b3cfd2d4001f8bdb8338173add2"
-      },
-      {
-        "path": "native/custom-steam-library/custom_steam_library_video_catalog.h",
-        "sha256": "45981fc9a6f49af42d6a64da27c3f2923e56267c9ae4ffcaf03ae8f420f38e0d"
-      },
-      {
-        "path": "native/custom-steam-library/custom_steam_library_ymcc_whitelist.h",
-        "sha256": "cc0f60950b7e990a3a136dc3f9bd4a5a30e614ab4eabe95a71634b52ea3b4ff1"
-      },
-      {
-        "path": "native/custom-steam-library/steam_artwork_lab.cpp",
-        "sha256": "907a763380f8e2c00ff108e3546457986cf5afd4eaafdab0d87d9e4a7e1641ab"
-      },
-      {
-        "path": "native/custom-steam-library/steam_artwork_lab.rc",
-        "sha256": "57216faf2a17d8b6bf83cc0bc305212694544233c5057bcd1f6b33c5f073f3fa"
-      },
-      {
-        "path": "native/custom-steam-library/steam_shortcut_process_tree.h",
-        "sha256": "ce8403f1ab0760aa490f7cc5a558a09c12eb9e3dd17b680d1b35e53fd160e216"
-      },
-      {
-        "path": "native/custom-steam-library/workspace_sleep_power.h",
-        "sha256": "fc25e454ee8dd9cb22b1f3632956966a245b295e177d48f0aff26f1c8f2ddbdb"
-      },
-      {
-        "path": "native/game_application_catalog.h",
-        "sha256": "8978a0ddcf896b3518f52028d1d171e23017291398e254640ef3e068d1e3263f"
-      },
-      {
-        "path": "native/game_detection_blacklist_entries.h",
-        "sha256": "66648e4348196760c0d5eef9efc3808ecfe8226c8624ec1471308b2d37fd1403"
-      },
-      {
-        "path": "native/game_library_blacklist_entries.h",
-        "sha256": "abe0615f4f20515bfee0b4756f47e139b458b6acdfa2611d3116c829dfc5fd62"
-      },
-      {
-        "path": "native/game_rule_file_guard.h",
-        "sha256": "dcd2f9850ffc484f137440f1f10c0ccad7d668b7e010ecc820505c0b6c780553"
-      },
-      {
-        "path": "native/game_rule_literal.h",
-        "sha256": "f47dbaee4e473788145b2ed45158294c3976449e199ea5d7d41357f2b5a785ec"
-      },
-      {
-        "path": "native/power_source_state.h",
-        "sha256": "3d0b99904a21e979c54ce062500c3be822f99743bba574229e659e2ea7eef9d4"
-      },
-      {
-        "path": "native/process_efficiency.h",
-        "sha256": "434cd2e9b83e103f9d908e60c4507adea29eca06a63770644df1a733ccd89340"
-      },
-      {
-        "path": "native/process_handle_inheritance.h",
-        "sha256": "e6558200f01835d7a62ea3cdbe8863ebc995ac5c474af14a4f9985daa3db7747"
-      },
-      {
-        "path": "native/shared_game_media.h",
-        "sha256": "cbdb6bd04bcf5b55625bfdca048e169b26762f96ebf04cf7ffe34df6d768f594"
-      },
-      {
-        "path": "native/shared_game_media_capacity.h",
-        "sha256": "3e09c9eb88c11526ad01509a2be5c96e58ce561fade2a242e1dd50963b32c69a"
-      },
-      {
-        "path": "native/shared_game_media_frame_probe.h",
-        "sha256": "1488b527777e55050eaea64b4774dafe2febff4660da6e258357f5de36a2deb5"
-      },
-      {
-        "path": "native/shared_game_media_power.h",
-        "sha256": "c10309df5e1a10407d7e68328ced396678b28a4630b9cf8b4b9eca35c0e33b15"
-      },
-      {
-        "path": "native/steam_home_client_identity.h",
-        "sha256": "be3e362478108248c973993b0e50706b519c7dfab32fe599e060531e7ee40c05"
-      },
-      {
-        "path": "native/steam_information_client.h",
-        "sha256": "c64b8a2e19468ea294da34e2068a780701de7fb1814800f241b318e4b0a1f31b"
-      },
-      {
-        "path": "native/steam_installation_facts.h",
-        "sha256": "56ee375277a5c7411f8e7adcc0ab7bdece710d57056ae6c6cbb8e71365724bdd"
-      },
-      {
-        "path": "native/steam_offline_mutation_gate.h",
-        "sha256": "ccc938d98f5280aad6adf981b229f6a77cd97967e2d14f3d179114a01e37dbdc"
-      },
-      {
-        "path": "native/steam_startup_window_facts.h",
-        "sha256": "1faa6fe470bdf740c7e67cb9db56657249f811d5b344e65b2b445d56e7b2f153"
-      },
-      {
-        "path": "native/steamdeck_mouse_vdf.h",
-        "sha256": "a7511e67b2f23c64e6ac0d390d67106f2b25429e2f1874ddd16893fe9570e099"
-      },
-      {
-        "path": "tools/build-custom-steam-library-worker.ps1",
-        "sha256": "414d89e25b80dc90ffc7a9910e3a5af2bf2f1d45faaca69e29c70a1ae7db4e7e"
-      },
-      {
-        "path": "tools/custom_steam_library_build_guard.ps1",
-        "sha256": "5f91e8ab7d1ecb55204040f6f48abbb5f434d916e76f694be045784abb232c24"
-      }
-    ],
-    "hostSources": [
-      {
-        "path": "CustomSteamLibrary/assets/custom-steam-library.ico",
-        "sha256": "6bdea618684f30f5ec1d0b53bdab854aa3cbba00fd32ea551ba580d24cbc76af"
-      },
-      {
-        "path": "deps/json/json.hpp",
-        "sha256": "aa3b2db201305507022ad9780b758dacb1a247cd6aaeee420e150e38b5c07ccb"
-      },
-      {
-        "path": "deps/webview2/build/native/include/WebView2.h",
-        "sha256": "52174d99459f6c01927eb61671c22600e0aedbcdf59d38db36f52c32a6b55d61"
-      },
-      {
-        "path": "deps/webview2/build/native/include/WebView2EnvironmentOptions.h",
-        "sha256": "a83255409630e1bd99c6fa3b706c89bc4a2ce35a59e939f72119c57403e2bc2e"
-      },
-      {
-        "path": "deps/webview2/build/native/x64/WebView2LoaderStatic.lib",
-        "sha256": "89c6b872783b8f6c3cedbff618adb42082d455c615453ae10cfc753f1e8f25d8"
-      },
-      {
-        "path": "native/custom-steam-library/build_host.bat",
-        "sha256": "dccff93d419ba61a5633e51b67516ed1811389d5e193f7a740f949374bd11b97"
-      },
-      {
-        "path": "native/custom-steam-library/custom_steam_library_config.h",
-        "sha256": "a4cf4d37aef1ee9bd1b1afe15fa01deb46898e6addb49ef88ef6412770e03875"
-      },
-      {
-        "path": "native/custom-steam-library/custom_steam_library_console_video.h",
-        "sha256": "26369b7a9f880eb1707ddc215a58e2187d46ff7c0eb8cf577c04774d1e50801a"
-      },
-      {
-        "path": "native/custom-steam-library/custom_steam_library_exclusions.h",
-        "sha256": "fd993bac8e09cb7231676507813b0b0a97c9083a40c6725dfb1b455d21867890"
-      },
-      {
-        "path": "native/custom-steam-library/custom_steam_library_identity_cache.h",
-        "sha256": "eb800edb26156ea6dffb676b9259c65ca719e9dd9468524467f7fdb220e23ee4"
-      },
-      {
-        "path": "native/custom-steam-library/custom_steam_library_inventory.h",
-        "sha256": "581d85486b568569db777db42f4dc68c2911679dcc4661de1d2f8632ee85dd88"
-      },
-      {
-        "path": "native/custom-steam-library/custom_steam_library_launch_binding.h",
-        "sha256": "6c28a9e390d49d653e257902742835b55863d0f7d4309d8c3ccdcd8937d4ea36"
-      },
-      {
-        "path": "native/custom-steam-library/custom_steam_library_launch_file.h",
-        "sha256": "5d6024066d13332d5bf5c950d4606f9cbf87b863478f7472ac8aaf47d888eec2"
-      },
-      {
-        "path": "native/custom-steam-library/custom_steam_library_logo.h",
-        "sha256": "5d030a3268c5a00710d87f6af55119844c3cdba4a2969ae8ef143e6a430b4eee"
-      },
-      {
-        "path": "native/custom-steam-library/custom_steam_library_network_policy.h",
-        "sha256": "1868aa8619e3aeee827cbc0554e2e2ceb2b72bd9587b8abd8a24385f81dab423"
-      },
-      {
-        "path": "native/custom-steam-library/custom_steam_library_opti_catalog.h",
-        "sha256": "864f966377487db2c2deac81f3c23ee15bf3af4e83197a502af07234ceeaa83c"
-      },
-      {
-        "path": "native/custom-steam-library/custom_steam_library_paths.h",
-        "sha256": "c1954e8da66d58f5027b8a002b4246f363ebe15c29bfef287f25521a41168d9b"
-      },
-      {
-        "path": "native/custom-steam-library/custom_steam_library_plan_receipt.h",
-        "sha256": "69518f109ee83440df6e8c0a4d9f61a6441f2fea80e3e2852012e938fe5f2c5e"
-      },
-      {
-        "path": "native/custom-steam-library/custom_steam_library_script_shortcut_index.h",
-        "sha256": "f781952191d9a1d644ee0073316f2daf53e709c2df4578d78bfc8e6c164d070b"
-      },
-      {
-        "path": "native/custom-steam-library/custom_steam_library_title_text.h",
-        "sha256": "7c8f4b48674cdb3078bcd858f5b05077d26a0b3cfd2d4001f8bdb8338173add2"
-      },
-      {
-        "path": "native/custom-steam-library/custom_steam_library_video_catalog.h",
-        "sha256": "45981fc9a6f49af42d6a64da27c3f2923e56267c9ae4ffcaf03ae8f420f38e0d"
-      },
-      {
-        "path": "native/custom-steam-library/custom_steam_library_ymcc_whitelist.h",
-        "sha256": "cc0f60950b7e990a3a136dc3f9bd4a5a30e614ab4eabe95a71634b52ea3b4ff1"
-      },
-      {
-        "path": "native/custom-steam-library/steam_shortcut_process_tree.h",
-        "sha256": "ce8403f1ab0760aa490f7cc5a558a09c12eb9e3dd17b680d1b35e53fd160e216"
-      },
-      {
-        "path": "native/custom-steam-library/workspace_host.cpp",
-        "sha256": "2cd5c874128c25ecb5c0a136dc86df4dcf78390df0d188383ed6425327aa0e31"
-      },
-      {
-        "path": "native/custom-steam-library/workspace_host.rc",
-        "sha256": "176a7500df6f3d392b69401148cd413f540624c726d6fee748cb0576f4399fca"
-      },
-      {
-        "path": "native/custom-steam-library/workspace_sleep_power.h",
-        "sha256": "fc25e454ee8dd9cb22b1f3632956966a245b295e177d48f0aff26f1c8f2ddbdb"
-      },
-      {
-        "path": "native/game_application_catalog.h",
-        "sha256": "d4bac4d980dec136c7dfb9b34ef9547edcebee9e1283bcdb38cb22a09ae128ca"
-      },
-      {
-        "path": "native/game_detection_blacklist_entries.h",
-        "sha256": "b61a8789d364f2f46b851612c2aeebbef84d384f487b111e9937cd84b0272027"
-      },
-      {
-        "path": "native/game_library_blacklist_entries.h",
-        "sha256": "498292a515d355ca7b9e00f96eaf2a5e257f46fa38a8b0e19511d47d2c6b98de"
-      },
-      {
-        "path": "native/game_rule_literal.h",
-        "sha256": "f47dbaee4e473788145b2ed45158294c3976449e199ea5d7d41357f2b5a785ec"
-      },
-      {
-        "path": "native/library_key_feedback.h",
-        "sha256": "d27147452d3eef7c35cb6265c215686335b44a46299d2890b21f31eb9a9b2e12"
-      },
-      {
-        "path": "native/opti_catalog_startup.h",
-        "sha256": "760e996ed4c938f43e3e3c236e02744a127b4a6ccca4a867780b46ab93a6d9ba"
-      },
-      {
-        "path": "native/power_source_channel.h",
-        "sha256": "06336767a89a7a6eb0baaa2d1e02c98bddc54a1488b758a886660f8a830e1745"
-      },
-      {
-        "path": "native/power_source_state.h",
-        "sha256": "3d0b99904a21e979c54ce062500c3be822f99743bba574229e659e2ea7eef9d4"
-      },
-      {
-        "path": "native/process_efficiency.h",
-        "sha256": "434cd2e9b83e103f9d908e60c4507adea29eca06a63770644df1a733ccd89340"
-      },
-      {
-        "path": "native/process_handle_inheritance.h",
-        "sha256": "e6558200f01835d7a62ea3cdbe8863ebc995ac5c474af14a4f9985daa3db7747"
-      },
-      {
-        "path": "native/process_inventory.h",
-        "sha256": "f221ef34577c078f354683d5caa8934212b3f166a545cc0e02a76f9e9f8b2775"
-      },
-      {
-        "path": "native/shared_game_media_capacity.h",
-        "sha256": "3e09c9eb88c11526ad01509a2be5c96e58ce561fade2a242e1dd50963b32c69a"
-      },
-      {
-        "path": "native/shared_game_media_download_queue.h",
-        "sha256": "d4f3aa448d09e4af63baf12c79369d0f136ed9350a943ab71d41ddc8df8ebdd7"
-      },
-      {
-        "path": "native/shared_game_media_download_resources.h",
-        "sha256": "569b0663d551945fa566cae631f9445025ecc63091424dad3883cb345bf3e179"
-      },
-      {
-        "path": "native/shared_game_media_download_worker.h",
-        "sha256": "8d260d732f350e552314789e914b917395570162e0986d1a61db6686ca4599a7"
-      },
-      {
-        "path": "native/shared_game_media_frame_probe.h",
-        "sha256": "1488b527777e55050eaea64b4774dafe2febff4660da6e258357f5de36a2deb5"
-      },
-      {
-        "path": "native/shared_game_media_hardware_video.h",
-        "sha256": "eb10b779d8709be036937f3820831588f84f93786779a1ff5e90c304cc51abc4"
-      },
-      {
-        "path": "native/shared_game_media_identity_worker.h",
-        "sha256": "e176b8dff3abd9ccee8d8ea4b90e05e848332051f3a067040cc4e4fa84e9ad35"
-      },
-      {
-        "path": "native/shared_game_media_playback30_deadline.h",
-        "sha256": "f452402e1c9b90a07f2b0315b81ac9941604a7ea00be82930949e37d22678010"
-      },
-      {
-        "path": "native/shared_game_media_playback30_job.h",
-        "sha256": "1e986344a76d9a1ec72b4ca316d55102fa2aebd72a4f0f494ee76ddb54d42369"
-      },
-      {
-        "path": "native/shared_game_media_power.h",
-        "sha256": "c10309df5e1a10407d7e68328ced396678b28a4630b9cf8b4b9eca35c0e33b15"
-      },
-      {
-        "path": "native/shared_game_media_shortcut.h",
-        "sha256": "1e06f117c4d3e9cf0dfe003cbd0a63c505a5872772b41e740f631485e33e86f5"
-      },
-      {
-        "path": "native/shared_game_media_video_hosts.h",
-        "sha256": "391acf0a9c70a87ad910ba5a75a0267c19623e21948e3ce9ed1bcb66324c6433"
-      },
-      {
-        "path": "native/shared_game_media_video_request.h",
-        "sha256": "5561d1f0124b13d962619ca25bf781e5e31057b7b31d62507b9d9fc32e116528"
-      },
-      {
-        "path": "native/shared_game_media.h",
-        "sha256": "e8b8f8130e3986555624274055bd26b18ff279576ec8fc3730b480d53b6197d1"
-      },
-      {
-        "path": "native/sleep_power_native_task.h",
-        "sha256": "bfd73027570a6bd35a743365685e768ab6897d647a775f2a025a261dcfe54b5e"
-      },
-      {
-        "path": "native/sleep_power_observation.h",
-        "sha256": "94aa34c2a1a5ced402036753f0904671138535090212e92a4d8ac147640c438c"
-      },
-      {
-        "path": "native/sleep_power_remote_client.h",
-        "sha256": "09a13fb5487af5761aac6bffd7140a42ca5a206dcafadd3a72b2f4fc7e3ed14b"
-      },
-      {
-        "path": "native/sleep_power_remote_contract.h",
-        "sha256": "fc048e8870176a581451b45a4e1633ff24b1dfc868bae0955e69e41f5df6342c"
-      },
-      {
-        "path": "native/sleep_power_remote_provider.h",
-        "sha256": "3f89190fa24ee809bad331e78827c31830ea93e6e088b77a11fc17cba3a375c7"
-      },
-      {
-        "path": "native/sleep_power_remote_transport.h",
-        "sha256": "8270cf0c7be1e08ec53186e64811767b50af921e5cdb8416b006695f63c9abbe"
-      },
-      {
-        "path": "native/sleep_power_revocation.h",
-        "sha256": "6aa18249bf6f78ee08ccf1da26bdae31f62ef1283f2234c311096964c6abfa00"
-      },
-      {
-        "path": "native/sleep_power_state.h",
-        "sha256": "f70321afdce1ad43ce02cdcf8888a085868cea3fd1c2fde62de7c5cc22655ea9"
-      },
-      {
-        "path": "native/steam_account_facts.h",
-        "sha256": "04ea5b8371d87cb5793bc5c1589aaaf529fe084bdd1720f0aafeaf86f4240200"
-      },
-      {
-        "path": "native/steam_client_action_channel.h",
-        "sha256": "84aea75bc0a5049afb69fdc590524d0691086813fab8a15eb0f4bf3dc4c99333"
-      },
-      {
-        "path": "native/steam_home_client_identity.h",
-        "sha256": "be3e362478108248c973993b0e50706b519c7dfab32fe599e060531e7ee40c05"
-      },
-      {
-        "path": "native/steam_information_client.h",
-        "sha256": "c64b8a2e19468ea294da34e2068a780701de7fb1814800f241b318e4b0a1f31b"
-      },
-      {
-        "path": "native/steam_installation_facts.h",
-        "sha256": "56ee375277a5c7411f8e7adcc0ab7bdece710d57056ae6c6cbb8e71365724bdd"
-      },
-      {
-        "path": "native/steam_listener_executor.h",
-        "sha256": "1269d7c9d804042801fd13645ca7f3967519758c3f421f6a11afcba7d28f7fae"
-      },
-      {
-        "path": "native/steam_offline_mutation_gate.h",
-        "sha256": "ccc938d98f5280aad6adf981b229f6a77cd97967e2d14f3d179114a01e37dbdc"
-      },
-      {
-        "path": "native/steam_process_discovery.h",
-        "sha256": "0a80d8fc76302b8e479ea26369b31f7d5f7d89b2bf2d6bc61f562db346546544"
-      },
-      {
-        "path": "native/steam_session_observer.h",
-        "sha256": "caa603eb8485415bf1fe3738b9cbd688bbffd4bc63ea79f6568056498ea6fe52"
-      },
-      {
-        "path": "native/steam_session_registry_watch.h",
-        "sha256": "413e44b4e6db7dde4a9d4c5be54b60c6a627b9e45470da95577877b4c4c42806"
-      },
-      {
-        "path": "native/steam_source_lease_contract.h",
-        "sha256": "ef0024b741ff3f6f88668eb47e71c2e6d5ae31ecaf2674f517311b5719341c3d"
-      },
-      {
-        "path": "native/steam_source_lease_transfer.h",
-        "sha256": "84793ea1af944ddf0f66d929c87f6dea7acc71f99e612f8b3bd18a5364c018b6"
-      },
-      {
-        "path": "native/steam_source_owner.h",
-        "sha256": "f6fc33688b2decec03195da37db3b11a42be374ac82406f955c7b04b4555e666"
-      },
-      {
-        "path": "native/steam_startup_capture_diagnostic.h",
-        "sha256": "f5ab2963c533d732ae4099b8e413f67604ccd881c00fd1167bc1bb0cbeb250d7"
-      },
-      {
-        "path": "native/steam_startup_window_facts.h",
-        "sha256": "1faa6fe470bdf740c7e67cb9db56657249f811d5b344e65b2b445d56e7b2f153"
-      },
-      {
-        "path": "native/steam_ui_epoch.h",
-        "sha256": "a0d25f982d595d2cf375362939a90607359ed0340cb9651d46f9872e3f474dcc"
-      },
-      {
-        "path": "native/steam_window_event_budget.h",
-        "sha256": "4673ef780e1a2ee37a4ad1496c0157b9c4d59ac3bde0884b7f86f324b23e5c53"
-      },
-      {
-        "path": "native/steamdeck_mouse_vdf.h",
-        "sha256": "a7511e67b2f23c64e6ac0d390d67106f2b25429e2f1874ddd16893fe9570e099"
-      },
-      {
-        "path": "native/webview_process_efficiency.h",
-        "sha256": "1a55f47d23adcbaf630de30c03a1ed9537e03dd69d1ea2a862d6584a3fc7c767"
-      },
-      {
-        "path": "native/worker_thread_name.h",
-        "sha256": "c42dafca4d74774e234f32d476902e86c288da25581771d42abddbd4750c1094"
-      },
-      {
-        "path": "tools/build-custom-steam-library-host.ps1",
-        "sha256": "2d81aef8625e42c2d43902cae2d04627012d94cc0ba6a09a46068a23757d07d1"
-      },
-      {
-        "path": "tools/custom_steam_library_build_guard.ps1",
-        "sha256": "5f91e8ab7d1ecb55204040f6f48abbb5f434d916e76f694be045784abb232c24"
-      }
-    ]
-  },
-  "files": [
-    "CustomSteamLibrary.exe",
-    "SteamArtworkLab.exe",
-    "run-workspace.bat",
-    "assets\\custom-steam-library.ico",
-    "workspace-ui\\index.html",
-    "workspace-ui\\app.js",
-    "workspace-ui\\styles.css",
-    "workspace-ui\\controller-keys.css",
-    "CUSTOM-STEAM-LIBRARY-INTEGRATION-CONTRACT.md",
-    "SEPARATION-TASK-CUSTOM-STEAM-LIBRARY.md",
-    "CUSTOM-STEAM-LIBRARY-UPGRADE-CONTRACT.md"
-  ],
-  "fileIndex": [
-    {
-      "path": "workspace-ui/controller-keys.css",
-      "bytes": 1524,
-      "sha256": "1230201c42fa5d7497f8711197c83b9425300e2460268650e70ed13c4fc02b95"
-    },
-    {
-      "path": "CustomSteamLibrary.exe",
-      "bytes": 3996160,
-      "sha256": "90908e2d674e223a84c2683968152c06fe6b36bbbfca1d1a8b439b9c8498b246"
-    },
-    {
-      "path": "SteamArtworkLab.exe",
-      "bytes": 4020736,
-      "sha256": "f85cd8370942d37db41f0f5e9b43296fb1f30bb68479b6e3e41797b582df697b"
-    },
-    {
-      "path": "run-workspace.bat",
-      "bytes": 597,
-      "sha256": "8de9f08333a6748df5812f8b8f2f54cf305741773e7ee8246a44a2f2ab7784ce"
-    },
-    {
-      "path": "assets/custom-steam-library.ico",
-      "bytes": 125864,
-      "sha256": "6bdea618684f30f5ec1d0b53bdab854aa3cbba00fd32ea551ba580d24cbc76af"
-    },
-    {
-      "path": "workspace-ui/index.html",
-      "bytes": 26313,
-      "sha256": "f9873bc481d60b264f9560864476cf0b76038541b5ce9e29628826c1f03e320a"
-    },
-    {
-      "path": "workspace-ui/app.js",
-      "bytes": 541838,
-      "sha256": "007934707fc4d2ae24cf72354807220d303e70c2e93ea0d8047dc4f89ea059df"
-    },
-    {
-      "path": "workspace-ui/styles.css",
-      "bytes": 98921,
-      "sha256": "45476b5dbf99ddcfc7b6210d00d662c9244500b670faceb74d010475cec81a54"
-    },
-    {
-      "path": "CUSTOM-STEAM-LIBRARY-INTEGRATION-CONTRACT.md",
-      "bytes": 6306,
-      "sha256": "9dc62f94e6b44b493e8499b854578fb5bd62e8b198f3b658c646eda5b73a983e"
-    },
-    {
-      "path": "SEPARATION-TASK-CUSTOM-STEAM-LIBRARY.md",
-      "bytes": 55818,
-      "sha256": "b7a624d7640e2490f754cbf321a200cca69631d637fae7303c3c8bf5c1c2ebcb"
-    },
-    {
-      "path": "CUSTOM-STEAM-LIBRARY-UPGRADE-CONTRACT.md",
-      "bytes": 11787,
-      "sha256": "3881bc74fbd28d7ac7f615a7199f49ece822e82c0d5732452e1c79783244e744"
-    }
-  ],
-  "backgroundMediaProtocol": 1,
-  "backgroundSharedSleepProtocol": 1,
-  "backgroundCatalogProtocol": 1,
-  "backgroundIdentityProtocol": 1,
-  "backgroundSteamSourceProtocol": 1,
-  "backgroundVideoQualityPolicy": 3,
-  "backgroundManualProtocol": 1,
-  "backgroundVideoSelectionProtocol": 1,
-  "backgroundPlayback30Protocol": 1
+﻿{
+    "schemaVersion":  2,
+    "packageId":  "custom-steam-library",
+    "packageType":  "green-child",
+    "packageVersion":  "0.0.55",
+    "productName":  "Steam自定义游戏库",
+    "productNameEnglish":  "Custom Steam Library",
+    "entryPoint":  "CustomSteamLibrary.exe",
+    "worker":  "SteamArtworkLab.exe",
+    "dataRootPolicy":  "D:\\YeMan\\CustomSteamLibrary\\data; fallback to appRoot\\data when D: is unavailable",
+    "dataRoot":  {
+                     "durable":  "D:\\YeMan\\CustomSteamLibrary\\data",
+                     "fallback":  "\u003cappRoot\u003e\\data",
+                     "precedence":  [
+                                        "durable",
+                                        "fallback"
+                                    ],
+                     "legacy":  [
+                                    "D:\\YeMan\\Steam大屏"
+                                ]
+                 },
+    "mainProgramIntegration":  true,
+    "inputOwner":  "parent (integration) / host (standalone)",
+    "hostProtocol":  {
+                         "min":  "1.0.0",
+                         "max":  "1.x",
+                         "integrationEnabled":  true
+                     },
+    "updater":  {
+                    "adapter":  "YeManCC.child-package.v1",
+                    "currentMainUpdaterSupported":  true,
+                    "installMode":  "child-overlay",
+                    "targetRoot":  "C:\\SOFT\\YeMan\\YeManCC\\CustomSteamLibrary",
+                    "stagingRoot":  ".upgrade\\staging",
+                    "rollbackRoot":  "backups\\upgrades",
+                    "requiredStoppedProcesses":  [
+                                                     "CustomSteamLibrary.exe",
+                                                     "SteamArtworkLab.exe"
+                                                 ],
+                    "healthHandshake":  {
+                                            "protocol":  1,
+                                            "mode":  "independent-hidden-startup",
+                                            "requiredBeforeCommit":  true,
+                                            "timeoutSeconds":  60
+                                        },
+                    "unknownPaths":  "preserve"
+                },
+    "managedPaths":  [
+                         "CustomSteamLibrary.exe",
+                         "SteamArtworkLab.exe",
+                         "run-workspace.bat",
+                         "assets/custom-steam-library.ico",
+                         "workspace-ui/index.html",
+                         "workspace-ui/app.js",
+                         "workspace-ui/styles.css",
+                         "workspace-ui/controller-keys.css",
+                         "CUSTOM-STEAM-LIBRARY-INTEGRATION-CONTRACT.md",
+                         "SEPARATION-TASK-CUSTOM-STEAM-LIBRARY.md",
+                         "CUSTOM-STEAM-LIBRARY-UPGRADE-CONTRACT.md"
+                     ],
+    "preservePaths":  [
+                          "data/config",
+                          "data/games",
+                          "data/artwork",
+                          "data/cache",
+                          "data/state",
+                          "data/backups",
+                          "logs/scrape-history",
+                          "logs/host-crash",
+                          "logs/host-exit",
+                          "backups/upgrades",
+                          ".upgrade"
+                      ],
+    "legacyPaths":  [
+                        "D:\\YeMan\\Steam大屏"
+                    ],
+    "generatedAt":  "2026-12-26T02:24:35.9482831+08:00",
+    "sourceBuild":  {
+                        "host":  "90908e2d674e223a84c2683968152c06fe6b36bbbfca1d1a8b439b9c8498b246",
+                        "worker":  "ee02acc7274bd23cb7c11ad624305ba3b0da54219938397fb09d9d86c830b723",
+                        "hostSources":  [
+                                            {
+                                                "path":  "CustomSteamLibrary/assets/custom-steam-library.ico",
+                                                "sha256":  "6bdea618684f30f5ec1d0b53bdab854aa3cbba00fd32ea551ba580d24cbc76af"
+                                            },
+                                            {
+                                                "path":  "deps/json/json.hpp",
+                                                "sha256":  "aa3b2db201305507022ad9780b758dacb1a247cd6aaeee420e150e38b5c07ccb"
+                                            },
+                                            {
+                                                "path":  "deps/webview2/build/native/include/WebView2.h",
+                                                "sha256":  "52174d99459f6c01927eb61671c22600e0aedbcdf59d38db36f52c32a6b55d61"
+                                            },
+                                            {
+                                                "path":  "deps/webview2/build/native/include/WebView2EnvironmentOptions.h",
+                                                "sha256":  "a83255409630e1bd99c6fa3b706c89bc4a2ce35a59e939f72119c57403e2bc2e"
+                                            },
+                                            {
+                                                "path":  "deps/webview2/build/native/x64/WebView2LoaderStatic.lib",
+                                                "sha256":  "89c6b872783b8f6c3cedbff618adb42082d455c615453ae10cfc753f1e8f25d8"
+                                            },
+                                            {
+                                                "path":  "native/custom-steam-library/build_host.bat",
+                                                "sha256":  "dccff93d419ba61a5633e51b67516ed1811389d5e193f7a740f949374bd11b97"
+                                            },
+                                            {
+                                                "path":  "native/custom-steam-library/custom_steam_library_config.h",
+                                                "sha256":  "a4cf4d37aef1ee9bd1b1afe15fa01deb46898e6addb49ef88ef6412770e03875"
+                                            },
+                                            {
+                                                "path":  "native/custom-steam-library/custom_steam_library_console_video.h",
+                                                "sha256":  "26369b7a9f880eb1707ddc215a58e2187d46ff7c0eb8cf577c04774d1e50801a"
+                                            },
+                                            {
+                                                "path":  "native/custom-steam-library/custom_steam_library_exclusions.h",
+                                                "sha256":  "fd993bac8e09cb7231676507813b0b0a97c9083a40c6725dfb1b455d21867890"
+                                            },
+                                            {
+                                                "path":  "native/custom-steam-library/custom_steam_library_identity_cache.h",
+                                                "sha256":  "eb800edb26156ea6dffb676b9259c65ca719e9dd9468524467f7fdb220e23ee4"
+                                            },
+                                            {
+                                                "path":  "native/custom-steam-library/custom_steam_library_inventory.h",
+                                                "sha256":  "581d85486b568569db777db42f4dc68c2911679dcc4661de1d2f8632ee85dd88"
+                                            },
+                                            {
+                                                "path":  "native/custom-steam-library/custom_steam_library_launch_binding.h",
+                                                "sha256":  "6c28a9e390d49d653e257902742835b55863d0f7d4309d8c3ccdcd8937d4ea36"
+                                            },
+                                            {
+                                                "path":  "native/custom-steam-library/custom_steam_library_launch_file.h",
+                                                "sha256":  "5d6024066d13332d5bf5c950d4606f9cbf87b863478f7472ac8aaf47d888eec2"
+                                            },
+                                            {
+                                                "path":  "native/custom-steam-library/custom_steam_library_logo.h",
+                                                "sha256":  "5d030a3268c5a00710d87f6af55119844c3cdba4a2969ae8ef143e6a430b4eee"
+                                            },
+                                            {
+                                                "path":  "native/custom-steam-library/custom_steam_library_network_policy.h",
+                                                "sha256":  "1868aa8619e3aeee827cbc0554e2e2ceb2b72bd9587b8abd8a24385f81dab423"
+                                            },
+                                            {
+                                                "path":  "native/custom-steam-library/custom_steam_library_opti_catalog.h",
+                                                "sha256":  "864f966377487db2c2deac81f3c23ee15bf3af4e83197a502af07234ceeaa83c"
+                                            },
+                                            {
+                                                "path":  "native/custom-steam-library/custom_steam_library_paths.h",
+                                                "sha256":  "c1954e8da66d58f5027b8a002b4246f363ebe15c29bfef287f25521a41168d9b"
+                                            },
+                                            {
+                                                "path":  "native/custom-steam-library/custom_steam_library_plan_receipt.h",
+                                                "sha256":  "69518f109ee83440df6e8c0a4d9f61a6441f2fea80e3e2852012e938fe5f2c5e"
+                                            },
+                                            {
+                                                "path":  "native/custom-steam-library/custom_steam_library_script_shortcut_index.h",
+                                                "sha256":  "f781952191d9a1d644ee0073316f2daf53e709c2df4578d78bfc8e6c164d070b"
+                                            },
+                                            {
+                                                "path":  "native/custom-steam-library/custom_steam_library_title_text.h",
+                                                "sha256":  "7c8f4b48674cdb3078bcd858f5b05077d26a0b3cfd2d4001f8bdb8338173add2"
+                                            },
+                                            {
+                                                "path":  "native/custom-steam-library/custom_steam_library_video_catalog.h",
+                                                "sha256":  "45981fc9a6f49af42d6a64da27c3f2923e56267c9ae4ffcaf03ae8f420f38e0d"
+                                            },
+                                            {
+                                                "path":  "native/custom-steam-library/custom_steam_library_ymcc_whitelist.h",
+                                                "sha256":  "cc0f60950b7e990a3a136dc3f9bd4a5a30e614ab4eabe95a71634b52ea3b4ff1"
+                                            },
+                                            {
+                                                "path":  "native/custom-steam-library/steam_shortcut_process_tree.h",
+                                                "sha256":  "ce8403f1ab0760aa490f7cc5a558a09c12eb9e3dd17b680d1b35e53fd160e216"
+                                            },
+                                            {
+                                                "path":  "native/custom-steam-library/workspace_host.cpp",
+                                                "sha256":  "2cd5c874128c25ecb5c0a136dc86df4dcf78390df0d188383ed6425327aa0e31"
+                                            },
+                                            {
+                                                "path":  "native/custom-steam-library/workspace_host.rc",
+                                                "sha256":  "176a7500df6f3d392b69401148cd413f540624c726d6fee748cb0576f4399fca"
+                                            },
+                                            {
+                                                "path":  "native/custom-steam-library/workspace_sleep_power.h",
+                                                "sha256":  "fc25e454ee8dd9cb22b1f3632956966a245b295e177d48f0aff26f1c8f2ddbdb"
+                                            },
+                                            {
+                                                "path":  "native/game_application_catalog.h",
+                                                "sha256":  "d4bac4d980dec136c7dfb9b34ef9547edcebee9e1283bcdb38cb22a09ae128ca"
+                                            },
+                                            {
+                                                "path":  "native/game_detection_blacklist_entries.h",
+                                                "sha256":  "b61a8789d364f2f46b851612c2aeebbef84d384f487b111e9937cd84b0272027"
+                                            },
+                                            {
+                                                "path":  "native/game_library_blacklist_entries.h",
+                                                "sha256":  "498292a515d355ca7b9e00f96eaf2a5e257f46fa38a8b0e19511d47d2c6b98de"
+                                            },
+                                            {
+                                                "path":  "native/game_rule_literal.h",
+                                                "sha256":  "f47dbaee4e473788145b2ed45158294c3976449e199ea5d7d41357f2b5a785ec"
+                                            },
+                                            {
+                                                "path":  "native/library_key_feedback.h",
+                                                "sha256":  "d27147452d3eef7c35cb6265c215686335b44a46299d2890b21f31eb9a9b2e12"
+                                            },
+                                            {
+                                                "path":  "native/opti_catalog_startup.h",
+                                                "sha256":  "760e996ed4c938f43e3e3c236e02744a127b4a6ccca4a867780b46ab93a6d9ba"
+                                            },
+                                            {
+                                                "path":  "native/power_source_channel.h",
+                                                "sha256":  "06336767a89a7a6eb0baaa2d1e02c98bddc54a1488b758a886660f8a830e1745"
+                                            },
+                                            {
+                                                "path":  "native/power_source_state.h",
+                                                "sha256":  "3d0b99904a21e979c54ce062500c3be822f99743bba574229e659e2ea7eef9d4"
+                                            },
+                                            {
+                                                "path":  "native/process_efficiency.h",
+                                                "sha256":  "434cd2e9b83e103f9d908e60c4507adea29eca06a63770644df1a733ccd89340"
+                                            },
+                                            {
+                                                "path":  "native/process_handle_inheritance.h",
+                                                "sha256":  "e6558200f01835d7a62ea3cdbe8863ebc995ac5c474af14a4f9985daa3db7747"
+                                            },
+                                            {
+                                                "path":  "native/process_inventory.h",
+                                                "sha256":  "f221ef34577c078f354683d5caa8934212b3f166a545cc0e02a76f9e9f8b2775"
+                                            },
+                                            {
+                                                "path":  "native/shared_game_media_capacity.h",
+                                                "sha256":  "3e09c9eb88c11526ad01509a2be5c96e58ce561fade2a242e1dd50963b32c69a"
+                                            },
+                                            {
+                                                "path":  "native/shared_game_media_download_queue.h",
+                                                "sha256":  "d4f3aa448d09e4af63baf12c79369d0f136ed9350a943ab71d41ddc8df8ebdd7"
+                                            },
+                                            {
+                                                "path":  "native/shared_game_media_download_resources.h",
+                                                "sha256":  "569b0663d551945fa566cae631f9445025ecc63091424dad3883cb345bf3e179"
+                                            },
+                                            {
+                                                "path":  "native/shared_game_media_download_worker.h",
+                                                "sha256":  "8d260d732f350e552314789e914b917395570162e0986d1a61db6686ca4599a7"
+                                            },
+                                            {
+                                                "path":  "native/shared_game_media_frame_probe.h",
+                                                "sha256":  "1488b527777e55050eaea64b4774dafe2febff4660da6e258357f5de36a2deb5"
+                                            },
+                                            {
+                                                "path":  "native/shared_game_media_hardware_video.h",
+                                                "sha256":  "eb10b779d8709be036937f3820831588f84f93786779a1ff5e90c304cc51abc4"
+                                            },
+                                            {
+                                                "path":  "native/shared_game_media_identity_worker.h",
+                                                "sha256":  "e176b8dff3abd9ccee8d8ea4b90e05e848332051f3a067040cc4e4fa84e9ad35"
+                                            },
+                                            {
+                                                "path":  "native/shared_game_media_playback30_deadline.h",
+                                                "sha256":  "f452402e1c9b90a07f2b0315b81ac9941604a7ea00be82930949e37d22678010"
+                                            },
+                                            {
+                                                "path":  "native/shared_game_media_playback30_job.h",
+                                                "sha256":  "1e986344a76d9a1ec72b4ca316d55102fa2aebd72a4f0f494ee76ddb54d42369"
+                                            },
+                                            {
+                                                "path":  "native/shared_game_media_power.h",
+                                                "sha256":  "c10309df5e1a10407d7e68328ced396678b28a4630b9cf8b4b9eca35c0e33b15"
+                                            },
+                                            {
+                                                "path":  "native/shared_game_media_shortcut.h",
+                                                "sha256":  "1e06f117c4d3e9cf0dfe003cbd0a63c505a5872772b41e740f631485e33e86f5"
+                                            },
+                                            {
+                                                "path":  "native/shared_game_media_video_hosts.h",
+                                                "sha256":  "391acf0a9c70a87ad910ba5a75a0267c19623e21948e3ce9ed1bcb66324c6433"
+                                            },
+                                            {
+                                                "path":  "native/shared_game_media_video_request.h",
+                                                "sha256":  "5561d1f0124b13d962619ca25bf781e5e31057b7b31d62507b9d9fc32e116528"
+                                            },
+                                            {
+                                                "path":  "native/shared_game_media.h",
+                                                "sha256":  "e8b8f8130e3986555624274055bd26b18ff279576ec8fc3730b480d53b6197d1"
+                                            },
+                                            {
+                                                "path":  "native/sleep_power_native_task.h",
+                                                "sha256":  "bfd73027570a6bd35a743365685e768ab6897d647a775f2a025a261dcfe54b5e"
+                                            },
+                                            {
+                                                "path":  "native/sleep_power_observation.h",
+                                                "sha256":  "94aa34c2a1a5ced402036753f0904671138535090212e92a4d8ac147640c438c"
+                                            },
+                                            {
+                                                "path":  "native/sleep_power_remote_client.h",
+                                                "sha256":  "09a13fb5487af5761aac6bffd7140a42ca5a206dcafadd3a72b2f4fc7e3ed14b"
+                                            },
+                                            {
+                                                "path":  "native/sleep_power_remote_contract.h",
+                                                "sha256":  "fc048e8870176a581451b45a4e1633ff24b1dfc868bae0955e69e41f5df6342c"
+                                            },
+                                            {
+                                                "path":  "native/sleep_power_remote_provider.h",
+                                                "sha256":  "3f89190fa24ee809bad331e78827c31830ea93e6e088b77a11fc17cba3a375c7"
+                                            },
+                                            {
+                                                "path":  "native/sleep_power_remote_transport.h",
+                                                "sha256":  "8270cf0c7be1e08ec53186e64811767b50af921e5cdb8416b006695f63c9abbe"
+                                            },
+                                            {
+                                                "path":  "native/sleep_power_revocation.h",
+                                                "sha256":  "6aa18249bf6f78ee08ccf1da26bdae31f62ef1283f2234c311096964c6abfa00"
+                                            },
+                                            {
+                                                "path":  "native/sleep_power_state.h",
+                                                "sha256":  "f70321afdce1ad43ce02cdcf8888a085868cea3fd1c2fde62de7c5cc22655ea9"
+                                            },
+                                            {
+                                                "path":  "native/steam_account_facts.h",
+                                                "sha256":  "04ea5b8371d87cb5793bc5c1589aaaf529fe084bdd1720f0aafeaf86f4240200"
+                                            },
+                                            {
+                                                "path":  "native/steam_client_action_channel.h",
+                                                "sha256":  "84aea75bc0a5049afb69fdc590524d0691086813fab8a15eb0f4bf3dc4c99333"
+                                            },
+                                            {
+                                                "path":  "native/steam_home_client_identity.h",
+                                                "sha256":  "be3e362478108248c973993b0e50706b519c7dfab32fe599e060531e7ee40c05"
+                                            },
+                                            {
+                                                "path":  "native/steam_information_client.h",
+                                                "sha256":  "c64b8a2e19468ea294da34e2068a780701de7fb1814800f241b318e4b0a1f31b"
+                                            },
+                                            {
+                                                "path":  "native/steam_installation_facts.h",
+                                                "sha256":  "56ee375277a5c7411f8e7adcc0ab7bdece710d57056ae6c6cbb8e71365724bdd"
+                                            },
+                                            {
+                                                "path":  "native/steam_listener_executor.h",
+                                                "sha256":  "1269d7c9d804042801fd13645ca7f3967519758c3f421f6a11afcba7d28f7fae"
+                                            },
+                                            {
+                                                "path":  "native/steam_offline_mutation_gate.h",
+                                                "sha256":  "ccc938d98f5280aad6adf981b229f6a77cd97967e2d14f3d179114a01e37dbdc"
+                                            },
+                                            {
+                                                "path":  "native/steam_process_discovery.h",
+                                                "sha256":  "0a80d8fc76302b8e479ea26369b31f7d5f7d89b2bf2d6bc61f562db346546544"
+                                            },
+                                            {
+                                                "path":  "native/steam_session_observer.h",
+                                                "sha256":  "caa603eb8485415bf1fe3738b9cbd688bbffd4bc63ea79f6568056498ea6fe52"
+                                            },
+                                            {
+                                                "path":  "native/steam_session_registry_watch.h",
+                                                "sha256":  "413e44b4e6db7dde4a9d4c5be54b60c6a627b9e45470da95577877b4c4c42806"
+                                            },
+                                            {
+                                                "path":  "native/steam_source_lease_contract.h",
+                                                "sha256":  "ef0024b741ff3f6f88668eb47e71c2e6d5ae31ecaf2674f517311b5719341c3d"
+                                            },
+                                            {
+                                                "path":  "native/steam_source_lease_transfer.h",
+                                                "sha256":  "84793ea1af944ddf0f66d929c87f6dea7acc71f99e612f8b3bd18a5364c018b6"
+                                            },
+                                            {
+                                                "path":  "native/steam_source_owner.h",
+                                                "sha256":  "f6fc33688b2decec03195da37db3b11a42be374ac82406f955c7b04b4555e666"
+                                            },
+                                            {
+                                                "path":  "native/steam_startup_capture_diagnostic.h",
+                                                "sha256":  "f5ab2963c533d732ae4099b8e413f67604ccd881c00fd1167bc1bb0cbeb250d7"
+                                            },
+                                            {
+                                                "path":  "native/steam_startup_window_facts.h",
+                                                "sha256":  "1faa6fe470bdf740c7e67cb9db56657249f811d5b344e65b2b445d56e7b2f153"
+                                            },
+                                            {
+                                                "path":  "native/steam_ui_epoch.h",
+                                                "sha256":  "a0d25f982d595d2cf375362939a90607359ed0340cb9651d46f9872e3f474dcc"
+                                            },
+                                            {
+                                                "path":  "native/steam_window_event_budget.h",
+                                                "sha256":  "4673ef780e1a2ee37a4ad1496c0157b9c4d59ac3bde0884b7f86f324b23e5c53"
+                                            },
+                                            {
+                                                "path":  "native/steamdeck_mouse_vdf.h",
+                                                "sha256":  "a7511e67b2f23c64e6ac0d390d67106f2b25429e2f1874ddd16893fe9570e099"
+                                            },
+                                            {
+                                                "path":  "native/webview_process_efficiency.h",
+                                                "sha256":  "1a55f47d23adcbaf630de30c03a1ed9537e03dd69d1ea2a862d6584a3fc7c767"
+                                            },
+                                            {
+                                                "path":  "native/worker_thread_name.h",
+                                                "sha256":  "c42dafca4d74774e234f32d476902e86c288da25581771d42abddbd4750c1094"
+                                            },
+                                            {
+                                                "path":  "tools/build-custom-steam-library-host.ps1",
+                                                "sha256":  "2d81aef8625e42c2d43902cae2d04627012d94cc0ba6a09a46068a23757d07d1"
+                                            },
+                                            {
+                                                "path":  "tools/custom_steam_library_build_guard.ps1",
+                                                "sha256":  "5f91e8ab7d1ecb55204040f6f48abbb5f434d916e76f694be045784abb232c24"
+                                            }
+                                        ],
+                        "workerSources":  [
+                                              {
+                                                  "path":  "CustomSteamLibrary/assets/custom-steam-library.ico",
+                                                  "sha256":  "6bdea618684f30f5ec1d0b53bdab854aa3cbba00fd32ea551ba580d24cbc76af"
+                                              },
+                                              {
+                                                  "path":  "deps/json/json.hpp",
+                                                  "sha256":  "aa3b2db201305507022ad9780b758dacb1a247cd6aaeee420e150e38b5c07ccb"
+                                              },
+                                              {
+                                                  "path":  "native/custom-steam-library/build_worker.bat",
+                                                  "sha256":  "e663ffd1855db0cf266d0cd8b0ab3da5c5a4dd6f8c7e337927bd91272c72b364"
+                                              },
+                                              {
+                                                  "path":  "native/custom-steam-library/custom_steam_library_config.h",
+                                                  "sha256":  "a4cf4d37aef1ee9bd1b1afe15fa01deb46898e6addb49ef88ef6412770e03875"
+                                              },
+                                              {
+                                                  "path":  "native/custom-steam-library/custom_steam_library_console_video.h",
+                                                  "sha256":  "26369b7a9f880eb1707ddc215a58e2187d46ff7c0eb8cf577c04774d1e50801a"
+                                              },
+                                              {
+                                                  "path":  "native/custom-steam-library/custom_steam_library_exclusions.h",
+                                                  "sha256":  "fd993bac8e09cb7231676507813b0b0a97c9083a40c6725dfb1b455d21867890"
+                                              },
+                                              {
+                                                  "path":  "native/custom-steam-library/custom_steam_library_identity_cache.h",
+                                                  "sha256":  "eb800edb26156ea6dffb676b9259c65ca719e9dd9468524467f7fdb220e23ee4"
+                                              },
+                                              {
+                                                  "path":  "native/custom-steam-library/custom_steam_library_inventory.h",
+                                                  "sha256":  "581d85486b568569db777db42f4dc68c2911679dcc4661de1d2f8632ee85dd88"
+                                              },
+                                              {
+                                                  "path":  "native/custom-steam-library/custom_steam_library_launch_binding.h",
+                                                  "sha256":  "6c28a9e390d49d653e257902742835b55863d0f7d4309d8c3ccdcd8937d4ea36"
+                                              },
+                                              {
+                                                  "path":  "native/custom-steam-library/custom_steam_library_launch_file.h",
+                                                  "sha256":  "5d6024066d13332d5bf5c950d4606f9cbf87b863478f7472ac8aaf47d888eec2"
+                                              },
+                                              {
+                                                  "path":  "native/custom-steam-library/custom_steam_library_logo.h",
+                                                  "sha256":  "5d030a3268c5a00710d87f6af55119844c3cdba4a2969ae8ef143e6a430b4eee"
+                                              },
+                                              {
+                                                  "path":  "native/custom-steam-library/custom_steam_library_network_policy.h",
+                                                  "sha256":  "1868aa8619e3aeee827cbc0554e2e2ceb2b72bd9587b8abd8a24385f81dab423"
+                                              },
+                                              {
+                                                  "path":  "native/custom-steam-library/custom_steam_library_opti_catalog.h",
+                                                  "sha256":  "864f966377487db2c2deac81f3c23ee15bf3af4e83197a502af07234ceeaa83c"
+                                              },
+                                              {
+                                                  "path":  "native/custom-steam-library/custom_steam_library_paths.h",
+                                                  "sha256":  "c1954e8da66d58f5027b8a002b4246f363ebe15c29bfef287f25521a41168d9b"
+                                              },
+                                              {
+                                                  "path":  "native/custom-steam-library/custom_steam_library_plan_receipt.h",
+                                                  "sha256":  "69518f109ee83440df6e8c0a4d9f61a6441f2fea80e3e2852012e938fe5f2c5e"
+                                              },
+                                              {
+                                                  "path":  "native/custom-steam-library/custom_steam_library_script_shortcut_index.h",
+                                                  "sha256":  "f781952191d9a1d644ee0073316f2daf53e709c2df4578d78bfc8e6c164d070b"
+                                              },
+                                              {
+                                                  "path":  "native/custom-steam-library/custom_steam_library_title_text.h",
+                                                  "sha256":  "7c8f4b48674cdb3078bcd858f5b05077d26a0b3cfd2d4001f8bdb8338173add2"
+                                              },
+                                              {
+                                                  "path":  "native/custom-steam-library/custom_steam_library_video_catalog.h",
+                                                  "sha256":  "45981fc9a6f49af42d6a64da27c3f2923e56267c9ae4ffcaf03ae8f420f38e0d"
+                                              },
+                                              {
+                                                  "path":  "native/custom-steam-library/custom_steam_library_ymcc_whitelist.h",
+                                                  "sha256":  "cc0f60950b7e990a3a136dc3f9bd4a5a30e614ab4eabe95a71634b52ea3b4ff1"
+                                              },
+                                              {
+                                                  "path":  "native/custom-steam-library/steam_artwork_lab.cpp",
+                                                  "sha256":  "17b889f391e1c268a958c649b08511099b3574caf56208fdf79f83065115c76b"
+                                              },
+                                              {
+                                                  "path":  "native/custom-steam-library/steam_artwork_lab.rc",
+                                                  "sha256":  "57216faf2a17d8b6bf83cc0bc305212694544233c5057bcd1f6b33c5f073f3fa"
+                                              },
+                                              {
+                                                  "path":  "native/custom-steam-library/steam_shortcut_process_tree.h",
+                                                  "sha256":  "ce8403f1ab0760aa490f7cc5a558a09c12eb9e3dd17b680d1b35e53fd160e216"
+                                              },
+                                              {
+                                                  "path":  "native/custom-steam-library/workspace_sleep_power.h",
+                                                  "sha256":  "fc25e454ee8dd9cb22b1f3632956966a245b295e177d48f0aff26f1c8f2ddbdb"
+                                              },
+                                              {
+                                                  "path":  "native/game_application_catalog.h",
+                                                  "sha256":  "34fc21ae924e352c182f29c101e9f54740c31ed2174ccf4b43a03d37c1177a8b"
+                                              },
+                                              {
+                                                  "path":  "native/game_detection_blacklist_entries.h",
+                                                  "sha256":  "31bcabfabdb1c037dc09cac0a93a713551b32f8d0b3c978fe58c0d384718b71e"
+                                              },
+                                              {
+                                                  "path":  "native/game_library_blacklist_entries.h",
+                                                  "sha256":  "498292a515d355ca7b9e00f96eaf2a5e257f46fa38a8b0e19511d47d2c6b98de"
+                                              },
+                                              {
+                                                  "path":  "native/game_rule_file_guard.h",
+                                                  "sha256":  "dcd2f9850ffc484f137440f1f10c0ccad7d668b7e010ecc820505c0b6c780553"
+                                              },
+                                              {
+                                                  "path":  "native/game_rule_literal.h",
+                                                  "sha256":  "f47dbaee4e473788145b2ed45158294c3976449e199ea5d7d41357f2b5a785ec"
+                                              },
+                                              {
+                                                  "path":  "native/power_source_state.h",
+                                                  "sha256":  "3d0b99904a21e979c54ce062500c3be822f99743bba574229e659e2ea7eef9d4"
+                                              },
+                                              {
+                                                  "path":  "native/process_efficiency.h",
+                                                  "sha256":  "434cd2e9b83e103f9d908e60c4507adea29eca06a63770644df1a733ccd89340"
+                                              },
+                                              {
+                                                  "path":  "native/process_handle_inheritance.h",
+                                                  "sha256":  "e6558200f01835d7a62ea3cdbe8863ebc995ac5c474af14a4f9985daa3db7747"
+                                              },
+                                              {
+                                                  "path":  "native/shared_game_media.h",
+                                                  "sha256":  "e8b8f8130e3986555624274055bd26b18ff279576ec8fc3730b480d53b6197d1"
+                                              },
+                                              {
+                                                  "path":  "native/shared_game_media_capacity.h",
+                                                  "sha256":  "3e09c9eb88c11526ad01509a2be5c96e58ce561fade2a242e1dd50963b32c69a"
+                                              },
+                                              {
+                                                  "path":  "native/shared_game_media_frame_probe.h",
+                                                  "sha256":  "1488b527777e55050eaea64b4774dafe2febff4660da6e258357f5de36a2deb5"
+                                              },
+                                              {
+                                                  "path":  "native/shared_game_media_power.h",
+                                                  "sha256":  "c10309df5e1a10407d7e68328ced396678b28a4630b9cf8b4b9eca35c0e33b15"
+                                              },
+                                              {
+                                                  "path":  "native/steam_home_client_identity.h",
+                                                  "sha256":  "be3e362478108248c973993b0e50706b519c7dfab32fe599e060531e7ee40c05"
+                                              },
+                                              {
+                                                  "path":  "native/steam_information_client.h",
+                                                  "sha256":  "c64b8a2e19468ea294da34e2068a780701de7fb1814800f241b318e4b0a1f31b"
+                                              },
+                                              {
+                                                  "path":  "native/steam_installation_facts.h",
+                                                  "sha256":  "56ee375277a5c7411f8e7adcc0ab7bdece710d57056ae6c6cbb8e71365724bdd"
+                                              },
+                                              {
+                                                  "path":  "native/steam_offline_mutation_gate.h",
+                                                  "sha256":  "ccc938d98f5280aad6adf981b229f6a77cd97967e2d14f3d179114a01e37dbdc"
+                                              },
+                                              {
+                                                  "path":  "native/steam_startup_window_facts.h",
+                                                  "sha256":  "1faa6fe470bdf740c7e67cb9db56657249f811d5b344e65b2b445d56e7b2f153"
+                                              },
+                                              {
+                                                  "path":  "native/steamdeck_mouse_vdf.h",
+                                                  "sha256":  "a7511e67b2f23c64e6ac0d390d67106f2b25429e2f1874ddd16893fe9570e099"
+                                              },
+                                              {
+                                                  "path":  "tools/build-custom-steam-library-worker.ps1",
+                                                  "sha256":  "414d89e25b80dc90ffc7a9910e3a5af2bf2f1d45faaca69e29c70a1ae7db4e7e"
+                                              },
+                                              {
+                                                  "path":  "tools/custom_steam_library_build_guard.ps1",
+                                                  "sha256":  "5f91e8ab7d1ecb55204040f6f48abbb5f434d916e76f694be045784abb232c24"
+                                              }
+                                          ]
+                    },
+    "files":  [
+                  "CustomSteamLibrary.exe",
+                  "SteamArtworkLab.exe",
+                  "run-workspace.bat",
+                  "assets\\custom-steam-library.ico",
+                  "workspace-ui\\index.html",
+                  "workspace-ui\\app.js",
+                  "workspace-ui\\styles.css",
+                  "workspace-ui\\controller-keys.css",
+                  "CUSTOM-STEAM-LIBRARY-INTEGRATION-CONTRACT.md",
+                  "SEPARATION-TASK-CUSTOM-STEAM-LIBRARY.md",
+                  "CUSTOM-STEAM-LIBRARY-UPGRADE-CONTRACT.md"
+              ],
+    "fileIndex":  [
+                      {
+                          "path":  "workspace-ui/controller-keys.css",
+                          "bytes":  1524,
+                          "sha256":  "1230201c42fa5d7497f8711197c83b9425300e2460268650e70ed13c4fc02b95"
+                      },
+                      {
+                          "path":  "CustomSteamLibrary.exe",
+                          "bytes":  3996160,
+                          "sha256":  "90908e2d674e223a84c2683968152c06fe6b36bbbfca1d1a8b439b9c8498b246"
+                      },
+                      {
+                          "path":  "SteamArtworkLab.exe",
+                          "bytes":  4062208,
+                          "sha256":  "ee02acc7274bd23cb7c11ad624305ba3b0da54219938397fb09d9d86c830b723"
+                      },
+                      {
+                          "path":  "run-workspace.bat",
+                          "bytes":  597,
+                          "sha256":  "8de9f08333a6748df5812f8b8f2f54cf305741773e7ee8246a44a2f2ab7784ce"
+                      },
+                      {
+                          "path":  "assets/custom-steam-library.ico",
+                          "bytes":  125864,
+                          "sha256":  "6bdea618684f30f5ec1d0b53bdab854aa3cbba00fd32ea551ba580d24cbc76af"
+                      },
+                      {
+                          "path":  "workspace-ui/index.html",
+                          "bytes":  26313,
+                          "sha256":  "f9873bc481d60b264f9560864476cf0b76038541b5ce9e29628826c1f03e320a"
+                      },
+                      {
+                          "path":  "workspace-ui/app.js",
+                          "bytes":  558090,
+                          "sha256":  "18552c062cc8e0252bb6cf755832c7efb4abaf7ef0a1d8dafafa6407e44fbb58"
+                      },
+                      {
+                          "path":  "workspace-ui/styles.css",
+                          "bytes":  98921,
+                          "sha256":  "45476b5dbf99ddcfc7b6210d00d662c9244500b670faceb74d010475cec81a54"
+                      },
+                      {
+                          "path":  "CUSTOM-STEAM-LIBRARY-INTEGRATION-CONTRACT.md",
+                          "bytes":  6306,
+                          "sha256":  "9dc62f94e6b44b493e8499b854578fb5bd62e8b198f3b658c646eda5b73a983e"
+                      },
+                      {
+                          "path":  "SEPARATION-TASK-CUSTOM-STEAM-LIBRARY.md",
+                          "bytes":  55818,
+                          "sha256":  "b7a624d7640e2490f754cbf321a200cca69631d637fae7303c3c8bf5c1c2ebcb"
+                      },
+                      {
+                          "path":  "CUSTOM-STEAM-LIBRARY-UPGRADE-CONTRACT.md",
+                          "bytes":  11787,
+                          "sha256":  "3881bc74fbd28d7ac7f615a7199f49ece822e82c0d5732452e1c79783244e744"
+                      }
+                  ],
+    "backgroundMediaProtocol":  1,
+    "backgroundSharedSleepProtocol":  1,
+    "backgroundCatalogProtocol":  1,
+    "backgroundIdentityProtocol":  1,
+    "backgroundSteamSourceProtocol":  1,
+    "backgroundVideoQualityPolicy":  3,
+    "backgroundManualProtocol":  1,
+    "backgroundVideoSelectionProtocol":  1,
+    "backgroundPlayback30Protocol":  1
 }

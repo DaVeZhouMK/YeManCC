@@ -909,7 +909,7 @@ async function main() {
     assert.equal(retryCurrentCcd.value, false);
     assert.equal(await selectCcdMode(0), false);
     assert.deepEqual(modes, [2, 2, 0]);
-  } else if (scenario === 'field-receipts' || scenario === 'field-selection') {
+  } else if (scenario === 'field-receipts' || scenario === 'field-selection' || scenario === 'field-startup') {
     // Only a projected JSON topology and the same writer's managed sweeps.
     // Never read a live log, settings file, or execute an archived command.
     const { topology, receipts } = JSON.parse(readFileSync(0, 'utf8'));
@@ -917,8 +917,10 @@ async function main() {
     assert.equal(topology.capability, 'cpu.ccd');
     assert.equal(topology.lease.active, false);
     replayTopology = topology;
-    await refreshCcdRuntime();
-    assert.equal(ccdState.capability?.available, true);
+    const startup = scenario === 'field-startup';
+    if (startup) assert.equal(receipts.length, 1, 'one startup per writer');
+    else await refreshCcdRuntime();
+    if (!startup) assert.equal(ccdState.capability?.available, true);
     let last = 0, previousGeneration = 0;
     const transitions: number[] = [];
     for (const row of receipts) {
@@ -927,14 +929,27 @@ async function main() {
         assert.ok(topology[key]);
         assert.equal(row[key], topology[key]);
       }
-      assert.equal(row.origin, 'unspecified');
+      assert.equal(row.origin, startup ? 'startup-restore' : 'unspecified');
       assert.equal(row.generation, ++previousGeneration);
       assert.equal(row.applicationState, 'pending');
       assert.equal(row.applied, false);
       assert.ok(Number.isInteger(row.mode) && row.mode >= 0 && row.mode <= topology.l3Domains);
       replayReceipt = row;
       const before = modes.length;
-      if (scenario === 'field-receipts') {
+      if (startup) {
+        assert.equal(row.mode, existing);
+        await restoreRememberedCcdMode(() => true);
+        await restoreRememberedCcdMode(() => true);
+        assert.deepEqual(origins, ['startup-restore']);
+        assert.deepEqual(modes, [existing]);
+        assert.equal(ccdState.savedMode, existing);
+        assert.equal(ccdState.mode, existing);
+        assert.equal(ccdState.receipt?.applicationState, 'pending');
+        assert.equal(row.affected.attempted, row.affected.verified + row.affected.openFailed + row.affected.setFailed);
+        assert.equal(managedCcdVerified(ccdState.receipt), row.affected.setFailed === 0);
+        assert.equal(retryCurrentCcd.value, row.affected.setFailed !== 0);
+        assert.equal(settingsWriteAttempts, 0);
+      } else if (scenario === 'field-receipts') {
         const result = await setCcdMode(row.mode, undefined, undefined, ccdState.capability);
         assert.equal(result.ok, true, result.msg);
         assert.equal(result.receipt?.applicationState, 'pending');

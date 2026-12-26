@@ -12,6 +12,9 @@
 #include "windows.h"
 #include "json.hpp"
 #include "input_frame_submission.h"
+#include "sony_dual_surface.h"
+// Private Host epoch storage for the extracted transport retirement branch.
+namespace ymcc::sonydual { inline std::uint64_t padClickHost{}; }
 #include "touch_haptic_dispatch.h"
 #include "game_feedback_receipt.h"
 #include "windows_motion_submission.h"

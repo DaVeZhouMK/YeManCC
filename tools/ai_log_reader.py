@@ -2135,6 +2135,53 @@ def system_xinput_disconnected_slots_projection(value):
     return {'state': 'restored', 'fields': fields}
 
 
+def mouse_publication_digest(row):
+    """Private equality key for a decoded Native publication, not a raw-line locator."""
+    return hashlib.sha256(json.dumps(row,sort_keys=True,ensure_ascii=True,separators=(',',':')).encode('ascii')).digest()
+
+
+def mouse_isolation_snapshot(row):
+    # Policy and isolation are sampled separately. A missing request
+    # object differs from a retained request whose input has retired.
+    supported='desktopIsolationTrialSupported'
+    field='desktopIsolationRequestInput'
+    extras=('SequenceV1','RequestPower','RequestStartedTick','VisibilityStarted','RefreshTick','ReconnectFlags',
+            'ExternalLoan','StartupRetrySpent','RootReturnedTick','ResumeTick')
+    if row.get(supported) is not True or field not in row or row[field] is None:
+        if any('desktopIsolation'+name in row for name in extras):
+            return 'conflict'
+        if supported not in row:
+            return 'unreported' if field not in row else 'unqualified'
+        if row[supported] is False:
+            return 'unsupported' if field not in row else 'conflict'
+        if row[supported] is not True:
+            return 'invalid'
+        return 'no-request' if field in row else 'missing-input'
+    value=row[field]
+    if type(value) is not int:
+        return 'invalid'
+    return {-3:'yielding',-2:'stopping',-1:'retired',0:'waiting',1:'fresh',2:'output-claimed'}.get(value,'unknown-value')
+
+
+def mouse_observer_identity(row,stamp,isolation):
+    # The observer reads a separate request pointer after the policy
+    # decision. Neither a policy sequence nor elapsed time identifies it.
+    if 'requestSequence' not in stamp:
+        return 'unexpected-field' if 'desktopIsolationSequenceV1' in row else 'not-applicable'
+    if isolation=='no-request':
+        return 'no-observed-request'
+    if isolation not in ('yielding','stopping','retired','waiting','fresh','output-claimed'):
+        return 'unqualified'
+    if 'desktopIsolationSequenceV1' not in row:
+        return 'unreported'
+    seq,power=row['desktopIsolationSequenceV1'],row.get('desktopIsolationRequestPower')
+    if not all(type(v) is int and 0<v<1<<64 for v in (seq,power)):
+        return 'invalid'
+    if power!=stamp['requestPowerGeneration']:
+        return 'different-power'
+    return 'same-key' if seq==stamp['requestSequence'] else 'different-sequence'
+
+
 def mouse_backend_defaults_projection(value):
     marker = 'mouseBackendDefaultsV1'
     if not isinstance(value, dict) or value.get('event') != 'mouse-mode-context' or marker not in value:
@@ -2773,6 +2820,29 @@ def neptune_not_ready_axes(receipt):
     return dict(state='finite',axisSha256=hashlib.sha256(raw).hexdigest())
 
 
+def neptune_capture_carrier(entries):
+    sizes=[entry.file_size for entry in entries if entry.filename in NEPTUNE_CAPTURE_FILES]
+    return 'present' if any(sizes) else 'empty' if sizes else 'missing'
+
+
+def neptune_input_blocker(sample,eligible,partial,carrier,axis_state):
+    # Use only after comparison was withheld. Never turn absent evidence
+    # into a claim about physical sample loss.
+    if sample['state']!='finite':
+        return 'invalid-status-axes'
+    if not eligible:
+        return 'unqualified-status'
+    if partial:
+        return 'partial'
+    if carrier=='missing':
+        return 'no-capture-carrier'
+    if carrier=='empty':
+        return 'empty-capture-carrier'
+    return {'invalidAxes':'invalid-axes','conflictingAxes':'conflicting-axes',
+            'noRetainedKey':'no-retained-key','captureOnlyAfterStart':'only-after-start',
+            'missingAxes':'key-without-axes','indexUnavailable':'index-limit'}.get(axis_state,'unverified-capture')
+
+
 def compare_neptune_input(sample,axes):
     if sample['state']!='finite' or not isinstance(axes,bytes):
         return 'not-compared'
@@ -2854,6 +2924,7 @@ SAMPLE_CONTEXT_SCOPE = ('Export-writer samples through export start. Prefix coun
                         'are subsets of refreshRows, not additional samples. Revision is a shared hint. '
                         'configRowsV1 validates configuration independently of the refresh marker. missingValidPrefix '
                         'counts samples before the first valid configuration and overlaps absent and invalidConfig. '
+                        'deckObservation compares the two same-row sample flags for neptune-hid independently of text validity. '
                         'Matrix-only rows retain recipe metadata, not selector history, provider binding or configuration. '
                         'No backfill across files, setting-change or delivery inference.')
 
@@ -3115,8 +3186,68 @@ _DECK_REFRESH_REASONS={'cadence':'refreshCadence','revision':'refreshRevision',
                        'clock-regression':'refreshClockRegression','gap':'refreshGap'}
 
 
+def deck_observation_state(row):
+    # Optional for older rows: an absent corroborator is not a contradiction.
+    matrix=row.get('hcMatrixCandidate')
+    cap=matrix.get('motionCapability') if isinstance(matrix,dict) else None
+    motion=row.get('controllerMotion')
+    if (('controllerMotion' in row and not isinstance(motion,dict)) or
+            ('hcMatrixCandidate' in row and not isinstance(matrix,dict)) or
+            (isinstance(matrix,dict) and 'motionCapability' in matrix and not isinstance(cap,dict)) or
+            (isinstance(cap,dict) and 'controllerSampleObserved' in cap and type(cap['controllerSampleObserved']) is not bool) or
+            (isinstance(motion,dict) and 'sampleObserved' in motion and type(motion['sampleObserved']) is not bool)):
+        return 'Invalid'
+    if (not isinstance(cap,dict) or 'controllerSampleObserved' not in cap or
+            not isinstance(motion,dict) or 'sampleObserved' not in motion):
+        return 'Incomplete'
+    if cap['controllerSampleObserved']!=motion['sampleObserved']:
+        return 'Conflict'
+    return 'BothTrue' if motion['sampleObserved'] else 'BothFalse'
+
+
+def deck_observation_fault(row):
+    # Same-row evidence only. Carry the fault into both duplicate fingerprints
+    # so a clean copy cannot hide a conflicting copy from another rotation.
+    state=deck_observation_state(row)
+    if state=='Invalid':
+        return 'invalid-flags'
+    if state=='Conflict':
+        return 'conflict'
+    return None
+
+
+def deck_missing_selection(row):
+    motion=row.get('controllerMotion')
+    if not isinstance(motion,dict):
+        return None
+    if 'missingSelectionV1' not in motion:
+        return ('unreported' if motion.get('calibrationOwner')=='neptune-session'
+                and motion.get('sampleObserved') is False else None)
+    reason=motion['missingSelectionV1']
+    if reason not in NEPTUNE_NO_SNAPSHOT_REASONS:
+        return 'invalid'
+    if (row.get('kind')!='sample' or row.get('inputSource')!='neptune-hid' or
+            motion.get('calibrationOwner')!='neptune-session' or
+            _neptune_sample_flags(motion)!='no-snapshot' or deck_observation_fault(row)):
+        return 'conflict'
+    return reason
+
+
 def observe_sample_context(counts,row,recipe_state=None):
     counts['samples']+=1
+    matrix=row.get('hcMatrixCandidate')
+    cap=matrix.get('motionCapability') if isinstance(matrix,dict) else None
+    if isinstance(cap,dict) and 'deckTextV1' in cap:
+        from input_capture_recipe import expand_sample_capability
+        counts['deckTextRows' if expand_sample_capability(row) is not None else 'invalidDeckTextRows']+=1
+    if row.get('inputSource')=='neptune-hid':
+        counts['deckObservation'+deck_observation_state(row)]+=1
+        reason=deck_missing_selection(row)
+        if reason is not None:
+            counts['deckMissingSelection:'+reason]+=1
+    if isinstance(row.get('event'),dict) and 'deckZeroAxesV1' in row['event']:
+        from input_capture_recipe import expand_sample_event
+        counts['deckZeroAxesRows' if expand_sample_event(row) is not None else 'invalidDeckZeroAxesRows']+=1
     for field in ('testLaneConfig','hcSelectorCandidate'):
         if isinstance(row.get(field),dict) and row[field]:
             counts[field]+=1
@@ -3237,7 +3368,7 @@ def controller_motion_key(row):
     m = row.get('controllerMotion')
     if not isinstance(m,dict) or m.get('calibrationOwner')!='neptune-session':
         return None
-    flags=_neptune_sample_flags(m)
+    flags=deck_observation_fault(row) or _neptune_sample_flags(m)
     if flags=='conflict':
         return 'conflictingFlags'
     if flags=='invalid-flags':
@@ -3273,10 +3404,26 @@ NEPTUNE_SEQUENCE_SCOPE = ('Through export start, same writer, power, raw generat
                           'Other sequences are context only, never matches. Counts are rows, not packets or admission.')
 
 
+def neptune_frame_omission(row):
+    # Caller binds the stable Deck frame and writer. Never echo arbitrary text.
+    source=row.get('source')
+    if not isinstance(source,dict) or 'neptuneReadOmissionV1' not in source:
+        return None
+    value=source['neptuneReadOmissionV1']
+    if ('neptuneReadV1' in source or type(source.get('admittedMask')) is not int
+            or source['admittedMask']!=0 or source.get('live') is not True
+            or type(row.get('formatVersion')) is not int or row['formatVersion']!=2
+            or value not in ('no-revision','motion-unobserved','no-tick','after-observation')):
+        return 'invalid'
+    return 'omitted:'+value
+
+
 def neptune_frame_read_key(row):
     # Read-side candidate only. Caller verifies the Domain writer and lane.
     source=row.get('source')
     if not isinstance(source,dict):
+        return None
+    if 'neptuneReadOmissionV1' in source:
         return None
     values=source.get('neptuneReadV1')
     if not isinstance(values,list) or len(values)!=4:
@@ -3325,16 +3472,23 @@ def neptune_read_clock(row):
     return 'restored' if restored else 'inline'
 
 
-def neptune_status_read_clock(row,clock,status_tick):
+def neptune_status_read_clock(row,clock,status_tick,bus=None):
     # Only after matching the selected BUS identity. The status observes an
     # existing snapshot; its later frame can be logged after the status.
     # Keep standalone frame clocks independent of status availability.
+    if bus is not None and bus['state'] not in ('reported','unreported'):
+        return 'invalidStatusClock'
     if clock not in ('inline','restored','ageUnreported'):
         return clock
     source=row['source']
     # neptune_read_clock validated either an inline end or the equal-tick copy.
     end=source.get('readCompletedTick',source['readStartedTick'])
-    return 'completedAfterStatus' if end>status_tick else clock
+    if end>status_tick:
+        return 'completedAfterStatus'
+    if bus is not None and bus['state']=='reported' and (
+            source['readStartedTick']!=bus['readStartedTick'] or end!=bus['readCompletedTick']):
+        return 'readClockConflict'
+    return clock
 
 
 def neptune_source_relation(marked, observed, selected):
@@ -3347,6 +3501,16 @@ def neptune_source_relation(marked, observed, selected):
     return 'same' if observed == selected else 'different'
 
 
+def neptune_no_sample_key(row):
+    # Structural identity only. The caller must bind the status writer, route,
+    # timing and reason. A competing claim is not a positive sample witness.
+    key=row.get('neptuneNoSampleReadV1')
+    if (isinstance(key,list) and len(key)==3 and
+            all(type(v) is int and 0<v<1<<64 for v in key)):
+        return tuple(key)
+    return None
+
+
 def selected_frame_read(receipt):
     if 'frameReadV1' not in receipt:
         return dict(state='unreported')
@@ -3354,6 +3518,40 @@ def selected_frame_read(receipt):
     if not isinstance(key,dict) or not all(type(key.get(k)) is int and 0<key[k]<2**64 for k in ('attempt','topology')):
         return dict(state='invalid')
     return dict(state='reported',attempt=key['attempt'],topology=key['topology'])
+
+
+def neptune_stamp_relation(start,end,captured):
+    # The current Deck path copies deckRead.tick to both endpoints. Compare
+    # reported values only: no latency, ordering within a tick, or causal claim.
+    if not all(type(n) is int and 0<n<1<<64 for n in (start,end,captured)) or end<start:
+        return 'unqualified'
+    if start==end==captured:
+        return 'both-equal-capture'
+    if captured<start:
+        return 'capture-before-window'
+    if captured>end:
+        return 'capture-after-window'
+    return 'capture-in-nonzero-window'
+
+
+def selected_bus_clock(receipt,status_tick):
+    """For a selected Neptune receipt only. No frame lookup or clock synthesis."""
+    if 'busTicksV1' not in receipt:
+        return dict(state='unreported')
+    ticks=receipt['busTicksV1']
+    if (not isinstance(ticks,list) or len(ticks)!=2
+            or not all(type(t) is int and 0<t<1<<64 for t in ticks)):
+        return dict(state='invalid')
+    if (selected_frame_read(receipt)['state']!='reported'
+            or type(receipt.get('powerGeneration')) is not int or not 0<receipt['powerGeneration']<1<<64
+            or type(status_tick) is not int or not 0<status_tick<1<<64):
+        return dict(state='unqualified')
+    start,end=ticks
+    if not start<=end<=status_tick:
+        return dict(state='out-of-order')
+    return dict(state='reported',readStartedTick=start,readCompletedTick=end,
+                captureRelationV1=neptune_stamp_relation(start,end,receipt.get('capturedTickMs')),
+                readSpanMs=end-start,completionToStatusMs=status_tick-end)
 
 
 def motion_trigger_gate(row):
@@ -3421,6 +3619,21 @@ def gyro_host_binding(row):
     return value
 
 
+NEPTUNE_NO_SNAPSHOT_REASONS = (
+    'frame-unavailable','frame-ineligible','context-unstable','revision-unavailable',
+    'provider-mismatch','motion-unobserved','submission-check-rejected')
+
+
+def gyro_route_conflict(row):
+    # Native emits a non-null Windows view only outside controller routes.
+    # Windows sequence counters and ages alone are shared with Neptune.
+    return row.get('windowsView') is not None and (
+        row.get('sourceFamily')=='neptune-hid' or row.get('neptuneSampleCurrent') is True or
+        row.get('neptuneReceiptV1') is not None or
+        row.get('sequenceScopeV1')=='windows-counters-only;neptuneReceiptV1-for-selected-sample' or
+        row.get('neptuneSelectionV1')=='current' or row.get('neptuneSelectionV1') in NEPTUNE_NO_SNAPSHOT_REASONS)
+
+
 def neptune_status_shape(row):
     # Qualify the same row before interpreting its optional branch labels.
     # Legacy rows without a receipt do not identify an IMU sample.
@@ -3428,15 +3641,15 @@ def neptune_status_shape(row):
     receipt=row.get('neptuneReceiptV1')
     label=row.get('neptuneSelectionV1')
     tick=row.get('sampleTickMs')
+    if gyro_route_conflict(row):
+        return 'route-conflict'
     if ('sequenceScopeV1' in row and
             row['sequenceScopeV1']!='windows-counters-only;neptuneReceiptV1-for-selected-sample'):
         return 'invalid-scope'
     if type(current) is not bool:
         return 'unreported' if 'neptuneSampleCurrent' not in row and receipt is None else 'invalid-selection'
     if not current:
-        if receipt is not None or ('neptuneSelectionV1' in row and label not in
-                ('frame-unavailable','frame-ineligible','context-unstable','revision-unavailable',
-                 'provider-mismatch','motion-unobserved','submission-check-rejected')):
+        if receipt is not None or ('neptuneSelectionV1' in row and label not in NEPTUNE_NO_SNAPSHOT_REASONS):
             return 'invalid-selection'
         return 'no-current-sample'
     if 'neptuneSelectionV1' in row and label!='current':
@@ -3473,9 +3686,7 @@ def neptune_pair_gate(row):
     if (row.get('sourceFamily')!='neptune-hid' or row.get('neptuneSampleCurrent') is not selected or
             row.get('processorReady') is not processed or
             (selected and row.get('neptuneSelectionV1')!='current') or
-            (not selected and row.get('neptuneSelectionV1') not in ('frame-unavailable','frame-ineligible',
-                'context-unstable','revision-unavailable','provider-mismatch','motion-unobserved',
-                'submission-check-rejected'))):
+            (not selected and row.get('neptuneSelectionV1') not in NEPTUNE_NO_SNAPSHOT_REASONS)):
         return 'conflict'
     return gate
 
@@ -3786,6 +3997,34 @@ class GyroAdmissionWindow:
     def has_marker(self,gaps):
         return bool(self.counts['marked'] or gaps['markedAliasRows'])
 
+    def retained_intervals(self,summary,end):
+        """Only adjacent ordinals of a validated writer, not physical line neighbors."""
+        if (summary.get('state')!='observed' or self.counts['saturated']
+                or summary['uniqueThroughStart']<2):
+            return None
+        counts=collections.Counter()
+        longest=None
+        previous=None
+        for n in sorted(self.index):
+            tick=self.index[n][1]
+            if tick>end:
+                break
+            if previous is not None:
+                if n!=previous+1:
+                    counts['ordinalGap']+=1
+                else:
+                    delta=tick-self.index[previous][1]
+                    counts['under1s' if delta<1000 else '1toUnder2s' if delta<2000 else 'atLeast2s']+=1
+                    if longest is None or delta>longest['deltaMs']:
+                        longest=dict(deltaMs=delta,before=self._locator(previous,self.index[previous]),
+                                     after=self._locator(n,self.index[n]))
+            previous=n
+        result=dict(counts=dict(counts),scope='Distinct retained writer ordinals through export start. '
+                    'Gap brackets are not measured as consecutive intervals. Not IMU rate or delivery.')
+        if longest is not None:
+            result['longestConsecutive']=longest
+        return result
+
     def queue_boundary(self,summary,queue,end):
         # Native stamps each row BEFORE incrementing the admission counter;
         # export reads that counter BEFORE stamping the queue snapshot.
@@ -3803,7 +4042,8 @@ class GyroAdmissionWindow:
                 self.counts['unqualified'] or self.counts['legacy'] or not self.index):
             return dict(state='unqualified-admissions')
         groups={}
-        for n in sorted(self.index):
+        ordered=sorted(self.index)
+        for n in ordered:
             entry=self.index[n]
             stamp=entry[1]
             observed=n<=due
@@ -3813,7 +4053,28 @@ class GyroAdmissionWindow:
             if label not in groups:
                 groups[label]=dict(ordinals=0,first=self._locator(n,entry))
             groups[label]['ordinals']+=1
-        return dict(state='clock-conflict' if 'counted-after-tick-conflict' in groups else 'compared',
+        conflict='counted-after-tick-conflict' in groups
+        extra={}
+        if not conflict and 'gyroLastGateOffOrdinalV1' in queue:
+            off=queue['gyroLastGateOffOrdinalV1']
+            if type(off) is not int or not 0<=off<=due:
+                return dict(state='unqualified-snapshot')
+            view=extra['lastGateOffV1']=dict(ordinal=off,
+                scope='Last reported off-gate observation before admission. Not an append decision or cause of a gap.')
+            if not off:
+                view['state']='not-observed'
+            elif off in self.index:
+                view.update(state='retained',row=self._locator(off,self.index[off]))
+            elif ordered[0]<off<ordered[-1]:
+                from bisect import bisect_left
+                pos=bisect_left(ordered,off)
+                left,right=ordered[pos-1],ordered[pos]
+                view.update(state='interior-through-start' if self.index[right][1]<=end else
+                            'bracket-after-start' if self.index[left][1]>end else 'bracket-crosses-start',
+                            before=self._locator(left,self.index[left]),after=self._locator(right,self.index[right]))
+            else:
+                view['state']='outside-retained-range'
+        return dict(state='clock-conflict' if conflict else 'compared',**extra,
                     snapshotTickMs=tick,gyroStatusDueV1=due,byRelation=groups,
                     scope='Distinct retained writer ordinals including after export start. Row tick precedes '
                           'increment; queue tick follows counter observation. Higher ordinals with earlier '
@@ -3941,6 +4202,7 @@ class CaptureNoticeWindow:
         self.disputed=set()
         self.ordinal_refs={}
         self.subsets={}
+        self._complete_only=None
 
     def _batch(self,row,period,name,number,offset,raw):
         ordinal=row.get('evictionBatchV1')
@@ -4219,6 +4481,14 @@ class CaptureNoticeWindow:
                     distinctThroughSnapshot=len(slots),slotsThroughSnapshot=sum(slots))
 
     def add(self,row,name,number,offset,raw):
+        # Fork the bounded index once, before the first non-LF notice.
+        # Subsequent rotations can independently prove or dispute a batch.
+        if not raw or raw[-1]!=10:
+            if self._complete_only is None:
+                from copy import deepcopy
+                self._complete_only=deepcopy(self)
+        elif self._complete_only is not None:
+            self._complete_only.add(row,name,number,offset,raw)
         tick,dropped=row.get('t'),row.get('dropped')
         if not valid_capture_notice(row):
             period='invalid'
@@ -4249,7 +4519,11 @@ class CaptureNoticeWindow:
             state='invalidNotice'
         else:
             state='below' if through<drained else 'above' if through>drained else 'equal'
-        return dict(rows=self.rows,slotsAcrossRows=self.slots,firstByPeriod=self.refs,
+        projection={}
+        if self._complete_only is not None:
+            projection['completeLinesOnlyV1']=(self._complete_only.summary() if self._complete_only.rows
+                                                else dict(state='no-complete-notice'))
+        return dict(**projection,rows=self.rows,slotsAcrossRows=self.slots,firstByPeriod=self.refs,
                     evictionBatchV1=self._batch_summary(),
                     throughSnapshotSlots=through if drained is not None else None,
                     drainedLifetimeSlots=drained,retainedVsDrained=state,
@@ -4315,6 +4589,10 @@ def capture_drain_problems(fields):
     active, started = fields['activeDrainBatches'], fields['drainBatchesStarted']
     rows, evicted = fields['rowsTakenByDrains'], fields['evictionsTakenByDrains']
     problems = []
+    if 'gyroLastGateOffOrdinalV1' in fields:
+        off,due=fields['gyroLastGateOffOrdinalV1'],fields.get('gyroStatusDueV1')
+        if type(off) is not int or type(due) is not int or not 0<=off<=due<=limit:
+            problems.append('invalid-gyro-gate-off-ordinal')
     if 'queueStartupResetV1' in fields:
         reset=fields['queueStartupResetV1']
         if not valid_queue_startup_reset(reset):
@@ -4466,7 +4744,7 @@ def capture_queue_snapshot_fields(fields):
     # omit entire groups: a missing counter is not an observed zero.
     keys=('snapshotTickMs','queuedRows','capacityRows','pendingSignal','activeDrainBatches',
           'evictionsSinceLastDrainOrReset','neptuneExtraCopiesDroppedV1','drainBatchesStarted',
-          'neptuneTailCopiesV1','sensorDetailEnabledV1','gyroStatusDueV1','contextEvictionsV1','contextEvictionsClearedV1',
+          'neptuneTailCopiesV1','sensorDetailEnabledV1','gyroStatusDueV1','gyroLastGateOffOrdinalV1','contextEvictionsV1','contextEvictionsClearedV1',
           'rowsTakenByDrains','evictionsTakenByDrains','drainCounterLimit','drainCounterSaturated',
           'queueClearV1','drainFailuresV1','neptunePackingV1','evictionBatchesV1','neptuneEvictedFoldsV1','queueStartupResetV1','neptuneSlotsEvictedV1','evictionNoticeFailuresV1')
     return {k:fields[k] for k in keys if k in fields}
@@ -4796,6 +5074,22 @@ def capture_io_progress(snapshot,ordinal,writer,seen):
     return view,update
 
 
+def gyro_gate_observation(previous,due,off):
+    # The off ordinal is a watermark, not a count. Native may publish
+    # that ordinal after the preceding snapshot already counted it.
+    result=dict(lastGateOffOrdinal=off,gyroStatusDueV1=due,
+                scope='Same writer snapshots. No number of disabled admissions, gate transitions or failed writes inferred.')
+    if due==(1<<53)-1 or (previous and previous[0]==(1<<53)-1):
+        return dict(result,comparison='saturated')
+    if previous is None:
+        return dict(result,comparison='initial')
+    prior,last=previous
+    return dict(result,previousDue=prior,previousLastGateOffOrdinal=last,
+                comparison='counter-regression' if due<prior else
+                'ordinal-regression' if off<last else 'unchanged' if off==last else
+                'previously-counted' if off<=prior else 'higher-than-previous-due')
+
+
 def capture_queue_progress(snapshot, ordinal, writer, seen):
     # Inputs have passed the caller's writer, operation, tick and counter checks.
     # Shared drain transfers are neither Neptune offers nor delivered rows.
@@ -4878,6 +5172,19 @@ def capture_queue_progress(snapshot, ordinal, writer, seen):
                 if group == 'neptunePackingV1':
                     tail = snapshot.get('neptuneTailCopiesV1') if snapshot['queuedRows'] and values['queuedSlots'] else 0
                     update[group_key] += (tail,_neptune_tail_context(snapshot))
+        if ('gyroLastGateOffOrdinalV1' in snapshot and
+                progress['gyroStatusDueV1']['comparison'] in ('initial','later','saturated')):
+            marker=(*key,'gyroGateObservationV1')
+            prev=seen.get(marker)
+            values=snapshot['gyroStatusDueV1'],snapshot['gyroLastGateOffOrdinalV1']
+            observation=gyro_gate_observation(prev[2] if prev else None,*values)
+            if progress['gyroStatusDueV1']['comparison']=='saturated':
+                observation['comparison']='saturated'
+            if prev:
+                observation.update(previousOrdinal=prev[0],elapsedMs=tick-prev[1])
+            if observation['comparison'] not in ('ordinal-regression','counter-regression','saturated'):
+                update[marker]=(ordinal,tick,values)
+            progress['gyroGateObservationV1']=observation
     # The optional subset and its parent must span the same two snapshots.
     # Missing fields and rejected intervals do not advance the subset baseline.
     def subset(group,slots,total,operations,slot_name,total_name,bound,scope,parent_state=None):
@@ -5992,6 +6299,11 @@ def _neptune_sample_flags(motion):
     if any(k in motion and type(motion[k]) is not bool for k in fields):
         return 'invalid-flags'
     observed,processed,pair,finite=(motion.get(k) for k in fields)
+    if 'missingSelectionV1' in motion:
+        if motion['missingSelectionV1'] not in NEPTUNE_NO_SNAPSHOT_REASONS:
+            return 'invalid-flags'
+        if observed is not False:
+            return 'conflict'
     # Native attaches the report identity only inside if (controllerMotion).
     # A finite default orientation or a selected side alone is not an identity.
     if ((observed is False and (processed or pair or any(k in motion for k in
@@ -6042,6 +6354,113 @@ def _capture_imu_identity(row):
     return 'keyed-packed' if packed else 'keyed'
 
 
+def _motion_selector_state(row):
+    # This producer always requests a capability receipt with
+    # controllerObserved=false. The selector flags are independent.
+    cap=row.get('motionCapability')
+    if not isinstance(cap,dict):
+        return 'unknown','invalid' if 'motionCapability' in row else 'incomplete','unknown','unknown'
+    if 'schema' not in cap:
+        return 'unknown','incomplete','unknown','unknown'
+    if type(cap['schema']) is not int or cap['schema']!=1:
+        return 'unknown','unsupported-schema','unknown','unknown'
+    route=cap.get('sourceRoute')
+    if route not in ('controller-specific','windows-sensors','unclassified'):
+        return 'unknown','unrecognized-route' if 'sourceRoute' in cap else 'incomplete','unknown','unknown'
+    required=((row,('providerBindingProven','hostOutputAdmitted')),
+              (cap,('controllerSampleObserved','physicalAcceptanceVerified','virtualOutputProven')))
+    flags=[(obj,k) for obj,keys in required for k in keys]+[(row,'hcSelectorResolved'),(cap,'modelSelectorBound')]
+    generations=('powerGeneration','sensorBindingGeneration')
+    if (any(k in obj and type(obj[k]) is not bool for obj,k in flags) or
+            any(k in row and (type(row[k]) is not int or not 0<=row[k]<1<<64) for k in generations)
+            or row.get('powerGeneration')==0):
+        return route,'invalid','unknown','unknown'
+    if any(obj.get(k) is True for obj,keys in required for k in keys):
+        return route,'conflict','unknown','unknown'
+    if any(k not in obj for obj,k in flags) or any(k not in row for k in generations):
+        return route,'incomplete','unknown','unknown'
+    return (route,'reported','resolved' if row['hcSelectorResolved'] else 'unresolved',
+            'bound' if cap['modelSelectorBound'] else 'unbound')
+
+
+def _controller_edge_state(row):
+    if 'controllerEdgeV1' not in row:
+        return 'legacy','unknown'
+    edge=row['controllerEdgeV1']
+    masks=('rawMask','previousAdmittedMask','admittedMask')
+    if (not isinstance(edge,dict) or any(type(edge.get(k)) is not int or not 0<=edge[k]<16 for k in masks)
+            or any(type(edge.get(k)) is not bool for k in ('live','cacheChanged'))):
+        return 'invalid','unknown'
+    raw,previous,current=(edge[k] for k in masks)
+    wake=row['kind']=='controller-wake'
+    if (current & ~raw or row.get('reason')!=('xinput-connect' if wake else 'xinput-disconnect')
+            or edge['live']!=wake or bool(previous)==wake or (not wake and current)):
+        return 'conflict','unknown'
+    if wake:
+        slots=row.get('slots')
+        if (not isinstance(slots,list) or len(slots)>4 or any(type(i) is not int for i in slots)
+                or slots!=[i for i in range(4) if raw & (1<<i)]):
+            return 'conflict','unknown'
+    # Non-XInput fallback can be live even with no admitted XInput slot.
+    state=('live-without-admitted-slot' if wake and not current else
+           'raw-present-no-admission' if not wake and raw else
+           'masks-differ' if raw!=current else 'masks-equal')
+    return state,'changed' if edge['cacheChanged'] else 'unchanged'
+
+
+def _controller_mask_stage(row,edge_state):
+    edge=row.get('controllerEdgeV1')
+    if not isinstance(edge,dict) or 'physicalMaskV1' not in edge:
+        return 'unreported'
+    physical=edge['physicalMaskV1']
+    if type(physical) is not int or not 0<=physical<16:
+        return 'invalid'
+    if edge_state in ('invalid','conflict'):
+        return 'unverified'
+    raw,current=edge['rawMask'],edge['admittedMask']
+    if physical & ~raw or current & ~physical:
+        return 'conflict'
+    if physical!=raw:
+        return 'both-filtered' if current!=physical else 'identity-filtered'
+    return 'admission-filtered' if current!=physical else 'unchanged'
+
+
+def _windows_pair_notice(row):
+    # Preserve the first failing Native guard, not a reconstructed cause.
+    guards=(('sourceLive','physical-input-not-live'),
+            ('windowsSensorViewCurrent','windows-sensor-view-not-current'),
+            ('sameProvider','sensor-provider-mismatch'),
+            ('currentBindingGeneration','sensor-binding-not-current'),
+            ('selectorBound','provider-capability-matrix-not-bound'))
+    reason=row.get('reason')
+    if 'reason' not in row:
+        return 'unreported','incomplete'
+    if reason not in ('motion-runtime-disabled','motion-pair-unproven',*(v for _,v in guards)):
+        return 'unrecognized','unrecognized'
+    flags=('gyro','accel','safeZero','sameBindingGeneration',*(k for k,_ in guards))
+    if any(k in row and type(row[k]) is not bool for k in flags):
+        return reason,'invalid'
+    generation=row.get('activeBindingGeneration')
+    if 'activeBindingGeneration' in row and (type(generation) is not int or not 0<=generation<1<<64):
+        return reason,'invalid'
+    if any(row.get(k) is False for k in ('gyro','accel','safeZero')) or (
+            row.get('currentBindingGeneration') is True and
+            (row.get('sameBindingGeneration') is False or generation==0)):
+        return reason,'conflict'
+    if 'motionRuntimeEnabledV1' in row:
+        enabled=row['motionRuntimeEnabledV1']
+        if type(enabled) is not bool:
+            return reason,'invalid'
+        if enabled==(reason=='motion-runtime-disabled'):
+            return reason,'conflict'
+    if any(k not in row for k in flags) or generation is None:
+        return reason,'incomplete'
+    if reason=='motion-runtime-disabled':
+        return reason,'consistent' if 'motionRuntimeEnabledV1' in row else 'runtime-switch-unreported'
+    first=next((label for key,label in guards if not row[key]),None)
+    return reason,'consistent' if first==reason else 'conflict'
+
+
 def capture_volume_key(row,owner,end):
     kind=row.get('kind')
     if not isinstance(kind,str) or kind not in _CAPTURE_VOLUME_KINDS:
@@ -6051,11 +6470,33 @@ def capture_volume_key(row,owner,end):
               'invalid-or-missing' if type(tick) is not int or not 0<=tick<1<<64 else
               'before' if tick<end else 'after' if tick>end else 'tied')
     if kind=='controller-family-imu':
-        return kind,owner,relation,_capture_imu_identity(row)
+        identity=_capture_imu_identity(row)
+        # Keep multiplicity in the bounded grouping key so that prefix
+        # subtraction and identical-row reuse preserve the actual run size.
+        copies=row['neptuneCopiesV1'] if identity=='keyed-packed' else None
+        key=kind,owner,relation,identity,copies
+        if relation!='after' or identity=='other-or-unknown-family':
+            return key
+        # A late row can refer to a sample already captured at export start.
+        # The identity check validates both clocks before inspecting the key.
+        captured=row.get('capturedAt')
+        cut=('invalid-clock-or-generation' if identity=='invalid-clock-or-generation' else
+             'before' if captured<end else 'after' if captured>end else 'tied')
+        return (*key,cut)
     if kind=='sample':
         motion=row.get('controllerMotion')
         if isinstance(motion,dict) and motion.get('calibrationOwner')=='neptune-session':
-            return kind,owner,relation,_neptune_sample_flags(motion)
+            return kind,owner,relation,deck_observation_fault(row) or _neptune_sample_flags(motion)
+    if kind=='hc-motion-selector-receipt':
+        return kind,owner,relation,*_motion_selector_state(row)
+    if kind in ('controller-wake','controller-sleep'):
+        state,cache=_controller_edge_state(row)
+        return kind,owner,relation,state,cache,_controller_mask_stage(row,state)
+    if kind=='sample-pair-unproven':
+        switch=('unreported' if 'motionRuntimeEnabledV1' not in row else
+                'on' if row['motionRuntimeEnabledV1'] is True else
+                'off' if row['motionRuntimeEnabledV1'] is False else 'invalid')
+        return kind,owner,relation,*_windows_pair_notice(row),switch
     if kind=='hc-motion-runtime-admission':
         route=row.get('motionAdmissionRouteV1')
         if 'motionAdmissionRouteV1' not in row:
@@ -6077,7 +6518,15 @@ def capture_volume_key(row,owner,end):
     return kind,owner,relation
 
 
-def capture_volume_add(groups,key,name,number,offset,raw):
+def selector_generations(context):
+    if isinstance(context,dict):
+        power,binding=context.get('powerGeneration'),context.get('sensorBindingGeneration')
+        if type(power) is int and 0<power<1<<64 and type(binding) is int and 0<=binding<1<<64:
+            return dict(powerGeneration=power,sensorBindingGeneration=binding)
+    return None
+
+
+def capture_volume_add(groups,key,name,number,offset,raw,*,row=None):
     if key not in groups:
         groups[key]=dict(kind=key[0],reportedWriter=key[1],tickVsExportStart=key[2],
                          rows=0,bytes=0,first=dict(member=name,line=number,byteOffset=offset,
@@ -6085,7 +6534,31 @@ def capture_volume_add(groups,key,name,number,offset,raw):
         if key[0]=='hc-motion-runtime-admission':
             groups[key].update(motionAdmissionRouteV1=key[3],windowsPairState=key[4],
                                motionSwitchesV1=key[5],triggerOwner=key[6])
+        elif key[0]=='hc-motion-selector-receipt':
+            groups[key].update(selectorRouteV1=key[3],selectorStateV1=key[4],
+                               selectorResolutionV1=key[5],modelBindingV1=key[6])
+        elif key[0]=='sample-pair-unproven':
+            groups[key].update(pairReasonV1=key[3],pairReasonCheckV1=key[4],runtimeSwitchV1=key[5])
+        elif key[0] in ('controller-wake','controller-sleep'):
+            groups[key].update(controllerEdgeStateV1=key[3],controllerCacheV1=key[4],controllerMaskStageV1=key[5])
     cell=groups[key]
+    if key[0] in ('hc-motion-runtime-admission','hc-motion-selector-receipt'):
+        # The first physical row stays immutable when a later row supplies
+        # the first valid context. Do not key groups by unbounded identities.
+        context=row if key[0]=='hc-motion-selector-receipt' or row is None else row.get('selectorObservationV1')
+        generations=selector_generations(context)
+        if generations is not None:
+            pid,birth=row.get('writerPid'),row.get('writerProcessCreation100ns')
+            if _reported_writer_bucket(pid,birth,None)!='writer-unresolved':
+                current=dict(writerPid=pid,writerProcessCreation100ns=birth,**generations)
+                if not cell['rows']:
+                    cell['first']['selectorContextV1']=current
+                elif 'firstDistinctContextV1' not in cell:
+                    reference=cell.get('firstValidContextV1',cell['first']).get('selectorContextV1')
+                    if current!=reference:
+                        field='firstValidContextV1' if reference is None else 'firstDistinctContextV1'
+                        cell[field]=dict(member=name,line=number,byteOffset=offset,byteLength=len(raw),
+                            rawLineSha256=hashlib.sha256(raw).hexdigest(),lfTerminated=True,selectorContextV1=current)
     cell['rows']+=1
     cell['bytes']+=len(raw)
 
@@ -6097,6 +6570,19 @@ def capture_physical_volume(groups,size,tail):
     # Keep the original sample totals and first locator. Disjoint subgroups
     # are combined only after selecting any cross-archive prefix boundary.
     totals={}
+    def add_packing(target,copies,rows):
+        target['representedOffers']=target.get('representedOffers',0)+copies*rows
+        target['extraCopies']=target.get('extraCopies',0)+(copies-1)*rows
+        histogram=target.setdefault('rowsByCopies',{})
+        histogram[str(copies)]=histogram.get(str(copies),0)+rows
+
+    def add_part(base,field,state,cell):
+        part=base.setdefault(field,{}).setdefault(state,dict(rows=0,bytes=0,first=cell['first']))
+        part['rows']+=cell['rows']
+        part['bytes']+=cell['bytes']
+        if cell['first']['byteOffset']<part['first']['byteOffset']:
+            part['first']=cell['first']
+        return part
     for key,cell in groups.items():
         if key[0] not in ('sample','controller-family-imu'):
             totals[key]=cell
@@ -6106,9 +6592,19 @@ def capture_physical_volume(groups,size,tail):
         base['bytes']+=cell['bytes']
         if cell['first']['byteOffset']<base['first']['byteOffset']:
             base['first']=cell['first']
-        if len(key)==4:
+        if len(key)>=4:
             detail='neptuneFlagsV1' if key[0]=='sample' else 'imuIdentityV1'
-            base.setdefault(detail,{})[key[3]]={k:cell[k] for k in ('rows','bytes','first')}
+            part=add_part(base,detail,key[3],cell)
+            if key[0]=='controller-family-imu' and key[3]=='keyed-packed':
+                copies=key[4]
+                add_packing(part.setdefault('packingV1',{}),copies,cell['rows'])
+                if len(key)==6:
+                    # Native only folds offers with the same capturedAt and t.
+                    # Partition packed rows, not the entire late-row population.
+                    clock=add_part(part,'packedCaptureClockV1',key[5],cell)
+                    add_packing(clock,copies,cell['rows'])
+        if key[0]=='controller-family-imu' and len(key)==6:
+            add_part(base,'capturedAtVsExportStartV1',key[5],cell)
     return dict(groups=[totals[k] for k in sorted(totals)],unterminatedTailBytes=tail,
                 unclassifiedCompleteBytes=outside,
                 scope='LF-complete parsed objects including BOM and delimiters. Row tick vs own export '

@@ -14,9 +14,12 @@ static bool pending=false; // original g_inputHostMx; not a device/admission cla
 static bool startupRefreshDeferred=false; // scheduling hint only; authority stays on disk
 static void note(const char* phase,const char* reason,const Visibility* v=nullptr,
         const std::string& path={},bool migrated=false) noexcept {
+    const auto allyProfile=nativeAllyXVisibilityProfile();
+    const char* policy=allyProfile.empty()?"VC-GPD-NATIVE-VISIBILITY-20261111":
+        allyProfile==kXboxAllyXVisibility?"RC73XA-MI05-20261225":"RC72LA-MI05-20261225";
     try{appendNativeLifecycleLog("native-foreground-isolation",{
-        {"phase",phase},{"reason",reason},{"policy","VC-GPD-NATIVE-VISIBILITY-20261111"},
-        {"family","gpd"},{"sourceRoot",v?v->physicalRoot:std::string{}},
+        {"phase",phase},{"reason",reason},{"policy",policy},
+        {"family",allyProfile.empty()?"gpd":"rog"},{"sourceRoot",v?v->physicalRoot:std::string{}},
         {"transactionId",v?v->transactionId:std::string{}},{"pathInstanceId",path},
         {"legacyMigration",migrated},{"configurationOnly",true},{"physicalInputObserved",false},
         {"externalAccess","unverified"}});}catch(...){}
@@ -116,9 +119,32 @@ static bool returnColdLocked(const char* reason,bool allowStartupRefresh,bool co
 #endif
     using namespace ymcc::inputHost::nativeVisibilityReturn;
     using ymcc::targetReturn::process::State;
-    // Other families have no native-UI writer on this route. Their existing
-    // common virtual/priority ledgers and hardware policies stay authoritative.
-    if(nativeForegroundProfile()!=ymcc::nativeForeground::Profile::Gpd)return true;
+    const auto profile=nativeForegroundProfile();
+    const auto allyProfile=nativeAllyXVisibilityProfile();
+    const bool ally=profile==ymcc::nativeForeground::Profile::Rog && !allyProfile.empty();
+    if(!ally && profile!=ymcc::nativeForeground::Profile::Gpd)return true;
+    if(ally){
+        // No record means no new gate or driver read. A borrowed pre-hide,
+        // another profile or an old text log can never authorize this path.
+        // Re-read under the exclusive Session before consuming anything.
+        const auto hint=load(nativeRefreshWriterRecordPath(),inputHostTargetReturnMachineBinding());
+        if(!hint.record){
+            // A sharing violation during early boot is not "no record".
+            // Preserve the original warmup/lifecycle retry, never invent a duty
+            // or charge an ordinary Start for a missing/foreign file.
+            if(bootContext && hint.state==LoadState::RetryableIo){
+                note("cold-return-deferred",hint.reason.c_str());return false;
+            }
+            return !pending;
+        }
+        if(!hint.record->nativeVisibility){pending=false;return true;}
+        if(hint.record->nativeVisibility->profile!=allyProfile)return !pending;
+        // Schedule from a strong local record even when admission or the
+        // exclusive writer is briefly busy. Only the locked reread below
+        // authorizes any change; a live native lease is not cold history.
+        if(!verifyLoanOnly && !g_msiNativeForegroundLease.active && !g_inputHostProcess &&
+           !g_hidHideVisibilityJournal.active)pending=true;
+    }
     const Context context=bootContext?*bootContext:Context{currentPowerGeneration(),g_inputHostVirtualIntentRevision.load(std::memory_order_acquire),
         g_virtualStartProtection.view(inputHostStartProtectionNow()).requestId,inputHostConfiguredPersona()};
     const bool bootConfigOnly=bootContext!=nullptr;
@@ -137,7 +163,10 @@ static bool returnColdLocked(const char* reason,bool allowStartupRefresh,bool co
     // A live ordinary Host or an unavailable observation is not evidence of
     // historical visibility duty. Preserve known debt; only the actual record
     // or authenticated legacy delta below can establish new pending duty.
-    if(session->record()->nativeVisibility)pending=!startupRefreshOnly(*session->record());
+    const auto& stored=session->record()->nativeVisibility;
+    if(ally && !stored){pending=false;return true;}
+    if(stored && stored->profile!=(ally?allyProfile:"gpd"))return !pending;
+    if(stored)pending=!startupRefreshOnly(*session->record());
     DWORD writerError=0;std::string writerReason;
     if(!LaunchScope::reconcilePrevious(*session,writerError,writerReason)){
         note("cold-return-deferred",writerReason.c_str());return false;
@@ -148,7 +177,7 @@ static bool returnColdLocked(const char* reason,bool allowStartupRefresh,bool co
     if(bootConfigOnly && session->record()->nativeVisibility->transactionId.rfind("nv-",0)!=0)return true;
     HidHideVisibilitySnapshot snapshot;
     if(session->record()->schemaVersion==kVisibilitySchemaVersion || session->openedFrom()!=LoadState::Valid)legacyExamined=true;
-    if(!session->record()->nativeVisibility && !legacyExamined){
+    if(!ally && !session->record()->nativeVisibility && !legacyExamined){
         if(!msiNativeForegroundSnapshot(snapshot)||!snapshot.valid)return false;
         if(!prepareLegacy(snapshot))return false;
     }
@@ -253,7 +282,8 @@ static bool returnColdLocked(const char* reason,bool allowStartupRefresh,bool co
             note("cold-return-deferred","exact-current-physical-path-unproven",&duty,path.instanceId);return false;
         }
     }else{
-        note("cold-config-authority","local-write-ahead-exact-keys;no-device-reset-authority",&duty);
+        note("cold-config-authority",legacyAllyVisibility(duty)?"migrated-ally-live-proof-required":
+            "local-write-ahead-exact-keys;no-device-reset-authority",&duty,{},legacyAllyVisibility(duty));
         const auto root=ymcc::targetReturn::detail::fold(duty.physicalRoot);
         std::stable_partition(duty.paths.begin(),duty.paths.end(),[&](const auto& path){
             return ymcc::targetReturn::detail::fold(path.instanceId)==root;
@@ -284,6 +314,11 @@ static bool returnColdLocked(const char* reason,bool allowStartupRefresh,bool co
             if(!validScope())return false;
             const bool wasHidden=stillHidden(path.instanceId);
             if(wasHidden){
+                // A migrated ROG entry never gains the pre-enumeration trust
+                // of a native write-ahead key, even on restart after a lost ACK.
+                if(legacyAllyVisibility(duty) && !inputHostLegacyAllyConfirmLocked(duty)){
+                    note("cold-return-deferred","legacy-ally-live-proof-unavailable",&duty,path.instanceId,true);return false;
+                }
                 if((!recordedStartup && !pathProven(path)) || !validScope())return false;
                 if(recordedStartup && !duty.startupRootObservedHidden &&
                     ymcc::targetReturn::detail::fold(path.instanceId)==ymcc::targetReturn::detail::fold(duty.physicalRoot)){
@@ -324,6 +359,7 @@ struct InputHostBootConfigAttempt {
     std::uint64_t intent,power,suspend,until;
     bool warmupTried=false;
 };
+#include "rog_legacy_visibility_runtime.h"
 // Both passes belong to the same capture lifecycle worker.
 static thread_local std::optional<InputHostBootConfigAttempt> g_inputHostBootConfigRetry;
 
@@ -354,6 +390,13 @@ static const char* inputHostTryReturnBootConfiguration(const InputHostBootConfig
     if(!open())return "hosted-record-unavailable";
     const auto* loaded=state.session->record();
     if(!loaded || loaded->machineBinding.rfind("windows-machine-guid:",0)!=0)return nullptr;
+    if(loaded->obligations.empty() && !nativeAllyXVisibilityProfile().empty()){
+        const auto legacy=ymcc::rogLegacyVisibility::adoptLocked(context,true);
+        if(legacy==ymcc::rogLegacyVisibility::Adoption::Retry)return "legacy-ally-proof-pending";
+        if(legacy==ymcc::rogLegacyVisibility::Adoption::Adopted &&
+           (!current() || !visibility::returnColdLocked(phase,false,false,0,&context)))return "legacy-ally-return-pending";
+        return nullptr;
+    }
     const auto obligations=loaded->obligations; // marking an observed root replaces the Session record
     ColdEnvironment evidence{};
     for(const auto& group:obligations){

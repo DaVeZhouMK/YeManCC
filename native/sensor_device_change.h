@@ -37,7 +37,8 @@ public:
     struct Claim {std::uint64_t serial;std::shared_ptr<const PowerScope> permit;};
     static constexpr std::uint64_t mergeMs=250,minAttemptIntervalMs=2000;
     // Keep only one hint for a current scope. It never keeps a sensor sink alive.
-    bool note(const inventory::Ticket& current,std::uint64_t now,sleeppower::Reader read,sleeppower::RevocationMirrors& revocations) {
+    bool note(const inventory::Ticket& current,std::uint64_t now,sleeppower::Reader read,sleeppower::RevocationMirrors& revocations,
+              std::uint64_t* acceptedSerial=nullptr) {
         if(!current.power||!windows_motion::current(current.binding))return false;
         std::lock_guard<std::mutex> lock(mutex_);
         if(pending_&&matches(*pending_,current))return false;
@@ -49,6 +50,8 @@ public:
         if(attempted_&&lastPower_==current.power&&sameOwner(lastOwner_,current.binding.activeBinding))
             due=(std::max)(due,add(lastAttempt_,minAttemptIntervalMs));
         pending_=Pending{current.binding.activeBinding,current.binding.bindingGeneration,current.power,++next_,due,std::move(permit)};
+        // Copy under the existing lock, before a claim or reset can retire this hint.
+        if(acceptedSerial)*acceptedSerial=pending_->serial;
         return true;
     }
     // Shortens only the existing STA wait while one event hint is pending.

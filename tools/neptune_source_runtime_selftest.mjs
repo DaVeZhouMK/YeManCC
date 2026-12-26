@@ -31,6 +31,7 @@ assert(handoff>start.indexOf('hidHideApplyPhysicalTransaction(g_inputHostRunId)'
   handoff<start.indexOf('inputHostRequestLocked("PREPARE_TARGET"'));
 assert(stop.includes('neptuneVisibility::stop()') && stop.includes('neptune-post-hide-source-unproven'));
 assert(src.includes('neptuneVisibility::pump();') && src.includes('if (!neptuneVisibility::stop()) debts|=Debt::OemIo;'));
+assert.match(src,/hidHideInvalidateRawInputIdentityCache\("raw-input-device-change"\);\s*if\(w==GIDC_ARRIVAL\)\{\s*if\(g_machineIdentity.family==YmccFamily::ValveSteamDeck\)neptuneVisibility::arrived\(\);/);
 const spans={
   DECK_TARGET:fragment('    if(hello && !dualCandidate && neptuneVisibility::supportedTarget(requestedPersona) && physicalSourceOnlineAtStart &&','    // OneX capability adapter',start),
   RETURN:fragment('    if(!inputHostStopHoldsPhysicalVisibility(reason))neptuneVisibility::stop();',

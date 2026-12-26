@@ -7,7 +7,7 @@ import {fileURLToPath,pathToFileURL} from 'node:url';
 const here=path.dirname(fileURLToPath(import.meta.url));
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
 const nativeHeaders=[
- 'input_frame_submission.h','touch_haptic_dispatch.h','game_feedback_receipt.h',
+ 'sony_dual_surface.h','input_frame_submission.h','touch_haptic_dispatch.h','game_feedback_receipt.h',
  'legion_motion_source.h','windows_motion_submission.h','virtual_output_status.h',
  'msi_virtual_report_diagnostic.h','input_host_shared_power.h',
  'sleep_power_state.h','sleep_power_observation.h','sleep_power_revocation.h',

@@ -678,6 +678,86 @@ inline EvidenceJson rendererOverlaySessionEntryEvidence(const EvidenceJson* sour
     result["counterFieldsKnown"]=known;result["known"]=known==4;result["status"]=known==4?"projected":"partial-counters";
     return result;
 }
+// Only fixed stage counters from the current renderer. Never combine these
+// with process totals: renderer recreation can reset them independently.
+inline EvidenceJson rendererGateStages(const EvidenceJson& source) {
+    const auto invalid = [] { return EvidenceJson{{"state","invalid"}}; };
+    if (!source.is_object() || !source.contains("rendererGateStagesV1"))
+        return {{"state","not-reported"}};
+    if (!source.contains("schema") || !source["schema"].is_number_integer() || source["schema"]!=1)
+        return invalid();
+    const auto& stages=source["rendererGateStagesV1"];
+    if (!stages.is_object() || stages.size()!=2) return invalid();
+    EvidenceJson result={{"state","reported"},{"scope","renderer-module-only-not-native-write-proof"}};
+    for (const auto direction : {"enable","disable"}) {
+        const auto row=stages.find(direction);
+        if (row==stages.end() || !row->is_object() || row->size()!=8) return invalid();
+        for (const auto key : {"noPermit","invoked","retried","powerRejected","otherRejected","opposite","replyUnknown","confirmed"}) {
+            const auto n=row->find(key);
+            if (n==row->end() || !n->is_number_integer() || *n<0 || *n>9007199254740991ULL) return invalid();
+            result[direction][key]=*n;
+        }
+    }
+    return result;
+}
+
+// One renderer-local decision per rejected initial write, not a Native operation ID.
+inline EvidenceJson rendererGatePower(const EvidenceJson& source,const EvidenceJson& stages) {
+    const auto it=source.find("rendererGatePowerV1");
+    if(it==source.end())return {{"state","not-reported"}};
+    const auto invalid=[] {return EvidenceJson{{"state","invalid"}};};
+    if(!it->is_object() || it->size()!=3 || !it->contains("direction") ||
+       !it->contains("invocation") || !it->contains("decision"))return invalid();
+    const auto& direction=it->at("direction");
+    const auto& invocation=it->at("invocation");
+    const auto& decision=it->at("decision");
+    if((direction!="enable" && direction!="disable") || !invocation.is_number_integer() ||
+       invocation<1 || invocation>9007199254740991ULL ||
+       (decision!="pending" && decision!="scope-unavailable" && decision!="inactive" &&
+        decision!="unconfirmed" && decision!="scope-changed" && decision!="revision-not-newer" &&
+        decision!="revoked" && decision!="retried" && decision!="rejected-again"))return invalid();
+    if(!stages.contains("state") || stages.at("state")!="reported")return invalid();
+    const auto& row=stages.at(direction=="enable" ? "enable" : "disable");
+    const bool retried=decision=="retried" || decision=="rejected-again";
+    if(row.at("powerRejected")<(decision=="rejected-again"?2:1) || row.at("invoked")<invocation ||
+       (retried && (row.at("retried")==0 || row.at("invoked")==invocation)))return invalid();
+    return {{"state","reported"},{"direction",direction},{"invocation",invocation},{"decision",decision}};
+}
+
+// Only the last unknown write response. A readback is not a write receipt.
+inline EvidenceJson rendererGateRecovery(const EvidenceJson& source,const EvidenceJson& stages) {
+    const auto it=source.find("rendererGateRecoveryV1");
+    if(it==source.end())return {{"state","not-reported"}};
+    const auto invalid=[] {return EvidenceJson{{"state","invalid"}};};
+    if(!it->is_object() || it->size()!=4 || !it->contains("direction") ||
+       !it->contains("invocation") || !it->contains("cause") || !it->contains("readback"))return invalid();
+    const auto& direction=it->at("direction");
+    const auto& invocation=it->at("invocation");
+    const auto& cause=it->at("cause");
+    const auto& readback=it->at("readback");
+    if((direction!="enable" && direction!="disable") || !invocation.is_number_integer() ||
+       invocation<1 || invocation>9007199254740991ULL ||
+       (cause!="timeout" && cause!="post-failed" && cause!="native-error" &&
+        cause!="invoke-error" && cause!="invalid-reply") ||
+       (readback!="on" && readback!="off" && readback!="pending" &&
+        readback!="timeout" && readback!="skipped" && readback!="unconfirmed"))return invalid();
+    if(!stages.contains("state") || stages.at("state")!="reported")return invalid();
+    const auto& row=stages.at(direction=="enable" ? "enable" : "disable");
+    if(row.at("replyUnknown")==0 || row.at("invoked")<invocation)return invalid();
+    return {{"state","reported"},{"direction",direction},{"invocation",invocation},
+            {"cause",cause},{"readback",readback}};
+}
+
+inline EvidenceJson rendererFanGate(const EvidenceJson& args) {
+    const auto gate=args.find("rendererFanGateV1");
+    if (gate==args.end()) return {{"state","not-reported"}};
+    if (!gate->is_object() || gate->size()!=2 ||
+        !gate->contains("enabled") || !gate->at("enabled").is_boolean() ||
+        !gate->contains("observed") || !gate->at("observed").is_boolean())
+        return {{"state","invalid"}};
+    return {{"state","reported"},{"enabled",gate->at("enabled")},{"observed",gate->at("observed")}};
+}
+
 inline EvidenceJson rendererDeliveryEvidence(const EvidenceJson& source) {
     // Project fixed numeric counters only. Older renderers remain explicitly unknown.
     EvidenceJson result={{"schema",1},{"scope","renderer-reported-counters;not-native-write-proof"},

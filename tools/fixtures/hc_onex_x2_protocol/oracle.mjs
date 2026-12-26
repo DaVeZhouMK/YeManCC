@@ -62,7 +62,7 @@ function referenceReader(upstream,files){
     if(fs.statSync(archive).size>16*1024*1024)throw Error('Recovery archive exceeds limit');
     const code=`
       $ErrorActionPreference='Stop'
-      $zip=[IO.Compression.ZipFile]::OpenRead($env:YMCC_REPLAY_ARCHIVE)
+      $zip=& $env:YMCC_REPLAY_READER $env:YMCC_REPLAY_ARCHIVE
       try{
         foreach($leaf in ($env:YMCC_REPLAY_NAMES -split ',')){
           $name='Docs/Research/PcCapabilities-HC-CTW-20261014/upstream/'+$leaf
@@ -80,7 +80,7 @@ function referenceReader(upstream,files){
     `;
     const raw=execFileSync(archivePowerShell,['-NoProfile','-NonInteractive','-Command',code],{
       windowsHide:true,timeout:15000,maxBuffer:1024*1024,encoding:'utf8',
-      env:{...archiveEnvironment(monitorMemoryTemp()),YMCC_REPLAY_ARCHIVE:archive,YMCC_REPLAY_NAMES:required.join(',')}
+      env:{...archiveEnvironment(monitorMemoryTemp()),YMCC_REPLAY_READER:resolveHwinfoInput(path.resolve(import.meta.dirname,'../open_recovery_zip.ps1')),YMCC_REPLAY_ARCHIVE:archive,YMCC_REPLAY_NAMES:required.join(',')}
     }).trim().split(/\r?\n/);
     if(raw.length!==required.length)throw Error('Incomplete OneX references');
     required.forEach((name,index)=>recovered.set(name,Buffer.from(raw[index],'base64')));

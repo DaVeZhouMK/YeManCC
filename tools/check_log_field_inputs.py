@@ -441,7 +441,39 @@ def native_digest_and_markers(exe, markers):
     return digest.hexdigest()
 
 
-def package_identity(package, receipt, *, require_recovery=False, native_markers=None):
+def _renderer_gate_assets(archive):
+    # Fixed paths and byte probes only. Do not execute scripts or follow imports.
+    view={'scope':'packaged JS literals only; not loaded renderer, behavior or Native evidence'}
+    for role,stem,markers in (
+            ('settings','SettingsView',(b'diagnostic-log-entry',b'diagnostic-log-no-permit',b'diagnostic-log-manual-read',
+                                        b'logs.domainSetEnabled',b'powerRejected',b'retried',b'replyUnknown',
+                                        b'settings-save-unconfirmed',b'runtimeApplied',b'rendererFanGateV1',
+                                        b'invalid-reply',b'post-failed',b'invoke-error',b'revision-not-newer',b'rejected-again')),
+            ('diagnostics','main',(b'rendererGateStagesV1',b'powerRejected',b'noPermit',b'retried',b'replyUnknown',
+                                   b'rendererGateRecoveryV1',b'invocation',b'readback',b'rendererGatePowerV1'))):
+        pattern=re.compile(r'YeManCC/assets/'+stem+r'-[A-Za-z0-9_-]+[.]js',re.ASCII|re.I)
+        entries=[m for m in archive.infolist() if pattern.fullmatch(m.filename.replace(chr(92),'/'))]
+        if len(entries)!=1:
+            view[role]=dict(state='missing' if not entries else 'ambiguous')
+            continue
+        item=entries[0]
+        # Quick exports use Windows separators. ZipInfo normalizes them on
+        # Windows only. Still reject truncated names and case variants.
+        canonical=item.filename.replace(chr(92),'/')
+        if (item.orig_filename.replace(chr(92),'/')!=canonical or
+                not re.fullmatch(r'YeManCC/assets/'+stem+r'-[A-Za-z0-9_-]+[.]js',canonical,re.ASCII)):
+            view[role]=dict(state='noncanonical')
+            continue
+        if not 0<item.file_size<=8*1024**2:
+            view[role]=dict(state='size-unqualified')
+            continue
+        data=archive.read(item)
+        view[role]=dict(state='inspected',sha256=hashlib.sha256(data).hexdigest(),
+                        present={k.decode('ascii'):k in data for k in markers})
+    return view
+
+
+def package_identity(package, receipt, *, require_recovery=False, native_markers=None, renderer_gate=None):
     expected_zip, expected_exe = receipt.get('zipSha256'), receipt.get('nativeSha256')
     if any(not isinstance(value, str) or not SHA256.fullmatch(value) for value in (expected_zip, expected_exe)):
         raise ValueError('invalid package receipt digest')
@@ -483,10 +515,15 @@ def package_identity(package, receipt, *, require_recovery=False, native_markers
                     raise ValueError('package Recovery EXE does not match receipt')
                 if b'targetProcessCreation100ns' not in payload:
                     raise ValueError('package Recovery EXE lacks target identity field marker')
+            if renderer_gate is not None:
+                assets=_renderer_gate_assets(archive)
         if native != expected_exe.lower():
             raise ValueError('package EXE does not match receipt')
     if native_markers is not None:
         native_markers.update(observed_markers)
+    if renderer_gate is not None:
+        renderer_gate.clear()
+        renderer_gate.update(assets)
     return digest, native
 
 

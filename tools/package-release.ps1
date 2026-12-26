@@ -496,11 +496,18 @@ function Test-IsExcludedPowerControlPath([string]$Relative, [bool]$IsDirectory) 
   return $false
 }
 
+. (Join-Path $packageImplementationTools 'release-legacy-zip-names.ps1')
+
 function Copy-PowerControlTemplates([string]$Source, [string]$Destination) {
   New-Item -ItemType Directory -Force -Path $Destination | Out-Null
   foreach ($entry in Get-ChildItem -LiteralPath $Source -Recurse -Force) {
     $relative = Get-RelativePath $Source $entry.FullName
     if (Test-IsExcludedPowerControlPath $relative $entry.PSIsContainer) { continue }
+    if (!$entry.PSIsContainer -and $relative.EndsWith('.vbs',[StringComparison]::OrdinalIgnoreCase)) {
+      $spelling = Get-YmccLegacyZipSpelling $relative
+      if (![string]::Equals($spelling,$relative,[StringComparison]::OrdinalIgnoreCase)) { throw "YMCC_ZIP_SCRIPT_IDENTITY_CHANGED: $relative" }
+      $relative = $spelling
+    }
     $target = Join-Path $Destination $relative
     if ($entry.PSIsContainer) {
       New-Item -ItemType Directory -Force -Path $target | Out-Null
@@ -1247,6 +1254,7 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 $zipArchive = [IO.Compression.ZipFile]::OpenRead($packagePath)
 try {
   & (Join-Path $packageProductTools 'stage-local-key-feedback.ps1') -Archive $zipArchive
+  Assert-YmccLegacyZipNames $zipArchive.Entries.FullName
   Assert-YmccSharedRuntimeArchive $ProjectRoot $zipArchive
   # Final archive-level HC-SLIM-01 gate: staging checks are not enough if a
   # future archive assembly path changes. The two fallback DLLs must be absent

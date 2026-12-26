@@ -34,7 +34,7 @@ test('controller prepare-only branches share the owner lock and never reuse evid
       assert.match(invoke('ignore').stderr, /unrelated writer/);
       assert(!fs.existsSync(out));
       const prepared = invoke(writer);
-      assert.equal(prepared.status, 0, prepared.stderr.slice(-1000));
+      assert.equal(prepared.status, 0, entry + ': ' + prepared.stderr.slice(0,1400) + prepared.stderr.slice(1400).slice(-600));
       const nested = leaf === 'frame' || leaf === 'msi-read';
       const children = fs.readdirSync(out);
       if (nested) assert.equal(children.length, 1);

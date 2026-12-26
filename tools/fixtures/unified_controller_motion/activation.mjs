@@ -7,7 +7,14 @@ import {spawnSync} from 'node:child_process';
 import {extract} from '../legion_motion_consumer/extract_main.mjs';
 import {buildControllerMotionArtifacts} from '../../lib/hc_controller_motion_catalog.mjs';
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
+export function sonyLinkProjection(dir){
+ const header=fs.readFileSync(path.join(dir,'sony_dual_input.h'),'utf8');
+ const link=header.match(/^enum class Link \{[^{};]+\};/gm);
+ if(link?.length!==1||!header.includes('namespace ymcc::sonydual {\n'+link[0])&&!header.includes('namespace ymcc::sonydual {\r\n'+link[0]))throw Error('SONY_LINK_PROJECTION');
+ return 'namespace ymcc::sonydual { '+link[0]+' }\n';
+}
 export const activationInputs=[
+ 'native/sony_dual_input.h',
  'tools/fixtures/baseline_build_storage.mjs',
  'tools/fixtures/unified_controller_motion/activation.cpp','tools/fixtures/unified_controller_motion/activation.mjs',
  'tools/fixtures/legion_motion_consumer/extract_main.mjs','tools/lib/hc_controller_motion_catalog.mjs',
@@ -18,7 +25,7 @@ export const activationInputs=[
 ];
 const functions=['ascii_lower','legionBackIsPid','legionSBackIsPid','legionMotionModelBinding','legionMotionHardwareAdmitted','legionMotionIdentityAdmitted','legionMotionStableIdentity','legionMotionSelectedSensorIndex','inputCaptureControllerCalibrationIntentCurrent','legionMotionActivationStop','legionMotionActivationTick'];
 const types=['HidHidePhysicalIdentity','OemHidReadSession','LegionBackSession','LegionSBackSession','ControllerCalibrationRequest'];
-export function runLegionActivationConsumer({repo,out,env}){
+export function runLegionActivationConsumer({repo,out,env,execute=spawnSync}){
  const started=performance.now();fs.mkdirSync(out,{recursive:true});
  const source=path.join(out,'source'),inputs=activationInputs.map(file=>{
   const bytes=fs.readFileSync(path.join(repo,file)),copy=path.join(source,file);fs.mkdirSync(path.dirname(copy),{recursive:true});fs.writeFileSync(copy,bytes);return{file,sha256:sha(bytes),bytes:bytes.length};
@@ -34,13 +41,13 @@ export function runLegionActivationConsumer({repo,out,env}){
  }
  const retirement=anchors.find(x=>x.symbol==='inputCaptureRetireResources').code;
  if(!retirement.includes('legionMotionActivationStop(g_legionBack)')||!retirement.includes('legionMotionActivationStop(g_legionSBack)')||!retirement.includes('g_legionSBack.activationOutstanding.load'))throw Error('ACTIVATION_RETIREMENT_DEBT');
- fs.writeFileSync(path.join(source,'production-types.h'),bindings.filter(x=>x.kind==='struct').map(x=>x.code).join('\n'));
+ fs.writeFileSync(path.join(source,'production-types.h'),sonyLinkProjection(path.join(source,'native'))+bindings.filter(x=>x.kind==='struct').map(x=>x.code).join('\n'));
  fs.writeFileSync(path.join(source,'production-functions.h'),pids.join('\n')+'\n'+bindings.filter(x=>x.kind==='function').map(x=>x.code).join('\n'));
  fs.copyFileSync(path.join(source,'tools/fixtures/unified_controller_motion/activation.cpp'),path.join(source,'activation.cpp'));
  const compilerName=Object.keys(env).find(k=>k.toLowerCase()==='vctoolsinstalldir');
  let compiler=compilerName?path.join(env[compilerName],'bin/Hostx64/x64/cl.exe'):null;
  if(!compiler||!fs.existsSync(compiler)){
-  const locate=spawnSync(path.join(env.SystemRoot||'C:/Windows','System32/where.exe'),['cl.exe'],{env,windowsHide:true,encoding:'utf8',timeout:10000});
+  const locate=execute(path.join(env.SystemRoot||'C:/Windows','System32/where.exe'),['cl.exe'],{env,windowsHide:true,encoding:'utf8',timeout:10000});
   compiler=String(locate.stdout||'').trim().split(/\r?\n/).find(file=>fs.existsSync(file));
  }
  if(!compiler||!fs.existsSync(compiler))throw Error('ACTIVATION_COMPILER_IDENTITY_MISSING');
@@ -51,7 +58,7 @@ export function runLegionActivationConsumer({repo,out,env}){
  const compileRun=(label,root,negative)=>{
   for(const[configuration,flags]of configurations){
    const dir=path.join(out,label,configuration);fs.mkdirSync(path.dirname(dir),{recursive:true});fs.mkdirSync(dir);const executable=path.join(dir,'activation.exe'),before=performance.now();
-   const c=spawnSync(compiler,['/nologo','/std:c++20','/utf-8','/EHsc','/DUNICODE','/D_UNICODE',...flags,'/I'+root,...(negative?['/I'+source,'/I'+path.join(source,'capabilities')]:[]),path.join(root,'activation.cpp'),'/Fe'+executable,'/Fo'+path.join(dir,'activation.obj'),'/Fd'+path.join(dir,'activation.pdb')],{cwd:dir,env,windowsHide:true,encoding:'utf8',timeout:45000,maxBuffer:4e6});
+   const c=execute(compiler,['/nologo','/std:c++20','/utf-8','/EHsc','/DUNICODE','/D_UNICODE',...flags,'/I'+root,...(negative?['/I'+source,'/I'+path.join(source,'capabilities')]:[]),path.join(root,'activation.cpp'),'/Fe'+executable,'/Fo'+path.join(dir,'activation.obj'),'/Fd'+path.join(dir,'activation.pdb')],{cwd:dir,env,windowsHide:true,encoding:'utf8',timeout:45000,maxBuffer:4e6});
    fs.writeFileSync(path.join(dir,'compile.log'),(c.stdout||'')+(c.stderr||'')+(c.error?.stack||''));
    if(c.error||c.status!==0||c.signal){
     console.error(((c.stdout||'')+(c.stderr||'')+(c.error?.message||'')).slice(-1800));
@@ -59,7 +66,7 @@ export function runLegionActivationConsumer({repo,out,env}){
    }
    const compileMs=performance.now()-before;
    const build=pinActivationBuild(dir);
-   const runStart=performance.now(),r=spawnSync(executable,[],{cwd:dir,env,windowsHide:true,encoding:'utf8',timeout:10000,maxBuffer:4e6});
+   const runStart=performance.now(),r=execute(executable,[],{cwd:dir,env,windowsHide:true,encoding:'utf8',timeout:10000,maxBuffer:4e6});
    fs.writeFileSync(path.join(dir,'run.log'),(r.stdout||'')+(r.stderr||'')+(r.error?.stack||''));
    const summary=/LEGION_ACTIVATION_COMPLETED models=(\d+) checks=(\d+) failures=(\d+)/.exec(r.stdout||'');
    const cases=[...(r.stdout||'').matchAll(/^CASE family-(\w+) checks=(\d+) failures=(\d+)\r?$/gm)].map(m=>({model:m[1],checks:+m[2],failures:+m[3]}));

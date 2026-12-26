@@ -50,6 +50,16 @@
     height: 100vh!important;
 }
 
+/* Home's horizontal scroller clips above its 12px top padding. Reserve
+   space for both caption lines, compensating Mini Carousel's scale so the
+   covers, focus targets and reflections stay at their original positions. */
+.BasicUI :is(.gamepadhomerecentgames_RecentGamesInnerContainer_282X0,._4Lb5ZR7PF1g-)
+    :is(.basicgamecarousel_BasicGameCarousel_3MdH5,.eOVDqb2TKgI-).ReactVirtualized__Grid {
+    --ymcc-caption-room: 72px;
+    top: calc(-1em - var(--ymcc-caption-room));
+    padding-top: calc(12px + var(--ymcc-caption-room) / var(--scale-value, 1));
+}
+
 :is(.gamepadhomerecentgames_RecentGamesContainer_2_cRk,.l3JGrIrMK00-) {
     margin-top: 0vh;
     padding-top: 0
@@ -183,4 +193,4 @@
 /* YMCC file receipt: current option presence; no visual rule. */
 :root { --ymcc-file-74b82ed7acf53846: 1; }
 /* YMCC content receipt: exact bundled file revision. */
-:root { --ymcc-content-79803f53b1b4c084: 1; }
+:root { --ymcc-content-b76ce4fcef8dda2b: 1; }

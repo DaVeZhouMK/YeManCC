@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import {fileURLToPath} from 'node:url';
-import {spawnSync} from 'node:child_process';
+import {trackChild} from './fixtures/monitor_native_publication.mjs';
 import {monitorWorkspaceMsvc} from './fixtures/monitor_workspace_msvc.mjs';
 import {withFreshFixtureOutput,withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
 import {publishFreshFixtureReport} from './fixtures/single_fixture_file.mjs';
@@ -30,19 +30,20 @@ else{
 }
 
 function execute(output){
+ const child=trackChild();
  return withHwinfoFixtureOutput(null,'native-scratch',out=>{
-  try{test(out,output);}
+  try{test(out,output,child.run);}
   catch(error){
-   if(output)for(const leaf of ['compile.log','binary-imports.txt','results.txt']){
+   if(output&&!child.pending())for(const leaf of ['compile.log','binary-imports.txt','results.txt']){
     const file=path.join(out,leaf);
     if(fs.existsSync(file))publishFreshFixtureReport(output,leaf,fs.readFileSync(file,'utf8'));
    }
    throw error;
   }
- },{logCleanup:()=>{}});
+ },{logCleanup:()=>{},retainScratch:child.pending});
 }
 
-function test(out,output){
+function test(out,output,spawnSync){
 const {vc,env}=monitorWorkspaceMsvc(out);
 const sourcePath=options['--source']||path.join(root,'native/screen_touchpads.h');
 const source=fs.readFileSync(sourcePath,'utf8');

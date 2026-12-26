@@ -56,7 +56,8 @@ export function ageHudData(data: HudData, now: number): HudData {
   if (values === data.values && stale === data.stale && batteryPowerEstimated === data.batteryPowerEstimated &&
     batteryTimeEstimated === data.batteryTimeEstimated && coreUsage === data.coreUsage && coreLabels === data.coreLabels &&
     coreClocks === data.coreClocks && frameTimes === data.frameTimes) return data;
-  return { ...data, values, stale, batteryPowerEstimated, batteryTimeEstimated, coreUsage, coreLabels, coreClocks, frameTimes };
+  return { ...data, values, stale, batteryPowerEstimated, batteryTimeEstimated, coreUsage, coreLabels, coreClocks, frameTimes,
+    ...(data.frameKinds && !frameAlive ? {frameKinds:undefined} : {}) };
 }
 // A temporary whole-HW miss must not replace a still-valid display receipt
 // with nulls. Retain only the existing proof/deadline in the same native session.

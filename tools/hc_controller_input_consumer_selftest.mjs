@@ -1,6 +1,7 @@
 // Real main-source classifier + original source/neutral/final-pipe consumers.
 // All OS, device and pipe boundaries remain the existing inert fixture boundaries.
-import fs from 'node:fs';import path from 'node:path';import {fileURLToPath} from 'node:url';import {createHash} from 'node:crypto';import {spawnSync} from 'node:child_process';
+import fs from 'node:fs';import path from 'node:path';import {fileURLToPath} from 'node:url';import {createHash} from 'node:crypto';import {trackChild} from './fixtures/monitor_native_publication.mjs';
+import {claimedPeerBuildEnv} from './fixtures/virtual_target_return_cold_execution/build-session-claim-peer.mjs';
 import {controllerInputTestDefinition} from './ymcc_sim/global/controller-catalog/inputs.mjs';
 import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 const repo=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
@@ -43,11 +44,14 @@ if(requested){
 }
 import {withCalibrationRun} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 import {withFreshFixtureOutput,withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
+import {pinInputFrameBuild,releaseLinkedBatch} from './fixtures/baseline_build_storage.mjs';
+const child=trackChild();
+let retiredBuildBytes=0;
 const allocate=run=>requested
  ? withFreshFixtureOutput(requested,(_dir,_env,_measure,writer)=>
-     withHwinfoFixtureOutput(null,'native-scratch',dir=>run(path.resolve(dir),writer),{logCleanup:()=>{}}),
+     withHwinfoFixtureOutput(null,'native-scratch',dir=>run(path.resolve(dir),writer),{logCleanup:()=>{},retainScratch:child.pending}),
    {boundedOutput:true})
- : withCalibrationRun(workspace,true,(scratch,_retire,writer)=>run(scratch,writer));
+ : withCalibrationRun(workspace,true,(scratch,_retire,writer)=>run(scratch,writer),()=>!child.pending());
 await allocate(async (scratch,writer)=>{
 const parent=path.dirname(scratch);
 const original=fs.lstatSync(scratch,{bigint:true});
@@ -76,12 +80,16 @@ function reclaimLocalPhase(target){
 }
 const reviewed=JSON.parse(fs.readFileSync(path.join(repo,'tools/ymcc_sim/global/capability-catalog/toolchain-inputs.json'),'utf8'));
 const sdkRoot=checkOutput(path.join(workspace,'Environment/Toolchains/dotnet-sdk',reviewed.sdkVersion));
-const childEnv={...process.env,DOTNET_ROOT:sdkRoot,DOTNET_ROOT_X64:sdkRoot,DOTNET_MULTILEVEL_LOOKUP:'0',
+const overrides={DOTNET_ROOT:sdkRoot,DOTNET_ROOT_X64:sdkRoot,DOTNET_MULTILEVEL_LOOKUP:'0',
  DOTNET_NOLOGO:'1',DOTNET_SKIP_FIRST_TIME_EXPERIENCE:'1',DOTNET_GENERATE_ASPNET_CERTIFICATE:'false',
  TEMP:temporary,TMP:temporary,TMPDIR:temporary,NODE_DISABLE_COMPILE_CACHE:'1',
  DOTNET_CLI_HOME:temporary,DOTNET_CLI_TELEMETRY_OPTOUT:'1',DOTNET_CLI_USE_MSBUILD_SERVER:'0',MSBUILDDISABLENODEREUSE:'1',UseSharedCompilation:'false',
  NUGET_PACKAGES:path.join(temporary,'pkg'),NUGET_HTTP_CACHE_PATH:path.join(temporary,'http'),
  NUGET_PLUGINS_CACHE_PATH:path.join(temporary,'plugins'),NUGET_SCRATCH:path.join(temporary,'nuget')};
+const childEnv=claimedPeerBuildEnv(temporary,sdkRoot);
+const reserved=new Set([...Object.keys(overrides),'MSBuildExtensionsPath','DOTNET_STARTUP_HOOKS'].map(k=>k.toUpperCase()));
+for(const key of Object.keys(childEnv))if(reserved.has(key.toUpperCase()))delete childEnv[key];
+Object.assign(childEnv,overrides);
 const sha=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 for(const reference of reviewed.roslynReferences){
  const file=path.join(sdkRoot,'sdk',reviewed.sdkVersion,'Roslyn/bincore',reference.file);
@@ -100,7 +108,7 @@ const before=sources.map(file=>({path:file,sha256:sha(file)})),positives=[],faul
 const mainInput=before.find(row=>row.path===path.join(repo,'native/main.cpp'));
 if(!mainInput)throw Error('CONTROLLER_INPUT_MAIN_PIN_MISSING');
 const checkMain=phase=>{if(sha(mainInput.path)!==mainInput.sha256)throw Error('CONTROLLER_INPUT_MAIN_CHANGED:'+phase);};
-const call=(exe,argv,dir,log,timeout=120000)=>{const result=spawnSync(exe,argv,{cwd:dir,env:childEnv,
+const call=(exe,argv,dir,log,timeout=120000)=>{const result=child.run(exe,argv,{cwd:dir,env:childEnv,
  stdio:writer!==undefined&&exe===process.execPath&&['frame','pipe','power','msi-read'].includes(path.basename(argv[2]??''))&&argv[1]==='--out'?[writer,'pipe','pipe']:'pipe',windowsHide:true,encoding:'utf8',timeout,maxBuffer:8*1024*1024});const text=(result.stdout??'')+(result.stderr??'')+(result.error?.stack??'');fs.writeFileSync(path.join(dir,log),text);if(!keepEvidence&&result.status!==0&&!(log==='execute.log'&&result.status===1))console.error(log+': '+text.slice(-4000));return result;};
 const load=file=>JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,''));
 try {
@@ -128,6 +136,25 @@ try {
   const report=load(path.join(target,'LATEST.json'));
   const configs=report.results??report.profiles,expected=id==='pipe'?['Release','Checked']:['Release-diagnostic-off','Release-diagnostic-on','Checked-diagnostic-off','Checked-diagnostic-on'];
   if(!configs||(id!=='pipe'&&report.passed!==true)||report.sourceChangedDuringRun?.length||report.sourceChanged?.length||Object.keys(configs).length!==expected.length||expected.some(name=>!configs[name]?.passed||!configs[name].assertions)||(id==='frame'&&Object.values(configs).some(r=>r.cases!==expectedFrame.cases||r.assertions!==expectedFrame.assertions||r.sony?.cases!==sonyFrame.cases||r.sony?.assertions!==sonyFrame.assertions)))throw Error('CONTROLLER_ORIGINAL_CONFIGURATIONS_NOT_PROVEN:'+id);
+  if(id==='frame'&&!keepEvidence){
+   // Fault variants still need the frozen source tree, but not the four linked builds.
+   requireOwnedScratch();
+   const frameRoot=checkOutput(report.run);
+   if(path.dirname(frameRoot)!==target||frameRoot!==report.run)throw Error('CONTROLLER_FRAME_RUN_OUTSIDE_TARGET');
+   const builds=expected.map(name=>{
+    const dir=path.join(frameRoot,name),exe=configs[name].exe;
+    if(!exe||path.relative(path.join(dir,'fixture.exe'),exe.path)!=='')throw Error('CONTROLLER_FRAME_EXE_PATH:'+name);
+    const build=pinInputFrameBuild(dir);
+    if(build.executableSha256!==exe.sha256)throw Error('CONTROLLER_FRAME_EXE_CHANGED:'+name);
+    return build;
+   });
+   releaseLinkedBatch(builds);
+   for(const build of builds){
+    const retired=build.retire(false);
+    retiredBuildBytes+=retired.removedObject.bytes+retired.executable.bytes;
+   }
+   console.log('frame: retired linked bytes before remaining consumers: '+retiredBuildBytes);
+  }
   positives.push({id,status:'PASS',run:report.run,reportSha256:sha(path.join(report.run,'RESULT.json')),configurations:Object.entries(configs).map(([name,r])=>({name,cases:r.cases??r.tests,assertions:r.assertions}))});
   if(id!=='frame')reclaimLocalPhase(target);
   console.log(id+': PASS in '+expected.length+' configurations');
@@ -154,15 +181,22 @@ try {
    const build=path.join(dir,name);fs.mkdirSync(build);const exe=path.join(build,'fixture.exe'),batch=path.join(build,'build.cmd'),vc=process.env.YMCC_VCVARS64??'C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat';const q=s=>'"'+s+'"';
    fs.writeFileSync(batch,calibrationToolchainPreamble(vc)+'set VSLANG=1033\r\ncl /nologo /std:c++20 /utf-8 /EHsc /W4 /WX /permissive- /sdl '+(name==='Release'?'/O2 /MT /DNDEBUG':'/Od /MTd /RTC1 /D_DEBUG')+' /I'+q(path.join(baseline,'source'))+' '+q(path.join(dir,'fixture.cpp'))+' /Fo'+q(path.join(build,'fixture.obj'))+' /Fe'+q(exe)+' /link advapi32.lib\r\nexit /b %errorlevel%\r\n');
    const compiled=call('cmd.exe',['/d','/c',batch],build,'compile.log',60000);if(compiled.status!==0)throw Error('CONTROLLER_FAULT_COMPILE_NOT_DETECTION:'+id);
+   const linked=keepEvidence?null:pinInputFrameBuild(build);
+   linked?.releaseObject();
    const executed=call(exe,[],build,'execute.log',30000);let observed;try{observed=JSON.parse(executed.stdout);}catch{throw Error('CONTROLLER_FAULT_NO_SEMANTIC_REPORT:'+id);}
    const detected=executed.status===1&&observed.failures?.some(f=>f.case.startsWith('unified/'))&&observed.cases?.length===expectedFrame.cases;
    checkMain('fault:'+id+':'+name);configurations.push({name,detected,exitCode:executed.status,failedAssertions:observed.failures?.length,caseCount:observed.cases?.length,executableSha256:sha(exe)});
+   if(linked){
+    if(linked.executableSha256!==configurations.at(-1).executableSha256)throw Error('CONTROLLER_FAULT_EXE_CHANGED:'+id);
+    const retired=linked.retire(false);
+    retiredBuildBytes+=retired.removedObject.bytes+retired.executable.bytes;
+   }
   }
   const detected=configurations.every(c=>c.detected);faults.push({id,status:detected?'PASS':'FAIL',actualSemanticDetection:detected,configurations});console.log(id+': '+(detected?'DETECTED':'FAIL'));if(!detected)throw Error('CONTROLLER_BINDING_FAULT_NOT_DETECTED:'+id);reclaimLocalPhase(dir);
  }
-}catch(error){failure=error.message;}
+}catch(error){if(child.pending())throw error;failure=error.message;}
 const changes=before.filter(row=>sha(row.path)!==row.sha256),status=!failure&&!changes.length&&positives.length===(faultsOnly?0:4)&&faults.length===5?(faultsOnly?'FAULTS_ONLY_DETECTED':'PASS'):'FAIL';
 function tree(dir){return fs.readdirSync(dir,{withFileTypes:true}).flatMap(entry=>entry.isDirectory()?tree(path.join(dir,entry.name)):[path.join(dir,entry.name)]);}
 const result={schemaVersion:1,status,positives,faults,failure,sourceInputs:before,sourceChanges:changes,outputEvidence:keepEvidence?tree(out).map(file=>({file,sha256:sha(file)})):[],claims:{actualClassifierAndOriginalConsumers:status==='PASS',deviceIo:false,realHostOrDriver:false,sourceHidingChanged:false,wholeControllerDomainComplete:false,performanceReductionMeasured:false}};
-fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(result,null,2)+'\n');console.log(JSON.stringify({status,positiveConsumers:positives.length,compiledBindingFaults:faults.length,reclaimedPhases,failure,sourceChanges:changes.length,changedPaths:changes.map(row=>row.path)}));if(status==='FAIL')process.exitCode=1;
+fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(result,null,2)+'\n');console.log(JSON.stringify({status,positiveConsumers:positives.length,compiledBindingFaults:faults.length,retiredBuildBytes,reclaimedPhases,failure,sourceChanges:changes.length,changedPaths:changes.map(row=>row.path)}));if(status==='FAIL')process.exitCode=1;
 });

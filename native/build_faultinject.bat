@@ -36,7 +36,9 @@ if not exist "%OUTDIR%\app.res" (
   rc /nologo /fo "%OUTDIR%\app.res" app.rc
   if errorlevel 1 goto :fail
 )
-cl /nologo /std:c++20 /utf-8 /EHsc /MT /O2 /bigobj /DNDEBUG /DUNICODE /D_UNICODE "%OUTDIR%\main-fi.obj" "%OUTDIR%\dsu_server.obj" "%OUTDIR%\app.res" /Fe"%OUTDIR%\YeManCC-faultinject.exe" /link /SUBSYSTEM:WINDOWS /MACHINE:x64 "..\deps\webview2\build\native\x64\WebView2LoaderStatic.lib" "%WINDOWSAPPLIB%" user32.lib gdi32.lib shell32.lib shlwapi.lib ole32.lib oleaut32.lib dwmapi.lib winhttp.lib advapi32.lib shcore.lib version.lib psapi.lib PowrProf.lib ws2_32.lib
+call "%~dp0build_presentmon.bat" "%OUTDIR%"
+if not "%errorlevel%"=="0" goto :fail
+cl /nologo /std:c++20 /utf-8 /EHsc /MT /O2 /bigobj /DNDEBUG /DUNICODE /D_UNICODE "%OUTDIR%\main-fi.obj" "%OUTDIR%\dsu_server.obj" "%OUTDIR%\app.res" /Fe"%OUTDIR%\YeManCC-faultinject.exe" "%OUTDIR%\presentmon\ymcc_presentmon.lib" /link /SUBSYSTEM:WINDOWS /MACHINE:x64 "..\deps\webview2\build\native\x64\WebView2LoaderStatic.lib" "%WINDOWSAPPLIB%" user32.lib gdi32.lib shell32.lib shlwapi.lib ole32.lib oleaut32.lib dwmapi.lib winhttp.lib advapi32.lib shcore.lib version.lib psapi.lib PowrProf.lib ws2_32.lib tdh.lib
 if errorlevel 1 goto :fail
 REM 2026-09-18 (exit-handoff six-case self-test): the fault-inject build does NOT
 REM embed the admin manifest so --fan-exit-handoff-selftest can run from a

@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import {spawnSync} from 'node:child_process';
+import {trackChild} from './fixtures/monitor_native_publication.mjs';
 import assert from 'node:assert/strict';
 import {repo,hash,displayOwnerDirectory,bootFixtureOutputFile} from './boot_modes_fixture/harness.mjs';
 import {withFreshFixtureOutput,withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
@@ -15,6 +15,7 @@ const native=displayOwnerDirectory(path.join(repo,'native'));
 const files=[path.join(tools,'screen_touchpad_motion_gate_selftest.cpp'),path.join(tools,'screen_touchpad_cursor_r1_simulation.cpp'),
  ...['screen_touchpad_cursor.h','screen_touchpad_cursor_visibility.h','screen_touchpad_display_policy.h'].map(name=>path.join(native,name))];
 function synthetic(destination){
+ const child=trackChild();
  return withHwinfoFixtureOutput(null,'native-scratch',dir=>{
   const {vc,env}=monitorWorkspaceMsvc(dir);
   const cursor=fs.readFileSync(files[2],'utf8');
@@ -27,7 +28,7 @@ function synthetic(destination){
    return {file,sha256:pinned};
   });
   const execute=(tool,args,expected=0)=>{
-   const r=spawnSync(tool,args,{cwd:dir,env,timeout:90000,maxBuffer:2*1024**2,windowsHide:true,encoding:'utf8'});
+   const r=child.run(tool,args,{cwd:dir,env,timeout:90000,maxBuffer:2*1024**2,windowsHide:true,encoding:'utf8'});
    if(r.error||r.status!==expected)throw Error((r.error??r.status)+' '+(r.stdout+r.stderr).slice(-2500));
    return r.stdout;
   };
@@ -78,7 +79,7 @@ function synthetic(destination){
    fs.writeFileSync(bootFixtureOutputFile(destination,'RESULT.json'),data,{flag:'wx'});
   }
   console.log(JSON.stringify(receipt));
- },{logCleanup:()=>{}});
+ },{logCleanup:()=>{},retainScratch:child.pending});
 }
 if(args.length)withFreshFixtureOutput(args[1],synthetic,{boundedOutput:true});
 else synthetic(null);

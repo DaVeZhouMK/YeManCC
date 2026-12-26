@@ -26,7 +26,9 @@ function freshOutput(file){
 // directory on routine replay. Explicit --out retains its existing contract.
 const singleCases=['guard/visibility-unknown','win5/ps-edge-session-end-stale',
  'win5/ps-edge-cold-off-physical-return','settlement/all-personas-late-writer',win4PresentCase];
-if(args.length===4&&args[0]==='--toolchain'&&path.isAbsolute(args[1])&&args[2]==='--case'&&singleCases.includes(args[3])){
+if(args.length===4&&args[0]==='--toolchain'&&path.isAbsolute(args[1])&&
+   ((args[2]==='--case'&&singleCases.includes(args[3]))||
+    (args[2]==='--session-claimed-offer'&&path.isAbsolute(args[3])))){
  plainWorkspacePath(args[1]);
  const {withHwinfoFixtureOutput}=await import('./fixtures/hwinfo_fixture_output.mjs');
  let pending=false;
@@ -39,30 +41,16 @@ if(args.length===4&&args[0]==='--toolchain'&&path.isAbsolute(args[1])&&args[2]==
    pending=!!result.error||!!result.signal||!Number.isInteger(result.status);
    if(pending)throw result.error??Error('COLD_RETURN_CHILD_UNCONFIRMED');
    return result;
-  });
+  },true);
   console.log(JSON.stringify({transientFootprint:measure(args[1])}));
- },{retainScratch:()=>pending});
- console.log(JSON.stringify({scratchCleaned:true}));
+ },{retainScratch:()=>pending,logCleanup:line=>{
+  console.log(line);
+  if(line.startsWith('YMCC_FIXTURE_CLEANUP_OK: '))console.log(JSON.stringify({scratchCleaned:true}));
+ }});
 }else await executeCold(undefined,spawnSync);
 
-async function executeCold(ownedRoot,spawnSync){
+async function executeCold(ownedRoot,spawnSync,singleSlot=false){
 
-const transientManaged=args[2]==='--session-claimed-offer'&&path.isAbsolute(args[3]??'');
-if(args.length===4&&args[0]==='--toolchain'&&path.isAbsolute(args[1])&&transientManaged){
- plainWorkspacePath(args[1]);
- const base=plainWorkspacePath(path.join(workspace,'Testing/YMCC/Workspace'));
- ownedRoot=fs.mkdtempSync(path.join(base,'claim130-'));
- const identity=fs.lstatSync(ownedRoot,{bigint:true});
- process.once('exit',()=>{
-  const current=fs.lstatSync(ownedRoot,{bigint:true});
-  assert(path.dirname(plainWorkspacePath(ownedRoot))===base&&current.dev===identity.dev&&current.ino===identity.ino,
-   'COLD_RETURN_CLEANUP_IDENTITY_CHANGED');
-  fs.rmSync(ownedRoot,{recursive:true});
-  assert(!fs.existsSync(ownedRoot),'COLD_RETURN_CLEANUP_INCOMPLETE');
-  console.log(JSON.stringify({scratchCleaned:true}));
- });
- args.unshift('--out',path.join(ownedRoot,'r'));
-}
 if(args.length===6&&args[0]==='--out'&&args[2]==='--toolchain'&&args[4]==='--case'&&args[5]==='win5/ps-live-quarantine-offer'){
  const entry=path.join(repo,'tools/fixtures/virtual_target_return_cold_execution/live-offer.mjs');
  const result=spawnSync(process.execPath,[entry,freshOutput(args[1]),plainWorkspacePath(args[3])],{stdio:'inherit',windowsHide:true});
@@ -154,7 +142,7 @@ try{
  if(claimedPeer){
   const builder=sources.find(row=>row.relative===claimBuilder);
   const staged=await import(pathToFileURL(builder.snapshot));
-  managedClaim=staged.buildClaimedPeer(out,claimedDotnetRoot,sources,stageTimeout);
+  managedClaim=staged.buildClaimedPeer(out,claimedDotnetRoot,sources,stageTimeout,spawnSync);
   env.YMCC_FIXTURE_CLAIM_DOTNET=managedClaim.dotnet;env.YMCC_FIXTURE_CLAIM_DLL=managedClaim.dll;
   env.DOTNET_ROOT=claimedDotnetRoot;env.DOTNET_MULTILEVEL_LOOKUP='0';
  }
@@ -227,6 +215,14 @@ try{
   if(sessionRemoteOffer)for(const leaf of ['input_host_remote_power.h','sleep_power_remote_provider.h','sleep_power_remote_transport.h','session-remote-peer.inc'])
    assert(actualInputs.some(row=>path.basename(row.path)===leaf&&row.scope==='actual frozen source'),'required compiled input '+leaf);
   save(path.join(dir,'COMPILE-CLOSURE.json'),{inputs:actualInputs,libraries,tools,binarySha256:hash(exe),staticImportedDlls:dlls,forbiddenImportedFunctions:[],allowedProcessImports:processImports,unbound:[],scope:sessionRemoteOffer?'Real private Session, same-image fixture peer and authenticated offer provider. No device/driver/installed app operation. Static imports only.':'Real Session private file IO only; no device/process/driver/installed app operation. Static imports only, not dynamic module trace.'});
+ if(singleSlot){
+  const {pinColdReturnBuild}=await import('./fixtures/baseline_build_storage.mjs');
+  const linked=pinColdReturnBuild(dir);
+  assert.equal(linked.executableSha256,json(path.join(dir,'COMPILE-CLOSURE.json')).binarySha256);
+  const [obj]=linked.releaseObject();
+  linked.retire(true);
+  console.log(JSON.stringify({variant:variant.name,releasedObjectBytes:obj.bytes}));
+ }
  const executedCase=selected??(variant.requiredCase===cases[2]||controlSelection?variant.requiredCase:null);
  const terminal=path.join(dir,'RESULT.json'),runStarted=performance.now(),runTimeout=stageTimeout(45000,'scenario'),ran=spawnSync(exe,[path.join(dir,'files'),terminal,...(executedCase?[executedCase]:[])],{cwd:dir,env,encoding:'utf8',windowsHide:true,timeout:runTimeout,maxBuffer:8*1024*1024});const runMs=performance.now()-runStarted;fs.writeFileSync(path.join(dir,'run.log'),(ran.stdout??'')+(ran.stderr??''));save(path.join(dir,'RUN-TIMING.json'),{elapsedMs:runMs,timeoutMs:runTimeout,exit:ran.status,error:ran.error?.message});assert(ran.status===0||ran.status===1,'Crash/timeout is not semantic proof');const report=json(terminal);assert(!report.failures.some(f=>f.assertion.startsWith('fixture-exception:')),'Exceptions never count as proof or semantic detection');
   if(executedCase){assert.deepEqual(report.cases.map(row=>row.name),[executedCase]);assert.equal(report.caseCount,1);}

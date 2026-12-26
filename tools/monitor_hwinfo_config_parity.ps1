@@ -4,7 +4,7 @@ $source=[IO.File]::ReadAllText($Script)
 $end=$source.LastIndexOf('exit (Invoke-HWiNFORecoveryEntry)')
 if($end -lt 0){throw 'Production entry boundary missing'}
 . ([scriptblock]::Create($source.Substring(0,$end)))
-function Get-HWiNFOAcquisitionOverrides { $choices=@{PresentMon=1;NvClockMeasuring=0;USBC_PD=0};if($null -ne $script:FixtureSnapshot){$choices.SnapshotPolling=[int]$script:FixtureSnapshot};return $choices }
+function Get-HWiNFOAcquisitionOverrides { $choices=@{PresentMon=0;NvClockMeasuring=0;USBC_PD=0};if($null -ne $script:FixtureSnapshot){$choices.SnapshotPolling=[int]$script:FixtureSnapshot};return $choices }
 function From-Hex([string]$hex){$b=New-Object byte[] ($hex.Length/2);for($i=0;$i -lt $b.Length;$i++){$b[$i]=[Convert]::ToByte($hex.Substring($i*2,2),16)};return ,$b}
 $results=New-Object Collections.Generic.List[object]
 $all=Get-Content -LiteralPath $Cases -Raw -Encoding UTF8|ConvertFrom-Json

@@ -301,9 +301,16 @@ static UINT exportSystem(LPWSTR out,UINT capacity) {
 }
 static ymcc::sleepexport::CaptureFinalization fixtureFinalization;
 static const char* simulatedDeadlineFile=nullptr;
+enum class YmccFamily {Other,Gpd,Rog};
+static struct {bool resolved=false;YmccFamily family=YmccFamily::Other;std::string deviceClass;} g_machineIdentity;
+static bool ymccIsRogFamily(){return g_machineIdentity.family==YmccFamily::Rog;}
+static bool lastDetached=false;
 struct RunOut {bool ran=true;DWORD exitCode=0,win32Error=0;const char* completion="child-exit";std::string out;ymcc::sleepexport::CaptureFinalization captureFinalization=fixtureFinalization;};
 static RunOut runCapture(const std::wstring& command,DWORD timeout,const std::function<bool()>& canceled,
-                         HANDLE,HANDLE,const wchar_t*,ymcc::sleepexport::CaptureLoopTiming* timing) {
+                         HANDLE,HANDLE,const wchar_t*,ymcc::sleepexport::CaptureLoopTiming* timing,
+                         DWORD pipeBytes,bool detached) {
+    if(pipeBytes!=0)throw std::runtime_error("unexpected report pipe change");
+    lastDetached=detached;
     ++queryCalls;lastCommand=command;lastTimeout=timeout;tick+=9;
     if(timing){*timing={true,4,5,{},{},{}};timing->pipe.emptyPeekObserved=true;}
     if(forceCommandResult){
@@ -538,6 +545,23 @@ static unsigned adapterTests() {
     {auto result=sgExportWindowsSleepEvidence(fixtureRoot.wstring());expect(result.receipt["status"]=="AVAILABLE"&&queryCalls==1&&result.files.size()==2&&result.owned.size()==2&&
         result.receipt["selectedEvidence"].is_null()&&result.receipt["targetPowerState"]=="UNKNOWN",
         "actual adapter collects Windows transitions when DRIPS never appeared");}
+    for(int variant=0;variant<5;++variant){
+        reset();
+        g_machineIdentity={variant!=3,variant==0||variant==3?YmccFamily::Rog:
+            variant==4?YmccFamily::Other:YmccFamily::Gpd,
+            variant==2?"HandheldCompanion.Devices.GPDWin4":"HandheldCompanion.Devices.GPDWin5"};
+        const bool detached=variant<2;
+        auto result=sgExportWindowsSleepEvidence(fixtureRoot.wstring());
+        expect(queryCalls==1&&lastTimeout==10000&&lastDetached==detached&&
+               result.receipt.at("queryLaunchMode")==(detached?"detached-process":"no-window")&&
+               result.receipt.at("reportAvailable")==true,"only resolved ROG and Win5 use detached report launch");
+    }
+    reset();g_machineIdentity={true,YmccFamily::Rog,""};simulatedQueryMs=10015;
+    {auto result=sgExportWindowsSleepEvidence(fixtureRoot.wstring());
+     expect(lastDetached&&queryCalls==1&&result.receipt.at("status")=="UNKNOWN"&&
+        result.receipt.at("reportAvailable")==false&&result.receipt.at("powerActionAuthorized")==false,
+        "detached deadline remains diagnostic only, no retry or invented XML");}
+    g_machineIdentity={};
     for(const std::uint64_t duration:std::vector<std::uint64_t>{120000000ULL,153208591ULL,352000000ULL,599999999ULL}) {
         reset();auto historical=sleep_export_fixture::anomaly(92);
         historical["details"]["values"]["DurationInUs"]=duration;
@@ -581,6 +605,28 @@ static unsigned adapterTests() {
     {const auto result=sgExportWindowsSleepEvidence(fixtureRoot.wstring());
         expect(result.receipt.value("queryContextGate",json::object())==json{{"schema",1},{"blocker","power-not-ready"}}&&queryCalls==0,
                "nonready export reports its context blocker without querying Windows");}
+    reset();
+    bool boundaryCurrent=false;
+    unsigned checksInExport=0,denyAt=0;
+    const auto scoped=[&]{
+        return sgExportWindowsSleepEvidence(fixtureRoot.wstring(),"original-scope",fixtureGeneration,nullptr,[&]{
+            return boundaryCurrent&&++checksInExport!=denyAt;
+        });
+    };
+    {auto result=scoped();
+        expect(!boundaryCurrent&&queryCalls==0&&result.owned.empty()&&
+            result.receipt.value("reason","")=="export-context-not-current",
+            "Ready generation alone cannot start a query after the export notification boundary retired");}
+    reset();boundaryCurrent=true;denyAt=2;simulatedQueryMs=25;
+    {auto result=scoped();
+        expect(queryCalls==1&&checksInExport==2&&result.receipt.value("reason","")=="export-context-changed"&&
+            !result.receipt.contains("query")&&!result.receipt.value("reportAvailable",true)&&
+            result.receipt["queryContextGate"]["blocker"]=="power-not-ready",
+            "a transient same-generation revocation during capture retires this query permanently");}
+    denyAt=0;
+    {auto result=scoped();
+        expect(queryCalls==2&&result.receipt.value("reportAvailable",false),
+            "a new admitted export can query immediately after cancellation");}
     reset();g_sgFacts.push_back(sleep_export_fixture::queryAnomaly().dump());writeReport=false;
     {auto result=sgExportWindowsSleepEvidence(fixtureRoot.wstring());expect(result.receipt["status"]=="UNKNOWN"&&result.receipt["reportAvailable"]==false&&queryCalls==1&&result.files.size()==1&&std::filesystem::path(result.files[0]).extension()==L".json","native missing-report read failure exports only ordinary UNKNOWN receipt without retry");}
     reset();g_sgFacts.push_back(sleep_export_fixture::queryAnomaly().dump());changeGeneration=true;

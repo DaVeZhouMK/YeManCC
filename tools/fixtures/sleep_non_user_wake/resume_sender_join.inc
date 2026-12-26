@@ -6475,6 +6475,82 @@ static void joinWin5ManualWithoutResidency(){
   check(joinReplayedButtons==1&&abortCount==1&&!requestCount&&!g_sgOriginalPowerButtonWakeFileTime.load()&&
         g_powerLifecycle==PowerLifecycle::Ready,"9288: retained 507 did not reach cancellation exactly once");
  }
+ // Win5 7784: wall time advanced six seconds beyond the boot clock.
+ // Both live delivery ages are part of the negative-only duration check.
+ for(int variant=0;variant<11;++variant){
+  baseCycle(false,false,false);
+  g_powerLifecycle=PowerLifecycle::Ready;
+  g_sgModernStandbyActive=false;
+  const auto start=nowTick,entry=nowFile,exit=entry+83618178ULL,prior=currentPowerGeneration();
+  g_sgFailedS4Delivery={};joinReplayedButtons=0;
+  g_sgLastLiveKernelExit=0;g_sgLastRecoveredKernelExit=0;
+  std::string xmlEntry;
+  const auto emit=[&](int id,ULONGLONG stamp,std::string fields){
+   joinKernelXml=timeoutXml(id,1,stamp);
+   joinKernelXml.insert(joinKernelXml.find("</EventData>"),fields);
+   if(id==506)xmlEntry=joinKernelXml;
+   if(id==507&&variant>=6&&variant<=8){
+    const auto boundary=g_sleepPowerDispatch.latestSleepBoundary();
+    timeoutSourceEvents={joinKernelXml,variant==7?timeoutXml(506,1,entry):xmlEntry};
+    auto recovered=sgReadOriginalKernelWake(entry,boundary.fileTime100ns,[]{return true;});
+    check(recovered.fact.at==exit&&recovered.fact.exactButtonPair==(variant!=7),"7784: history pair selection");
+    SgOriginalWakeDelivery delivery{currentPowerGeneration(),entry,boundary.sequence,boundary.fileTime100ns,
+      g_sharedPowerSuspendSerial.load(),recovered.fact,std::move(recovered.xml)};
+    sgKernelPowerEventCallback(EvtSubscribeActionDeliver,&delivery,nullptr);
+    check(delivery.admission==SgOriginalWakeDelivery::Admission::Accepted,"7784: original readback rejected");
+    if(variant==8)++g_sharedPowerSuspendSerial;
+    return;
+   }
+   sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(0xb01));
+  };
+  const std::string ids="<Data Name='BootId'>1</Data><Data Name='ScenarioInstanceIdV2'>37</Data>";
+  at(start+406);nowFile=entry+4055404ULL;emit(506,entry,ids);handle506(1,entry);
+  check(currentPowerGeneration()==prior+1&&g_sgModernStandbyActive,"7784: missing standalone 506");
+  at(start+3375+(variant==1?6000:variant==2?80:variant==3?3000:0));
+  nowFile=exit+10110784ULL+(variant==3?30000000ULL:0ULL);
+  emit(507,exit,(variant==4?"<Data Name='BootId'>1</Data><Data Name='ScenarioInstanceIdV2'>38</Data>":ids)+
+    "<Data Name='IsCsSessionInProgressOnExit'>false</Data><Data Name='SleepEntered'>false</Data>"
+    "<Data Name='SleepDurationInUs'>0</Data><Data Name='ScreenOffDurationInUs'>2361071</Data>"
+    "<Data Name='DurationInUs'>2361998</Data>");
+  if(variant==5)handleSuspendAdmission();
+  if(variant==9)joinAfterAbort=[](){g_exitRequested=true;};
+  if(variant==10)joinAfterAbort=[](){++g_sharedPowerSuspendSerial;g_powerLifecycle=PowerLifecycle::Suspending;};
+  const auto before=abortCount;
+  if(variant>=6&&variant<=8){
+   if(variant==6)sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(0xb01));
+   joinDrainButton(g_hwnd);joinDrainButton(g_hwnd);
+   check(joinReplayedButtons==1,"7784: recovered negative must reach the window exactly once");
+  }else handle507Native(1,exit);
+  check(abortCount==before+(variant==0||variant==6||variant>=9)&&!requestCount&&!g_sgOriginalPowerButtonWakeFileTime.load(),
+        "7784: only independently timed negative button pair may release own intent");
+  if(!variant||variant==6)check(g_powerLifecycle.load()==PowerLifecycle::Ready,"7784: 507 left coordinator suspended");
+  if(!variant||variant==6||variant>=9){
+   const auto logged=std::find_if(facts.rbegin(),facts.rend(),[&](const auto& r){
+    return r.first=="s0-intent-cancellation-checked"&&r.second.value("eventFileTime100ns",0ULL)==exit;
+   });
+   check(logged!=facts.rend()&&logged->second.contains("sharedPowerAfterCheck"),
+         "7784: cancellation check missing post-return power observation");
+   const auto& after=logged->second.at("sharedPowerAfterCheck");
+   if(variant==9){
+    g_exitRequested=false;
+    check(after==json{{"known",false}},"7784: unavailable reader must not fabricate a Ready snapshot");
+    continue;
+   }
+   if(variant==10){
+    check(after.at("phase")==static_cast<unsigned>(PowerLifecycle::Suspending)&&
+          after.at("suspendSerial")==g_sharedPowerSuspendSerial.load()&&!after.at("hardwareWritesAllowed").get<bool>(),
+          "7784: successor suspend must be visible rather than inferred Ready");
+    continue;
+   }
+   check(after.at("known")==true&&after.at("generation")==prior+1&&after.at("phase")==0&&
+         after.at("suspendSerial")==g_sharedPowerSuspendSerial.load()&&
+         after.at("observedNotificationSequence")==g_sleepPowerDispatch.observedSequence()&&
+         after.at("publicationRevision")==g_sharedPowerPublicationRevision.load()&&
+         after.at("notificationPending")==false&&after.at("hardwareWritesAllowed")==hardwareWriteAllowed()&&
+         logged->second.at("wakeConfirmed")==false&&logged->second.at("powerActionAuthorized")==false,
+         "7784: post-check evidence differs from the original shared reader or claims wake");
+  }
+ }
  // Win5 20261219-211912, writer 9288. The 506 alone acquired this generation.
  for(int variant=0;variant<13;++variant){
   baseCycle(false,false,false);

@@ -82,6 +82,17 @@ struct KernelCycleSample {
     std::uint64_t pairedDisplayEntryAt=0;
     AcSplitAccounting acSplit{};
     bool splitCounterSkew=false;
+    // Negative button cancellation only. Project a fresh event back
+    // onto the boot clock by subtracting its own delivery age. Never use
+    // this estimate for event ordering, sleep admission or wake proof.
+    std::uint64_t buttonBoot100ns=0;
+    void noteButtonClock(std::uint64_t tickMs,std::uint64_t wall100ns) noexcept {
+        buttonBoot100ns=0;
+        if(reason!=1||!at||wall100ns<at||wall100ns-at>20000000ULL||
+           !tickMs||tickMs>~std::uint64_t{0}/10000)return;
+        const auto boot=tickMs*10000;
+        if(boot>wall100ns-at)buttonBoot100ns=boot-(wall100ns-at);
+    }
 };
 inline bool compatibleKernelIdentity(const KernelCycleIdentity& a,const KernelCycleIdentity& b) noexcept {
     return sameKnownKernelId(a.boot,b.boot)&&sameKnownKernelId(a.scenarioV2,b.scenarioV2)&&
@@ -672,6 +683,19 @@ public:
            !exit.continuing&&exit.sessionEnded&&exit.sessionUs&&!exit.sleepUs)insert(pendingIdleDisplayExits_,exit,true);
         return false;
     }
+    // History may win ingress before live delivery. Attach timing only to
+    // the already retained, identical negative fact after readback admission.
+    void noteRecoveredButtonClock(const KernelWakeRecord& fact,std::uint64_t generation,
+                                  std::uint64_t duration,std::uint64_t tick,std::uint64_t wall) noexcept {
+        if(!fact.exactButtonPair||fact.id!=507||fact.reason!=1||!fact.completed||!duration)return;
+        std::lock_guard lock(mutex_);
+        for(auto& negative:pendingIdleDisplayExits_) {
+            if(negative.at!=fact.at||negative.generation!=generation||negative.reason!=1||
+               negative.sessionUs!=duration||negative.identity!=fact.identity||negative.buttonBoot100ns)continue;
+            negative.noteButtonClock(tick,wall);
+            return;
+        }
+    }
     // A negative 507 can retire only its own button intent, never authorize wake.
     bool canceledButtonPair(std::uint64_t origin,std::uint64_t at,std::uint64_t generation,
                             std::uint64_t durationUs) const noexcept {
@@ -688,10 +712,18 @@ public:
            !entry.identity.boot||!entry.identity.scenarioV2||entry.identity.boot!=exit.identity.boot||
            entry.identity.scenarioV2!=exit.identity.scenarioV2)return false;
         const auto elapsed=(at-origin)/10;
-        if((elapsed>durationUs?elapsed-durationUs:durationUs-elapsed)>16000)return false;
-        for(const auto& negative:pendingIdleDisplayExits_)
-            if(negative.at==at&&negative.generation==exit.generation&&negative.reason==1&&
-               negative.sessionUs==durationUs&&negative.identity==exit.identity)return true;
+        for(const auto& negative:pendingIdleDisplayExits_) {
+            if(negative.at!=at||negative.generation!=exit.generation||negative.reason!=1||
+               negative.sessionUs!=durationUs||negative.identity!=exit.identity)continue;
+            if((elapsed>durationUs?elapsed-durationUs:durationUs-elapsed)<=16000)return true;
+            // A forward wall-clock adjustment can span a short canceled
+            // button session. Require the independent boot interval
+            // to agree with Windows accounting at the same 16 ms tolerance.
+            if(elapsed<durationUs||!entry.buttonBoot100ns||
+               negative.buttonBoot100ns<=entry.buttonBoot100ns)return false;
+            const auto bootUs=(negative.buttonBoot100ns-entry.buttonBoot100ns)/10;
+            return (bootUs>durationUs?bootUs-durationUs:durationUs-bootUs)<=16000;
+        }
         return false;
     }
     std::uint64_t finalNoSleepDuration(std::uint64_t at,std::uint64_t generation,

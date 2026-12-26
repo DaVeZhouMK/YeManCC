@@ -1173,6 +1173,161 @@ static void msiLateHidePendingConsumerCases(){
                 repair::episode={};
                 return ticket;
             };
+            // RC72LA 155552, b99547e1: SD -> Elite -> late SD (9924) and
+            // three fresh SD starts (8292). Drive the real inventory planner
+            // with offline HID/XUSB leaves; a two-element set is NOT proof.
+            const auto classicAllyX=[](){
+                g_machineIdentity.family=YmccFamily::AsusRogAllyXClassic;
+                g_machineIdentity.product="RC72LA";
+                g_machineIdentity.deviceClass="HandheldCompanion.Devices.ROGAllyX";
+            };
+            // PID 21428, 00:15:39 hide -> end-session, no return receipt.
+            // RC73XA 182348, PID 5324: the same sequence at 17:52:55.
+            // Persist through the real native writer with separate private roots.
+            for(const bool xbox:{false,true}){
+                namespace nw=ymcc::nativeRefreshWriter;
+                configure();if(!xbox)classicAllyX();
+                const auto oldIo=g_msiNativeForegroundTestIo;
+                auto priorLease=std::move(g_msiNativeForegroundLease);
+                const auto oldData=g_yemanccDataDir;
+                const auto oldArchive=fixtureColdArchive;const auto oldMachine=fixtureColdMachine;
+                g_yemanccDataDir=(fspath::path(oldData)/(xbox?L"xboxAllyX182348":L"allyX155552")).wstring();
+                fixtureColdArchive=true;fixtureColdMachine="windows-machine-guid:offline-ally-x";
+                g_msiNativeForegroundTestIo={};g_msiNativeForegroundTestIo.nativeVisibilityPersistence=true;
+                auto& lease=g_msiNativeForegroundLease;lease={};lease.profile=ymcc::nativeForeground::Profile::Rog;
+                lease.root=pad.baseContainerDeviceInstanceId;lease.locations={L"PCIROOT(0)#USBROOT(0)#USB(2)"};
+                lease.xusbTargets={pad.deviceInstanceId};
+                auto before=g_hidHideVisibilityJournal.before;
+                const auto reserve=[&]{return msiNativeForegroundDurableHide(pad,{pad.deviceInstanceId},before);};
+                checkLoss(reserve() && !lease.nativeVisibilitySession,"155552 pre-hidden native leaf is not adopted");
+                before.hidden.clear();
+                lease.xusbTargets.push_back("HID-SECOND");
+                checkLoss(!reserve() && !lease.nativeVisibilitySession,
+                    "no unrecorded MI05 write when a second XUSB leaf prevents reserving the exact duty");
+                lease.xusbTargets.pop_back();
+                checkLoss(!msiNativeForegroundDurableHide(pad,{pad.deviceInstanceId,lease.root},before) &&
+                    !lease.nativeVisibilitySession,"no composite hide can bypass Ally write-ahead");
+                checkLoss(reserve() && lease.active && lease.nativeVisibilitySession,"155552 reserve before native hide");
+                const auto stored=[&](nw::VisibilityPathPhase phase){
+                    const auto data=nw::load(nativeRefreshWriterRecordPath(),fixtureColdMachine);
+                    if(!data.record || !data.record->nativeVisibility)return false;
+                    const auto& v=*data.record->nativeVisibility;
+                    return v.profile==(xbox?"rog-rc73xa-mi05":"rog-rc72la-mi05") && v.physicalRoot==lease.root && v.paths.size()==1 &&
+                        v.paths.front().instanceId==pad.deviceInstanceId && v.paths.front().phase==phase &&
+                        v.parent.pid==GetCurrentProcessId() && !v.startupRootObservedHidden;
+                };
+                checkLoss(stored(nw::VisibilityPathPhase::Reserved),"155552 disk: reservation only, not driver authority");
+                checkLoss(!msiNativeForegroundBeforeHideDispatch(lease.root) &&
+                    msiNativeForegroundBeforeHideDispatch(pad.deviceInstanceId) && stored(nw::VisibilityPathPhase::MayHaveIssued),
+                    "155552 disk: issue mark covers only matching leaf");
+                auto after=before;after.hidden={U2W(pad.deviceInstanceId)};
+                checkLoss(!msiNativeForegroundDurableReturn(after) && stored(nw::VisibilityPathPhase::MayHaveIssued),
+                    "155552 no retirement on still hidden readback");
+                after.hidden={L"HID\\FOREIGN"};
+                checkLoss(msiNativeForegroundDurableReturn(after) && lease.nativeVisibilitySession &&
+                    !lease.nativeVisibilitySession->record()->nativeVisibility,"155552 completed exact return retires the ledger");
+                g_msiNativeForegroundLease=std::move(priorLease);g_msiNativeForegroundTestIo=oldIo;
+                g_yemanccDataDir=oldData;fixtureColdArchive=oldArchive;fixtureColdMachine=oldMachine;
+            }
+            // 18:22:45: physical LX=0, WinRT gyro/accel ages 8468/8531 ms,
+            // mapped left steering was still applied. Only motion must expire.
+            {
+                namespace proc=ymcc::sensors::processing;
+                proc::Identity id;id.recipe.deviceClass="HandheldCompanion.Devices.XboxROGAllyX";
+                id.metadata.gyroApi=id.metadata.accelApi="winrt";
+                const auto allowed=[&](unsigned gyroAge,unsigned accelAge){
+                    return proc::acceptsMotionPair(id,207718,207718-gyroAge,207718-accelAge);
+                };
+                checkLoss(allowed(0,0) && allowed(1500,1500) && !allowed(1501,0) && !allowed(0,1501) &&
+                    !allowed(8468,8531) && !proc::acceptsMotionPair(id,207718,0,207710) &&
+                    !proc::acceptsMotionPair(id,207718,207719,207710),"182348 pair freshness, not device enumeration");
+                const auto saved=g_realStickTest;
+                g_realStickTest.steamControlled=false;g_realStickTest.motionActionEnabled=true;
+                g_realStickTest.targetGyroEnabled=true;g_realStickTest.motionTriggerResolved=true;
+                g_realStickTest.velocityAccumulatedX=100;
+                XINPUT_GAMEPAD physical{};physical.wButtons=XINPUT_GAMEPAD_A;
+                physical.sThumbLY=8192;physical.sThumbRX=-7000;physical.sThumbRY=1200;
+                physical.bLeftTrigger=201;physical.bRightTrigger=77;
+                MotionSensorFrame sensor{};sensor.defaultAccelX=0.887f;
+                const auto stale=inputCaptureProcessMotionContribution(sensor,0.008,allowed(8468,8531),true,true,physical,false);
+                for(const short x:{short(0),short(12345)}){
+                    physical.sThumbLX=x;
+                    const auto merged=focusIsolationBlendStick(physical,true,stale,"left",1.3);
+                    checkLoss(!merged.useMotion && !stale.mapped && !g_realStickTest.velocityAccumulatedX &&
+                        merged.lxShort==x && merged.lyShort==8192 && merged.rxShort==-7000 && merged.ryShort==1200 &&
+                        physical.bLeftTrigger==201 && physical.bRightTrigger==77 && physical.wButtons==XINPUT_GAMEPAD_A,
+                        "182348 expired steering does not neutralize sticks, buttons or triggers");
+                }
+                g_realStickTest=saved;
+                checkLoss(allowed(140,140),"182348 first current pair resumes without a restart");
+                id.privateSource=true;checkLoss(allowed(8468,8531),"182348 private sensor retains separate admission");
+                id.privateSource=false;id.metadata.gyroApi="sensorapi";
+                checkLoss(allowed(8468,8531),"182348 SensorAPI fallback unaffected");
+                id.metadata.gyroApi="winrt";id.recipe.deviceClass="HandheldCompanion.Devices.GPDWin5";
+                checkLoss(allowed(8468,8531),"182348 unrelated default provider unchanged");
+            }
+            const auto classicPlan=[&](const std::string& shape,bool initial){
+                const auto oldIo=g_msiNativeForegroundTestIo;
+                const auto oldLocations=g_msiForegroundTestIo.locations;
+                auto& j=g_hidHideVisibilityJournal;
+                g_msiForegroundTestIo.locations=[](const auto&){return std::vector<std::wstring>{L"PCIROOT(0)#USBROOT(0)#USB(2)"};};
+                g_msiNativeForegroundTestIo.inventory=[&](const auto&){
+                    HidHideInterfaceRecord game;
+                    game.instanceId=pad.deviceInstanceId;game.baseContainerDeviceInstanceId=pad.baseContainerDeviceInstanceId;
+                    game.vendorId=pad.vendorId;game.productId=pad.productId;game.usagePage=1;game.usage=5;
+                    std::vector<HidHideInterfaceRecord> items{game};
+                    if(shape=="second-game"){game.instanceId+="_OTHER";items.push_back(game);}
+                    return items;
+                };
+                g_msiNativeForegroundTestIo.inventoryComplete=[&]{return shape!="incomplete";};
+                g_msiNativeForegroundTestIo.xusbInventory=[&](const auto&){
+                    MsiNativeForegroundXusbInventory result;result.complete=true;
+                    ymcc::msi::NativeForegroundXusbInterface x;x.activeInterface=x.ancestorMatched=true;
+                    x.ancestorRoot=pad.baseContainerDeviceInstanceId;
+                    x.instanceId=shape=="root-xusb"?x.ancestorRoot:pad.deviceInstanceId;
+                    result.interfaces={x};return result;
+                };
+                const auto targets=hidHideVirtualPhysicalTargets(j.physical,j.before,shape=="multiple"?2:1,"virtual-apply",initial);
+                g_msiNativeForegroundTestIo=oldIo;g_msiForegroundTestIo.locations=oldLocations;
+                return j.rogFseMi05Only && targets==std::vector<std::string>{pad.deviceInstanceId};
+            };
+            for(const std::string shape:{"steamdeck","elite","dualsense-edge","no-hide","owned","root-hidden","inverse",
+                    "wrong-class","wrong-board","wrong-path","root-xusb","incomplete","multiple","second-game","app-debt"}){
+                configure();classicAllyX();
+                const bool covered=shape=="steamdeck" || shape=="elite" || shape=="dualsense-edge";
+                g_inputHostBuildPersona=g_realStickTest.virtualTargetPersona=covered?shape:"steamdeck";
+                auto& j=g_hidHideVisibilityJournal;
+                if(shape=="no-hide")j.before.hidden.clear();
+                if(shape=="owned")j.hiddenByUs=j.before.hidden;
+                if(shape=="root-hidden")j.before.hidden.push_back(U2W(pad.baseContainerDeviceInstanceId));
+                if(shape=="inverse")j.before.inverseRaw="on";
+                if(shape=="wrong-class")g_machineIdentity.deviceClass="HandheldCompanion.Devices.ROGAlly";
+                if(shape=="wrong-board")g_machineIdentity.product="RC71L";
+                if(shape=="wrong-path")j.physical.sourcePath+="2";
+                if(shape=="app-debt")j.applicationAdded=true;
+                const bool narrow=classicPlan(shape,true);
+                checkLoss(narrow==covered && hidHideRogUnchangedGamePath(j)==covered && !repair::board(),
+                    "155552 initial plan; no new FSE or OEM authority: "+shape);
+                cases.back()["allyX155552"]["initial"][shape]=narrow;
+            }
+            for(const std::string shape:{"child-only","none-hidden","inverse-on","app-missing","already-complete"}){
+                prep(true,3);classicAllyX();g_inputHostBuildPersona.clear();
+                fixtureRogPartialShape=shape;
+                fixtureRogDeferredAfterHide=[&](){
+                    auto& j=g_hidHideVisibilityJournal;
+                    j.physical=pad;j.physicalSources={pad};j.hiddenByUs.clear();
+                    j.before.valid=j.before.cloaking=true;j.before.inverseRaw="off";j.before.hidden={U2W(pad.deviceInstanceId)};
+                    if(!classicPlan(shape,false))j.hiddenByUs={U2W(pad.baseContainerDeviceInstanceId)};
+                };
+                const auto queued=dispatch();
+                const bool valid=shape=="child-only";
+                const auto receipt=detail("late-hide-complete");
+                cases.back()["allyX155552"]["late"][shape]=receipt;
+                checkLoss(queued.hasPending && inputHostLateHideEpisodeAlreadyCompleted(queued.episode)==valid &&
+                    debtRetained()!=valid && fixtureRogDeferredCycles.empty() && g_hidHideVisibilityJournal.hiddenByUs.empty() &&
+                    (!valid || receipt.value("deferredRefreshOutcome","")=="prehidden-game-no-refresh"),
+                    "155552 only a fresh exact late SD readback retires debt; no root reset: "+shape);
+            }
             for(const char* persona:{"elite","steamdeck","dualsense-edge"}){
                 configure();g_inputHostBuildPersona=g_realStickTest.virtualTargetPersona=persona;
                 auto& j=g_hidHideVisibilityJournal;const auto plan=hidHidePhysicalTargets(pad);
@@ -1303,6 +1458,12 @@ static void msiLateHidePendingConsumerCases(){
                         observe(j,"app-exit");
                         checkLoss(!repair::visibleOffer(),"180140 no stale, owned, inverse, composite or implicit action");
                         trial=j;trial.before.hidden.push_back(L"HID\\FOREIGN");trial.before.applications={L"OTHER",L"YMCC"};
+                        const auto xboxIdentity=g_machineIdentity;
+                        classicAllyX();
+                        observe(trial,"virtual-target-disabled");
+                        checkLoss(repair::visibleOffer()==oldHost && !repair::board(),
+                            "155552 explicit repair offered without treating the classic as the Xbox model");
+                        repair::offeredEpoch=0;g_machineIdentity=xboxIdentity;
                         observe(trial,"virtual-target-disabled");
                         checkLoss(repair::visibleOffer()==oldHost && j.hiddenByUs.empty(),
                             "180140 explicit repair offered, no ownership transfer or automatic mutation");
@@ -1548,6 +1709,183 @@ static void msiLateHidePendingConsumerCases(){
                         }
                         g_msiNativeForegroundEdge=originalEdge;
                         g_msiNativeForegroundLease.active=false;
+                    }
+                    // The same disabled-Host boundary on the classic must
+                    // still require explicit intent and a present internal pad.
+                    {
+                        const auto xboxIdentity=g_machineIdentity;
+                        classicAllyX();repair::offeredEpoch=token;
+                        auto state=offer.state;unsigned reads=0,writes=0;
+                        g_msiNativeForegroundTestIo.snapshot=[&](auto& out){++reads;out=state;return true;};
+                        g_msiNativeForegroundTestIo.visibility=[&](const auto& path,bool hide){
+                            ++writes;if(hide || path!=U2W(pad.deviceInstanceId))return false;
+                            std::erase(state.hidden,path);return true;
+                        };
+                        fixtureRog180140GameParent=U2W(pad.baseContainerDeviceInstanceId);
+                        fixtureRogDeferredPortKind=1;
+                        const auto blocked=repair::returnVisibility(token,[]{return true;});
+                        checkLoss(blocked.value("reason","")=="device-changed" && !writes && !reads,
+                            "155552 never unhide an external port");
+                        fixtureRogDeferredPortKind=0;
+                        const auto result=repair::returnVisibility(token,[]{return true;});
+                        checkLoss(result.value("ok",false) && writes==1 && reads==2 && !repair::visibleOffer() &&
+                            state.hidden==std::vector<std::wstring>{L"HID\\FOREIGN"},
+                            "155552 one user click removes only MI05 with separate readback");
+                        cases.back()["allyX155552"]["manual"]={{"external",blocked},{"internal",result},{"writes",writes},{"reads",reads}};
+                        g_machineIdentity=xboxIdentity;
+                    }
+                    {
+                        const auto priorCounter=g_inputHostEpochCounter.exchange(0);
+                        const auto priorCold=repair::coldIssued.exchange(0);
+                        {
+                            // No Hosted debt and no warmup ticket. The native
+                            // writer lives in a separate store, not target-return.
+                            const auto wasRequested=g_inputHostLifecycleWorkRequested.exchange(false);
+                            auto previousQueue=std::move(g_inputHostLifecycleWorkQueue);
+                            g_inputHostLifecycleWorkQueue.clear();
+                            inputHostTargetReturnQueueColdStartup();
+                            inputHostTargetReturnQueueColdStartup();
+                            checkLoss(inputHostTargetReturnHistorySettledLocked() && !g_inputHostBootConfigRetry &&
+                                g_inputHostLifecycleWorkRequested && g_inputHostLifecycleWorkQueue.size()==1 &&
+                                g_inputHostLifecycleWorkQueue.front().reason=="startup-owned-return" && !g_inputHostProcess,
+                                "disabled Ally schedules one native return without a Hosted obligation or a warmup retry");
+                            g_inputHostLifecycleWorkQueue=std::move(previousQueue);
+                            g_inputHostLifecycleWorkRequested=wasRequested;
+                        }
+                        const auto path=U2W(pad.deviceInstanceId);
+                        auto state=offer.state;
+                        unsigned writes=0,reads=0;
+                        g_msiNativeForegroundTestIo.snapshot=[&](HidHideVisibilitySnapshot& out){++reads;out=state;return true;};
+                        g_msiNativeForegroundTestIo.visibility=[&](const std::wstring& key,bool hide){
+                            ++writes;if(hide || key!=path)return false;
+                            std::erase(state.hidden,path);return true;
+                        };
+                        repair::offeredEpoch=0;
+                        repair::observeColdGame(pad,state,{"OTHER"});
+                        repair::observeColdGame(pad,state,{pad.deviceInstanceId,"OTHER"});
+                        auto invalid=state;invalid.hidden.push_back(U2W(pad.baseContainerDeviceInstanceId));
+                        repair::observeColdGame(pad,invalid,{pad.deviceInstanceId});
+                        invalid=state;invalid.inverseRaw="on";
+                        repair::observeColdGame(pad,invalid,{pad.deviceInstanceId});
+                        invalid=state;std::erase(invalid.hidden,path);
+                        repair::observeColdGame(pad,invalid,{pad.deviceInstanceId});
+                        checkLoss(!repair::visibleOffer() && !repair::coldIssued,"192554 reject wrong leaf/root/inverse/visible");
+                        repair::observeColdGame(pad,state,{pad.deviceInstanceId});
+                        const auto cold=repair::visibleOffer();
+                        checkLoss(cold==1 && !reads && !writes,"192554 cold offer is read-only");
+                        g_inputHostEpochCounter=1;
+                        checkLoss(!repair::visibleOffer() && repair::visibilityToken(1)>cold &&
+                            !repair::returnVisibility(cold,[]{return true;}).value("ok",true) && !reads && !writes,
+                            "192554 first Host invalidates cold token");
+                        g_inputHostEpochCounter=0;
+                        repair::observeColdGame(pad,state,{pad.deviceInstanceId});
+                        checkLoss(repair::visibleOffer()==cold && !writes && !reads,"identical observation does not churn tickets");
+                        const auto priorPower=g_powerGeneration.fetch_add(1);
+                        checkLoss(!repair::visibleOffer(),"suspend generation invalidates previous cold notice");
+                        repair::observeColdGame(pad,state,{pad.deviceInstanceId});
+                        const auto resumed=repair::visibleOffer();
+                        checkLoss(resumed>cold && !repair::returnVisibility(cold,[]{return true;}).value("ok",true) &&
+                            !writes && !reads,"new-generation observation reoffers without replaying stale click");
+                        state.applications.push_back(L"EXTRA");
+                        repair::observeColdGame(pad,state,{pad.deviceInstanceId});
+                        const auto renewed=repair::visibleOffer();
+                        checkLoss(renewed>resumed && !repair::returnVisibility(resumed,[]{return true;}).value("ok",true) &&
+                            !reads && !writes,"changed allowlist requires another explicit offer");
+                        // RC73XA 232805: during a blocking visibility snapshot
+                        // a second thread observes HostMx busy. It may neither
+                        // send/renew nor revoke this previously confirmed ACK.
+                        const auto oldEnabled=g_controllerFrontendIsolationEnabled.exchange(true);
+                        auto proof=std::make_shared<FocusLightIsolationTicket>();
+                        const auto previousTicket=g_focusLightIsolationTicket.exchange(proof);
+                        auto valve=std::make_shared<NativeGameValveSnapshot>();
+                        valve->discoveryState=NativeGameDiscoveryState::Complete;
+                        valve->qualificationObservedAt=GetTickCount64();
+                        valve->qualificationPower=proof->power=currentPowerGeneration();
+                        valve->qualificationRulesEpoch=proof->rules=g_gameRulesEpoch.load();
+                        valve->qualificationInventory=ymcc::gameInventory::invalidation.load();
+                        proof->host=g_inputHostEpochMirror.load();proof->source=g_msiMainSourceRevision.load();
+                        proof->intent=InputHostVirtualIntentMutation::lightRevision.load();proof->topology=g_xinputTopologyEpoch.load();
+                        const auto previousValve=g_gameValveObservation.exchange(valve);
+                        auto lease=std::make_shared<SteamLightGamepadLeaseState>();
+                        auto on=std::make_shared<SteamLightGamepadIntent>();
+                        lease->proof=on->proof=proof;lease->nativeOnly=true;on->lease=lease;on->enabled=true;
+                        const auto oldLease=g_steamLightGamepadLeaseState.exchange(lease);
+                        const auto oldOn=g_steamLightGamepadIntent.exchange(on);
+                        // The fixture advanced its power only to retire the
+                        // earlier offer. Publish a matching native Ready fact.
+                        checkLoss(captureSharedPowerLifecycle(proof->sharedPower) && sharedPowerLifecycleCurrent(proof->sharedPower),
+                            "232805 current shared power fixture");
+                        const auto ack=GetTickCount64()+3000;
+                        const auto savedUi=g_msiNativeForegroundTestIo.ui;
+                        g_msiNativeForegroundTestIo.ui=[](){return true;}; // ordinary isolation would be demanded
+                        const auto probe=[&](bool shouldHold){
+                            bool deferred=false,current=false,eligible=false;
+                            std::thread other([&]{
+                                current=focusLightIsolationCurrent(&deferred);
+                                eligible=msiNativeForegroundUiEligible();
+                            });
+                            other.join();
+                            checkLoss(eligible!=shouldHold,shouldHold?
+                                "232805 confirmed repair does not enqueue a competing UI isolation edge":
+                                "232805 unconfirmed repair does not suppress ordinary UI isolation");
+                            checkLoss(!current && deferred==shouldHold &&
+                                (g_focusLightIsolationTicket.load()==proof)==shouldHold,
+                                shouldHold?"232805 host-busy defers only existing ACK without allowing navigation send":
+                                    "232805 ordinary Host contention still revokes proof");
+                        };
+                        {
+                            std::lock_guard<InputHostMutex> hold(g_inputHostMx);
+                            repair::RepairLightGuard unconfirmed;
+                            checkLoss(!unconfirmed.proof,"232805 no hold on a missing or expired light ACK");
+                            probe(false);
+                        }
+                        g_focusLightIsolationTicket.store(proof);lease->acknowledgedDeadline=ack;
+                        g_msiNativeForegroundTestIo.snapshot=[&](HidHideVisibilitySnapshot& out){
+                            ++reads;out=state;
+                            checkLoss(proof->rogRepairAckUntil==ack,"232805 exact ACK deadline, never extended");
+                            probe(true);return true;
+                        };
+                        const auto result=repair::returnVisibility(renewed,[]{return true;});
+                        checkLoss(!proof->rogRepairAckUntil && lease->acknowledgedDeadline==ack,
+                            "232805 no surviving wait or renewed Steam lease after explicit return");
+                        g_msiNativeForegroundTestIo.ui=savedUi;
+                        g_focusLightIsolationTicket.store(previousTicket);g_gameValveObservation.store(previousValve);
+                        g_steamLightGamepadLeaseState.store(oldLease);g_steamLightGamepadIntent.store(oldOn);
+                        g_controllerFrontendIsolationEnabled=oldEnabled;
+                        g_msiNativeForegroundTestIo.snapshot=[&](HidHideVisibilitySnapshot& out){++reads;out=state;return true;};
+                        checkLoss(result.value("ok",false) && writes==1 && reads==2 && !repair::visibleOffer() &&
+                            state.hidden==std::vector<std::wstring>{L"HID\\FOREIGN"},
+                            "192554 only explicit cold action clears same MI05");
+                        repair::observeColdGame(pad,state,{pad.deviceInstanceId});
+                        checkLoss(!repair::visibleOffer() && writes==1 && reads==2,"confirmed clear never reprompts");
+                        // 224233: same OFF generation, later mouse configuration.
+                        // An identical list must not revive the consumed token
+                        // or suppress the new opportunity for explicit recovery.
+                        state.hidden.push_back(path);
+                        repair::observeColdGame(pad,state,{pad.deviceInstanceId});
+                        const auto again=repair::visibleOffer();
+                        checkLoss(again>renewed && !repair::returnVisibility(renewed,[]{return true;}).value("ok",true) &&
+                            reads==2 && writes==1,"224233 identical re-hide is offered once and never replays a click");
+                        const auto mouseEpoch=g_nativeDesktopMouseVisibilityEpoch.exchange(1);
+                        checkLoss(repair::offerState(again,1)==repair::OfferState::Foreground,
+                            "224233 mouse ownership blocks repair even if local XInput is live");
+                        g_nativeDesktopMouseVisibilityEpoch=mouseEpoch;
+                        auto clear=state;std::erase(clear.hidden,path);
+                        clear.valid=false;repair::observeColdGame(pad,clear,{pad.deviceInstanceId});
+                        clear.valid=true;repair::observeColdGame(pad,clear,{"OTHER"});
+                        checkLoss(repair::visibleOffer()==again,"224233 unknown read or different XUSB cannot dismiss the warning");
+                        repair::observeColdGame(pad,clear,{pad.deviceInstanceId});
+                        checkLoss(!repair::visibleOffer() && reads==2 && writes==1,
+                            "224233 external same-pad clear retires the stale notice with no write");
+                        repair::observeColdGame(pad,state,{pad.deviceInstanceId});
+                        const auto latest=repair::visibleOffer();
+                        checkLoss(latest>again && !repair::returnVisibility(again,[]{return true;}).value("ok",true) &&
+                            reads==2 && writes==1,"224233 previous authorization stays retired after reappearance");
+                        const auto finalRepair=repair::returnVisibility(latest,[]{return true;});
+                        checkLoss(finalRepair.value("ok",false) && reads==4 && writes==2 && !repair::visibleOffer() &&
+                            state.hidden==clear.hidden,"224233 fresh explicit action returns only the inherited MI05");
+                        g_powerGeneration=priorPower;
+                        repair::coldIssued=priorCold;g_inputHostEpochCounter=priorCounter;
                     }
                     g_msiNativeForegroundTestIo=savedIo;
                     fixtureRog180140GameParent=savedParent;

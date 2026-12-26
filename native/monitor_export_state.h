@@ -82,8 +82,8 @@ inline json frameEvidence(const json& cache,long long nowMs) {
             {"window",!at||end<=at?"unknown":at>nowMs?"future":nowMs>=end?"expired":"within"}};
     };
     return {{"packet","parsed"},
-        {"avg",field("fps",{"hwinfo-presented","hwinfo-displayed","hwinfo-lossless-presented","hwinfo-lossless-displayed"})},
-        {"low",field("fps1",{"hwinfo-presented-1percent-low","hwinfo-displayed-1percent-low"})}};
+        {"avg",field("fps",{"hwinfo-presented","hwinfo-displayed","hwinfo-lossless-presented","hwinfo-lossless-displayed","pm-displayed","pm-lossless-displayed","pm-kernel-submit"})},
+        {"low",field("fps1",{"hwinfo-presented-1percent-low","hwinfo-displayed-1percent-low","pm-display-low","pm-lossless-low"})}};
 }
 inline json snapshot(const json& cache,const json& machine,const json& settings,long long nowMs,const char* settingsStatus) {
     const bool hasRtss=settings.is_object()&&settings.contains("rtss")&&settings["rtss"].is_object();

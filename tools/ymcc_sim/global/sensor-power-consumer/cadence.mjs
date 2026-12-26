@@ -11,8 +11,9 @@ export function runCadenceConsumer({repo,out,beforeHeader=process.env.YMCC_GYRO_
  const begin=main.indexOf('class InputCaptureSensorSink final {'),sink=main.slice(begin,main.indexOf('\n};',begin)+4);
  const functions=['hcSinkTimeOfDayMs','inputCapturePnPInstanceIdFromDeviceId','inputCapturePnPReArmSensorDevice','gyroJudgeFinishInconclusive','gyroJudgeFinishSuccess','gyroJudgeFinishFailed','gyroJudgeRequiredSamples','gyroJudgeBeginObservation','inputCaptureSensorHighMagKeepaliveStep'];
  const bindings=functions.map(n=>extract(main,n));
- const statusStart=main.indexOf('appendDomainLog("gyro", "gyro-status-second", {'),statusEnd=main.indexOf('});',statusStart)+3;
- assert(statusStart>0&&statusEnd>statusStart);
+ const statusStart=main.indexOf('json gyroStatus = {'),statusTail='appendDomainLogRecord("gyro", "gyro-status-second", std::move(gyroStatus));';
+ const statusEnd=main.indexOf(statusTail,statusStart)+statusTail.length;
+ assert(statusStart>0&&statusEnd>statusStart&&main.slice(statusStart,statusEnd).includes('"sinceLastArmMs"'));
  const cpp=template.replace('// PRODUCTION_CONSTANTS',constants+'\n'+main.match(/^static ULONGLONG g_sensorStallLastRebindAt[^\n]+/m)[0]+'\n'+extract(main,'hcSinkTimeOfDayMs').code).replace('// PRODUCTION_SINK',sink).replace('// PRODUCTION_META',extract(main,'InputCaptureSensorMeta','struct').code+'\n'+extract(main,'GyroPnpOutcome','struct').code).replace('// PRODUCTION_JUDGE',bindings.slice(1).map(x=>x.code).join('\n')).replace('// PRODUCTION_TRIGGER',['trim_ascii','inputCaptureMotionTriggerPressed','inputCaptureMotionTriggered'].map(n=>extract(main,n).code).join('\n')).replace('// PRODUCTION_STATUS',main.slice(statusStart,statusEnd));
  assert(cpp.includes('class InputCaptureSensorSink final'));assert(!cpp.includes('// PRODUCTION_'));
  const receipt={schemaVersion:1,canonicalId:'sleep.gyro-power',selection:['gyro-cadence'],status:'RUNNING',sourceHashes:[],runs:[],realDeviceIo:false,normalYmccStarted:false,scope:'Actual native sensor sink, cadence task, PnP scope predicate and runtime linkage; memory device/clock/I/O ports only'};

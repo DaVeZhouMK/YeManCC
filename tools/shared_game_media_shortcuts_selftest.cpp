@@ -1713,6 +1713,45 @@ static int shortcutTitleProbe(const fs::path& root){
  std::cout<<"PASS: "<<checks<<" shortcut title and identity checks\n";return 0;
 }
 int wmain(int argc,wchar_t** argv){try{
+ if(argc==3&&std::wstring_view(argv[2])==L"--shortcut-source-wait"){
+  const auto root=fs::absolute(argv[1]);
+  if(!fs::create_directories(root))return 2;
+  Json rows=Json::array();
+  for(int i=0;i<22;++i){
+   const auto file=root/(std::to_wstring(i)+L".exe");std::ofstream(file)<<"inert";
+   rows.push_back(row(file,i));
+  }
+  Queue q(root/L"batch");q.enqueue(rows);q.requestSupplement(true);
+  const auto initial=q.document();q.inventoryReady(stringField(initial,"inventoryRequestId"));
+  const auto token=q.start();
+  check(!token.empty()&&!q.waitForShortcutSource("stale"),"stale owner");
+  check(q.waitForShortcutSource(token),"missing source should defer batch");
+  q.end(token,"deferred","media-steam-facts-unavailable");
+  auto state=q.document();
+  check(manualRun(state)&&state["manualUntil"]==initial["manualUntil"]&&state["jobs"].size()==22,"lost manual window");
+  check(q.start().empty(),"immediate relaunch");
+  for(auto& job:state["jobs"]){
+    check(job["lastError"]=="media-steam-facts-unavailable"&&job.value("attempts",0)==0&&job["retryAt"]>now(),"retry accounting");
+    job["retryAt"]=0;
+  }
+  atomicWrite(q.root()/L"config"/L"game-media-downloads.json",state);
+  const auto next=q.start();
+  check(!next.empty(),"retry did not become eligible");
+  check(q.waitForShortcutSource(next),"second missing-source window");
+  const auto request=stringField(initial,"manualRequestId");
+  check(q.cancelManual(request)==request,"cancel while waiting");
+  q.end(next,"deferred","media-steam-facts-unavailable");
+  check(!manualRun(q.document()),"cancelled window reopened");
+  Queue choice(root/L"choice");choice.enqueue(rows);choice.requestSupplement(true);
+  const auto batch=choice.document();choice.inventoryReady(stringField(batch,"inventoryRequestId"));
+  choice.requestSupplement(true,batch["jobs"].begin().key());
+  const auto appended=choice.start();
+  check(!appended.empty()&&!choice.waitForShortcutSource(appended),"bulk append must reach worker binding check");
+  Queue mixed(root/L"mixed");rows.push_back({{"appId",777},{"verified",true},{"catalogSource","steam-native"}});
+  mixed.enqueue(rows);const auto other=mixed.start();
+  check(!other.empty()&&!mixed.waitForShortcutSource(other),"blocked independent native game");
+  std::cout<<"PASS "<<checks<<" checks\n";return 0;
+ }
  if(argc==3&&std::wstring_view(argv[2])==L"--shortcut-title")return shortcutTitleProbe(fs::absolute(argv[1]));
  if(argc==4&&std::wstring_view(argv[1])==L"--download-console-wallpaper"){
   const auto bin=fs::absolute(argv[0]).parent_path(),root=bin.parent_path(),output=fs::path(argv[3]);

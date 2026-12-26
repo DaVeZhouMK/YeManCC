@@ -57,12 +57,42 @@ await check('actual official packaged frontend retains the reviewed fatal bounda
 await check('official packaged version metadata matches lock',()=>assert(entries.some(e=>e.name.replaceAll('\\','/').startsWith('decky_loader-'+lock.version.slice(1)+'.dist-info/'))));
 await check('official package retains upstream boot without YMCC fork policies',()=>{assert(!boot.includes('__YMCC_DECKY_INJECTION_POLICY__'));assert(!boot.includes('__YMCC_DECKY_BOOT_PROMISE__'));assert(boot.includes('127.0.0.1:1337/auth/token'));});
 for(const mode of ['BeforeLogin','StageOne'])await check('real official boot consumes Steam init '+mode+' and public globals',async()=>{
- const calls=[];class Router{async connect(){calls.push('connect');}}
- const host={App:{[mode==='BeforeLogin'?'BFinishedInitBeforeLogin':'BFinishedInitStageOne']:()=>true},SP_REACT:{},SP_REACTDOM:{}};
- const fakeImport=async url=>{calls.push(url);if(url.includes('wsrouter')||url.includes('chunk-'))return {WSRouter:Router};if(url==='@decky/ui')return {};return {};};
+ // Run the shipped v4 entry without Steam's legacy Webpack globals. Stub
+ // only the imported modules and transport, not index.js or its resolver.
+ const calls=[],host={App:{[mode==='BeforeLogin'?'BFinishedInitBeforeLogin':'BFinishedInitStageOne']:()=>true}};
+ const react={Component(){},PureComponent(){},useLayoutEffect(){}},dom={createPortal(){},createRoot(){}},jsx={jsx(){},jsxs(){}};
+ const scope={},probe={},ui={};
+ class Router{
+  async connect(){calls.push('connect');}
+  callable(method){
+   assert.equal(method,'instrumentation/resolve_scope');
+   return async id=>{
+    const {scopedObjects,scopes}=host._deckyModuleResolverInternals;
+    assert.equal(scopedObjects.get(id),probe);
+    scopes.set(id,scope);
+   };
+  }
+ }
+ const modules={
+  async initModules(resolve){assert.equal(await resolve(probe,'fixture'),scope);},
+  findModule(match){return [react,dom,jsx].find(match);}
+ };
+ const imports=new Map([
+  ['./chunk-DJlyoGBC.js',{WSRouter:Router}],['./chunk-LT4clTk1.js',{r:modules}],
+  ['./chunk-oGKd7sVH.js',ui],['./chunk-DEnZkdRW.js',{Z:{}}]
+ ]);
+ const fakeImport=async url=>{
+  assert(imports.has(url)&&entries.some(e=>e.name.replaceAll('\\','/')==='decky_loader/static/'+url.slice(2)),'review v4 boot import '+url);
+  calls.push(url);return imports.get(url);
+ };
  const context=vm.createContext({window:host,console:{debug(){},time(){},timeEnd(){}},setTimeout:()=>{throw Error('unexpected startup timer');},fetch:async url=>{calls.push(url);return{text:async()=> 'inert-auth'};},__import:fakeImport});
  for(const key of ['DeckyBackend','deckyAuthToken'])Object.defineProperty(context,key,{get:()=>host[key],set:v=>{host[key]=v;},configurable:true});
  const promise=vm.runInContext(boot.replaceAll('import(','__import('),context,{timeout:1000});await promise;assert(calls.includes('connect'));assert.equal(host.deckyAuthToken,'inert-auth');assert(host.DeckyBackend instanceof Router);
+ assert.deepEqual(calls,['http://127.0.0.1:1337/auth/token','./chunk-DJlyoGBC.js','connect',...Array.from(imports.keys()).slice(1)]);
+ assert.equal(host.DFLModules,modules);assert.equal(host.DFL,ui);
+ assert.equal(host.SP_REACT,react);assert.equal(host.SP_REACTDOM,dom);assert.equal(host.SP_JSX,jsx);
+ assert.equal(host._deckyModuleResolverInternals.scopes.size,0);
+ assert.equal(host._deckyModuleResolverInternals.scopedObjects.size,0);
 });
 const require=createRequire(path.join(ROOT,'package.json')),{build}=require('esbuild');
 const result=await build({absWorkingDir:ROOT,entryPoints:['decky-plugin/src/index.tsx'],bundle:true,minify:true,write:false,metafile:true,platform:'browser',format:'esm',target:'es2020',jsxFactory:'SP_REACT.createElement',jsxFragment:'SP_REACT.Fragment',define:{__YMCC_DECKY_PANEL_STYLE__:JSON.stringify('grouped'),__YMCC_HUD_PROBE_BUILD__:'false',__YMCC_DECKY_BUILD_ID__:JSON.stringify('0'.repeat(64))},plugins:[...deckyApiPlugins(),monitorHudVuePlugin(ROOT)]});

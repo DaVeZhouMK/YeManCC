@@ -5,6 +5,11 @@ import { captureSharedPowerPublicationPermit } from './powerLifecycleState';
 /** Fan-only diagnostics. Disabled by default and isolated from app.log. */
 export const fanDiagnosticLoggingEnabled = ref(false);
 let fanDiagnosticLoggingEpoch = 0;
+let fanGateObserved = false;
+// Only called on ordinary export. The default-off ref is not a Native read.
+export function getRendererFanGateEvidence() {
+  return { enabled: fanDiagnosticLoggingEnabled.value, observed: fanGateObserved };
+}
 watch(fanDiagnosticLoggingEnabled, () => { fanDiagnosticLoggingEpoch += 1; }, { flush: 'sync' });
 export function getFanDiagnosticLoggingEpoch(): number { return fanDiagnosticLoggingEpoch; }
 export const fanDiagnosticLogPath = ref<string | null>(null);
@@ -105,17 +110,27 @@ export function fanDiagnosticStateKey(state: unknown, receipt: unknown): string 
   return key.length >= 1024 && key.length <= 16384 ? key : undefined;
 }
 
-export async function configureFanDiagnosticLogging(enabled: boolean): Promise<string | null> {
+export async function configureFanDiagnosticLogging(enabled: boolean, adopt = adoptFanDiagnosticLoggingState): Promise<string | null> {
   if (isNativeRuntime) {
     const permit = captureSharedPowerPublicationPermit();
     const expired = '电源状态已变化，请在唤醒后重试';
     if (!permit?.current()) throw new Error(expired);
-    const result = await invoke<{ enabled?: boolean; path?: string | null; reason?: string }>('fanLog.setEnabled', { enabled, ...permit.wire });
+    const result = await invoke<{ enabled?: boolean; path?: string | null; reason?: string; ok?: boolean; runtimeApplied?: boolean }>(
+      'fanLog.setEnabled', { enabled, ...permit.wire });
     if (result.reason === 'power-transition') throw new Error(expired);
-    if (result.enabled !== enabled) throw new Error('风扇诊断日志开关未能应用');
+    if (!permit.current()) throw new Error('电源状态已变化，请重新检查日志开关');
+    if (result.ok === false && result.reason === 'settings-save-unconfirmed' &&
+        result.runtimeApplied === true && result.enabled === enabled) {
+      adopt(enabled);
+      throw new Error((enabled ? '本次运行已开启' : '本次运行已关闭') + '高频日志，但未能确认保存，重启后请检查开关。');
+    }
+    if (result.enabled !== enabled || result.reason !== undefined ||
+        (result.ok !== undefined && result.ok !== true) ||
+        (result.runtimeApplied !== undefined && result.runtimeApplied !== true))
+      throw new Error('风扇诊断日志开关未能应用');
     fanDiagnosticLogPath.value = result.path ?? null;
   }
-  fanDiagnosticLoggingEnabled.value = enabled;
+  adopt(enabled);
   return fanDiagnosticLogPath.value;
 }
 
@@ -126,8 +141,8 @@ export async function readFanDiagnosticLogging(): Promise<boolean | null> {
   try {
     // Optional logging metadata must not hold Fan initialization indefinitely.
     // This is a read only: unknown preserves saved settings and never writes a default.
-    const result = await invoke<{ enabled: boolean }>('fanLog.setEnabled', {}, { timeoutMs: 1000 });
-    return result.enabled === true;
+    const result = await invoke<{ enabled?: unknown; ok?: boolean }>('fanLog.setEnabled', {}, { timeoutMs: 1000 });
+    return result?.ok !== false && typeof result?.enabled === 'boolean' ? result.enabled : null;
   } catch {
     return null;
   }
@@ -149,6 +164,7 @@ export async function readFanDiagnosticLogging(): Promise<boolean | null> {
  * 操作才写"的纪律一致。
  */
 export function adoptFanDiagnosticLoggingState(authoritative: boolean): void {
+  fanGateObserved = true;
   fanDiagnosticLoggingEnabled.value = authoritative === true;
 }
 

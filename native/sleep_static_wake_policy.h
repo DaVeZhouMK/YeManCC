@@ -583,6 +583,30 @@ public:
             if(row==ScanPlan::Row::Software) {if(softwareStopped_)continue;++softwareVisited_;}
             const bool existing=retained!=std::string_view::npos;
             const auto i=existing?retained:j_["entries"].size();
+            bool verifyOriginal=false;
+            // Process snapshots can change Steam.exe to steam.exe. Neither
+            // spelling alone authorizes a retry: both must reproduce the exact
+            // same normalized key, then the saved caller gets a fresh read.
+            if(existing&&row==ScanPlan::Row::Software){
+                const auto& saved=std::as_const(j_["entries"])[i];
+                if(saved["kind"]=="software"&&saved["expected"]==item["expected"]&&
+                   saved["target"]!=item["target"]&&saved["key"]==item["key"]){
+                    const auto key=callerField(item,"key");
+                    const auto matches=[&](const Json& record){
+                        const auto& target=record["target"];
+                        if(!target.is_object()||target.size()!=2||callerField(target,"type")!="PROCESS"||
+                           !key.starts_with("PROCESS\n")||key.size()<=8)return false;
+                        const auto name=callerField(target,"name");
+                        return name==callerField(record,"name")&&callerMatches(name,key.substr(8))&&
+                            name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._- ")==std::string_view::npos;
+                    };
+                    if(matches(saved)&&matches(item)){
+                        item["target"]=saved["target"];
+                        item["name"]=saved["name"];
+                        verifyOriginal=true;
+                    }
+                }
+            }
             // A vanished caller found back at baseline may have been changed by
             // the user. Leave relinquished settings alone until OFF and reopen.
             if(row==ScanPlan::Row::Software&&existing) {
@@ -591,7 +615,6 @@ public:
                    saved["owned"]==false&&saved["kind"]=="software"&&
                    saved["target"]==item["target"]&&saved["expected"]==item["expected"])continue;
             }
-            bool verifyOriginal=false;
             if(existing&&item["kind"]=="devices") {
                 const auto& saved=std::as_const(j_["entries"])[i];
                 if(saved["kind"]=="devices"&&saved["expected"]==item["expected"]&&

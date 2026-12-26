@@ -8,13 +8,16 @@ import argparse, datetime, hashlib, json, os, pathlib, subprocess
 from log_frequency_selftest import ROOT, extract
 
 SIGNATURES = [
+    'static auto& domainGateRequests(bool enable) noexcept {',
+    'static json domainGateRequestEvidence() {',
+    'static json domainGateSaveEvidence() {',
     'static bool domainLogEnabled(const char* domain) {',
     'static bool sensorDetailLoggingGate() {',
     'static bool logGateShouldRecover(bool sectionHasVirtual, bool sectionVirtual, bool flagPresent) {',
     'static bool logSettingExplicitlyEnabled(const json& section, const char* key) {',
     'static bool detailedLogFlagEnabled(const std::wstring& path) {',
     'static void domainLogsLoadConfig() {',
-    'static void domainLogsSaveConfig() {',
+    'static bool domainLogsSaveConfig() {',
     'static std::string exportGateTimelineSection() {',
     'static void domainLogGateRecord(const char* source, bool enabled) {',
     'static void inputHostCostFlagSync() {',
@@ -123,9 +126,15 @@ static unsigned settingsWrites = 0;
 static std::string fixtureTime="2000-01-01T00:00:00.000";
 static std::string nativeLifecycleTimestamp() { return fixtureTime; }
 static json ymSettingsSection(const char* name) { return fixtureSettings.value(name, json::object()); }
-static bool ymSettingsWriteSection(const char* name, json value) { ++settingsWrites; fixtureSettings[name] = std::move(value); return true; }
+static int saveFault=0;
+static bool ymSettingsWriteSection(const char* name, json value) {
+    ++settingsWrites;
+    if(saveFault==1)return false;
+    if(saveFault==2)throw std::runtime_error("fixture-settings-fault");
+    fixtureSettings[name] = std::move(value); return true;
+}
 static void appendNativeLifecycleLog(const char* event, json detail) { detail["event"] = event; baseRows.push_back(std::move(detail)); }
-static void domainLogsSaveConfig();
+static bool domainLogsSaveConfig();
 static void domainLogGateRecord(const char* source, bool enabled);
 static void inputHostCostFlagSync();
 static void flushDomainLogs(bool closeStreams = false);
@@ -232,6 +241,7 @@ int wmain(int argc, wchar_t** argv) {
         rotateOneLogFile(path,4);
         check("unbuffered-wrapper-replaces-on-exact-threshold",!fspath::exists(path)&&fspath::file_size(path+L".1")==4);
     }
+    const auto priorRequests=domainGateRequestEvidence(); // focus tests share this process
     reset(root,L"fresh"); domainLogsLoadConfig();
     check("unbound-set-clear-export-denied",domainSetHandler({{"domain","virtual"},{"enabled",true}})["ok"]==false &&
           domainClearHandler({{"domain","virtual"}})["ok"]==false && domainExportHandler({{"domain","virtual"}})["ok"]==false &&
@@ -270,6 +280,86 @@ int wmain(int argc, wchar_t** argv) {
     check("setter-explicit-on-unifies-derived-gates",domainSet({{"domain","virtual"},{"enabled",true}})["ok"]==true && g_domainLogEnabled[0] && g_domainLogEnabled[1] && g_sensorDetailLogging && g_fanLogEnabled);
     check("setter-explicit-off-unifies-derived-gates",domainSet({{"domain","gyro"},{"enabled",false}})["ok"]==true && !g_domainLogEnabled[0] && !g_domainLogEnabled[1] && !g_sensorDetailLogging && !g_fanLogEnabled && !fspath::exists(fspath::path(g_fixtureRoot)/L"input-host-cost-enabled.flag"));
     const auto saves=settingsWrites;fanSet(json::object());check("fan-getter-missing-enabled-remains-read-only",settingsWrites==saves && !g_domainLogEnabled[1]);
+    const auto counters=domainGateRequestEvidence();
+    check("domain-requests-distinguish-rejection-and-applied-directions",
+        counters["enable"]["missingProof"]==priorRequests["enable"]["missingProof"].get<unsigned long long>()+1 &&
+        counters["enable"]["applied"]==priorRequests["enable"]["applied"].get<unsigned long long>()+1 &&
+        counters["disable"]["applied"]==priorRequests["disable"]["applied"].get<unsigned long long>()+1 &&
+        counters["disable"]["missingProof"]==priorRequests["disable"]["missingProof"]);
+    const auto savedBeforeFault=domainGateSaveEvidence();
+    const auto writesBeforeFault=settingsWrites;
+    saveFault=1;
+    const auto runtimeOnly=domainSet({{"domain","virtual"},{"enabled",true}});
+    check("domain-save-false-not-success-runtime-on",
+        runtimeOnly.value("ok",true)==false && runtimeOnly.value("reason","")=="settings-save-unconfirmed" &&
+        runtimeOnly.value("runtimeApplied",false) && runtimeOnly.value("virtual",false) &&
+        fixtureSettings["domainLogs"]["virtual"]==false && g_sensorDetailLogging && g_fanLogEnabled &&
+        settingsWrites==writesBeforeFault+1);
+    saveFault=0;
+    const auto explicitOn=domainSet({{"domain","virtual"},{"enabled",true}});
+    const auto gateBeforeOff=ymcc::logging::replayEpoch::detail.load();
+    saveFault=2;
+    const auto notSaved=domainSet({{"domain","virtual"},{"enabled",false}});
+    check("domain-save-exception-does-not-skip-off-retirement-or-derived-gates",
+        explicitOn["ok"]==true && notSaved["ok"]==false && notSaved["reason"]=="settings-save-unconfirmed" &&
+        notSaved["runtimeApplied"]==true && notSaved["virtual"]==false && notSaved["gyro"]==false &&
+        fixtureSettings["domainLogs"]["virtual"]==true && !g_sensorDetailLogging && !g_fanLogEnabled &&
+        !g_domainLogEnabled[1] && ymcc::logging::replayEpoch::detail.load()==gateBeforeOff+1 &&
+        !fspath::exists(fspath::path(g_fixtureRoot)/L"input-host-cost-enabled.flag") &&
+        settingsWrites==writesBeforeFault+3);
+    const auto observedSaves=domainGateSaveEvidence();
+    check("domain-save-evidence-separates-false-exception-and-success",
+        observedSaves["enable"]["returnedTrue"]==savedBeforeFault["enable"]["returnedTrue"].get<unsigned long long>()+1 &&
+        observedSaves["enable"]["returnedFalse"]==savedBeforeFault["enable"]["returnedFalse"].get<unsigned long long>()+1 &&
+        observedSaves["disable"]["threw"]==savedBeforeFault["disable"]["threw"].get<unsigned long long>()+1);
+    saveFault=0;
+    const auto fanBefore=domainGateRequestEvidence();
+    const auto savedFan=fanSet({{"enabled",true}});
+    const auto fanEpoch=ymcc::logging::replayEpoch::detail.load();
+    const auto beforeFanFailure=settingsWrites;
+    saveFault=2;
+    const auto fanOff=fanSet({{"enabled",false}});
+    check("legacy-fan-save-throw-retires-and-synchronizes-without-success",
+        savedFan["enabled"]==true && fanOff["ok"]==false && fanOff["runtimeApplied"]==true &&
+        fanOff["reason"]=="settings-save-unconfirmed" && fanOff["enabled"]==false &&
+        !g_sensorDetailLogging && !g_fanLogEnabled && !g_domainLogEnabled[0] && !g_domainLogEnabled[1] &&
+        ymcc::logging::replayEpoch::detail.load()==fanEpoch+1 && fixtureSettings["domainLogs"]["virtual"]==true &&
+        !fspath::exists(fspath::path(g_fixtureRoot)/L"input-host-cost-enabled.flag") &&
+        settingsWrites==beforeFanFailure+1);
+    saveFault=1;
+    const auto failedFanOn=fanSet({{"enabled",true}});
+    check("legacy-fan-save-false-keeps-runtime-without-claiming-persistence",
+        failedFanOn["ok"]==false && failedFanOn["runtimeApplied"]==true &&
+        failedFanOn["reason"]=="settings-save-unconfirmed" && failedFanOn["enabled"]==true &&
+        g_sensorDetailLogging && g_fanLogEnabled && g_domainLogEnabled[0] && g_domainLogEnabled[1] &&
+        settingsWrites==beforeFanFailure+2 && domainGateRequestEvidence()==fanBefore &&
+        domainGateSaveEvidence()==observedSaves);
+    saveFault=0;
+    reset(root,L"diag-command");
+    const auto skipped=commandAfterInputWrite(true,true,false);
+    const auto unrelated=commandAfterInputWrite(false,true,true);
+    check("diag-command-no-gate-write-on-input-failure-or-no-request",
+        skipped["ok"]==false && skipped["reason"]=="write-failed" && skipped["diagnosticGateSaveV1"]=="not-attempted" &&
+        unrelated["ok"]==true && unrelated["diagnosticGateSaveV1"]=="not-requested" && !g_fanLogEnabled && settingsWrites==0);
+    const auto initial=commandAfterInputWrite(true,false,true);
+    check("diag-command-explicit-save-confirmed", initial["ok"]==true && initial["diagnosticGateSaveV1"]=="returned-true" &&
+        fixtureSettings["domainLogs"]["virtual"]==false && settingsWrites==1);
+    saveFault=1;
+    const auto unsaved=commandAfterInputWrite(true,true,true);
+    check("diag-command-false-separated-from-first-input-write", unsaved["ok"]==false && unsaved["writeOk"]==true &&
+        unsaved["diagnosticGateSaveV1"]=="returned-false" && unsaved["reason"]=="settings-save-unconfirmed" &&
+        unsaved["detailLogging"]==true && g_fanLogEnabled && fixtureSettings["domainLogs"]["virtual"]==false &&
+        baseRows.back()["action"]=="runtime-only" && baseRows.back()["diagnosticGateSaveV1"]=="returned-false" && settingsWrites==2);
+    const auto pendingEpoch=ymcc::logging::replayEpoch::detail.load();
+    saveFault=2;
+    const auto failed=commandAfterInputWrite(true,false,true);
+    check("diag-command-throw-off-retirement-still-reported", failed["ok"]==false && failed["writeOk"]==true &&
+        failed["diagnosticGateSaveV1"]=="threw" && failed["reason"]=="settings-save-unconfirmed" &&
+        !g_sensorDetailLogging && !g_fanLogEnabled && !g_domainLogEnabled[0] && !g_domainLogEnabled[1] &&
+        ymcc::logging::replayEpoch::detail.load()==pendingEpoch+1 && settingsWrites==3 &&
+        baseRows.back()["action"]=="runtime-only" && baseRows.back()["diagnosticGateSaveV1"]=="threw" &&
+        !fspath::exists(fspath::path(g_fixtureRoot)/L"input-host-cost-enabled.flag"));
+    saveFault=0;
     reset(root,L"idle-borrow");domainSet({{"domain","virtual"},{"enabled",true}});
     {
         json idle={{"emptyChannelMaskV1",3},{"keyboardModifiers",{{"mask",5}}},{"samples",json::array({1,2,3})}};
@@ -603,6 +693,17 @@ def main() -> int:
     names={'logs.domainSetEnabled':'domainSet','logs.domainClear':'domainClear','logs.domainExport':'domainExport','fanLog.setEnabled':'fanSet'}
     handler_code='\n'.join('static json '+names[name]+'Handler(const json& a) '+code[code.index('{'):] for name,code in handlers.items())
     handler_code+='\n'+'\n'.join(f'static json {name}(const json& args) {{ return {name}Handler(fixturePermit(args)); }}' for name in names.values())
+    def diag_tail(text):
+        command=extract(text,'static void inputCaptureConsumeTestCommandFlag() {')
+        start=command.index('const char* diagnosticSave =',command.index('inputCaptureRefreshRealStickSettings(true);'))
+        return command[start:command.index('sgWriteFileAtomic(',start)]
+    diag=diag_tail(source)
+    handler_code+=r"""
+static json commandAfterInputWrite(bool diagSet,bool diagValue,bool writeOk,bool changed=true){
+    struct {bool virtualTargetEnabled=false,motionEnabled=false;} g_realStickTest;
+    const auto inputHostConfiguredPersona=[](){return "fixture";};
+    std::vector<std::string> applied,unknown;
+""" + diag + "return result;}\n"
     focus=bound['native/virtual_controller_ui_output_runtime.h'].decode('utf-8-sig')
     focus_code='\n'.join(extract(focus, sig)+';' for sig in (
         'enum class FocusSubmitOutcome {', 'struct FocusSubmitIdentity {', 'static FocusSubmitOutcome focusIsolationClassifySubmission(',
@@ -666,6 +767,11 @@ def main() -> int:
     export_all=extract(source,'ipc_on("logs.exportAll", [](const json& exportArgs) -> json {')
     native_flush=extract(source,'static void flushNativeLifecycleLogs(bool closeDetail) {')
     default_checks={
+        'diagnostic-command-tail-stable':diag_tail(current)==diag,
+        'domain-save-evidence-exported':all('availability["domainGateSaveV1"]=domainGateSaveEvidence();'
+            in extract(text,'ipc_on("logs.exportAll", [](const json& exportArgs) -> json {') for text in (source,current)),
+        'domain-request-evidence-exported':all('availability["domainGateRequestsV1"]=domainGateRequestEvidence();'
+            in extract(text,'ipc_on("logs.exportAll", [](const json& exportArgs) -> json {') for text in (source,current)),
         'switch-settle-functions-stable':switch_source(current)==(switch_parts,branch),
         'switch-wait-summary-ordinary-export':all('implementation.emplace("lastSwitchWaitV1",inputHostLastSwitchWaitEvidence())'
             in extract(text,'ipc_on("logs.exportAll", [](const json& exportArgs) -> json {') for text in (source,current)),

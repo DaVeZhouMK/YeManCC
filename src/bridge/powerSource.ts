@@ -20,6 +20,9 @@ let readInFlight: { promise: Promise<boolean>; reconcile: boolean; epoch: number
 const sourceMode = ref<PowerSourceMode | null>(null);
 const batteryPresent = ref<boolean | null>(null);
 export const powerSourceMode = readonly(sourceMode);
+// Unlike notification deduplication, an unknown interval also retires an
+// in-flight application receipt, even if the same supply returns afterwards.
+export let powerSourceEpoch = 0;
 export const powerSourceBatteryPresent = readonly(batteryPresent);
 type SourceNotification = 'immediate' | 'settled' | 'observed';
 type SourceHandler = (mode: PowerSourceMode) => void | Promise<void>;
@@ -65,6 +68,7 @@ function notify(kind: SourceNotification, mode: PowerSourceMode, scope: ReadyRea
 }
 function setMode(mode: PowerSourceMode | null, version = sourceVersion): boolean {
   if (version !== sourceVersion) return false;
+  if (sourceMode.value !== mode) ++powerSourceEpoch;
   sourceMode.value = mode;
   if (version !== sourceVersion) return false;
   if (mode) {

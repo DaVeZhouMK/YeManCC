@@ -514,14 +514,15 @@ static void checkPollPlans(){
 }
 
 static void checkMonitorInputSettings(){
-    const std::string settings="[Settings]\r\nSensorsSM=1\r\nPresentMon=1\r\nSensorAveragingInterval=0";
+    const std::string settings="[Settings]\r\nSensorsSM=1\r\nPresentMon=0\r\nSensorAveragingInterval=0";
     const auto check=[](const std::string& value){return monitorInputSettingsMatch(decodeIni(value));};
+    require(!check("[Settings]\r\nSensorsSM=1\r\nPresentMon=1\r\nSensorAveragingInterval=0"),"duplicate HW frame producer accepted");
     require(check(settings)&&monitorInputSettingsMatch(managedIni()),"canonical monitoring inputs rejected");
-    require(check("[sEtTiNgS]\n sensorssm = +1\n PRESENTMON = 1\n sensoraveraginginterval = 0  "),"equivalent monitoring inputs rejected");
+    require(check("[sEtTiNgS]\n sensorssm = +1\n PRESENTMON = 0\n sensoraveraginginterval = 0  "),"equivalent monitoring inputs rejected");
     require(!check("[Settings]\r\nSensorsSM=1\r\nSensorAveragingInterval=0"),"missing PresentMon confirmed");
-    require(!check("[Settings]\r\nSensorsSM=1\r\nPresentMon=1"),"implicit averaging configuration confirmed");
-    require(!check("[Settings]\r\nSensorsSM=0\r\nPresentMon=1\r\nSensorAveragingInterval=0"),"disabled shared memory confirmed");
-    require(!check("[Other]\r\nSensorsSM=1\r\nPresentMon=1\r\nSensorAveragingInterval=0"),"foreign section confirmed");
+    require(!check("[Settings]\r\nSensorsSM=1\r\nPresentMon=0"),"implicit averaging configuration confirmed");
+    require(!check("[Settings]\r\nSensorsSM=0\r\nPresentMon=0\r\nSensorAveragingInterval=0"),"disabled shared memory confirmed");
+    require(!check("[Other]\r\nSensorsSM=1\r\nPresentMon=0\r\nSensorAveragingInterval=0"),"foreign section confirmed");
     require(!check("[Settings]\r\nSensorsSM=1\r\nPresentMon=0\r\nSensorAveragingInterval=1"),"contradicting monitoring inputs confirmed");
 }
 

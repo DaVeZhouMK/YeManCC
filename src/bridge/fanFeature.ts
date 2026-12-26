@@ -87,6 +87,16 @@ export function setFanNavigationDuty(duty: number): void {
     : 0;
 }
 let initialization: Promise<void> | null = null;
+// Keep a confirmed runtime observation separate from the legacy fan settings.
+// A same-value confirmation must also invalidate an older startup read.
+let diagnosticAuthority: boolean | undefined;
+let diagnosticRevision = 0;
+export function adoptUnifiedDiagnosticGate(enabled: boolean): void {
+  ++diagnosticRevision;
+  diagnosticAuthority = enabled;
+  adoptFanDiagnosticLoggingState(enabled);
+  if (settings.value.diagnosticLoggingEnabled !== enabled) settings.value.diagnosticLoggingEnabled = enabled;
+}
 // Display defaults after an I/O error are not an automatic control request.
 let startupCurveGeneration: number | undefined;
 let startupCurveKey: string | undefined;
@@ -110,7 +120,7 @@ function snapshotFanSettings(source: FanFeatureSettings = settings.value): FanFe
     deviceIdentity: identity,
     preset: activePreset,
     motionEnabled: raw.motionEnabled !== false,
-    diagnosticLoggingEnabled: raw.diagnosticLoggingEnabled === true,
+    diagnosticLoggingEnabled: diagnosticAuthority ?? (raw.diagnosticLoggingEnabled === true),
     nodes: presetCurves[activePreset].map((item) => {
       const node = toRaw(item) as FanNode;
       return { tempC: Number(node.tempC), dutyPercent: Number(node.dutyPercent) };
@@ -225,12 +235,12 @@ export async function initializeFanFeature(): Promise<FanFeatureSettings> {
           // 203/Fan b141（P1b / CP-10）：初始化**不得**把 `fan` 节里的旧默认值推给统一日志门
           // ——那会覆盖已持久化的 `domainLogs.virtual=true`（S4 的 logging-enabled →
           // logging-disabled 翻转）。这里只**读回**权威值并采纳；写只发生在用户明确操作时。
+          const readRevision = diagnosticRevision;
           const authoritative = await readFanDiagnosticLogging();
-          if (authoritative !== null) {
-            settings.value = { ...settings.value, diagnosticLoggingEnabled: authoritative };
+          if (typeof authoritative === 'boolean' && readRevision === diagnosticRevision) {
             // b142：读回之后还必须把权威值**采纳为桥内日志门**，否则 `fanDiagnosticLog()`
             // 仍被本模块的 ref（默认 false）挡掉，整场会话的 lifecycle.* 行会静默丢失。
-            adoptFanDiagnosticLoggingState(authoritative);
+            adoptUnifiedDiagnosticGate(authoritative);
           }
         } catch {
           // A pre-log-switch native shell cannot persist fan diagnostics, but
@@ -354,8 +364,7 @@ export async function setFanMotionEnabled(enabled: boolean): Promise<void> {
 }
 
 export async function setFanDiagnosticLoggingEnabled(enabled: boolean): Promise<void> {
-  await configureFanDiagnosticLogging(enabled);
-  settings.value = { ...settings.value, diagnosticLoggingEnabled: enabled };
+  await configureFanDiagnosticLogging(enabled, adoptUnifiedDiagnosticGate);
 }
 
 /** Preview compatibility only; production state comes from the lifecycle owner. */

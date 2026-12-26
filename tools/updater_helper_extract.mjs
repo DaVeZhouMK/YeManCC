@@ -35,6 +35,11 @@ export function updaterFixtureBindings(config){
  const values={zip:config.zip??'',staging:config.staging,exePath:path.win32.join(config.install,'YeManCC','YeManCC.exe'),exedir:path.win32.join(config.install,'YeManCC'),packagedYeManCC:path.win32.join(config.staging,'YeManCC'),packagedExe:path.win32.join(config.staging,'YeManCC','YeManCC.exe'),pcDir:path.win32.join(config.install,'PowerControl'),installRoot:config.install,packagedNestedCustomSteamLibrary:path.win32.join(config.staging,'YeManCC','CustomSteamLibrary'),packagedLegacyCustomSteamLibrary:path.win32.join(config.staging,'CustomSteamLibrary'),customSteamLibraryDir:path.win32.join(config.install,'YeManCC','CustomSteamLibrary'),supportPath:path.win32.join(config.install,'YeManCC','YeMan-Support.html'),script:config.script,recoveryJournal:config.recoveryJournal??path.win32.join(config.install,'fixture-install-journal.json')};
  for(const[k,v]of Object.entries(values))bindings['psLiteral('+k+')']=ps(v);
  bindings['psLiteral(exeStr)']=bindings['psLiteral(exePath)'];
+ bindings['psLiteral(U2W(APP_VER_STR))']=ps('0.0.40');
+ bindings['psLiteral(U2W(sourceMark))']=ps('0123456789ab');
+ bindings['psLiteral(archivePlan.unicode?L"unicode":L"tar")']=ps('unicode');
+ bindings['psLiteral(U2W(archivePlan.reason))']=ps('extract-fallback');
+ bindings['std::to_string(archiveElapsedMs)']='321';
  const startupHeader=path.join(repo,'native/update_helper_startup.h');
  if(fs.existsSync(startupHeader)){
   const relayCode=fs.readFileSync(startupHeader,'utf8').match(/^constexpr DWORD relayObservationUnknown = (0x[0-9a-fA-F]+);$/m);

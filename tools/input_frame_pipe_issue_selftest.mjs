@@ -33,13 +33,16 @@ if(seen.has('realPipeCase')){
  const {prepareRealPipe}=await import('./real_pipe_prepare.mjs');
  await prepareRealPipe({options,seen,repo,mainFile,headerRoot,runnerPath:fileURLToPath(import.meta.url)});
 }else{
+const {trackChild}=await import('./fixtures/monitor_native_publication.mjs');
+const {pinInputFrameBuild}=await import('./fixtures/baseline_build_storage.mjs');
+const child=trackChild();
 const allocate=run=>options.out
  ? withFrameOutput(path.resolve(options.out),dir=>run(path.resolve(dir)),'pipe')
- : withCalibrationRun(path.resolve(here,'../../../..'),true,run);
+ : withCalibrationRun(path.resolve(here,'../../../..'),true,run,()=>!child.pending());
 await allocate(async scratch=>{
 const output=options.out?path.resolve(options.out):path.join(scratch,'pipe');
 // Preserve the original run layout, with exclusive names and immutable output.
-const run=options.prepareOnly?output:path.join(output,'runs',new Date().toISOString().replace(/[:.]/g,'-'));
+const run=options.prepareOnly||!options.out?output:path.join(output,'runs',new Date().toISOString().replace(/[:.]/g,'-'));
 if(options.prepareOnly&&options.out)assert.equal(fs.readdirSync(run).length,0,'fresh run required');
 else {assert(!fs.existsSync(run),'fresh run required');fs.mkdirSync(run,{recursive:true});}
 const source=path.join(run,'source');fs.mkdirSync(source);
@@ -130,7 +133,7 @@ for(const [key,value]of Object.entries(parts)){assert.equal(fixture.split('@@'+k
 write('fixture.cpp',fixture);write('request_cases.inc',pin(path.join(fixtureDirectory,'request_cases.inc'),'parameterized-original-cases'));
 const roots=[headerRoot,path.join(repo,'native'),path.join(repo,'capabilities'),path.join(repo,'deps/json')],headers=new Map();
 function header(file){file=path.resolve(file);const name=path.basename(file);if(headers.has(name)){assert.equal(headers.get(name).origin,file,'header basename collision '+name);return;}const bytes=pin(file,'quoted-header-closure');headers.set(name,{origin:file,bytes});for(const match of bytes.toString('utf8').matchAll(/^\s*#\s*include\s*"([^"\r\n]+)"/gm)){const resolved=[path.resolve(path.dirname(file),match[1]),...roots.map(root=>path.resolve(root,match[1]))].find(fs.existsSync);assert(resolved,'unresolved quoted header '+match[1]);header(resolved);}}
-for(const name of ['neptune_gamepad.h','input_frame_submission.h','touch_haptic_dispatch.h','game_feedback_receipt.h','windows_motion_submission.h','legion_motion_source.h','legion_motion_message_clock.h','virtual_output_status.h','input_host_pipe_transport.h','input_host_shared_power.h','input_host_compact_frame_reply.h','sleep_power_remote_contract.h','msi_virtual_report_diagnostic.h','virtual_recovery_intent.h','virtual_start_protection.h','HcControllerMotionCapabilityCatalog.h','json.hpp']){const found=roots.map(root=>path.join(root,name)).find(fs.existsSync);assert(found,'required header '+name);header(found);}
+for(const name of ['neptune_gamepad.h','input_frame_submission.h','touch_haptic_dispatch.h','game_feedback_receipt.h','windows_motion_submission.h','legion_motion_source.h','legion_motion_message_clock.h','virtual_output_status.h','sony_dual_surface.h','input_host_pipe_transport.h','input_host_shared_power.h','input_host_compact_frame_reply.h','sleep_power_remote_contract.h','msi_virtual_report_diagnostic.h','virtual_recovery_intent.h','virtual_start_protection.h','HcControllerMotionCapabilityCatalog.h','json.hpp']){const found=roots.map(root=>path.join(root,name)).find(fs.existsSync);assert(found,'required header '+name);header(found);}
 for(const relative of controllerInputFixtureInputs)pin(path.join(repo,relative),'controller-fixture-input');
 for(const [name,row]of headers)write('source/'+name,row.bytes);
 write('source/windows.h',pin(path.join(fixtureDirectory,'windows.h'),'fake-win32-leaves'));
@@ -148,11 +151,13 @@ write('PREPARED.json',JSON.stringify(prepared,null,2)+'\n');
 console.log(JSON.stringify({status:prepared.status,run,mainSha256:mainBefore,preparedOnly:options.prepareOnly,compilerInvocations:0,actualPassed:0}));
 if(!options.prepareOnly){
  // Same original executable/profile mechanism; this branch is not used by this task.
- const {spawnSync}=await import('node:child_process');
+ const spawnSync=child.run;
  const result={run,caseGroup:options.caseGroup,profiles:{},sourceChanged:[]};
  for(const recipe of recipes){
   const build=spawnSync('cmd.exe',['/d','/c',recipe.path],{cwd:recipe.directory,encoding:'utf8',windowsHide:true,timeout:60000});
-  write(recipe.profile+'/compile.txt',(build.stdout??'')+'\n'+(build.stderr??''));if(build.status!==0){result.profiles[recipe.profile]={buildPassed:false};break;}
+  write(recipe.profile+'/compile.txt',(build.stdout??'')+'\n'+(build.stderr??''));if(build.status!==0){if(!options.out)console.error(((build.stdout??'')+'\n'+(build.stderr??'')).slice(0,2400));result.profiles[recipe.profile]={buildPassed:false};break;}
+  const linked=options.out?null:pinInputFrameBuild(recipe.directory);
+  linked?.releaseObject();
   const execution=spawnSync(path.join(recipe.directory,'fixture.exe'),['--case-group',options.caseGroup,...options.cases.flatMap(name=>['--case',name])],{cwd:recipe.directory,encoding:'utf8',windowsHide:true,timeout:15000});
   write(recipe.profile+'/results.json',execution.stdout??'');write(recipe.profile+'/stderr.txt',execution.stderr??'');
   let report;try{report=JSON.parse(execution.stdout);}catch{result.profiles[recipe.profile]={buildPassed:true,executePassed:false};break;}
@@ -160,6 +165,12 @@ if(!options.prepareOnly){
   const exactCases=!options.cases.length||(names.length===options.cases.length&&options.cases.every(name=>names.includes(name)));
   const selected=exactCases&&report.caseGroup===options.caseGroup&&names.length>0&&new Set(names).size===names.length&&names.length===report.tests&&names.every(name=>options.caseGroup==='all'||(options.caseGroup==='original'?!name.startsWith('pipe-cancellation/')&&!name.startsWith('request-shared-power/')&&!name.startsWith('scheduling-delay/'):name.startsWith(options.caseGroup+'/')));
   result.profiles[recipe.profile]={buildPassed:true,passed:execution.status===0&&report.passed===true&&report.targetCreateEntries===0&&Array.isArray(report.failures)&&report.failures.length===0&&selected,selectionMatches:selected,selectedCases:names,tests:report.tests,assertions:report.assertions,failures:report.failures};
+  if(linked){
+   const retired=linked.retire(false);
+   const retiredBytes=retired.removedObject.bytes+retired.executable.bytes;
+   Object.assign(result.profiles[recipe.profile],{retiredBytes,exeSha256:linked.executableSha256});
+   console.log(JSON.stringify({profile:recipe.profile,tests:report.tests,assertions:report.assertions,retiredBytes,passed:result.profiles[recipe.profile].passed}));
+  }
   if(!result.profiles[recipe.profile].passed)break;
  }
  result.sourceChanged=[...inputBytes].filter(([file,row])=>sha(fs.readFileSync(file))!==sha(row.bytes)).map(([file])=>file);

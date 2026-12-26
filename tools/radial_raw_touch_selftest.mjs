@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import {execFileSync} from 'node:child_process';
-import {createFixtureCaseScratch,fixtureScratchParent} from './boot_modes_fixture/harness.mjs';
+import {withTrackedMotionOutput} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+import {fixtureScratchParent} from './boot_modes_fixture/harness.mjs';
 import {monitorWorkspaceMsvc} from './fixtures/monitor_workspace_msvc.mjs';
 
 const workspace=path.resolve('G:/YeManCC-Work'),root=path.resolve(import.meta.dirname,'..');
@@ -27,12 +27,20 @@ function reportReady(){
 }
 plain(root,true);reportReady();
 const sourceFiles=['native/radial_raw_touch.h','tools/radial_raw_touch_selftest.cpp','tools/radial_raw_touch_selftest.mjs',
- 'tools/boot_modes_fixture/harness.mjs','tools/fixtures/monitor_workspace_msvc.mjs'];
+ 'tools/boot_modes_fixture/harness.mjs','tools/fixtures/monitor_workspace_msvc.mjs',
+ 'tools/fixtures/hc_reviewed_calibration/toolchain.mjs','tools/fixtures/hwinfo_fixture_output.mjs'];
 const sha=file=>crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const sources=sourceFiles.map(file=>{const source=path.join(root,file);plain(source,false);return {file,sha256:sha(source)};});
 const result={pass:false,sources,physicalAcceptance:false,normalYmccStarted:false,systemRawInputRegistered:false,hardwareAccessed:false};
-const scratch=createFixtureCaseScratch(),work=scratch.root;
-let receipt;
+let receipt,usage,slot;
+await withTrackedMotionOutput(workspace,undefined,(work,_keep,spawnSync)=>{
+slot=work;
+function execFileSync(program,args,options){
+ const child=spawnSync(program,args,options);
+ if(child.status!==0)throw Object.assign(Error('Raw touch child exit '+child.status+': '+(child.stderr||child.stdout||'').slice(-2048)),
+   {status:child.status,stdout:child.stdout});
+ return child.stdout;
+}
 try{
  const {vc:cl,env}=monitorWorkspaceMsvc(work);
  const opts={cwd:work,env,encoding:'utf8',windowsHide:true,maxBuffer:2e6};
@@ -40,8 +48,8 @@ try{
  execFileSync(cl,['/nologo','/std:c++20','/utf-8','/EHsc','/MT','/O1','/DUNICODE','/D_UNICODE',
   path.join(root,'tools/radial_raw_touch_selftest.cpp'),`/Fo${path.join(work,'test.obj')}`,`/Fe${exe}`,'/link','user32.lib','hid.lib'],{...opts,timeout:45000});
  try{receipt=JSON.parse(execFileSync(exe,[],{...opts,timeout:20000}));}
- catch(error){if(error.status===2&&error.stdout)receipt=JSON.parse(error.stdout);else throw error;}
- if(!receipt?.pass||!Array.isArray(receipt.cases)||!receipt.cases.length)throw Error(receipt?.error||'Raw touch receipt failed');
+ catch(error){if(error.status===2&&error.stdout)receipt=JSON.parse(error.stdout);throw error;}
+ if(receipt?.pass!==true||!Array.isArray(receipt.cases)||!receipt.cases.length||receipt.cases.some(row=>row?.pass!==true))throw Error(receipt?.error||'Raw touch receipt failed');
  for(const row of sources)if(sha(path.join(root,row.file))!==row.sha256)throw Error('Source changed during test');
  result.cases=receipt.cases.length;result.executableSha256=sha(exe);result.pass=true;
 }catch(error){result.error=error.message;process.exitCode=2;}
@@ -51,8 +59,11 @@ finally{
   if(!/^(?:test\.obj|raw-touch-selftest\.(?:exe|pdb|ilk))$/i.test(name))throw Error('Unexpected scratch file: '+name);
   const file=path.join(work,name);plain(file,false);bytes+=fs.statSync(file).size;++count;
  }
- scratch.remove();result.reclaimed={files:count,bytes,residual:fs.existsSync(work)};
+ usage={files:count,bytes};
 }
+});
+// Only a confirmed child exit and successful owner-checked cleanup reach here.
+result.reclaimed={...usage,residual:fs.existsSync(slot)};
 if(out){
  reportReady();fs.mkdirSync(out);plain(out,true);
  if(receipt)fs.writeFileSync(path.join(out,'raw-touch.json'),JSON.stringify(receipt,null,2),{flag:'wx'});

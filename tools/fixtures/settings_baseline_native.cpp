@@ -37,6 +37,7 @@
 #include <limits>
 #include <optional>
 #include <stdexcept>
+#include "rtss/osd_policy.h"
 using json = nlohmann::json;
 
 // Test release string only. Actual running literal/receipt authority is a declared
@@ -238,6 +239,7 @@ static std::wstring yemancc_data_dir(){return L"owned-charge-component-memory-po
 // external component. Actual boot admission has its own original consumer.
 static std::function<bool()> monitorHudBootOwnerCheck(const json&){return {};}
 static struct {bool isolated=true;} g_aiFanMockSession;
+
 // Inert ports for the charge registration. The ordinary settings fixture
 // has no target hardware and must never dispatch a health or disk request.
 enum class YmccFamily { Unknown, MsiClaw };
@@ -1824,6 +1826,12 @@ static int run(const json& defaults){
 #if !defined(YMCC_SETTINGS_SECTION_CACHE_SCOPE)
 namespace ymcc::gesturesummon { inline constexpr UINT kRefreshMessage=WM_APP+7; }
 namespace memoryFixture {
+// Isolated settings writes must never enqueue or execute real RTSS side effects.
+// Fail outside attemptRefresh's exception boundary if the isolation gate regresses.
+class PowerPolicyWriteScope;
+[[noreturn]] static void applyRtssOsdBlock(std::uint64_t,const PowerPolicyWriteScope&) noexcept { std::terminate(); }
+[[noreturn]] static bool poolSubmit(std::function<void()>) { std::terminate(); }
+
 using DesktopMouseDeckChange=ymcc::desktopMouse::DeckProof::Change;
 static ymcc::desktopMouse::DeckProof g_desktopMouseDeckProof;
 static const std::wstring YM_SETTINGS_FILE=L"fixture\\yeman-settings.json";

@@ -198,12 +198,12 @@ def member_lines(z, name, digest=None, *, separators=False):
 
 
 def no_request_stage(row):
+    from ai_log_reader import mouse_isolation_snapshot
     if (row.get('desktopIsolationTrialSupported') is not True or row.get('backend') != 'ymcc'
             or row.get('desktopInputPending') is not True or 'desktopIsolationRequestInput' not in row
             or row['desktopIsolationRequestInput'] is not None):
         return None
-    if any('desktopIsolation'+field in row for field in ('RequestStartedTick', 'RequestPower', 'RefreshTick',
-                                                        'VisibilityStarted', 'ReconnectFlags')):
+    if mouse_isolation_snapshot(row)!='no-request':
         return 'UNQUALIFIED'
     if 'desktopMouseNoRequestStageV1' not in row:
         return 'NOT_RECORDED'
@@ -214,20 +214,50 @@ def no_request_stage(row):
                               'request-replaced', 'source-binding-changed') else 'UNQUALIFIED'
 
 
+_MOUSE_POLICY_REASONS = (
+    'steamdeck_managed','manual_off','desktop_virtual_controller_active','ymcc_foreground_paused',
+    'physical_steamdeck','power_not_ready','xbox_fse_active','desktop_exclusive_input_lost',
+    'desktop_input_owner_unconfirmed','game_library_foreground','mouse_blacklist_foreground','manual_on',
+    'game_foreground','foreground_process_starting','mouse_whitelist_foreground','desktop_foreground',
+    'emulator_foreground','game_classification_unconfirmed','desktop_surface_required',
+    'foreground_unconfirmed','mouse_rules_unavailable','non_game_foreground','foreground_classification_unconfirmed')
+
+
 def mouse_context_summary(rows, writer, seen):
+    from log_lane_audit import mouse_pending_request_projection
+    from ai_log_reader import mouse_isolation_snapshot, mouse_observer_identity, mouse_publication_digest
     records = {}
+    added = {}
     for row in rows:
+        if row.get('event')!='mouse-mode-context' or not matches_writer(row,writer,'pid'):
+            continue
         seq, power = row.get('sequence'), row.get('powerGeneration')
-        if type(seq) is not int or type(power) is not int:
+        if not positive_u64(seq) or not positive_u64(power):
             continue
         key = (*writer, 'mouse-context', power, seq)
-        pending = row.get('desktopMousePendingRequestV1') or {}
-        request = pending.get('requestSequence') if pending.get('requestPowerGeneration') == power else None
-        value = tuple(row.get(k) for k in ('mode', 'policyReason', 'foregroundCategory', 'requestedOn',
-                                          'on', 'reason', 'time', 'desktopInputPending')) + (request, no_request_stage(row))
-        if records.setdefault(key, value) != value or seen.get(key, value) != value:
+        digest = mouse_publication_digest(row)
+        if seen.get(key, added.get(key, digest)) != digest:
             raise ValueError('conflicting mouse context')
-    added = {k:v for k,v in records.items() if k not in seen}
+        if key in records:
+            continue
+        if key not in seen:
+            added[key] = digest
+        # recovery_history has already restricted rows to the exact Native
+        # writer. Require a typed receipt, not just two matching numbers.
+        projection = mouse_pending_request_projection(row, 'export-writer')
+        identity, stamp = projection or ('request-identity-unreported', {})
+        isolation = mouse_isolation_snapshot(row)
+        relation = mouse_observer_identity(row,stamp,isolation)
+        observer = relation
+        request = stamp.get('requestSequence')
+        if request is not None and stamp['requestPowerGeneration'] != power:
+            identity, request = 'different-request-power', None
+        stage = no_request_stage(row)
+        if stage is not None and 'desktopMouseNoRequestStageV1' in row and identity!='no-request-attached':
+            stage='UNQUALIFIED'
+        value = tuple(row.get(k) for k in ('mode', 'policyReason', 'foregroundCategory', 'requestedOn',
+                                          'on', 'reason', 'time', 'desktopInputPending')) + (request, stage, identity, observer)
+        records[key] = value
     counts, next_rows = Counter(), Counter()
     requests = set()
     adjacent_losses = []
@@ -236,7 +266,7 @@ def mouse_context_summary(rows, writer, seen):
     waiting_outcomes = Counter()
     pending = None
     for key in sorted(records):
-        mode, policy, category, requested, on, reason, _, desktop_pending, request, stage = records[key]
+        mode, policy, category, requested, on, reason, _, desktop_pending, request, stage, identity, observer = records[key]
         if pending and (pending[:-1] != key[:-1] or pending[-1]+1 != key[-1]):
             waiting_outcomes['gapOrPowerChange'] += 1
             pending = None
@@ -258,8 +288,10 @@ def mouse_context_summary(rows, writer, seen):
             pending = None
     if pending:
         waiting_outcomes['endOfExport'] += 1
+    identities = Counter()
+    observers = Counter()
     for key, value in records.items():
-        mode, policy, category, requested, on, reason, _, desktop_pending, request, stage = value
+        mode, policy, category, requested, on, reason, _, desktop_pending, request, stage, identity, observer = value
         if mode != 'auto':
             continue
         counts['auto'] += 1
@@ -298,7 +330,12 @@ def mouse_context_summary(rows, writer, seen):
             if category == 'ordinary':
                 counts['ordinaryLost'] += 1
         if requested is True and on is False and reason == 'desktop_exclusive_input_pending':
+            if desktop_pending is not True:
+                counts['pendingReasonUnconfirmed'] += 1
+                continue
             counts['waiting'] += 1
+            identities[identity] += 1
+            observers[observer] += 1
             if type(request) is int and request > 0:
                 requests.add((key[-2],request))
             else:
@@ -313,8 +350,10 @@ def mouse_context_summary(rows, writer, seen):
             elif following[4] is True:
                 next_rows['on'] += 1
             else:
-                next_rows[following[1] or 'unknown'] += 1
+                next_rows[following[1] if following[1] in _MOUSE_POLICY_REASONS else 'unknown'] += 1
     return dict(exportRows=len(records), newRows=len(added), exportAuto=counts,
+                autoPendingIdentityV1=identities,
+                autoPendingObserverV1=observers,
                 autoPendingWithoutRequest=no_request,
                 exportChangedContextWaitOutcomes=waiting_outcomes,
                 newAdjacentAutoLosses=new_losses[:32], newAdjacentAutoLossCount=len(new_losses),
@@ -1015,7 +1054,20 @@ def monitor_capture_window(doc, join, op):
     if (not duration or prep + duration > elapsed or dispatch < export_start
             or end > join['endTick']):
         return None
-    return dict(beginTick=begin, endTick=end)
+    window = dict(beginTick=begin, endTick=end)
+    # Setup and loop are consecutive subintervals of the measured call.
+    # Unassigned milliseconds can fall on either side. Intersect every
+    # possible placement rather than treating dispatch as the loop start.
+    setup, loop = phases.get('setupThroughResume'), phases.get('captureLoop')
+    if (type(setup) is int and type(loop) is int and setup >= 0 and loop > 0
+            and setup + loop <= duration and end - loop < begin + setup + loop):
+        window['loopInterior'] = dict(latestStartTick=end-loop, earliestEndTick=begin+setup+loop,
+                                      unallocatedMs=duration-setup-loop)
+    # Do not infer the mode from today's device routing for an older export.
+    mode = diag.get('queryLaunchMode')
+    if mode in ('detached-process', 'no-window'):
+        window['reportedLaunchMode'] = mode
+    return window
 
 
 def monitor_file_evidence(doc, op):
@@ -1040,6 +1092,25 @@ def monitor_file_evidence(doc, op):
     return result
 
 
+def monitor_queue_progress(history, writer, previous):
+    # The counters belong to the process, not a relay generation or ZIP.
+    # Measure only newly covered counter span, including out-of-order exports.
+    # Neither an initial nonzero value nor a repeated range is a new incident.
+    ranges = history.get('exportQueueObservations', {}).get('cumulativeRanges', {})
+    if not ranges:
+        return
+    prior = previous.setdefault(writer, {})
+    result = {}
+    for field, observed in ranges.items():
+        lo, hi = observed['minSeen'], observed['maxSeen']
+        old = prior.get(field)
+        low, high = (lo, hi) if old is None else (min(old[0], lo), max(old[1], hi))
+        prior[field] = (low, high)
+        result[field] = dict(minSeen=low, maxSeen=high, span=high-low,
+                             addedSpan=high-low-(0 if old is None else old[1]-old[0]))
+    history['writerQueueProgress'] = result
+
+
 def monitor_file_progress(history, op, writer, previous):
     evidence = history.get('fileFailureEvidence')
     if not evidence or evidence['status'] != 'reported':
@@ -1047,7 +1118,48 @@ def monitor_file_progress(history, op, writer, previous):
     ordinal = export_number(op.get('ordinal',op['id'].rpartition('-')[2]))
     start = export_number(op['startedTickMs'])
     from ai_log_reader import monitor_file_window
-    history['fileProgress'] = monitor_file_window(evidence,ordinal,start,writer,previous)
+    prior = previous.get(writer)
+    window = monitor_file_window(evidence,ordinal,start,writer,previous)
+    # monitor_file_window joins only the exact prior operation and strict
+    # interior attempt ticks. Never substitute the current query's mode.
+    if prior and window.get('priorCaptureCall'):
+        call = (prior[3] or {}).get('captureCall') or {}
+        mode = call.get('reportedLaunchMode')
+        interior = call.get('loopInterior')
+        if interior:
+            inside = [key for key in window['priorCaptureCall']
+                      if interior['latestStartTick'] < evidence[key]['tick'] < interior['earliestEndTick']]
+            if inside:
+                window['priorCaptureLoopInterior'] = dict(attempts=sorted(inside),
+                    unallocatedMs=interior['unallocatedMs'], childLifetimeProven=False, handleOwnerProven=False)
+        if mode in ('detached-process', 'no-window'):
+            window['priorCaptureReportedLaunchMode'] = mode
+    history['fileProgress'] = window
+    delta = window.get('delta') or {}
+    if 'droppedIo' not in delta or 'fileFailures' not in delta:
+        return
+    drops, failures = delta['droppedIo'], delta['fileFailures']
+    if not drops and not failures:
+        return
+    # Counts are read separately. Compare magnitudes, never infer one event per
+    # lost row or that a particular reader remained open between observations.
+    relation = ('more-drops' if drops > failures else
+                'more-file-failures' if failures > drops else 'equal-positive')
+    pair = dict(relation=relation, droppedRows=drops, fileFailures=failures,
+                adjacentExports=ordinal==window['previousOrdinal']+1,
+                atomicSnapshot=False, causeProven=False)
+    window['queueFileComparison'] = pair
+    # First/last belong to the whole writer lifetime, not the export interval.
+    # Only use both when the earlier counter was zero and both fall inside
+    # the bracket of export start ticks. Missing middle events remain unknown.
+    offsets = window.get('renameAttemptMsFromPreviousStart', {})
+    if (failures >= 2 and failures == evidence.get('fileFailures')
+            and all(evidence.get(k, {}).get('renameSharingViolation') is True for k in ('first', 'last'))
+            and 0 < offsets.get('first', 0) < offsets.get('last', 0) < window['exportStartGapMs']):
+        pair['sharingRenameEndpoints'] = dict(
+            elapsedMs=offsets['last']-offsets['first'],
+            bothInsidePriorCaptureCall=all(k in window.get('priorCaptureCall', {}) for k in ('first','last')),
+            intermediateErrorsProven=False, continuousHandleProven=False)
 
 
 def monitor_buffer_evidence(doc, op):
@@ -1311,9 +1423,65 @@ def healthy_publication_window(timed, samples, index, covered=None):
     return result
 
 
+def pm_target_counts(pm):
+    # failedOrLost, windowMismatch and tooOld can overlap. Their sum only bounds the union.
+    values = tuple(pm.get(k) for k in ('gameEvents', 'failedOrLost', 'windowMismatch', 'tooOld'))
+    if any(v is not None and (type(v) is not int or not 0 <= v < 2**64) for v in values):
+        return 'invalid'
+    total = values[0]
+    if total is not None and any(v is not None and v > total for v in values[1:]):
+        return 'invalid'
+    return values
+
+
+def pm_unflagged_bounds(counts):
+    # Counts describe event observations per sample, not unique frames or display eligibility.
+    if counts == 'invalid' or None in counts:
+        return None
+    total, *flags = counts
+    return max(0, total - sum(flags)), total - max(flags)
+
+
+def pm_chain_evidence(pm):
+    # gameChain is the selection result, not a per-event SwapChainAddress.
+    return tuple(v if v is None or type(v) is int else 'invalid'
+                 for v in (pm.get('zeroChain'), pm.get('hasDisplayPoints')))
+
+
+def pm_chain_bounds(counts, evidence):
+    if counts == 'invalid':
+        return 'invalid'
+    total = counts[0]
+    zero, points = evidence
+    if any(v is not None and (type(v) is not int or not 0 <= v < 2**64 or
+                              (total is not None and v > total)) for v in evidence):
+        return 'invalid'
+    if None in counts or None in evidence:
+        return 'unknown'
+    # Nonempty Displayed does not prove a valid scanout, timing, or selection.
+    return pm_unflagged_bounds((*counts, zero, total - points))
+
+
+def pm_target_bucket(counts):
+    if counts == 'invalid':
+        return 'invalid'
+    total, failed = counts[:2]
+    if total is None:
+        return 'unknown'
+    if not total:
+        return 'zeroEvents'
+    if failed is None:
+        return 'eventsFailureUnknown'
+    return 'allFailedOrLost' if failed == total else 'notAllFailedOrLost'
+
+
 def fps_history(z, writer, snap, prior, intervals=(), resume=(), operation=None, *, pending=None, receipts=None):
     fields = ('session', 'relayEpoch', 'generation', 'seq')
     target = tuple(snap.get(k) for k in fields)
+    # Per-writer cumulative readings, not event counts. Repeated exports and
+    # overlapping rotations must never cause the same backlog to be summed.
+    queue_ranges = {}
+    queue_rows = Counter()
     samples = {}
     observed = {}
     malformed = 0
@@ -1462,13 +1630,38 @@ def fps_history(z, writer, snap, prior, intervals=(), resume=(), operation=None,
                 if not isinstance(packet, dict):
                     record_issue('invalid-fps-object')
                     continue
+            pm = row.get('presentMon')
+            pm_state = pm.get('state') if isinstance(pm, dict) else None
+            if not isinstance(pm_state, str) or not 0 < len(pm_state) <= 64:
+                pm_state = None
+            disabled = evidence.get('state') == 'disabled-by-design' and pair == (None, None)
             state = (pair, data.get('fpsActive'), producer.get('healthy'), data.get('hwDown'),
                      producer.get('readable'), at, fps_packet(packet),
                      fps_packet(packet, 'fps1'), poll,
-                     selected_row_availability(evidence) if pair == ('foreign-target', 'foreign-target') else None)
+                     selected_row_availability(evidence) if pair == ('foreign-target', 'foreign-target') else None,
+                     disabled, pm_state, pm_target_counts(pm) if pm_state == "no-target-events" else None,
+                     pm_chain_evidence(pm) if pm_state == "no-target-events" else None)
             if any(x is not None and type(x) is not bool for x in state[1:5]):
                 record_issue('invalid-health-flags')
                 continue
+            counters = row.get('diagnosticCounters')
+            if not isinstance(counters, dict):
+                queue_rows['invalid' if 'diagnosticCounters' in row else 'missing'] += 1
+            else:
+                quality = 'complete'
+                for field in ('droppedIo', 'fileFailures', 'rotations', 'droppedQueueFull', 'droppedBusy', 'droppedGate'):
+                    if field not in counters:
+                        if quality == 'complete':
+                            quality = 'partial'
+                        continue
+                    value = counters[field]
+                    if type(value) is not int or not 0 <= value < 2**64:
+                        quality = 'invalid'
+                        continue
+                    span = queue_ranges.setdefault(field, dict(minSeen=value, maxSeen=value))
+                    span['minSeen'] = min(value, span['minSeen'])
+                    span['maxSeen'] = max(value, span['maxSeen'])
+                queue_rows[quality] += 1
             if not same_typed_evidence(samples.setdefault(key, state), state):
                 raise ValueError('conflicting FPS evidence')
             try:
@@ -1562,6 +1755,8 @@ def fps_history(z, writer, snap, prior, intervals=(), resume=(), operation=None,
     published, lows, joint = Counter(), Counter(), Counter()
     foreign_rows = Counter()
     active_foreign = Counter()
+    pm_bounds, pm_chain = Counter(), Counter()
+    pm_active, pm_absent, pm_target = Counter(), Counter(), Counter()
     counts = Counter()
     for key, state in samples.items():
         pair, active, healthy, down = state[:4]
@@ -1574,6 +1769,28 @@ def fps_history(z, writer, snap, prior, intervals=(), resume=(), operation=None,
                 current = fps_publication(state[6], state[5])
                 low = fps_publication(state[7], state[5], low=True)
                 published[current] += 1
+                if state[11] is not None:
+                    pm_active[state[11]] += 1
+                    if state[12] is not None:
+                        pm_target[pm_target_bucket(state[12])] += 1
+                        chain = pm_chain_bounds(state[12], state[13])
+                        if isinstance(chain, str):
+                            pm_chain[chain] += 1
+                        else:
+                            pm_chain['boundedSamples'] += 1
+                            pm_chain['minObservations'] += chain[0]
+                            pm_chain['maxObservations'] += chain[1]
+                        bounds = pm_unflagged_bounds(state[12])
+                        if bounds is None:
+                            pm_bounds['excludedSamples'] += 1
+                        else:
+                            lower, upper = bounds
+                            pm_bounds['boundedSamples'] += 1
+                            pm_bounds['minObservations'] += lower
+                            pm_bounds['maxObservations'] += upper
+                            pm_bounds['samplesWithGuaranteedUnflagged'] += int(lower > 0)
+                    if current == 'absent':
+                        pm_absent[state[11]] += 1
                 if pair == ('foreign-target', 'foreign-target'):
                     active_foreign[current] += 1
                     if current == 'absent' and healthy is True and down is False:
@@ -1586,7 +1803,9 @@ def fps_history(z, writer, snap, prior, intervals=(), resume=(), operation=None,
                     counts['usableRowWithoutPublication'] += 1
             if active is False:
                 counts['inactive'] += 1
-            if None in pair:
+            if state[10]:
+                counts["hwinfoDisabledByDesign"] += 1
+            elif None in pair:
                 counts[{True:'activeMissing', False:'inactiveMissing', None:'unknownDemandMissing'}[active]] += 1
             if healthy is False:
                 counts['producerUnhealthy'] += 1
@@ -1609,6 +1828,11 @@ def fps_history(z, writer, snap, prior, intervals=(), resume=(), operation=None,
     gaps = generation_fps_gaps(samples, index=generations)
     del generations
     summary = dict(samples=len(samples), newStates=fresh, newHealthCounts=counts,
+                   exportQueueObservations=dict(snapshotRows=queue_rows, cumulativeRanges=queue_ranges),
+                   newActiveNoTargetNonzeroChainWithPoints=pm_chain,
+                   newActiveNoTargetUnflaggedBounds=pm_bounds,
+                   newActiveNoTargetEventSamples=pm_target,
+                   newActivePresentMon=pm_active, newAbsentByPresentMon=pm_absent,
                    newActiveFps=published, newActiveLow=lows, newActivePair=joint,
                    exportPollPublicationTransitions=polls,
                    exportWallTime=dict(first=times[0].isoformat() if times else None,
@@ -1981,6 +2205,26 @@ def capture_queue_snapshot(z, writer, op, *, backlog=None, receipts=None):
     return dict(status='writer-bound',deviceLossProven=False,completeDeliveryProven=False,
                 atomicWithStreamFlushOrFileCopy=False,detailGatesV1=capture_detail_gates(q,doc),
                 **capture_queue_snapshot_fields(q))
+
+
+def capture_marker_history(receipts,op,writer,seen):
+    # Keep at most two distinct operation-bound markers for each writer.
+    # Return a pending update: a later parse or SDK failure must not commit it.
+    key=(*writer,'capture-running-marker')
+    markers=seen.get(key,())
+    update={}
+    if len(markers)<2 and 'schema' in op:
+        from log_lane_audit import running_native_record
+        state,doc=receipts('log-export-availability.json')
+        if state=='read':
+            marker=running_native_record(doc,op).get('reportedCompiledMarker')
+            if marker and (not markers or markers[0][0]!=marker):
+                markers=markers+((marker,int(op['ordinal'])),)
+                update[key]=markers
+    if len(markers)<2:
+        return None,update
+    return dict(ordinals=[n for _,n in markers],reportedCompiledMarkers=[m for m,_ in markers],
+                scope='First conflicting running markers in accepted replay order. Not disk digests.'),update
 
 
 def queue_progress(snapshot, op, writer, seen):
@@ -2505,11 +2749,23 @@ class _SdkFrameJoin:
             state='readClockUnverified'
         else:
             # Read identity and command acknowledgement are independent evidence.
-            from ai_log_reader import neptune_frame_read_key
+            from ai_log_reader import neptune_frame_read_key,neptune_frame_omission
             domain=neptune_frame_read_key(row)
+            omitted=neptune_frame_omission(row)
             sdk=entry['motionKey']
-            if ((entry['marked'] and sdk is None) or ('neptuneReadV1' in source and domain is None)):
+            if (omitted=='invalid' or (entry['marked'] and sdk is None)
+                    or ('neptuneReadV1' in source and domain is None)):
                 relation='invalid'
+            elif omitted and sdk:
+                # Do not assume the frame was observed after the SDK wire tick.
+                relation=('omissionUnverified' if omitted=='omitted:after-observation'
+                          and sdk[2]>row['observedTick'] else 'omissionConflict')
+            elif omitted and entry['omission']:
+                relation=('sameOmission' if omitted==entry['omission'] else
+                          'omissionUnverified' if omitted=='omitted:after-observation' and entry['omission']=='omitted:after-wire'
+                          else 'omissionConflict')
+            elif omitted:
+                relation='frameOmissionOnly'
             elif entry['omission']:
                 # Both writers use the same BUS snapshot. A later Domain
                 # observation can legitimately expose a tick after the wire.
@@ -2622,7 +2878,7 @@ def motion_frame_context(z, writer, examples, bindings=None, *, export_tick=None
         sdk_join.match_motion(imu)
     if not examples and imu is None and sdk_join is None:
         return
-    from ai_log_reader import neptune_frame_read_key, neptune_source_relation, neptune_sequence_context, NEPTUNE_SEQUENCE_SCOPE, neptune_read_clock, neptune_status_read_clock
+    from ai_log_reader import neptune_frame_read_key, neptune_frame_omission, neptune_source_relation, neptune_sequence_context, NEPTUNE_SEQUENCE_SCOPE, neptune_read_clock, neptune_status_read_clock
     motion_counts, sequence_counts = Counter(), Counter()
     from ai_log_reader import frame_snapshot_kind, dedicated_periodic_frame, VIRTUAL_FRAME_FILES, VIRTUAL_EVENT_FILES
     dedicated = VIRTUAL_FRAME_FILES
@@ -2710,10 +2966,10 @@ def motion_frame_context(z, writer, examples, bindings=None, *, export_tick=None
                 if candidate and positive_u64(power) and motion_frame_writer_consistent(row):
                     selected_read=context['selectedReadRowsV1']
                     selected_read['rows']+=1
-                    relation=neptune_source_relation('neptuneReadV1' in source,
+                    relation=neptune_frame_omission(row) or neptune_source_relation('neptuneReadV1' in source,
                         neptune_frame_read_key(row),example.get('_selectedImuKey'))
                     selected_read.setdefault('imuKeyRowsV1',Counter())[relation]+=1
-                    clock=neptune_status_read_clock(row,neptune_read_clock(row),example['toTick'])
+                    clock=neptune_status_read_clock(row,neptune_read_clock(row),example['toTick'],example['_busClock'])
                     selected_read.setdefault('readClockRowsV1',Counter())[clock]+=1
                     if selected_read['rows']<=2:
                         slot='first' if selected_read['rows']==1 else 'second'
@@ -2820,8 +3076,12 @@ def neptune_receipt_join(z, writer, end, imu, bindings=None, sdk_join=None, *, q
     # route transitions. A repeated read may select a different IMU key.
     from ai_log_reader import GyroAdmissionWindow, neptune_sequence_context, NEPTUNE_SEQUENCE_SCOPE, neptune_pair_gate
     from ai_log_reader import neptune_processor_path, gyro_host_binding, motion_trigger_observation, motion_trigger_gate
-    from ai_log_reader import neptune_not_ready_axes,compare_neptune_input
+    from ai_log_reader import NEPTUNE_NO_SNAPSHOT_REASONS, gyro_route_conflict
+    from ai_log_reader import neptune_not_ready_axes,compare_neptune_input,neptune_input_blocker
     input_counts=Counter()
+    blocked_inputs={}
+    from ai_log_reader import neptune_capture_carrier
+    carrier=neptune_capture_carrier(z.infolist())
     input_examples=[]
     first_difference={}
     trigger_gates={}
@@ -2847,12 +3107,12 @@ def neptune_receipt_join(z, writer, end, imu, bindings=None, sdk_join=None, *, q
         processor_paths[path]['rows']+=1
     sequence_counts = Counter()
     read_counts = Counter()
+    unselected_reads = {}
     read_limit = False
     counts = Counter()
     skipped = {}
     deck_scope = 'windows-counters-only;neptuneReceiptV1-for-selected-sample'
-    reasons = ('frame-unavailable','frame-ineligible','context-unstable','revision-unavailable',
-               'provider-mismatch','motion-unobserved','submission-check-rejected','other-route')
+    reasons = NEPTUNE_NO_SNAPSHOT_REASONS + ('other-route',)
     route_examples = []
     admissions = GyroAdmissionWindow()
     admission_gaps = Counter()
@@ -2906,6 +3166,18 @@ def neptune_receipt_join(z, writer, end, imu, bindings=None, sdk_join=None, *, q
             if tick > end:
                 counts['afterExport'] += 1
                 continue
+            if gyro_route_conflict(row):
+                counts['invalid'] += 1
+                continue
+            if (not read_limit and row.get('sourceFamily')=='neptune-hid'
+                    and row.get('neptuneNoSampleReadV1') is not None):
+                from ai_log_reader import neptune_no_sample_key
+                other=neptune_no_sample_key(row)
+                if other is not None and other not in unselected_reads:
+                    if len(unselected_reads)>=65536:
+                        read_limit=True
+                    else:
+                        unselected_reads[other]=dict(member=name,**status_ref(number,start,raw))
             trigger_state = motion_trigger_observation(row)
             if row.get('motionEnabled') is True and row.get('hostAlive') is True:
                 trigger_states[trigger_state] += 1
@@ -2964,12 +3236,18 @@ def neptune_receipt_join(z, writer, end, imu, bindings=None, sdk_join=None, *, q
             if row.get('processorReady') is False and 'notReadyAxesV1' in receipt:
                 sample=neptune_not_ready_axes(receipt)
                 axes=None
-                if (not capture_partial and not imu.capped and key not in imu.invalid_axes
-                        and raw.endswith(b'\n') and neptune_pair_gate(row) in ('unreported','no-processor-result')
-                        and neptune_processor_path(row) not in ('invalid','unqualified','conflict')):
+                eligible=(raw.endswith(b'\n') and neptune_pair_gate(row) in ('unreported','no-processor-result')
+                          and neptune_processor_path(row) not in ('invalid','unqualified','conflict'))
+                if eligible and not capture_partial and not imu.capped and key not in imu.invalid_axes:
                     axes=imu.reports.get(key)
                 comparison=sample['captureComparison']=compare_neptune_input(sample,axes)
                 input_counts[comparison]+=1
+                if comparison=='not-compared':
+                    reason=neptune_input_blocker(sample,eligible,capture_partial,carrier,motion_axis_state(imu,key,tick))
+                    reasons=blocked_inputs.setdefault('notComparedByReasonV1',{})
+                    if reason not in reasons:
+                        reasons[reason]=dict(rows=0,first=dict(status=dict(member=name,**status_ref(number,start,raw))))
+                    reasons[reason]['rows']+=1
                 different=comparison=='different' and not first_difference
                 if len(input_examples)<4 or different:
                     example=dict(processorInputV1=sample,status=dict(member=name,**status_ref(number,start,raw)))
@@ -2981,9 +3259,15 @@ def neptune_receipt_join(z, writer, end, imu, bindings=None, sdk_join=None, *, q
                         input_examples.append(example)
             if not imu.capped:
                 sequence_counts[neptune_sequence_context(key,key in imu.reports,imu.sequence_prefixes)]+=1
+            from ai_log_reader import selected_bus_clock
             read = selected_frame_read(receipt)
             if read['state']=='reported' and not read_limit:
                 identity = key[0],read['topology'],read['attempt']
+                if row.get('neptuneNoSampleReadV1') is not None and identity not in unselected_reads:
+                    if len(unselected_reads)>=65536:
+                        read_limit=True
+                    else:
+                        unselected_reads[identity]=dict(member=name,**status_ref(number,start,raw))
                 if identity not in read_counts and len(read_counts)>=65536:
                     read_limit = True
                 else:
@@ -3033,7 +3317,7 @@ def neptune_receipt_join(z, writer, end, imu, bindings=None, sdk_join=None, *, q
                                           'Earliest capture in the window is identified only for a unique key. '
                                           'Equal observation ticks use first in member scan order. Not submission proof.'),
                                 selectedPowerGeneration=key[0],_persona=previous[2],
-                                selectedFrameReadV1=read,_selectedImuKey=key,
+                                selectedFrameReadV1=read,_selectedImuKey=key,_busClock=selected_bus_clock(receipt,tick),
                                 triggerAtStart=previous[3],triggerAtEnd=trigger_state,
                                 neutralPlanAtStart=previous[4],neutralPlanAtEnd=output_neutral_plan(row),
                                 firstRetainedCaptureMsAfterStatus=earliest-previous[0],
@@ -3054,11 +3338,13 @@ def neptune_receipt_join(z, writer, end, imu, bindings=None, sdk_join=None, *, q
             identity=example['selectedPowerGeneration'],read['topology'],read['attempt']
             if read_limit:
                 read['state']='status-read-limit'
+            elif identity in unselected_reads:
+                read.update(state='selection-conflict',conflictV1=unselected_reads[identity])
             elif read_counts[identity]>1:
                 read.update(state='repeated-status-read',statusRows=read_counts[identity])
     frame_join=motion_frame_context(z,writer,route_examples,bindings,export_tick=end,imu=imu,sdk_join=sdk_join)
     for example in route_examples:
-        del example['_persona'],example['_selectedImuKey']
+        del example['_persona'],example['_selectedImuKey'],example['_busClock']
     if damaged_members:
         admission_gaps['damagedMembers'] = len(damaged_members)
     admission_view = (dict(state='incomplete-carriers',coverage=dict(admission_gaps))
@@ -3068,7 +3354,7 @@ def neptune_receipt_join(z, writer, end, imu, bindings=None, sdk_join=None, *, q
     return dict(**({'gyroStatusAdmissionsV1':admission_view} if admission_view else {}),
                 **({'gyroAdmissionConflictV1':conflict} if conflict else {}),
                 **({'gyroAdmissionQueueV1':boundary} if boundary else {}),
-                **({'processorInputsV1':dict(comparisons=input_counts,examples=input_examples,**first_difference,
+                **({'processorInputsV1':dict(comparisons=input_counts,examples=input_examples,**first_difference,**blocked_inputs,
                       scope='Through export start. First four retained input receipts, not distinct samples or outputs.')}
                    if input_counts else {}),
                 **({'motionTriggerGateV1':trigger_gates} if set(trigger_gates)-{'unreported'} else {}),
@@ -3087,7 +3373,45 @@ def neptune_receipt_join(z, writer, end, imu, bindings=None, sdk_join=None, *, q
                 afterExportRows=counts['afterExport'], deviceLossProven=False, gameConsumptionProven=False)
 
 
-def observe_capture_tail(crossing, tick, length, window, start, crossed):
+def capture_sample_field_bytes(line, length, totals, previous):
+    # Called only after strict UTF-8, JSON and duplicate-key validation.
+    # Measure raw value tokens, not reserialized objects or claimed savings.
+    decoder = json.JSONDecoder()
+    spans = []
+    selected = ('hcMatrixCandidate', 'event', 'controllerMotion', 'testLane')
+    def skip(i):
+        while i < len(line) and line[i] in ' \t\r\n':
+            i += 1
+        return i
+    i = skip(skip(0)+1)
+    current = {}
+    measured = 0
+    while line[i] != '}':
+        key, i = decoder.raw_decode(line, i)
+        start = skip(skip(i)+1)
+        _, end = decoder.raw_decode(line, start)
+        if key in selected:
+            spans.append((key,start,end))
+            token = line[start:end].encode('utf-8')
+            digest = hashlib.sha256(token).digest()
+            current[key] = digest
+            entry = totals.setdefault(key, dict(rows=0, valueBytes=0, repeatedValueBytes=0))
+            entry['rows'] += 1
+            entry['valueBytes'] += len(token)
+            measured += len(token)
+            if previous.get(key) == digest:
+                entry['repeatedValueBytes'] += len(token)
+        i = skip(end)
+        if line[i] == ',':
+            i = skip(i+1)
+    totals['otherBytes'] = totals.get('otherBytes', 0) + length - measured
+    totals['physicalBytes'] = totals.get('physicalBytes', 0) + length
+    previous.clear()
+    previous.update(current)
+    return spans
+
+
+def observe_capture_tail(crossing, tick, length, window, start, crossed, kind=None):
     # Row timestamps, not append completion times or handle ownership.
     if crossed:
         if tick is not None:
@@ -3097,6 +3421,13 @@ def observe_capture_tail(crossing, tick, length, window, start, crossed):
                 msBeforeReturn=window['endTick']-tick, followingBytesStrictlyInside=0,
                 followingBytesAtBoundary=0, followingBytesOutside=0, followingBytesUnknown=0,
                 childHandleProven=False)
+            interior = window.get('loopInterior')
+            if interior:
+                crossing['captureTiming']['loopBounds'] = dict(
+                    crossingStrictlyInside=interior['latestStartTick'] < tick < interior['earliestEndTick'],
+                    followingBytesDefinitelyInside=0, followingBytesPossiblyInsideOnly=0,
+                    followingBytesNotStrictlyInside=0, followingBytesUnknown=0,
+                    writeTimeProven=False)
         return
     timing = crossing.get('captureTiming')
     if timing:
@@ -3104,6 +3435,24 @@ def observe_capture_tail(crossing, tick, length, window, start, crossed):
                     'StrictlyInside' if window['beginTick'] < tick < window['endTick'] else
                     'AtBoundary' if tick in (window['beginTick'],window['endTick']) else 'Outside')
         timing['followingBytes'+category] += length
+        if 'loopBounds' in timing:
+            # For a fixed loop duration, shift the unallocated interval
+            # entirely before or after the loop to bound membership.
+            inner = window['loopInterior']
+            lo, hi, slack = inner['latestStartTick'], inner['earliestEndTick'], inner['unallocatedMs']
+            bucket = ('Unknown' if tick is None else
+                      'DefinitelyInside' if lo < tick < hi else
+                      'PossiblyInsideOnly' if lo-slack < tick < hi+slack else 'NotStrictlyInside')
+            bounds = timing['loopBounds']
+            bounds['followingBytes'+bucket] += length
+            if kind is not None:
+                # Physical bytes only. A packed IMU row still occupies one line.
+                groups = bounds.setdefault('physicalTailByKind', {})
+                group = groups.setdefault(kind, dict(rows=0, bytes=0, definitelyInsideBytes=0))
+                group['rows'] += 1
+                group['bytes'] += length
+                if bucket == 'DefinitelyInside':
+                    group['definitelyInsideBytes'] += length
 
 
 def _bad_record(name,number,offset,raw):
@@ -3154,6 +3503,8 @@ def read_input(z, writer, end, *, capture=None, powers=None, backlog=None, bindi
     samples = {}
     available = False
     imu = NeptuneImuFootprint() if backlog is not None else None
+    imu_tails={}
+    notice_tails={}
     notices = Counter()
     from ai_log_reader import (CaptureNoticeWindow, _reported_writer_bucket, capture_volume_key,
                                capture_volume_add, capture_physical_volume)
@@ -3179,7 +3530,7 @@ def read_input(z, writer, end, *, capture=None, powers=None, backlog=None, bindi
     failure = rotation.get('lastFailure')
     edges = {}
     edge_refs = {}
-    from ai_log_reader import observe_sample_context, sample_recipe_state, sample_config_state, SAMPLE_CONTEXT_SCOPE
+    from ai_log_reader import deck_observation_fault, observe_sample_context, sample_recipe_state, sample_config_state, SAMPLE_CONTEXT_SCOPE
     from ai_log_reader import SampleConfigComparisons
     context_members,recipe_rows,config_rows,config_comparisons = {},{},{},{}
     # Do not resolve case collisions by selecting the canonical sibling.
@@ -3202,6 +3553,7 @@ def read_input(z, writer, end, *, capture=None, powers=None, backlog=None, bindi
         volume_writer=(str(writer[0]),writer[1])
         offset = 0
         crossing = None
+        previous_fields = {}
         first_tick = last_tick = None
         for number, (line, raw) in enumerate(_physical_log_records(z, info), 1):
             crossed = False
@@ -3220,12 +3572,16 @@ def read_input(z, writer, end, *, capture=None, powers=None, backlog=None, bindi
             complete=raw.endswith(b'\n')
             if not complete:
                 tail=length
+                if imu is not None:
+                    before_tail=imu.rows,imu.extra,imu.invalid,imu.after
+                    tail_ref=_bad_record(name,number,offset-length,raw)
             if previous_imu is not None and line == previous_imu[0]:
                 if complete:
                     capture_volume_add(volume,previous_imu[4],name,number,offset-length,raw)
                 last_tick = previous_imu[3]
                 if crossing:
-                    observe_capture_tail(crossing,previous_imu[3],length,capture_window,end,crossed)
+                    observe_capture_tail(crossing,previous_imu[3],length,capture_window,end,crossed,
+                                         previous_imu[4][0] if complete else 'unterminated')
                 imu.repeat(previous_imu[1], previous_imu[2])
                 continue
             previous_imu = None
@@ -3233,7 +3589,7 @@ def read_input(z, writer, end, *, capture=None, powers=None, backlog=None, bindi
             if backlog is not None and complete:
                 owner=_reported_writer_bucket(row.get('writerPid'),row.get('writerProcessCreation100ns'),volume_writer)
                 volume_key=capture_volume_key(row,owner,end)
-                capture_volume_add(volume,volume_key,name,number,offset-length,raw)
+                capture_volume_add(volume,volume_key,name,number,offset-length,raw,row=row)
             if crossing or failure:
                 tick = row.get('t') if matches_writer(row,writer) else None
                 if type(tick) is not int or not 0 <= tick < 2**64:
@@ -3241,8 +3597,15 @@ def read_input(z, writer, end, *, capture=None, powers=None, backlog=None, bindi
                 if number == 1:
                     first_tick = tick
                 last_tick = tick
+                if crossing and not crossed and row.get('kind') == 'sample':
+                    if complete and matches_writer(row,writer):
+                        capture_sample_field_bytes(line, length,
+                            crossing.setdefault('writerSampleFieldsV1', {}), previous_fields)
+                    else:
+                        previous_fields.clear()
                 if crossing:
-                    observe_capture_tail(crossing,tick,length,capture_window,end,crossed)
+                    observe_capture_tail(crossing,tick,length,capture_window,end,crossed,
+                                         volume_key[0] if complete and backlog is not None else 'unterminated')
             if imu is not None and row.get('kind') == 'controller-family-imu':
                 if row.get('family') == 'neptune-hid' and matches_writer(row, writer):
                     size = imu.add(row, line, end, source=(name,number,offset-length,raw))
@@ -3255,17 +3618,23 @@ def read_input(z, writer, end, *, capture=None, powers=None, backlog=None, bindi
                     continue
                 window.add(row,name,number,offset-length,raw)
                 comparisons.drop_notice(row,number,(offset-length,raw))
+                if not complete:
+                    notice_tails[name]=dict(tail_ref,state='invalid')
                 tick, dropped = row.get('t'), row.get('dropped')
                 if type(tick) is not int or not 0 <= tick < 2**64:
                     invalid += 1
                 elif tick > end:
                     later += 1
+                    if not complete:
+                        notice_tails[name]['state']='after-start'
                 elif (row.get('reason') != 'diagnostic-writer-backlog' or
                       type(dropped) is not int or not 0 < dropped < 2**64):
                     invalid += 1
                 else:
                     notice_count += 1
                     total_dropped += dropped
+                    if not complete:
+                        notice_tails[name].update(state='through-start',reportedSlots=dropped)
                     # Preserve slot counts even if the optional copy count is malformed.
                     if 'contextSlotsDroppedV1' in row:
                         slots=row['contextSlotsDroppedV1']
@@ -3333,6 +3702,9 @@ def read_input(z, writer, end, *, capture=None, powers=None, backlog=None, bindi
                 # controls before skipping any repeated motion observation.
                 signature = None
                 fields = {k:row[k] for k in ('controllerMotion','imu','matrixIdentity') if k in row}
+                fault=deck_observation_fault(row)
+                if fault:
+                    fields['observationFault']=fault
                 if fields:
                     signature = hashlib.sha256(json.dumps(fields,sort_keys=True,separators=(',',':')).encode()).digest()
                 if repeated:
@@ -3373,7 +3745,20 @@ def read_input(z, writer, end, *, capture=None, powers=None, backlog=None, bindi
         comparisons.end_member(config_comparisons,name)
         if backlog is not None:
             measured['physicalVolumeV1']=capture_physical_volume(volume,info.file_size,tail)
+            if tail:
+                # The final record may have used the identical-row shortcut.
+                rows,extra,bad,after=before_tail
+                if imu.rows!=rows or imu.invalid!=bad or imu.after!=after:
+                    imu_tails[name]=dict(tail_ref,state='invalid' if imu.invalid!=bad else
+                        'after-start' if imu.after!=after else 'through-start',
+                        representedOffers=imu.rows-rows+imu.extra-extra)
         if info.file_size > threshold:
+            bounds = (crossing.get('captureTiming') or {}).get('loopBounds')
+            if bounds:
+                groups = bounds.get('physicalTailByKind', {})
+                if (sum(g['bytes'] for g in groups.values()) != crossing['bytesFollowing'] or
+                        sum(g['definitelyInsideBytes'] for g in groups.values()) != bounds['followingBytesDefinitelyInside']):
+                    raise ValueError('capture tail physical volume mismatch')
             measured['crossing'] = crossing
         edges[name] = first_tick,last_tick
     if backlog is not None:
@@ -3422,11 +3807,24 @@ def read_input(z, writer, end, *, capture=None, powers=None, backlog=None, bindi
         backlog['neptuneReceiptJoin'] = neptune_receipt_join(z,writer,end,imu,bindings,sdk_join,
             queue=backlog.get('queueSnapshot'),capture_partial=partial)
         backlog['noticeWindowV1']=window.summary()
+        slots=[t['reportedSlots'] for t in notice_tails.values() if t['state']=='through-start']
+        complete_count=notice_count-len(slots)
+        backlog['noticeLineBoundaryV1']=dict(completeRows=complete_count,
+            completeReportedSlots=total_dropped-sum(slots) if complete_count else None,
+            unterminatedRows=len(slots),unterminatedReportedSlots=sum(slots) if slots else None,
+            tails=notice_tails,scope='Writer notices through export start. Repeats included; not device loss.')
         backlog['contextEvictionsV1']=dict(reportedRows=context_rows,invalidRows=context_invalid,
             unreportedRows=notice_count-context_rows-context_invalid,limitReached=context_limit,
             slots=context_slots if context_rows else None,
             scope='Through export start only. Context slots are already included in dropped, not device loss.')
-        backlog.update(neptuneImu=imu.summary(), members=members, noticeRows=notice_count, fingerprintLimitReached=capped,
+        summary=imu.summary()
+        tail_rows=sum(t['state']=='through-start' for t in imu_tails.values())
+        tail_offers=sum(t['representedOffers'] for t in imu_tails.values())
+        summary['lineBoundaryV1']=dict(completeRows=imu.rows-tail_rows,
+            completeRepresentedOffers=summary['representedOffers']-tail_offers,
+            unterminatedRows=tail_rows,unterminatedRepresentedOffers=tail_offers,tails=imu_tails,
+            scope='Partition of accepted writer IMU rows through export start. Not hardware packets or delivery.')
+        backlog.update(neptuneImu=summary, members=members, noticeRows=notice_count, fingerprintLimitReached=capped,
             repeatedRows=None if capped else notice_count-len(notices), invalidRows=invalid,
             afterExportRows=later, deviceLossProven=False, completeHistoryProven=False,
             reportedAcrossRows=total_dropped if notice_count else None,
@@ -5503,15 +5901,24 @@ def inspect(z, seen, prior, monitor_only=None, *, win5=False, sdk_replay=False, 
     backlog = {}
     receipts=_export_receipts(z)
     backlog['queueSnapshot'] = capture_queue_snapshot(z, writer, op, backlog=backlog,receipts=receipts)
-    backlog['queueProgress'], queue_update = queue_progress(backlog['queueSnapshot'], op, writer, seen)
+    conflict,marker_update=capture_marker_history(receipts,op,writer,seen)
+    baseline={} if conflict else seen
+    backlog['queueProgress'], queue_update = queue_progress(backlog['queueSnapshot'], op, writer, baseline)
     domain_update = {}
     if 'domainActivitySnapshotV1' in backlog:
         backlog['domainActivityV1'], domain_update = domain_activity_progress(
-            backlog.pop('domainActivitySnapshotV1'), op, writer, seen)
+            backlog.pop('domainActivitySnapshotV1'), op, writer, baseline)
     from ai_log_reader import capture_io_progress
-    progress,io_update=capture_io_progress(backlog.get('ioSnapshot'),int(op.get('ordinal',op['id'].rpartition('-')[2])),writer,seen)
+    ordinal=int(op.get('ordinal',op['id'].rpartition('-')[2]))
+    progress,io_update=capture_io_progress(backlog.get('ioSnapshot'),ordinal,writer,baseline)
     if progress:
         backlog['ioProgressV1']=progress
+    if conflict:
+        backlog['captureMarkerConflictV1']=conflict
+        for field in ('queueProgress','ioProgressV1'):
+            if backlog.get(field):
+                backlog[field]=dict(comparison='running-marker-conflict',ordinal=ordinal,delta=None)
+        queue_update,domain_update,io_update={},{},{}
     samples = read_input(z, writer, end, capture=capture, powers=powers, backlog=backlog, bindings=bindings, sdk_join=sdk_join)
     # Capture contains every power and Neptune key for this export.
     index = sorted(capture)
@@ -5609,6 +6016,7 @@ def inspect(z, seen, prior, monitor_only=None, *, win5=False, sdk_replay=False, 
         seen.update(mouse_added)
     if flow and flow['comparison'] in ('initial', 'later'):
         seen[pad_key] = flow
+    seen.update(marker_update)
     seen.update(queue_update)
     seen.update(domain_update)
     seen.update(io_update)
@@ -5935,7 +6343,7 @@ def rejection(path, error):
 
 
 def replay(paths, monitor_only=None, *, win5=False, sdk_replay=False):
-    gap_starts, gap_views, file_windows = {}, {}, {}
+    gap_starts, gap_views, file_windows, queue_windows = {}, {}, {}, {}
     writers, histories, host_history = {}, {}, {}
     # Preflight writer and Host identities for finite disk batches. Keep streams single-pass.
     preflight_failures = {}
@@ -5993,6 +6401,7 @@ def replay(paths, monitor_only=None, *, win5=False, sdk_replay=False):
                     gaps = writer_generation_gaps(history, writer, histories[writer], gap_views.setdefault(writer, {}))
                     count_generation_gaps(history, gap_starts.setdefault(writer, set()), gaps)
                     monitor_file_progress(history,identity[1],writer,file_windows)
+                    monitor_queue_progress(history,writer,queue_windows)
         except (BadZipFile, CompressionError, EOFError, OSError, ValueError, KeyError,
                 StopIteration, TypeError, AttributeError, RuntimeError, subprocess.SubprocessError) as error:
             report = rejection(path, error)
@@ -6016,6 +6425,7 @@ def replay(paths, monitor_only=None, *, win5=False, sdk_replay=False):
                 gap_starts.pop(writer, None)
                 gap_views.pop(writer, None)
                 file_windows.pop(writer,None)
+                queue_windows.pop(writer,None)
                 writers.pop(writer, None)
         if host_plan is not None:
             expired = set()

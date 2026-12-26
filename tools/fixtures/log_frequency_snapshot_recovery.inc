@@ -331,6 +331,14 @@ int wmain(int argc,wchar_t** argv){
             const auto unconfirmed=rows.empty()?json{}:rows.back().value("connectionEdgeReference",json{});
             check(containsFields(unconfirmed,{{"sequence",g_gamepadConnectionEdge.sequence},{"appendConfirmed",false}}),
                 "timer reference cannot turn an unconfirmed append into confirmed evidence");
+            const auto prior=g_gamepadConnectionEdge.sequence;
+            gamepadLogControllerConnectionEdge(true,true,{{"controllerReadAttemptV1",4294967296ULL},{"admittedMask",1}});
+            gamepadLogControllerConnectionEdge(false,false,{{"controllerReadAttemptV1",4294967297ULL},{"reason","xinput-disconnect"}});
+            rows=readRecoveryRows(g_testRoot);
+            check(rows.size()==size+3&&rows[size+1]["controllerReadAttemptV1"]==4294967296ULL&&
+                rows[size+1]["connectionEdgeSequence"]==prior+1&&rows.back()["controllerReadAttemptV1"]==4294967297ULL&&
+                !rows.back().contains("connectionEdgeSequence")&&g_gamepadConnectionEdge.sequence==prior+1,
+                "read attempts survive both resident paths without manufacturing a cached connection edge");
         }
     };
     if(controllerOnly){controllerFallbackLanes();return finish();}

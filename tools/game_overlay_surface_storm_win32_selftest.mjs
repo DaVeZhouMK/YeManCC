@@ -36,7 +36,7 @@ const overlayInputCode=overlayInput.map(c=>{
 if(negativeControl&&!overlayInputCode.includes(negativeControl.replacement))throw Error('Negative control was not applied');
 fs.writeFileSync(path.join(out,'overlay-input-consumer.inc'),overlayInputCode);
 fs.writeFileSync(path.join(out,'overlay-input.json'),JSON.stringify({sourceSha256:hash(main),virtualUiSourceSha256:hash(virtualUiSource),generatedSha256:hash(overlayInputCode),mutation,consumers:overlayInput.map(({code,...v})=>v)},null,2));
-const overlayRoute=['sgBaseName','focusBackgroundMonitorName','focusWindowClass','focusSummonExcludesSteamLight','gameOverlayTryBegin'].map(name=>extract(mainText,name));
+const overlayRoute=['sgBaseName','focusBackgroundMonitorName','focusWindowClass','focusSummonExcludesSteamLight','deckNativeGameNeedsForeground','gameOverlayTryBegin'].map(name=>extract(mainText,name));
 fs.writeFileSync(path.join(out,'overlay-route-consumers.inc'),overlayRoute.map(c=>c.code).join('\n'));
 fs.writeFileSync(path.join(out,'overlay-route-input.json'),JSON.stringify({sourceSha256:hash(main),consumers:overlayRoute.map(({code,...v})=>v)},null,2));
 const widthStart=mainText.indexOf('static HWND gameOverlayLayoutWindow(){');

@@ -2,13 +2,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import {withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
+import {trackChild} from './fixtures/monitor_native_publication.mjs';
 import { lockBundledNodeTools, verifyBundledToolScope } from './ymcc_sim/global/bundled-node-tool-authority.mjs';
 import { createRequire } from 'node:module';
 const root = process.cwd(), workspace = path.resolve('G:/YeManCC-Work');
 assert(process.argv.length <= 3, 'Usage: node monitor_control_feed_selftest.mjs [fresh report directory]');
 const requested = process.argv[2] === undefined ? null : path.resolve(process.argv[2]);
-import {createFixtureCaseScratch,fixtureScratchParent,bootFixtureChildEnvironment} from './boot_modes_fixture/harness.mjs';
+import {bootFixtureChildEnvironment} from './boot_modes_fixture/harness.mjs';
 import {monitorWorkspaceMsvc} from './fixtures/monitor_workspace_msvc.mjs';
 function plain(target, directory) {
   const rel = path.relative(workspace, target);
@@ -28,16 +29,32 @@ function verifyReportDir() {
 }
 plain(root, true);
 verifyReportDir();
-const {vc,env:compilerEnv}=monitorWorkspaceMsvc(fixtureScratchParent(),{
+const tracker=trackChild();
+let bundling=false, publish;
+await withHwinfoFixtureOutput(null,'control-feed',async work=>{
+  const keys=['TEMP','TMP','TMPDIR','ESBUILD_TEMP_DIR'];
+  const previous=keys.map(key=>process.env[key]);
+  try {
+    for(const key of keys)process.env[key]=work;
+    publish=await runFeed(work);
+  } finally {
+    keys.forEach((key,i)=>{if(previous[i]===undefined)delete process.env[key];else process.env[key]=previous[i];});
+  }
+},{retainScratch:()=>bundling||tracker.pending()});
+if(requested)publish();
+
+async function runFeed(work){
+const {vc,env:compilerEnv}=monitorWorkspaceMsvc(work,{
   compiler:process.env.YMCC_CONTROL_TEST_CL,include:process.env.INCLUDE,lib:process.env.LIB
 });
 const tools = lockBundledNodeTools(root);
 const { build, stop } = createRequire(import.meta.url)(tools.compilerEntry);
 let bundle;
 try {
+  bundling=true;
   bundle = await build({ stdin: { contents: `export { createMonitorControlFeed } from './src/bridge/monitorControlFeed.ts'`, resolveDir: root },
     bundle: true, platform: 'node', format: 'esm', write: false });
-} finally { await stop(); }
+} finally { await stop(); bundling=false; }
 verifyBundledToolScope(tools, root);
 const { createMonitorControlFeed } = await import('data:text/javascript;base64,' + Buffer.from(bundle.outputFiles[0].contents).toString('base64'));
 const calls = [], deliveries = [];
@@ -445,18 +462,17 @@ int main(){
   std::cout<<"Control feed native: PASS (17 focused checks)\n";
 }
 `;
-const scratch=createFixtureCaseScratch(),work=scratch.root;
 let buildLog, nativeLog;
 try {
   const cpp = path.join(work, 'feed.cpp'), exe = path.join(work, 'feed.exe');
   fs.writeFileSync(cpp, fixture, {flag:'wx'});
   const env=bootFixtureChildEnvironment(work,compilerEnv);
   const opts = { cwd:work, env, encoding:'utf8', windowsHide:true };
-  const result = spawnSync(vc, ['/nologo','/std:c++20','/utf-8','/EHsc','/MT',cpp,`/I${root}/deps/json`,`/I${root}/native`,
+  const result = tracker.run(vc, ['/nologo','/std:c++20','/utf-8','/EHsc','/MT',cpp,`/I${root}/deps/json`,`/I${root}/native`,
     `/Fo:${path.join(work,'feed.obj')}`,`/Fe:${exe}`], {...opts,timeout:45000});
   buildLog = (result.stdout ?? '') + (result.stderr ?? '');
   assert.equal(result.status, 0, result.error?.message ?? buildLog);
-  const run = spawnSync(exe, [], {...opts,timeout:10000});
+  const run = tracker.run(exe, [], {...opts,timeout:10000});
   nativeLog = (run.stdout ?? '') + (run.stderr ?? '');
   assert.equal(run.status, 0, run.error?.message ?? nativeLog);
   console.log(nativeLog.trim());
@@ -469,10 +485,10 @@ try {
     plain(file,false);
     bytes+=fs.statSync(file).size;++count;
   }
-  scratch.remove();
-  console.log(`Reclaimed ${count} temporary files / ${bytes} bytes; residual=${fs.existsSync(work)}`);
+
+  console.log(`Control feed scratch: ${count} files / ${bytes} bytes`);
 }
-if (requested) {
+return ()=>{
   verifyReportDir();
   fs.mkdirSync(requested);
   plain(requested,true);
@@ -484,4 +500,5 @@ if (requested) {
     ipcPostJsonSha256:sha256(extract('static bool ipc_post_json(int childId,','static void advanceKeyFeedbackOrdinaryWindowEpoch(')),
     monitorLeaseSha256:sha256(extract('struct MonitorControlLease {','static std::string g_monitorHudPulseNonce;')),
   },null,2)+'\n',{flag:'wx'});
+};
 }

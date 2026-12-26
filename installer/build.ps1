@@ -101,7 +101,7 @@ foreach($preset in @('HWiNFO64.INI','YeMan\HWiNFO64.INI')){
         throw "Review changed HWiNFO preset before packaging: $preset"
     }
     $ini=[IO.File]::ReadAllText($inputIni)
-    $ini=$ini.Replace('SensorAveragingInterval=1000',"SensorAveragingInterval=0`r`nPresentMon=1`r`nNvClockMeasuring=0`r`nUSBC_PD=0")
+    $ini=$ini.Replace('SensorAveragingInterval=1000',"SensorAveragingInterval=0`r`nPresentMon=0`r`nNvClockMeasuring=0`r`nUSBC_PD=0")
     [IO.File]::WriteAllText((Join-Path $hwStage $preset),$ini,[Text.UTF8Encoding]::new($false))
 }
 $hwInfo=(Get-Item -LiteralPath (Join-Path $hwStage 'HWiNFO64.EXE')).VersionInfo

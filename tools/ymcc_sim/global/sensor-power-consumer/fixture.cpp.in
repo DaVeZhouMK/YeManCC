@@ -111,6 +111,9 @@ static bool inputCaptureHcWindowsLegacyNeeded(const decltype(g_machineIdentity)&
 static bool machineIsRogAllyFamily(){return g_machineIdentity.family==YmccFamily::Rog;}
 static void legionMotionRevoke(){++fixtureRevokes;}
 struct FixtureSink{
+ // PRODUCTION_AXES
+ double ax=0,ay=0,az=0,accelTimeOfDayMs=0;
+ UINT64 accelCatchupFloor100ns=0;
  std::atomic<UINT64> activeBindingGeneration{10};std::mutex mx;
  UINT64 gyroHighMotionEpisode=0,accelMotionEpisode=0;
  bool gyroOk=false,accelOk=false;
@@ -128,7 +131,20 @@ struct FixtureSink{
 static auto g_inputCaptureSink=std::make_shared<FixtureSink>();
 static std::function<void()> fixtureDuringRevoke;
 static std::function<void()> fixtureDuringSubscribe;
+struct FixtureReading{
+ std::int64_t stamp=0;
+ double x=0.25;
+ explicit operator bool()const{return stamp!=0;}
+ auto Timestamp()const{return std::chrono::time_point<std::chrono::system_clock,std::chrono::duration<std::int64_t,std::ratio<1,10000000>>>{std::chrono::duration<std::int64_t,std::ratio<1,10000000>>(stamp)};}
+ double AccelerationX()const{return x;}
+ double AccelerationY()const{return 0.5;}
+ double AccelerationZ()const{return -0.75;}
+};
+static FixtureReading catchupReading;
+static unsigned catchupCalls=0;
+static std::function<void()> duringCatchup;
 struct FixtureSensor{
+ FixtureReading GetCurrentReading()const{++catchupCalls;if(duringCatchup)duringCatchup();return catchupReading;}
  bool present=true,failRevoke=false;UINT32 interval=100;
  std::atomic<unsigned> subscriptions{0},revocations{0},releases{0};
  void reset(){present=true;failRevoke=false;interval=100;subscriptions=revocations=releases=0;}
@@ -319,6 +335,57 @@ static void virtualCases(const std::string& selected){
   check("virtual link healthy result keeps game consumption unproven",!lastPhase("already-streaming").value("gameConsumptionProven",true));
   inputCaptureNoteVirtualGyroReady(inputHostEpochToken(),g_virtualGyroWake.configuration());fixtureClock=110000;inputCaptureVirtualGyroWakeStep();
   check("virtual link healthy result has no repeating deadline",countPhase("queued")==1&&g_virtualGyroWake.waitMs(fixtureSensorTick(),INFINITE)==INFINITE&&noResubscribe());
+ }
+ if(beginVirtualCase("rc73xa-accel",selected)){
+  using Limit=std::numeric_limits<double>;
+  prepareVirtual();g_machineIdentity.deviceClass="HandheldCompanion.Devices.XboxROGAllyX";
+  inputCaptureNoteVirtualGyroReady(inputHostEpochToken(),g_virtualGyroWake.configuration());
+  fixtureClock=100750;cachePair(100720,20);inputCaptureVirtualGyroWakeStep();
+  const auto sink=g_inputCaptureSink;
+  const auto stalled=[&]{
+   fixtureClock+=1800;const auto wall=sgNowFileTime();
+   ++sink->gyroSequence;sink->gyroReceiptTick=fixtureSensorTick()-32;sink->gyroTimestamp100ns=wall-320000;
+   catchupReading={static_cast<std::int64_t>(wall-450000)};
+  };
+  // Other cases advance the same STA beyond 110000; never rewind the
+  // monotonic clock into the previous case's throttle window.
+  fixtureClock=120000;catchupCalls=0;stalled();
+  g_gyroJudgeState=GyroJudgeState::Sampling;inputCaptureVirtualGyroWakeStep();
+  check("RC73XA active repair does not compete for acceleration",!catchupCalls);
+  resetBusy();stalled();g_sensorMeta.accelFamily="sensorapi";inputCaptureVirtualGyroWakeStep();
+  check("other providers never lend the WinRT object",!catchupCalls);
+  g_sensorMeta.accelFamily="winrt";stalled();sink->accelReceiptTick=fixtureSensorTick()-1500;inputCaptureVirtualGyroWakeStep();
+  check("healthy boundary never queries a sensor",!catchupCalls);
+  stalled();inputCaptureVirtualGyroWakeStep();
+  check("live gyro and missing callback can recover a real new acceleration",catchupCalls==1 && sink->accelSequence==21 &&
+        sink->ax==0.25 && sink->ay==0.5 && sink->az==-0.75 && sink->accelReceiptTick<=fixtureSensorTick()-45 &&
+        sink->accelReceiptTick>=fixtureSensorTick()-250 && noResubscribe() && countPhase("current-accel-recovered")==1);
+  const auto last=sink->accelReceiptTick;
+  stalled();catchupReading.stamp=sink->accelTimestamp100ns;inputCaptureVirtualGyroWakeStep();
+  check("same timestamp cannot renew a stale acceleration",catchupCalls==2 && sink->accelReceiptTick==last);
+  stalled();catchupReading.stamp-=20000000;inputCaptureVirtualGyroWakeStep();
+  for(int i=0;i<25;++i){stalled();inputCaptureVirtualGyroWakeStep();}
+  check("old read and prolonged outage stop after two tries",catchupCalls==3 && sink->accelReceiptTick==last &&
+        g_virtualGyroWake.waitMs(fixtureSensorTick(),INFINITE)==INFINITE);
+  const auto callback=[&]{
+   ++sink->accelSequence;sink->accelTimestamp100ns=sgNowFileTime()-30000000+sink->accelSequence;sink->accelReceiptTick=fixtureSensorTick()-2000;
+  };
+  callback();stalled();catchupReading.x=Limit::quiet_NaN();inputCaptureVirtualGyroWakeStep();
+  check("invalid axis never replaces a callback",catchupCalls==4 && sink->accelSequence==22);
+  stalled();catchupReading.stamp+=20000000;inputCaptureVirtualGyroWakeStep();
+  check("future FILETIME never counts as a new event",catchupCalls==5 && sink->accelSequence==22);
+  callback();stalled();duringCatchup=[&]{callback();sink->ax=0.82;};inputCaptureVirtualGyroWakeStep();
+  check("intervening callback wins the read race",catchupCalls==6 && sink->accelSequence==24 && sink->ax==0.82);
+  stalled();duringCatchup=[&]{++fixtureHostEpoch;};inputCaptureVirtualGyroWakeStep();--fixtureHostEpoch;
+  check("a different Host cannot consume the returned reading",catchupCalls==7 && sink->accelSequence==24);
+  stalled();duringCatchup={};inputCaptureVirtualGyroWakeStep();
+  check("another fresh catch-up does not flood lifecycle receipts",catchupCalls==8 && sink->accelSequence==25 &&
+        countPhase("current-accel-recovered")==1 && noResubscribe());
+  stalled();duringCatchup=[&]{++sink->activeBindingGeneration;};inputCaptureVirtualGyroWakeStep();--sink->activeBindingGeneration;
+  check("changed binding rejects a late WinRT reply",catchupCalls==9 && sink->accelSequence==25);
+  stalled();duringCatchup=[&]{g_sharedPowerRevocations.revoke();restoreFixtureSensorPower();};inputCaptureVirtualGyroWakeStep();
+  check("same-number power rollover rejects the in-flight reading",catchupCalls==10 && sink->accelSequence==25 && noResubscribe());
+  duringCatchup={};g_machineIdentity.deviceClass.clear();
  }
  if(beginVirtualCase("reconfigured",selected)){
   prepareVirtual();inputCaptureNoteVirtualGyroReady(inputHostEpochToken(),g_virtualGyroWake.configuration());inputCaptureConfigureVirtualGyroWake(fixtureInput(2),true);

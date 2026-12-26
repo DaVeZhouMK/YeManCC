@@ -53,7 +53,7 @@ function New-RootAcquisitionFixture {
 }
 function Write-RootAcquisition([string]$Text) {[IO.File]::WriteAllText($script:acqPath,$Text,$script:acqUtf8)}
 function Assert-RootAcquisitionDefaults($Value) {
-    Assert ($Value -is [Collections.IDictionary] -and $Value.PresentMon -ceq 1 -and $Value.NvClockMeasuring -ceq 0 -and $Value.USBC_PD -ceq 0 -and !$Value.ContainsKey('SnapshotPolling')) 'Bad root did not yield consumable product defaults'
+    Assert ($Value -is [Collections.IDictionary] -and $Value.PresentMon -ceq 0 -and $Value.NvClockMeasuring -ceq 0 -and $Value.USBC_PD -ceq 0 -and !$Value.ContainsKey('SnapshotPolling')) 'Bad root did not yield consumable product defaults'
 }
 function Assert-RootAcquisitionRead([string]$ExpectedState='default:*') {
     $before=[IO.File]::ReadAllBytes($script:acqPath);$status=$null
@@ -69,7 +69,7 @@ try {
         foreach($text in @('','{','[]','null','42','{"rtss":42}','{"rtss":{"monitorAcquisition":[]}}','{"rtss":{"monitorAcquisition":{"version":1,"enabled":"true","snapshotPolling":true}}}','{"rtss":{"monitorAcquisition":{"version":1,"enabled":true,"snapshotPolling":0}}}','{"n":NaN}','{"n":Infinity}','{"n":1e999}','{"n":01}','{"n":+1}','{"n":1,}','{/*comment*/"n":1}','{n:1}','{"u":"\ud800"}')) {
             Write-RootAcquisition $text;Assert-RootAcquisitionRead
             $managed=Get-HWiNFOManagedIni
-            Assert ($managed.Text -match '(?m)^PresentMon=1' -and $managed.Text -notmatch '(?m)^SnapshotPolling=') 'Bad root blocked or altered actual managed preparation'
+            Assert ($managed.Text -match '(?m)^PresentMon=0' -and $managed.Text -notmatch '(?m)^SnapshotPolling=') 'Bad root blocked or altered actual managed preparation'
         }
     }
     Test-Case 'root-acquisition-duplicates-rejected-without-overwrite' {
@@ -82,7 +82,7 @@ try {
         foreach($setting in @('true','false')) {
             $text='{"schemaVersion":1,"configurationBaseline":{"id":"ymcc-settings","revision":1,"legacyImported":true,"unknown":"keep"},"unknown":{"A":1,"a":2,"unicode":"中文"},"rtss":{"other":"keep","monitorAcquisition":{"version":1,"enabled":true,"snapshotPolling":'+$setting+',"unknown":[1,2]}}}'
             Write-RootAcquisition $text;$before=& $script:ProductionHash $script:acqPath;$status=$null;$value=Get-HWiNFOAcquisitionOverrides ([ref]$status)
-            Assert ($status -eq 'configured' -and $value.SnapshotPolling -ceq [int]($setting -eq 'true') -and $value.PresentMon -ceq 1) 'Legal preference not consumed from actual PowerControl root'
+            Assert ($status -eq 'configured' -and $value.SnapshotPolling -ceq [int]($setting -eq 'true') -and $value.PresentMon -ceq 0) 'Legal preference not consumed from actual PowerControl root'
             Assert ((& $script:ProductionHash $script:acqPath) -eq $before -and (& $script:ProductionHash $decoy) -eq $decoyHash) 'Read normalized or overwrote root/unknown fields'
             $managed=Get-HWiNFOManagedIni;Assert ($managed.Text -match ('(?m)^SnapshotPolling='+$value.SnapshotPolling)) 'Actual managed template did not consume preference'
         }

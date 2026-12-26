@@ -32,7 +32,7 @@ def run(c):
                'owned-lease':[('owned-lease',e) for e in ['same-generation','continued-generation','manual-marker','wrong-birth','newer-boundary']],
                'journal-only-cancel':[(s,'journal-new506') for s in ['before-abort','timeout-stop','operation-wait','process-open','opened-birth','episode-close']]+[('before-abort','journal-older506'),('before-abort','journal-equal506')],
                'journal-only-renew':[('lifetime',e) for e in ['journal-new506','journal-equal506','journal-older506','journal-display506','journal-unknown506','journal-new506-then-display']],
-               'gate-current':[('gate-open-log','new506-user'),('gate-open-log','new506-nonuser')],
+               'gate-current':[('gate-open-log','new506-user'),('gate-open-log','new506-nonuser')]+[(s,'unentered-'+e) for s,e in [('none','return'),('operation-wait','new-suspend'),('episode-close','new506-user')]],
                'steam-query-cancel':[('none','steam-query-canceled'),('none','steam-query-canceled-fault'),('gate-open-log','new-suspend'),('operation-wait','late506-before-cancel')],
                'deep-current':[('process-open','new506-user'),('opened-birth','new506-nonuser')],
                'partial-return':[('nt-return','partial-running-confirmation'),('nt-return','unknown-running-confirmation')],
@@ -197,6 +197,23 @@ def run(c):
     for name in ['sgWaitForWork','sgServiceEntryObservationHandoff','sgWorkLoop','sgStartWorkThread','sgStopWorkThread','powerLifecycleMatches','sgReadFile','sgReadResumeMarkerChecked','sgMarkerCreated','sgMarkerIsSuspended','nativeValveValidateOwnedSuspendedTarget']:
         body=function(name);text(name+'.inc',body+'\n');fragments.append(dict(name=name,sha256=hashlib.sha256(body.encode()).hexdigest(),verbatim=True))
     ports=Path(__file__).with_name('abort_cancel_ports.inc').read_text(encoding='utf-8-sig')
+    if selected=='gate-current':
+        # Use the exact ordinary export prefix up to (not including) file collection.
+        marker='    ipc_on("logs.exportAll", [](const json& exportArgs) -> json {'
+        assert source.count(marker)==1
+        first=source.index(marker)+len(marker)
+        prefix=source[first:source.index('        constexpr char exportMode[]=',first)]
+        assert 'if (!current()) return expired();' in prefix
+        start=source.index('class PowerPolicyWriteScope {')
+        scope=source[start:source.index('\n};',start)+3]
+        start=source.index('[[maybe_unused]] static bool captureSharedPowerLifecycle(')
+        helpers=source[start:source.index('static void recordFanWritePowerRejection(',start)]
+        parts=[type_body('PowerWriteAdmissionRejected'),helpers,scope,prefix]
+        for label,body in zip(('export-rejection','export-helpers','export-scope','export-preflight'),parts):
+            fragments.append(dict(name=label,sha256=hashlib.sha256(body.encode()).hexdigest(),verbatim=True))
+        text('ordinary_export_gate.inc','\n'.join(parts[:3])+
+            '\nstatic json ordinaryExportGate(const json& exportArgs){'+prefix+'return json{{"admitted",true}};\n}\n')
+        ports='#define YMCC_CANCEL_EXPORT_GATE 1\n'+ports
     if 'g_sgKernelCycles.claimLongScreenOffExit(' in source:
         cycle_path=root/'native/sleep_kernel_cycle_native.inc'
         cycle=cycle_path.read_text(encoding='utf-8-sig')
@@ -335,5 +352,10 @@ def run(c):
             raise
     result=dict(status='PASS_SCOPED_OWNED_LEASE_COLD_BASELINE_OPEN' if selected and selected.startswith('owned-lease') else 'PASS_DIRECTED_CANCEL_BOUNDARIES',selected=selected,cases=cases,results=results,defaultParentExecuted=False,physicalCalls=sum(row.get('productNtCalls',0) for row in results),ownedProcessCallsOnly=True,coldWholeProcessBaselinePassed=all(row.get('coldProcessBaselineEqual',True) for row in results))
     write_result(result)
+    if selected=='gate-current':
+        gates={stage:row['exportGate'] for (stage,event),row in zip(cases,results) if event.startswith('unentered-')}
+        if set(gates)!={'none','operation-wait','episode-close'} or not all(gates.values()):
+            raise RuntimeError('missing cancellation to export receipts')
+        print(json.dumps(dict(exportPreflightOnly=gates)))
     print(json.dumps(dict(status=result['status'], cases=len(results), selected=selected)))
     return 0

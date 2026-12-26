@@ -137,7 +137,7 @@ int wmain(int argc,wchar_t** argv){try{
  check(rows.back().at("source").at("freshnessScope")==periodicScope.at("sourceFreshnessScope").at("msi-dinput"),"MSI-resident-freshness-convention-remains-exact");
  fixtureTick+=1000;inputCaptureCommonFrameEvidence(held,false);flushNativeLifecycleLogs(false);detailed=readDetailRows(root);
  check(isCompact(detailed.back())&&detailed.back().at("source").at("producerSourceRevision")==7&&detailed.back().at("source").at("producerModeGeneration")==8,"MSI-periodic-keeps-producer-binding");
- check(!detailed.back().at("source").contains("neptuneReadV1"),"MSI-has-no-deck-read");
+ check(!detailed.back().at("source").contains("neptuneReadV1")&&!detailed.back().at("source").contains("neptuneReadOmissionV1"),"MSI-has-no-deck-read");
  idle.inputSource="neptune-hid";idle.neptuneRevision=22;idle.neptuneRawGeneration=5;
  idle.neptuneMotion.observed=true;idle.neptuneTick=100;idle.connectedMask=0;
  expectResident(held,"deck-source-change-resident");
@@ -149,9 +149,23 @@ int wmain(int argc,wchar_t** argv){try{
  check(g_commonFrameEvidenceRows==deckRows,"deck-sequence-alone-does-not-emit");
  fixtureTick+=1000;inputCaptureCommonFrameEvidence(held,false);flushNativeLifecycleLogs(false);detailed=readDetailRows(root);
  check(isCompact(detailed.back())&&detailed.back().at("source").at("neptuneReadV1")==json::array({5,101,22,42}),"deck-periodic-current-read");
+ check(!detailed.back().at("source").contains("neptuneReadOmissionV1"),"deck-read-never-also-omitted");
  idle.neptuneMotion.observed=false;
+ inputCaptureCommonFrameEvidence(held,false);
+ check(g_commonFrameEvidenceRows==deckRows+1,"deck-omission-alone-does-not-emit");
  fixtureTick+=1000;inputCaptureCommonFrameEvidence(held,false);flushNativeLifecycleLogs(false);detailed=readDetailRows(root);
- check(!detailed.back().at("source").contains("neptuneReadV1"),"deck-unobserved-omits-read");
+ check(!detailed.back().at("source").contains("neptuneReadV1")&&detailed.back().at("source").value("neptuneReadOmissionV1","")=="motion-unobserved","deck-unobserved-omits-read");
+ const auto omission=[&](const char* reason){
+     fixtureTick+=1000;inputCaptureCommonFrameEvidence(held,false);flushNativeLifecycleLogs(false);
+     const auto currentRows=readDetailRows(root);
+     const auto& src=currentRows.back().at("source");
+     return !src.contains("neptuneReadV1")&&src.value("neptuneReadOmissionV1","")==reason;
+ };
+ idle.neptuneRevision=0;check(omission("no-revision"),"deck-missing-revision-before-unobserved");
+ idle.neptuneRevision=22;idle.neptuneMotion.observed=true;idle.neptuneTick=0;
+ check(omission("no-tick"),"deck-missing-tick");
+ idle.neptuneTick=fixtureTick+1001;check(omission("after-observation"),"deck-future-tick");
+ idle.neptuneTick=101;
  t_commonFrameSource=nullptr;expectResident(held,"missing-source-remains-a-resident-change");
  fixtureTick+=1000;inputCaptureCommonFrameEvidence(held,false);flushNativeLifecycleLogs(false);detailed=readDetailRows(root);
  check(isCompact(detailed.back())&&detailed.back().at("source").at("snapshotKnown")==false&&!detailed.back().at("source").contains("inputSource"),"periodic-missing-source-stays-unknown-with-no-freshness-observation");

@@ -206,6 +206,8 @@ static bool inputHostExternalMouseHistoryCleanLocked(const NativeDesktopMouseReq
 }
 static bool inputHostNativeVisibilityColdReturnOrQueueLocked(const char* reason){
     if(inputHostNativeVisibilityColdPeriodHeldLocked())return false;
+    if(reason && std::string_view(reason)=="native-ui-before-hide")
+        ymcc::rogLegacyVisibility::beforeCurrentReturnLocked();
     if(inputHostNativeVisibilityColdReturnLocked(reason))return true;
     const auto view=g_virtualStartProtection.view(inputHostStartProtectionNow());
     if(inputHostNativeVisibilityHistoryPending() && view.requestId &&
@@ -323,7 +325,10 @@ static bool inputHostPerformColdStartupReturn(bool allowStartupRefresh=false) {
     if(inputHostNativeVisibilityColdPeriodHeldLocked())return true;
     {
         std::lock_guard leaseLock(g_msiNativeForegroundMx);
-        if(!g_msiNativeForegroundLease.active)(void)inputHostNativeVisibilityColdReturnLocked("startup-owned-return",allowStartupRefresh);
+        if(!g_msiNativeForegroundLease.active){
+            if(allowStartupRefresh)ymcc::rogLegacyVisibility::beforeCurrentReturnLocked();
+            (void)inputHostNativeVisibilityColdReturnLocked("startup-owned-return",allowStartupRefresh);
+        }
     }
     if(inputHostConfiguredPersona()!="disabled" || inputHostTargetReturnHistorySettledLocked())return false;
     // No local Host alone is insufficient: MSI mode return or a retired PS

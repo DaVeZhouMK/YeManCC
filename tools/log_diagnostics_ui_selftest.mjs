@@ -35,12 +35,12 @@ function fixture(handler, getBootModeStartupEvidence = () => ({schema:1,stage:'s
     module, exports: module.exports, ref, errMsg, Error, String, tdpDiagnosticDeliveryFailures: () => 0, tdpDiagnosticDeliveryEvidence: () => ({schema:1,inFlightRequests:0}),
     frontendDiagnosticDeliveryFailures: () => 0, frontendDiagnosticDeliveryEvidence: () => ({schema:1,failureCount:0,channels:[]}),
     getSharedPowerLifecycleDiagnostics: () => ({}),
-    getBootModeStartupEvidence,
+    getRendererFanGateEvidence: () => ({enabled:true,observed:true}), getBootModeStartupEvidence,
     captureKeyFeedbackPopupActivation: () => null, settingsFeedbackEpoch: 0,
     takeOrdinaryExportReplyEvidence: () => null, rememberOrdinaryExportReply: () => {},
     performance, settingsActive: ref(true), settingsSection: ref('diagnostics'), isUiVisible: () => true, watch() {},
     captureSharedPowerPublicationPermit: () => ({ wire: { powerScope: [1, 2, 3], powerPublicationRevision: 4 }, current: () => true }),
-    sendKeyFeedback() {},
+    observeDetailGateStage() {}, observeDetailGateRecovery() { return () => {}; }, IpcTimeoutError: class {}, adoptUnifiedDiagnosticGate() {}, sendKeyFeedback() {},
     invoke: async (...args) => { calls.push(args); return handler(...args); },
     dialog: { message: async (...args) => { messages.push(args); throw new Error('Unexpected popup'); } },
   }, { filename: sourcePath });
@@ -167,11 +167,37 @@ try {
     assert.equal(f.detailLogStatus.value, '');
     assert.equal(f.messages.length, 0);
   });
+  await check('runtime-applied-but-save-unconfirmed-shows-current-gate-without-success-or-retry', async () => {
+    for (const enabled of [true,false]) {
+      let accepted=0;
+      const f=fixture(async () => ({ok:false,reason:'settings-save-unconfirmed',runtimeApplied:true,
+        virtual:enabled,gyro:enabled}));
+      f.detailLoggingEnabled.value=!enabled;
+      await f.toggleDetailLogging(enabled,()=>++accepted);
+      assert.equal(f.detailLoggingEnabled.value,enabled);
+      assert(f.errMsg.value.includes(enabled?'本次运行已开启':'本次运行已关闭'));
+      assert(f.errMsg.value.includes('重启'));
+      assert.equal(accepted,0);
+      assert.equal(f.calls.length,1);
+      assert.equal(f.detailLogBusy.value,false);
+    }
+  });
+  await check('inconsistent-runtime-applied-reply-cannot-change-switch', async () => {
+    for (const patch of [{virtual:'true'},{gyro:false},{runtimeApplied:false},{reason:'other'}]) {
+      const f=fixture(async () => ({ok:false,reason:'settings-save-unconfirmed',runtimeApplied:true,
+        virtual:true,gyro:true,...patch}));
+      await f.toggleDetailLogging(true,()=>assert.fail('false success'));
+      assert.equal(f.detailLoggingEnabled.value,false);
+      assert.equal(f.calls.length,1);
+      assert(f.errMsg.value.startsWith('日志设置失败：'));
+    }
+  });
   await check('unconfirmed-save-or-invalid-state-does-not-update-button', async () => {
     for (const response of [{ virtual: true }, { ok: true, virtual: 'true' }]) {
       const f = fixture(async () => response);
       await f.toggleDetailLogging(!f.detailLoggingEnabled.value, () => {});
-      assert(f.errMsg.value.startsWith('日志设置失败：'));
+      assert(f.errMsg.value.startsWith('日志设置未能确认保存：'));
+      assert.deepEqual(f.calls.map(c=>c[0]),['logs.domainSetEnabled','logs.domainGetEnabled']);
       assert.equal(f.detailLoggingEnabled.value, false);
       assert.equal(f.detailLogStatus.value, '');
       assert.equal(f.messages.length, 0);
@@ -182,11 +208,12 @@ try {
     await f.exportAllLogs({ currentTarget: null });
     assert.equal(f.calls[0][0], 'logs.exportAll');
     assert.deepEqual(Object.keys(f.calls[0][1]).sort(), [
-      'bootModeStartup', 'frontendDiagnosticDeliveryEvidence', 'frontendDiagnosticDeliveryFailures', 'powerPublicationRevision', 'powerScope', 'priorOrdinaryExportReply', 'sharedPowerLifecycleDiagnostics',
+      'bootModeStartup', 'frontendDiagnosticDeliveryEvidence', 'frontendDiagnosticDeliveryFailures', 'powerPublicationRevision', 'powerScope', 'priorOrdinaryExportReply', 'rendererFanGateV1', 'sharedPowerLifecycleDiagnostics',
       'tdpDiagnosticDeliveryEvidence', 'tdpDiagnosticDeliveryFailures',
     ]);
     assert.deepEqual(f.calls[0][1].tdpDiagnosticDeliveryEvidence,{schema:1,inFlightRequests:0});
     assert.deepEqual(f.calls[0][1].frontendDiagnosticDeliveryEvidence,{schema:1,failureCount:0,channels:[]});
+    assert.deepEqual(f.calls[0][1].rendererFanGateV1,{enabled:true,observed:true});
     assert.deepEqual(f.calls[0][1].bootModeStartup,{schema:1,stage:'steam-startup',outcome:'power-retired'});
     assert.equal(f.calls[0][2].timeoutMs, 900000, '15-minute UI wait covers two five-minute attempts and snapshot work');
     assert.equal(f.detailLogStatus.value, exportText);

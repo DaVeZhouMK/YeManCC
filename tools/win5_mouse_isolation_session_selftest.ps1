@@ -52,7 +52,7 @@ if([IO.Path]::GetFullPath($VerifiedPackage,(Get-Location).ProviderPath) -ieq (Jo
     $archive=Get-Item -LiteralPath $VerifiedPackage -Force
     Assert-PlainOutputPath $archive.Directory
     if(($archive.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $archive.Length -gt 16MB){throw 'Unsafe recovery archive'}
-    $source=[IO.Compression.ZipFile]::OpenRead($archive.FullName)
+    $source=& (Join-Path $PSScriptRoot 'fixtures/open_recovery_zip.ps1') $archive.FullName
     try{
         $member='Deliverables/YMCC-Win5-MouseReturn-Diagnostic-20261206/Offline/Read-Win5MouseLog.ps1'
         $entries=@($source.Entries | Where-Object FullName -CEQ $member)

@@ -2,7 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import {spawnSync} from 'node:child_process';
+import {trackChild} from './fixtures/monitor_native_publication.mjs';
+import {pinInputFrameBuild} from './fixtures/baseline_build_storage.mjs';
+const child=trackChild(),spawnSync=child.run;
 import {fileURLToPath,pathToFileURL} from 'node:url';
 
 // Selected actual native gates/frame/envelope/dispatch blocks, inert transport.
@@ -58,7 +60,7 @@ import {withCalibrationRun} from './fixtures/hc_reviewed_calibration/toolchain.m
 import {withFrameOutput} from './fixtures/hwinfo_fixture_output.mjs';
 const allocate=run=>evidenceRetained
  ? withFrameOutput(checkedOutput(out),dir=>run(path.resolve(dir)))
- : withCalibrationRun(workspace,true,run);
+ : withCalibrationRun(workspace,true,run,()=>!child.pending());
 await allocate(async scratch=>{
 out=scratch;
 if(evidenceRetained)latestIn(out);
@@ -80,7 +82,8 @@ const {controllerInputFixtureInputs,snapshotControllerInputFixture}=await import
 const {extract}=await import(pathToFileURL(path.join(repo,'tools/fixtures/msi_owned_return_retired_io/source-binding.mjs')).href);
 fs.mkdirSync(out,{recursive:true});
 checkedOutput(out);
-const run=fs.mkdtempSync(path.join(out,new Date().toISOString().replace(/[:.]/g,'-')+'-'));
+const run=evidenceRetained?fs.mkdtempSync(path.join(out,new Date().toISOString().replace(/[:.]/g,'-')+'-')):path.join(out,'frame');
+if(!evidenceRetained)fs.mkdirSync(run);
 const inc=path.join(run,'source');fs.mkdirSync(inc);
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
 const save=(n,j)=>fs.writeFileSync(path.join(run,n),JSON.stringify(j,null,2)+'\n');
@@ -274,6 +277,8 @@ for(const profile of ['Release','Checked'])for(const diag of [false,true]){
   }
   assert(dependencies.size>10,'Compiler must report actual include/dependency files');
   fs.writeFileSync(path.join(dir,'dependencies.json'),JSON.stringify([...dependencies.values()],null,2)+'\n');
+  const linked=evidenceRetained?null:pinInputFrameBuild(dir);
+  linked?.releaseObject();
   r=spawnSync(exe,[],{cwd:dir,env:childEnv,encoding:'utf8',timeout:15000});
   fs.writeFileSync(path.join(dir,'results.json'),r.stdout??'');fs.writeFileSync(path.join(dir,'execute.stderr.log'),r.stderr??'');
   if(r.status!==0&&!evidenceRetained){
@@ -286,6 +291,11 @@ for(const profile of ['Release','Checked'])for(const diag of [false,true]){
   const issuedPath=path.join(dir,'issued-submit-frames.jsonl');
   fs.writeFileSync(issuedPath,j.issuedCommands.map(row=>JSON.stringify(row)+'\n').join(''));
   results[label]={passed:true,cases:j.cases.length,assertions:j.assertions,exe:identity(exe),issued:identity(issuedPath),issuedCount:j.issuedCommands.length};
+  if(linked){
+    assert.equal(results[label].exe.sha256,linked.executableSha256);
+    const retired=linked.retire(false);
+    results[label].retiredBytes=retired.removedObject.bytes+retired.executable.bytes;
+  }
   const sony=j.cases.filter(row=>row.name.startsWith('sony-dual/'));
   results[label].sony={cases:sony.length,assertions:sony.reduce((n,row)=>n+row.assertions,0)};
   console.log(label+': '+JSON.stringify(results[label]));

@@ -125,6 +125,16 @@ def check(name, log, out, sim):
             'ROG wake returns Steam input after a dropped close without replaying either key',
             'ROG game loses Running between opening and closing the menu',
             'ROG fast repeat waits only before dispatch and cancels on superseding input',
+            'BloodySpell running shortcut reopens after a confirmed close without replaying either button',
+            'Running reopen waits only for the same close and retires on superseding input',
+            'No synthetic wait on unrelated or uncertain running game presses',
+            'Win5 held foreground QAM survives missing Running and tracking with no card writes',
+            'Held overlay fallback rejects wrong or changing owners without replay or a main window key',
+            'Held QAM keeps a verified close through late card publication and a dropped release',
+            'An empty Running list with an exact pending card can use only the already active QAM surface',
+            'Held QAM accepts one queued WindowStore publication but never a replacement or replay',
+            'ROG inactive wake receiver must activate itself before a single delayed QAM dispatch',
+            'A confirmed QAM close survives a card and tracker handoff before a fast reopen',
             'Steam Home reports a stopped shortcut before delivery',
         }
         require(r['ok'] and r['caseFilter']=='wake-qam-handoff' and expected.issubset(r['cases'])

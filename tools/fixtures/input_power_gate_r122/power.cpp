@@ -14,6 +14,7 @@
 #include "json.hpp"
 #include "controller_hid_source_lane.h"
 #include "neptune_gamepad.h"
+#include "sony_dual_surface.h"
 #include "input_frame_submission.h"
 #include "touch_haptic_dispatch.h"
 #include "game_feedback_receipt.h"

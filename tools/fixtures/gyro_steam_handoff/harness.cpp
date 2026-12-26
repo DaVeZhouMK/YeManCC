@@ -15,6 +15,27 @@ using json = nlohmann::json;
 // Touchpad output is outside this gyro test; an attempted touch branch is fatal.
 namespace ymcc::screenpads { struct Snapshot {bool present=false;};
 static json snapshotJson(const Snapshot&) {throw std::runtime_error("unexpected touchpad branch");} }
+#include "windows_motion_processing.h"
+// 182348: real processing gate; replace only the clock, GM and binding ports.
+namespace rc73xa {
+struct Reading {std::uint64_t receipt=0,sequence=1,timestamp100ns=1;};
+struct WindowsSensorView {Reading parts[2];ymcc::windows_motion::Stamp submission;};
+static ymcc::sensors::processing::Owner g_windowsProcessingOwner;
+static unsigned calls=0;
+static void* g_gm=nullptr;
+static auto g_gmProcess=+[](void*,float,float,float,float,float,float,float){++calls;};
+static bool inputCaptureWindowsProcessingFrameCurrent(const WindowsSensorView&){return true;}
+static void inputCaptureWindowsProcessingRetire(){throw std::runtime_error("unexpected binding retirement");}
+static std::uint64_t GetTickCount64(){return 207718;}
+// PRODUCTION_WINDOWS_PROCESS
+static bool process(unsigned gyroAge,unsigned accelAge){
+    auto& id=g_windowsProcessingOwner.identity;
+    id.recipe.deviceClass="HandheldCompanion.Devices.XboxROGAllyX";
+    id.metadata.gyroApi=id.metadata.accelApi="winrt";
+    WindowsSensorView view{};view.parts[0].receipt=207718-gyroAge;view.parts[1].receipt=207718-accelAge;
+    return inputCaptureWindowsProcessingProcess(view,-0.671f,-0.183f,-0.244f,0.02f,0.887f,-0.497f,0.008f);
+}
+}
 // PRODUCTION_CONFIG
 static RealStickTestConfig g_realStickTest;
 static bool g_realStickTestAdmissionLogged=false;
@@ -130,6 +151,27 @@ int main(){try {
     pad.bLeftTrigger=255;
     const auto fps=inputCaptureProcessMotionContribution(sensor,1.0/120.0,true,inputCaptureMotionTriggered(pad),true,pad);
     check(fps.mapped&&fps.shortX!=0&&fps.shortY!=0,"FPS resumes local motion on LT");
+    {
+        check(rc73xa::process(1500,1500) && rc73xa::calls==1,"RC73XA accepts current pair");
+        const bool current=rc73xa::process(8468,8531);
+        check(!current && rc73xa::calls==1 && !rc73xa::g_windowsProcessingOwner.hasPending,
+            "RC73XA old WinRT values cannot advance motion");
+        XINPUT_GAMEPAD held=pad;held.sThumbLX=0;held.sThumbRX=3123;held.bRightTrigger=73;
+        const auto stale=inputCaptureProcessMotionContribution(sensor,0.008,current,true,current,held);
+        const auto left=focusIsolationBlendStick(held,true,stale,"left",1.3);
+        check(!left.useMotion && left.lxShort==0 && left.rxShort==3123,"RC73XA stale pair preserves real axes");
+        for(const auto persona:{"steamdeck","dualsense-edge","elite"}){
+            const auto out=wire(stale,held,rawAdmission(persona,current));
+            check(!out["imu"]["admitted"].get<bool>() && out["raw"]["sThumbRX"]==3123 &&
+                out["raw"]["bLeftTrigger"]==held.bLeftTrigger && out["raw"]["bRightTrigger"]==73,
+                "RC73XA stale motion releases only IMU and mapping");
+        }
+        check(!rc73xa::process(32,7266) && !rc73xa::process(1501,32) &&
+              rc73xa::calls==1 && !rc73xa::g_windowsProcessingOwner.hasPending,
+              "192554 one live sensor cannot mask its stale partner");
+        check(rc73xa::process(140,140) && rc73xa::calls==2 && rc73xa::g_windowsProcessingOwner.hasPending,
+            "RC73XA fresh pair immediately resumes processing");
+    }
     check(sensorAck(fps,false)&&!sensorAck(MotionContribution{},true),"local ACK still requires mapped motion");
     configure(json{{"activePreset","custom"},{"motionMode","toggle"},{"motionTrigger","LT"}});
     const auto toggle=triggerReceipt(pad);

@@ -1,15 +1,23 @@
 // Admission/geometry only. Sampling is owned by YMCC's existing native worker.
 export const FRAME_TIME_SOURCE = 'hwinfo-presented-avg' as const;
-export type FrameTimeSource = typeof FRAME_TIME_SOURCE;
+export type FrameTimeSource = typeof FRAME_TIME_SOURCE | 'pm-display-change' | 'pm-present-start';
 export const MONITOR_MISSING_GRACE_MS = 5000;
 export const MONITOR_CURVE_DISPLAY_MS = 200;
 type LosslessFpsSource = 'hwinfo-lossless-presented' | 'hwinfo-lossless-displayed';
 export type HwinfoFpsSource = 'hwinfo-presented' | 'hwinfo-displayed' | LosslessFpsSource;
-export function isLosslessFpsSource(source: unknown): source is LosslessFpsSource {
-  return source === 'hwinfo-lossless-presented' || source === 'hwinfo-lossless-displayed';
+export type PmFpsSource = 'pm-displayed' | 'pm-lossless-displayed' | 'pm-kernel-submit';
+export type MonitorFpsSource = HwinfoFpsSource | PmFpsSource;
+export function isPmFpsSource(source: unknown): source is PmFpsSource {
+  return source === 'pm-kernel-submit' || source === 'pm-displayed' || source === 'pm-lossless-displayed';
+}
+export function isMonitorFpsSource(source: unknown): source is MonitorFpsSource {
+  return isPmFpsSource(source) || isHwinfoFpsSource(source);
+}
+export function isLosslessFpsSource(source: unknown): source is LosslessFpsSource | 'pm-lossless-displayed' {
+  return source === 'pm-lossless-displayed' || source === 'hwinfo-lossless-presented' || source === 'hwinfo-lossless-displayed';
 }
 export function isHwinfoFpsSource(source: unknown): source is HwinfoFpsSource {
-  return source === 'hwinfo-presented' || source === 'hwinfo-displayed' || isLosslessFpsSource(source);
+  return source === 'hwinfo-presented' || source === 'hwinfo-displayed' || source === 'hwinfo-lossless-presented' || source === 'hwinfo-lossless-displayed';
 }
 // Feature detection only: presence of modern publisher metadata is not a
 // validity, hardware freshness or GPU identity proof. Keep parser and consumer
@@ -42,7 +50,9 @@ export function fpsDisplayFresh(packet: FpsDisplayPacket | null | undefined, now
       typeof packet.pid !== 'number' || !Number.isSafeInteger(packet.pid) || packet.pid <= 0) return false;
   if (packet.fpsSource !== undefined || packet.fpsObservedAt !== undefined || packet.fpsValidUntil !== undefined || packet.fpsPollPeriodMs !== undefined) {
     const ts = packet.fpsObservedAt;
-    if (!isHwinfoFpsSource(packet.fpsSource) || typeof ts !== 'number' || !Number.isSafeInteger(ts) || ts<=0 || ts>packet.ts || ts>now) return false;
+    if (!isMonitorFpsSource(packet.fpsSource) || typeof ts !== 'number' || !Number.isSafeInteger(ts) || ts<=0 || ts>packet.ts || ts>now) return false;
+    if (isPmFpsSource(packet.fpsSource))
+      return packet.fps >= 1 && packet.fpsPollPeriodMs === 1000 && packet.fpsValidUntil === ts+2500 && now < ts+2500;
     if (packet.fpsValidUntil !== undefined || packet.fpsPollPeriodMs !== undefined)
       return now<observationDeadline(ts,packet.fpsValidUntil,packet.fpsPollPeriodMs);
     return now-ts < MONITOR_MISSING_GRACE_MS;
@@ -52,24 +62,39 @@ export function fpsDisplayFresh(packet: FpsDisplayPacket | null | undefined, now
 // Untagged legacy packets can serve their compatibility consumers, but
 // cannot prove which producer measured FPS for a custom HUD.
 export function hudFpsDisplayFresh(packet: FpsDisplayPacket | null | undefined, now: number, hwDown: boolean): boolean {
-  return isHwinfoFpsSource(packet?.fpsSource) && fpsDisplayFresh(packet, now, hwDown);
+  return isMonitorFpsSource(packet?.fpsSource) && fpsDisplayFresh(packet, now, hwDown);
 }
 // Exact HWiNFO statistic with its own bounded producer proof. Missing values
 // retain their last genuine proof only to its deadline; repeated delivery never renews it.
 // When given, the coherent cache collection time bounds independent LOW data.
 export function fps1DisplayFresh(packet: (FpsMetadataPacket & { ts?: unknown; fps1?: unknown; fps1Source?: unknown; fps1ObservedAt?: unknown; fps1ValidUntil?: unknown; fps1PollPeriodMs?: unknown }) | null | undefined, now: number, hwDown: boolean, snapshotAt?: number): boolean {
-  if (!packet || typeof packet.fps1 !== 'number' || !Number.isFinite(packet.fps1) || packet.fps1 < 0 || packet.fps1 > 1000000) return false;
+  if (!packet || packet.fpsSource==='pm-kernel-submit' || typeof packet.fps1 !== 'number' || !Number.isFinite(packet.fps1) || packet.fps1 < 0 || packet.fps1 > 1000000) return false;
   // Modern frame receipts do not prove the age/source of a latched LOW. Only
   // genuinely old packets keep the caller-bounded legacy FPS compatibility.
   if (packet.fps1Source === undefined && packet.fps1ObservedAt === undefined && packet.fps1ValidUntil === undefined && packet.fps1PollPeriodMs === undefined) return !hwDown && !hasExplicitFpsMetadata(packet);
-  if (packet.fps1Source !== 'hwinfo-presented-1percent-low' && packet.fps1Source !== 'hwinfo-displayed-1percent-low') return false;
+  const pm = isPmFpsSource(packet.fpsSource);
+  if (!pm && packet.fps1Source !== 'hwinfo-presented-1percent-low' && packet.fps1Source !== 'hwinfo-displayed-1percent-low') return false;
   if (snapshotAt !== undefined && !(Number.isSafeInteger(snapshotAt) && snapshotAt>0 && snapshotAt<=now &&
     typeof packet.ts==='number' && Number.isSafeInteger(packet.ts) && packet.ts>0 && packet.ts<=snapshotAt)) return false;
   const at=packet.fps1ObservedAt,end=packet.fps1ValidUntil,upper=snapshotAt===undefined?packet.ts:snapshotAt;
   if (!(typeof at==='number' && Number.isSafeInteger(at) && at>0 && at<=now &&
     typeof packet.ts==='number' && typeof upper==='number' && at<=upper &&
     typeof end==='number' && Number.isSafeInteger(end) && now<end)) return false;
+  if (pm) return packet.fps1Source === (packet.fpsSource==='pm-lossless-displayed' ? 'pm-lossless-low' : 'pm-display-low') &&
+    packet.fps1 > 0 && at === packet.fpsObservedAt && end === at+2500 && packet.fpsValidUntil === end &&
+    packet.fpsPollPeriodMs === 1000 && packet.fps1PollPeriodMs === 1000;
   return observationDeadline(at,end,packet.fps1PollPeriodMs)>now;
+}
+// Only a tagged display-change history may carry generated-frame ticks.
+// '.' means no positive evidence; LS output alone is not a generated frame.
+export const PM_WAVE_LIMIT=1440; // native monitor_pm_analysis.h::packet
+export const WAVE_MS=5000;
+export function isDisplayWave(source: unknown): boolean {
+  return source==='pm-displayed'||source==='pm-lossless-displayed';
+}
+export function validFrameKinds(kinds: unknown, times: unknown): kinds is string {
+  return typeof kinds==='string' && kinds.length>0 && kinds.length<=PM_WAVE_LIMIT && Array.isArray(times) &&
+    times.length===kinds.length && !/[^G.]/.test(kinds) && kinds.includes('G');
 }
 export function validFrameTime(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= 10000;
@@ -80,9 +105,9 @@ const ownedFrameTimes = new WeakSet<object>();
 // The HUD boundary has a deliberately broader value contract. Its immutable
 // arrays can serve geometry caches, but never bypass presented-frame validation.
 const ownedHudFrameTimes = new WeakSet<object>();
-function freezeFrameTimeValues(input: unknown): Array<number | null> {
+function freezeFrameTimeValues(input: unknown, limit: number): Array<number | null> {
   if (Array.isArray(input) && ownedFrameTimes.has(input)) return input as Array<number | null>;
-  const count = Array.isArray(input) ? Math.min(input.length, 120) : 0;
+  const count = Array.isArray(input) ? Math.min(input.length, limit) : 0;
   const start = Array.isArray(input) ? input.length - count : 0;
   const values = new Array<number | null>(count);
   for (let i=0;i<count;++i) { const value=input[start+i]; values[i]=validFrameTime(value)?value:null; }
@@ -91,52 +116,98 @@ function freezeFrameTimeValues(input: unknown): Array<number | null> {
 }
 // Preserve the HUD boundary's legacy first-120/nonnegative normalization for
 // external data. Actual admitted histories already satisfy the stronger bounds.
-export function boundedFrameTimeValues(input: unknown): Array<number | null> {
+export function boundedFrameTimeValues(input: unknown, pm=false): Array<number | null> {
   if (!Array.isArray(input)) return Object.freeze([]) as unknown as Array<number | null>;
-  if (ownedFrameTimes.has(input) || ownedHudFrameTimes.has(input)) return input as Array<number | null>;
-  const count=Math.min(input.length,120), values=new Array<number | null>(count);
+  const limit=pm?PM_WAVE_LIMIT:120;
+  if (input.length<=limit && (ownedFrameTimes.has(input) || ownedHudFrameTimes.has(input))) return input as Array<number | null>;
+  const count=Math.min(input.length,limit), start=pm?input.length-count:0, values=new Array<number | null>(count);
   // Preserve the existing sparse-array holes, while producing a plain array
   // without inheriting caller getters or Array species/iterator behavior.
-  for(let i=0;i<count;++i) if(i in input) { const value=input[i]; values[i]=typeof value==='number'&&Number.isFinite(value)&&value>=0?value:null; }
+  for(let i=0;i<count;++i) if(start+i in input) { const value=input[start+i]; values[i]=typeof value==='number'&&Number.isFinite(value)&&value>=0?value:null; }
   Object.freeze(values); ownedHudFrameTimes.add(values); return values;
 }
-export function presentedFrameTime(packet: { fps?: unknown; pid?: unknown; frametime?: unknown; frameTimeSource?: unknown; frameTimeTs?: unknown; frameTimeValidUntil?: unknown; frameTimePollPeriodMs?: unknown; frameTimes?: unknown } | null | undefined, freezeSamples = false) {
+// Native wire only. Both HUD transports continue to see the plain G/. string.
+function unpackKinds(bits: unknown, length: number): string | undefined {
+  if(typeof bits!=='string'||!length||bits.length!==Math.ceil(length/4)||/[^0-9a-f]/.test(bits))return;
+  let kinds='';
+  for(let i=0;i<bits.length;++i){
+    const mask=parseInt(bits[i],16);
+    if(i===bits.length-1 && length%4 && (mask >> (length%4)))return;
+    for(let j=0;j<4 && kinds.length<length;++j)kinds+=(mask & (1<<j))?'G':'.';
+  }
+  return kinds;
+}
+export function presentedFrameTime(packet: FpsMetadataPacket & { fps?: unknown; pid?: unknown; frametime?: unknown; frameTimeSource?: unknown; frameTimeTs?: unknown; frameTimeValidUntil?: unknown; frameTimePollPeriodMs?: unknown; frameTimes?: unknown; frameKinds?: unknown; frameKindBits?: unknown } | null | undefined, freezeSamples = false) {
   const ts = packet?.frameTimeTs;
-  if (packet?.frameTimeSource !== FRAME_TIME_SOURCE || typeof packet.fps !== 'number' || !Number.isFinite(packet.fps) || packet.fps <= 0 || packet.fps > 1000000 ||
+  if (!packet || packet.fpsSource==='pm-kernel-submit') return null;
+  const pm=isPmFpsSource(packet.fpsSource);
+  const present=packet.fpsSource==='pm-displayed' && packet.frameTimeSource==='pm-present-start' &&
+    packet.frameKindBits===undefined && (packet.frameKinds===undefined || (typeof packet.frameKinds==='string' && !packet.frameKinds.includes('G')));
+  if (pm && ((!present && packet.frameTimeSource!=='pm-display-change') || packet.fpsObservedAt!==ts ||
+    packet.fpsPollPeriodMs!==1000 || packet.frameTimePollPeriodMs!==1000 || typeof ts!=='number' ||
+    packet.frameTimeValidUntil!==ts+2500 || packet.fpsValidUntil!==ts+2500)) return null;
+  if ((!pm && packet.frameTimeSource !== FRAME_TIME_SOURCE) || typeof packet.fps !== 'number' || !Number.isFinite(packet.fps) || packet.fps <= 0 || packet.fps > 1000000 ||
       typeof packet.pid !== 'number' || !Number.isSafeInteger(packet.pid) || packet.pid <= 0 ||
       typeof ts !== 'number' || !Number.isSafeInteger(ts) || ts <= 0 || !validFrameTime(packet.frametime)) return null;
   const extended=packet.frameTimeValidUntil!==undefined || packet.frameTimePollPeriodMs!==undefined;
-  const end=extended ? observationDeadline(ts,packet.frameTimeValidUntil,packet.frameTimePollPeriodMs) : ts+MONITOR_MISSING_GRACE_MS;
+  const end=pm ? ts+2500 : extended ? observationDeadline(ts,packet.frameTimeValidUntil,packet.frameTimePollPeriodMs) : ts+MONITOR_MISSING_GRACE_MS;
   if (!end) return null;
-  const samples = Array.isArray(packet.frameTimes) && ownedFrameTimes.has(packet.frameTimes)
+  const limit=pm?PM_WAVE_LIMIT:120;
+  const samples = Array.isArray(packet.frameTimes) && packet.frameTimes.length<=limit && ownedFrameTimes.has(packet.frameTimes)
     ? packet.frameTimes as Array<number | null>
-    : freezeSamples ? freezeFrameTimeValues(packet.frameTimes)
-    : Array.isArray(packet.frameTimes) ? packet.frameTimes.slice(-120).map(v => validFrameTime(v) ? v : null) : [];
+    : freezeSamples ? freezeFrameTimeValues(packet.frameTimes,limit)
+    : Array.isArray(packet.frameTimes) ? packet.frameTimes.slice(-limit).map(v => validFrameTime(v) ? v : null) : [];
   // A mismatched latest point must not draw an old application's history.
   const frameTimes = samples.length && samples[samples.length - 1] === packet.frametime ? samples : [];
-  return { frametime: packet.frametime, frameTimeSource: packet.frameTimeSource, frameTimeTs: ts, frameTimes, ...(extended ? {frameTimeValidUntil:end,frameTimePollPeriodMs:packet.frameTimePollPeriodMs as number} : {}) };
+  const kinds=pm && packet.frameKinds===undefined ? unpackKinds(packet.frameKindBits,frameTimes.length) : packet.frameKinds;
+  return { frametime: packet.frametime, frameTimeSource: (pm?packet.frameTimeSource:FRAME_TIME_SOURCE) as FrameTimeSource, frameTimeTs: ts, frameTimes,
+    ...(pm && validFrameKinds(kinds,frameTimes) ? {frameKinds:kinds} : {}), ...(extended ? {frameTimeValidUntil:end,frameTimePollPeriodMs:packet.frameTimePollPeriodMs as number} : {}) };
 }
 // Availability needs two adjacent valid points, not a generated SVG path.
 export function hasFrameTimeCurve(times: Array<number | null>): boolean {
   let previousValid = false;
-  for (let i=Math.max(0,times.length-120);i<times.length;++i) {
+  for (let i=Math.max(0,times.length-PM_WAVE_LIMIT);i<times.length;++i) {
     const valid = validFrameTime(times[i]);
     if (valid && previousValid) return true;
     previousValid = valid;
   }
   return false;
 }
+const WAVE_MIN_MS=10, WAVE_MAX_MS=150;
+// Intervals are consecutive Present or display deltas. Walk back from the newest
+// endpoint in integer microseconds. A gap has unknown duration: never bridge
+// it or pretend it took zero time. Negative x is the clipped scroll lead-in.
+export function displayWave(times: readonly (number|null)[], kinds?: string) {
+  const points:string[]=[], marks:string[]=[];
+  let ageUs=0;
+  for(let i=times.length-1;i>=Math.max(0,times.length-PM_WAVE_LIMIT)&&ageUs<6000000;--i){
+    const ms=times[i];
+    if(!validFrameTime(ms))break;
+    const x=(240-240*ageUs/(WAVE_MS*1000)).toFixed(3);
+    points.push(x+','+(39-38*Math.max(0,Math.min(1,(ms-WAVE_MIN_MS)/(WAVE_MAX_MS-WAVE_MIN_MS)))).toFixed(3));
+    if(kinds?.length===times.length && kinds[i]==='G')marks.push('M'+x+' 36v4');
+    ageUs+=Math.round(ms*1000);
+  }
+  return {paths:points.length>1?[points.reverse().join(' ')]:[],ticks:marks.join('')};
+}
+// Keep the newest sample on the right as the history warms up. Both the
+// waveform and frame-generation marks use the same fixed 120-slot grid.
+export function classicFrameX(index: number, count: number): number {
+  return (120-count+index)*240/119;
+}
 export function frameTimeCurve(times: Array<number | null>, classic=false): string[] {
   const start = Math.max(0, times.length - 120), count = times.length - start;
-  // YeManOBS-W-1: fixed 1–80 ms axis, including spikes above the ceiling.
-  const min=classic?1:0;
-  let max = classic?80:16.7;
+  // Classic has a short plot: dedicate 2/3 of the height to 0–33.3 ms,
+  // leaving room for stutters up to 80 ms. No averaging or moving axis.
+  let max = 16.7;
   if(!classic) for (let i=start;i<times.length;++i) if (validFrameTime(times[i])) max = Math.max(max, times[i]!);
   const paths: string[] = []; let segment: string[] = [];
   const flush = () => { if (segment.length >= 2) paths.push(segment.join(' ')); segment = []; };
   for (let i=0;i<count;++i) {
     const value=times[start+i]; if (!validFrameTime(value)) { flush(); continue; }
-    segment.push(`${i * 240 / Math.max(1,count-1)},${38-Math.min(36,Math.max(0,value-min)/(max-min)*36)}`);
+    const x=classic ? classicFrameX(i,count) : i * 240 / Math.max(1,count-1);
+    const height=classic ? (value<=100/3 ? value*.72 : 24+(value-100/3)*12/(80-100/3)) : value/max*36;
+    segment.push(`${x},${38-Math.min(36,height)}`);
   }
   flush(); return paths;
 }

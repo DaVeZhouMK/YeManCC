@@ -44,13 +44,13 @@ import { createLatestDisplayFeed, monitorSnapshotDisplayKey } from './monitorDis
 import { monitorSnapshotHasFreshData } from './monitorHudFreshness';
 import { fs } from './api';
 import type { TopMonData } from './topmon';
-import { presentedFrameTime, hasExplicitFpsMetadata, isHwinfoFpsSource, MONITOR_CURVE_DISPLAY_MS, type HwinfoFpsSource } from './monitorFrameTime';
+import { presentedFrameTime, hasExplicitFpsMetadata, isMonitorFpsSource, MONITOR_CURVE_DISPLAY_MS, type MonitorFpsSource } from './monitorFrameTime';
 
 export interface MonitorFpsPayload {
   ts: number;
   fps: number;
   fps1: number;
-  fps1Source?: 'hwinfo-presented-1percent-low' | 'hwinfo-displayed-1percent-low';
+  fps1Source?: 'hwinfo-presented-1percent-low' | 'hwinfo-displayed-1percent-low' | 'pm-display-low' | 'pm-lossless-low';
   fps1ObservedAt?: number;
   fps1ValidUntil?: number;
   fps1PollPeriodMs?: number;
@@ -60,8 +60,8 @@ export interface MonitorFpsPayload {
   hardwareValidUntil?: number;
   hardwarePollPeriodMs?: number;
   frametime?: number;
-  frameTimeSource?: 'hwinfo-presented-avg';
-  fpsSource?: HwinfoFpsSource;
+  frameTimeSource?: 'hwinfo-presented-avg' | 'pm-display-change' | 'pm-present-start';
+  fpsSource?: MonitorFpsSource;
   fpsObservedAt?: number;
   fpsValidUntil?: number;
   fpsPollPeriodMs?: number;
@@ -70,6 +70,7 @@ export interface MonitorFpsPayload {
   frameTimeValidUntil?: number;
   frameTimePollPeriodMs?: number;
   frameTimes?: Array<number | null>;
+  frameKinds?: string;
   game: string | null;
   pid: number;
 }
@@ -91,6 +92,7 @@ export interface MonitorSnapshotView {
   fps: MonitorFpsPayload | null;
   topActive: boolean;
   fpsActive: boolean;
+  fpsFocusGrace?: boolean;
   hwDown: boolean;
   source: 'snapshot' | 'files';
 }
@@ -269,7 +271,7 @@ function parseFpsPayload(raw: string): DecodedFpsPayload | null {
     if (!r || typeof r !== 'object' || Array.isArray(r)) return null;
     // A named, unsupported producer is not a legacy untagged packet. Drop
     // the entire FPS family without vetoing valid top telemetry in this packet.
-    const fpsSource = isHwinfoFpsSource(r.fpsSource) ? r.fpsSource : undefined;
+    const fpsSource = isMonitorFpsSource(r.fpsSource) ? r.fpsSource : undefined;
     if (r.fpsSource !== undefined && fpsSource === undefined)
       return typeof r.fpsSource === 'string' && r.fpsSource.length ? ignoredFps : null;
     // An absent/invalid main reading is not a measured zero. Do not admit it
@@ -843,6 +845,7 @@ function createMonitorDataHubOwner(deps: MonitorHubDeps,
       fps,
       topActive: r.topActive === true,
       fpsActive: r.fpsActive === true,
+      ...(r.fpsFocusGrace===true && r.fpsActive===true && !fps ? {fpsFocusGrace:true} : {}),
       hwDown: r.hwDown === true,
       source: 'snapshot',
     };

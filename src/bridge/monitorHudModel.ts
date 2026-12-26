@@ -13,7 +13,7 @@ import type { TdpRuntimeSnapshot } from './tdpRuntimeState';
 // Display-only model shared by the YMCC settings preview and future Decky carrier.
 // No hardware reads, timers, bridge initialization or RTSS sensor formulas here.
 import type { MonitorSnapshotView } from './monitorData';
-import { hasFrameTimeCurve, presentedFrameTime, boundedFrameTimeValues, hasExplicitFpsMetadata, hudFpsDisplayFresh, fps1DisplayFresh, isHwinfoFpsSource, MONITOR_MISSING_GRACE_MS, type HwinfoFpsSource } from './monitorFrameTime';
+import { isDisplayWave, hasFrameTimeCurve, presentedFrameTime, boundedFrameTimeValues, hasExplicitFpsMetadata, hudFpsDisplayFresh, fps1DisplayFresh, isMonitorFpsSource, isPmFpsSource, validFrameKinds, MONITOR_MISSING_GRACE_MS, type MonitorFpsSource } from './monitorFrameTime';
 export type MonitorOutput = 'steam' | 'ymcc' | 'rtss';
 export type RtssMonitorTemplate = 'W' | 'L' | 'J';
 export const RTSS_MONITOR_TEMPLATES = [{ value: 'W', label: '横版监控' }, { value: 'L', label: '竖版监控' }, { value: 'J', label: '极端简单' }];
@@ -31,20 +31,19 @@ export function selectableMonitorOutput(raw: unknown): MonitorOutputPreferences 
 export function monitorOutputChoice(prefs: MonitorOutputPreferences): string {
   return prefs.output === 'rtss' ? 'rtss' : 'desktop';
 }
-export type HudLayoutGroup = '横版' | '竖版' | '长方形';
-export const HUD_LAYOUTS: Array<{ value: HudLayout; label: string; group: HudLayoutGroup; base: HudBaseLayout }> = [
-  { value: 'singleRow', label: '蓝黑 · 单行横版', group: '横版', base: 'singleRow' },
-  { value: 'verticalLedger', label: '蓝黑 · 数据清单', group: '竖版', base: 'verticalLedger' },
-  { value: 'capsule', label: '蓝黑 · 轻量胶囊', group: '长方形', base: 'capsule' },
-  { value: 'evaWide', label: 'EVA 红黑 · 横版', group: '横版', base: 'singleRow' },
-  { value: 'evaTall', label: 'EVA 红黑 · 竖版', group: '竖版', base: 'verticalLedger' },
-  { value: 'cyberWide', label: '赛博黄黑 · 横版', group: '横版', base: 'singleRow' },
-  { value: 'cyberTall', label: '赛博黄黑 · 竖版', group: '竖版', base: 'verticalLedger' },
-  { value: 'rtssClassic', label: 'RTSS 经典横版', group: '横版', base: 'singleRow' },
+export type HudLayoutGroup = '横版' | '竖版';
+export const HUD_LAYOUTS: Array<{ value: HudLayout; label: string; group: HudLayoutGroup; groupNumber: number; base: HudBaseLayout }> = [
+  { value: 'singleRow', label: '蓝黑 · 单行横版', group: '横版', groupNumber: 1, base: 'singleRow' },
+  { value: 'capsule', label: '蓝黑 · 轻量胶囊', group: '横版', groupNumber: 2, base: 'capsule' },
+  { value: 'evaWide', label: 'EVA 红黑 · 横版', group: '横版', groupNumber: 3, base: 'singleRow' },
+  { value: 'cyberWide', label: '赛博黄黑 · 横版', group: '横版', groupNumber: 4, base: 'singleRow' },
+  { value: 'verticalLedger', label: '蓝黑 · 数据清单', group: '竖版', groupNumber: 1, base: 'verticalLedger' },
+  { value: 'evaTall', label: 'EVA 红黑 · 竖版', group: '竖版', groupNumber: 2, base: 'verticalLedger' },
+  { value: 'cyberTall', label: '赛博黄黑 · 竖版', group: '竖版', groupNumber: 3, base: 'verticalLedger' },
 ];
 const hudLayoutBases = Object.fromEntries(HUD_LAYOUTS.map(item => [item.value, item.base])) as Record<HudLayout, HudBaseLayout>;
 // Shared layout identity for settings and HUD rendering.
-export function hudBaseLayout(layout: HudLayout): HudBaseLayout { return layout==='steamOs'?'singleRow':hudLayoutBases[layout] ?? 'capsule'; }
+export function hudBaseLayout(layout: HudLayout): HudBaseLayout { return layout==='steamOs'||layout==='rtssClassic'?'singleRow':hudLayoutBases[layout] ?? 'capsule'; }
 // Appearance migration preserves existing data, font, image and scale choices.
 const retiredHudLayouts: Readonly<Record<string, HudLayout>> = {
   cinema: 'singleRow', honeycomb: 'capsule', transparent: 'capsule',
@@ -62,7 +61,7 @@ const retiredHudLayouts: Readonly<Record<string, HudLayout>> = {
 };
 export function normalizeHudLayout(raw: unknown): HudLayout {
   if (typeof raw !== 'string') return 'capsule';
-  if(raw==='steamOs')return raw;
+  if(raw==='steamOs'||raw==='rtssClassic')return raw;
   return HUD_LAYOUTS.find(item => item.value === raw)?.value ??
     (Object.prototype.hasOwnProperty.call(retiredHudLayouts, raw) ? retiredHudLayouts[raw] : 'capsule');
 }
@@ -375,11 +374,11 @@ export type HudDisplayPreferences = Omit<MonitorOutputPreferences, 'ymcc' | 'ymc
 export interface HudData {
   source: 'fixture' | 'ymcc-uniform'; stale: boolean; hardwareSession?: number; freshUntil?: HudFreshUntil; batteryPlugged?: boolean; batteryPowerEstimated?: boolean; batteryTimeEstimated?: boolean;
   // Observation/target proofs are copied from the sole publisher for display entrance.
-  fpsObservedAt?: number; fpsTarget?: string; fpsSource?: HwinfoFpsSource;
+  digitTarget?: string; fpsObservedAt?: number; fpsTarget?: string; fpsSource?: MonitorFpsSource;
   cpuName?: string; gpuName?: string; // Runtime metadata, not editable hardware identities.
   gameLogo?: string; // Runtime-derived image, never a persisted preference.
   values: Partial<Record<HudScalarId, number | string | null>>;
-  coreUsage: Array<number | null>; coreLabels?: string[]; coreClocks: Array<number | null>; frameTimes: Array<number | null>;
+  coreUsage: Array<number | null>; coreLabels?: string[]; coreClocks: Array<number | null>; frameTimes: Array<number | null>; frameKinds?: string;
 }
 export const HUD_DATA_PRESETS = [{ value: 'minimal', label: '精简' }, { value: 'simple', label: '简约' }, { value: 'standard', label: '标准' }, { value: 'detailed', label: '详细' }] as const;
 export type HudDataPresetId = typeof HUD_DATA_PRESETS[number]['value'];
@@ -712,7 +711,8 @@ export function hudFromUniformSnapshot(snapshot: MonitorSnapshotView | null, now
   return { ...(top?.ac===1 && top.hasBattery && values.batteryPercent!=null ? {batteryPlugged:true} : {}),
     cpuName: hudHardwareName(cpuName), gpuName: top?.gpuSelectionPresent === false ? '' : hudHardwareName(top?.gpuName), source: 'ymcc-uniform', ...(typeof snapshot?.session === 'number' && Number.isSafeInteger(snapshot.session) && snapshot.session > 0 ? {hardwareSession:snapshot.session}:{}), freshUntil,
     ...(gameFpsFresh ? { fpsObservedAt: fps!.fpsObservedAt ?? fps!.ts, fpsSource: fps!.fpsSource, fpsTarget: [snapshot!.session, fps!.pid, fps!.processCreated ?? ('legacy-generation:' + snapshot!.generation)].join('|') } : {}), stale: !topFresh && !fpsFresh && !cpuUsageFresh && !(coreFresh && coreUsage.length) && !batteryFresh && !batteryStatusFresh && !fpsLimitFresh && !fanFresh && !(fileFresh&&(values.diskRead!==null||values.diskWrite!==null)), batteryPowerEstimated: batteryFresh && top?.batteryPowerEstimated === true, batteryTimeEstimated: batteryTimeFresh && top?.batteryTimeEstimated === true, values,
-    coreUsage, coreLabels: coreFresh ? coreUsageLabels(top?.coreLabels, coreUsage.length) : [], coreClocks: [], frameTimes: frameFresh ? frame!.frameTimes : [] };
+    coreUsage, coreLabels: coreFresh ? coreUsageLabels(top?.coreLabels, coreUsage.length) : [], coreClocks: [], frameTimes: frameFresh ? frame!.frameTimes : [],
+    ...(frameFresh && frame!.frameKinds ? {frameKinds:frame!.frameKinds} : {}) };
 }
 // Same measurement limits as the sole native publisher, including strict
 // positive frametime. This also protects both child-window output protocols.
@@ -749,8 +749,8 @@ export function boundedHudData(data: HudData, stale = data.stale): HudData {
   if (boundedOwned.has(data as object) && stale === data.stale) return data;
   const values: HudData['values'] = {};
   const freshUntil = data.freshUntil === undefined ? undefined : boundedHudFreshUntil(data.freshUntil);
-  const hwFpsSource = isHwinfoFpsSource(data.fpsSource);
-  const rejectFrames = !hwFpsSource && (data.source !== 'fixture' || data.fpsSource !== undefined);
+  const knownFpsSource = isMonitorFpsSource(data.fpsSource);
+  const rejectFrames = !knownFpsSource && (data.source !== 'fixture' || data.fpsSource !== undefined);
   if (rejectFrames && freshUntil) {
     delete freshUntil.fps; delete freshUntil.fps1; delete freshUntil.frametime;
   }
@@ -777,10 +777,13 @@ export function boundedHudData(data: HudData, stale = data.stale): HudData {
   const coreUsage = freezeCoreUsageValues(data.coreUsage);
   const owned: HudData = { source: data.source, stale,
     ...(data.batteryPlugged===true && values.batteryPercent!=null ? {batteryPlugged:true} : {}), ...(typeof data.hardwareSession === 'number' && Number.isSafeInteger(data.hardwareSession) && data.hardwareSession > 0 ? {hardwareSession:data.hardwareSession}:{}), cpuName:hudHardwareName(data.cpuName), gpuName:hudHardwareName(data.gpuName), gameLogo: normalizeHudUnderlayImage(data.gameLogo), ...(freshUntil === undefined ? {} : { freshUntil }),
+    ...(typeof data.digitTarget==='string' && /^[1-9]\d{0,19}\|[1-9]\d{0,9}\|[1-9]\d{0,19}$/.test(data.digitTarget)
+      && data.digitTarget.startsWith(data.hardwareSession+'|') ? {digitTarget:data.digitTarget} : {}),
     ...(!rejectFrames && typeof data.fpsObservedAt === 'number' && Number.isSafeInteger(data.fpsObservedAt) && data.fpsObservedAt > 0 ? { fpsObservedAt: data.fpsObservedAt } : {}),
-    ...(hwFpsSource ? { fpsSource: data.fpsSource } : {}),
+    ...(knownFpsSource ? { fpsSource: data.fpsSource } : {}),
     ...(!rejectFrames && typeof data.fpsTarget === 'string' && data.fpsTarget.length > 0 && data.fpsTarget.length <= 400 ? { fpsTarget: data.fpsTarget } : {}), batteryPowerEstimated: data.batteryPowerEstimated === true, batteryTimeEstimated: data.batteryTimeEstimated === true, values, coreUsage, coreLabels: freezeCoreUsageLabels(data.coreLabels, coreUsage.length),
-    coreClocks: numbers(data.coreClocks, 128), frameTimes: boundedFrameTimeValues(rejectFrames ? null : data.frameTimes) };
+    ...(isPmFpsSource(data.fpsSource) && validFrameKinds(data.frameKinds,data.frameTimes) ? {frameKinds:data.frameKinds} : {}),
+    coreClocks: numbers(data.coreClocks, 128), frameTimes: boundedFrameTimeValues(rejectFrames || data.fpsSource==='pm-kernel-submit' ? null : data.frameTimes,isDisplayWave(data.fpsSource)) };
   Object.freeze(values); if(freshUntil)Object.freeze(freshUntil);
   Object.freeze(owned); boundedOwned.add(owned as object);
   return owned;
@@ -822,7 +825,7 @@ export function hudPlugVisible(data: HudData, fields?: HudMetricToggles) {
 export function sameHudData(a: HudData, b: HudData, fields?: HudMetricToggles): boolean {
   if(a===b && boundedOwned.has(a as object))return true;
   const immutable=boundedOwned.has(a as object)&&boundedOwned.has(b as object);
-  if (a.source !== b.source || a.stale !== b.stale || a.hardwareSession !== b.hardwareSession || (a.gameLogo ?? '') !== (b.gameLogo ?? '') || (a.cpuName??'')!==(b.cpuName??'') || (a.gpuName??'')!==(b.gpuName??'')) return false;
+  if (a.source !== b.source || a.stale !== b.stale || a.hardwareSession !== b.hardwareSession || a.digitTarget !== b.digitTarget || (a.gameLogo ?? '') !== (b.gameLogo ?? '') || (a.cpuName??'')!==(b.cpuName??'') || (a.gpuName??'')!==(b.gpuName??'')) return false;
   const selected = (id: HudMetricId) => !fields || fields[id];
   if (hudPlugVisible(a,fields) !== hudPlugVisible(b,fields) ||
       (selected('batteryPower') && a.batteryPowerEstimated !== b.batteryPowerEstimated) ||
@@ -843,7 +846,7 @@ export function sameHudData(a: HudData, b: HudData, fields?: HudMetricToggles): 
   const coreLimit = fields ? MAX_VISIBLE_CORE_TILES : Infinity;
   return (!selected('cpuCores') || (equal(a.coreUsage,b.coreUsage,coreLimit) && equal(a.coreLabels,b.coreLabels,coreLimit))) &&
     (!fields ? equal(a.coreClocks,b.coreClocks) : true) &&
-    (!selected('frametimeGraph') || equal(a.frameTimes,b.frameTimes));
+    (!selected('frametimeGraph') || (a.frameKinds===b.frameKinds && equal(a.frameTimes,b.frameTimes)));
 }
 
 // Rendering consumes values only; the component's original FPS/age gates still
@@ -851,7 +854,7 @@ export function sameHudData(a: HudData, b: HudData, fields?: HudMetricToggles): 
 export function sameHudRenderData(a: HudData, b: HudData, fields: HudMetricToggles): boolean {
   if (!boundedOwned.has(a as object) || !boundedOwned.has(b as object)) return false;
   if (a === b) return true;
-  if (a.source !== b.source || a.stale !== b.stale || a.hardwareSession !== b.hardwareSession ||
+  if (a.source !== b.source || a.stale !== b.stale || a.hardwareSession !== b.hardwareSession || a.digitTarget !== b.digitTarget ||
       (a.gameLogo ?? '') !== (b.gameLogo ?? '') || (a.cpuName ?? '') !== (b.cpuName ?? '') || (a.gpuName ?? '') !== (b.gpuName ?? '')) return false;
   if (hudPlugVisible(a,fields) !== hudPlugVisible(b,fields) ||
       (fields.batteryPower && a.batteryPowerEstimated !== b.batteryPowerEstimated) ||
@@ -867,7 +870,7 @@ export function sameHudRenderData(a: HudData, b: HudData, fields: HudMetricToggl
     return true;
   };
   return (!fields.cpuCores || (equal(a.coreUsage, b.coreUsage, MAX_VISIBLE_CORE_TILES) && equal(a.coreLabels, b.coreLabels, MAX_VISIBLE_CORE_TILES))) &&
-    (!fields.frametimeGraph || equal(a.frameTimes, b.frameTimes));
+    (!fields.frametimeGraph || (a.fpsObservedAt===b.fpsObservedAt && a.fpsTarget===b.fpsTarget && a.frameKinds===b.frameKinds && equal(a.frameTimes, b.frameTimes)));
 }
 
 // Compact tabular footprints for normal numeric ranges. Values are never
@@ -883,7 +886,7 @@ export function hudValue(data: HudData, id: HudMetricId): string {
   const value = data.values[id], spec = metricById[id];
   if (id !== 'clock' && id !== 'tdpLimit' && data.stale) return '—';
   if (value === null || value === undefined || (typeof value === 'number' && !Number.isFinite(value))) return '—';
-  if (id === 'fps') return typeof value === 'number' && value >= 0 ? String(Math.min(999, Math.round(value))) : '—';
+  if (id === 'fps') return typeof value === 'number' && value >= 0 ? (data.fpsSource==='pm-kernel-submit'?'≈':'') + String(Math.min(999, Math.round(value))) : '—';
   if (id === 'fpsLimit' && typeof value === 'number') return value === 0 ? '不限' : value.toFixed(value > 0 && value < .01 ? 6 : 2).replace(/\.?0+$/, '');
   return ((id === 'batteryPower' && data.batteryPowerEstimated || id === 'batteryTime' && data.batteryTimeEstimated) ? '≈' : '') + (typeof value === 'number' ? value.toFixed(spec.digits) : String(value));
 }

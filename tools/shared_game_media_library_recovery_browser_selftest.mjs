@@ -106,6 +106,13 @@ async function runManualStatusCase(){
  await page.evaluate(()=>renderMediaDownloads({...__networkWait,statusRevision:911,waitingForAcceleration:0,unavailable:1},{currentSnapshot:true}));
  check((await page.locator('#media-download-label').textContent()).includes('本轮已处理')&&
        await page.locator('#media-download-bar').evaluate(bar=>bar.value===71),'completion restored after recovery');
+ for(const cpu of [false,true]){
+  await page.evaluate(cpu=>renderMediaDownloads({...__settledBase,statusRevision:cpu?913:912,phase:cpu?'paused':'deferred',
+   completed:1,total:23,remaining:22,pauseReason:'',pendingReason:'media-steam-facts-unavailable',reason:'download-paused',
+   resourcePauseReason:cpu?'cpu-busy':'',manualUntil:cpu?0:Date.now()+60000,nextDueAt:Date.now()+20000},{currentSnapshot:true}),cpu);
+  const status=await page.locator('#media-download-label').textContent();
+  check(status.includes('请打开 Steam')&&status.includes(cpu?'CPU':'手动补齐'),'show Steam session gate alongside actual resource state: '+status);
+ }
  await page.evaluate(()=>{
   window.__manualFocused=true;document.hasFocus=()=>__manualFocused;document.querySelector('#library-view').classList.remove('hidden');
   window.__manualRevision=1000;window.__manualBase={enabled:true,phase:'pending',manualState:'requested',manualUntil:Date.now()+60000,inventoryRequestId:'manual-current',inventoryReadyId:'old',inventoryAwaitUntil:Date.now()+10000,total:49,completed:49,remaining:0,workerPid:0,activeCount:0,statusRevision:++__manualRevision};

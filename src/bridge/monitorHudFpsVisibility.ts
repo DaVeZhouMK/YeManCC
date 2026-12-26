@@ -1,6 +1,6 @@
 // Display admission only. Consume genuine YMCC proofs; never sample or renew them.
 import type { HudData } from './monitorHudModel';
-import { isHwinfoFpsSource, isLosslessFpsSource } from './monitorFrameTime';
+import { isMonitorFpsSource, isLosslessFpsSource, isPmFpsSource } from './monitorFrameTime';
 export const HUD_FPS_ENTRY_MS = 3000;
 export const HUD_FPS_FAMILY = ['fps', 'fps1', 'frametime', 'frametimeGraph'] as const;
 export function createHudFpsVisibilityGate(deps: {
@@ -9,12 +9,12 @@ export function createHudFpsVisibilityGate(deps: {
 }) {
   let latest: HudData | null = null, ready = false, qualified = false, target = '', startedAt = 0, revision = 0;
   let firstObservation = 0, lastObservation = 0, lastDeadline = 0;
-  let recoveryUntil = 0;
+  let recoveryUntil = 0, wasPm = false;
   let hardwareObservation = 0, displayedObservation = 0, losslessObservation = 0;
   let timer: unknown = null, timerAt = 0, token = 0, disposed = false;
   const cancel = () => { ++token; if (timer !== null) deps.clearTimer(timer); timer = null; timerAt = 0; };
   const publish = (next: boolean) => { if (next !== ready) { ready = next; deps.emit(next); } };
-  const clearTracking = () => { cancel(); qualified = false; target = ''; recoveryUntil = startedAt = firstObservation = lastObservation = lastDeadline = hardwareObservation = displayedObservation = losslessObservation = 0; };
+  const clearTracking = () => { cancel(); qualified = wasPm = false; target = ''; recoveryUntil = startedAt = firstObservation = lastObservation = lastDeadline = hardwareObservation = displayedObservation = losslessObservation = 0; };
   const reset = () => { clearTracking(); publish(false); };
   const withdraw = () => { cancel(); publish(false); };
   function refresh() {
@@ -48,7 +48,7 @@ export function createHudFpsVisibilityGate(deps: {
     // Offline style fixtures have no game lifetime and keep immediate previews.
     if (latest.source === 'fixture') { clearTracking(); publish(true); return; }
     const provider = latest.fpsSource;
-    if (!isHwinfoFpsSource(provider)) { reset(); return; }
+    if (!isMonitorFpsSource(provider)) { reset(); return; }
     const at = latest.fpsObservedAt, end = latest.freshUntil?.fps, nextTarget = latest.fpsTarget;
     if (typeof at !== 'number' || !Number.isSafeInteger(at) || at <= 0 || at > now ||
         typeof end !== 'number' || !Number.isSafeInteger(end) || end > now + 6000 || end <= at || end > at + 6000 ||
@@ -70,7 +70,7 @@ export function createHudFpsVisibilityGate(deps: {
     // The intervening hardware receipt must still be live at delivery.
     const recovered = now < recoveryUntil && at <= lastDeadline + 6000 &&
       target.startsWith(latest.hardwareSession + '|');
-    if (target !== nextTarget || at < previousObservation || now < startedAt ||
+    if (wasPm !== isPmFpsSource(provider) || target !== nextTarget || at < previousObservation || now < startedAt ||
         (lastDeadline > 0 && at > lastDeadline && !recovered)) {
       reset();
       // Notifications may synchronously release/reset the gate or accept a
@@ -79,6 +79,7 @@ export function createHudFpsVisibilityGate(deps: {
       target = nextTarget; startedAt = now; firstObservation = at;
     }
     recoveryUntil = 0;
+    wasPm = isPmFpsSource(provider);
     lastObservation = at; lastDeadline = end;
     if (provider === 'hwinfo-presented') hardwareObservation = at;
     else if (lossless) losslessObservation = at;
@@ -86,7 +87,9 @@ export function createHudFpsVisibilityGate(deps: {
     // A timer/transport repeat of one cached success cannot satisfy entrance.
     const entryAt = startedAt + HUD_FPS_ENTRY_MS;
     const observed = at - firstObservation >= HUD_FPS_ENTRY_MS;
-    qualified = qualified || (now >= entryAt && observed);
+    // PM already observed >=4 distinct display events over >=100 ms. A
+    // cached HW packet still has to satisfy the old three-second admission.
+    qualified = isPmFpsSource(provider) ? end===at+2500 : qualified || (now >= entryAt && observed);
     publish(qualified);
     if (disposed || revision !== ownRevision) return;
     // Two slow HW polls can already span 3s before the local wait finishes.

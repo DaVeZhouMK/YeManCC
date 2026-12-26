@@ -81,8 +81,25 @@ function Run-Case([string]$scenario,[string]$expectedError,[string]$expectedRoll
     $newProcess=$null;$rollbackChildExitConfirmed=$true;$ordinaryRollbackPrepared=$true;$ordinaryFileLedger=@()
     $immutablePayloadStarted=$false;$immutablePayloadComplete=$false;$immutableRepairPending=$false
     $updateCommitted=$false;$rollbackSucceeded=$false;$recoveryError=$null
+    $script:ymccTraceSourceV1=$null
+    if ($scenario -eq 'commit') {
+        $hint=@([IO.File]::ReadAllLines($helper) | Where-Object { $_.StartsWith('$script:ymccTraceSourceV1 = ') })
+        Need ($hint.Count -eq 1) 'missing or duplicate archive diagnostics'
+        Need ($hint[0] -ceq "`$script:ymccTraceSourceV1 = @{sourceVersion='0.0.40';sourceBuild='0123456789ab';reader='unicode';reason='extract-fallback';archiveMs=321}") 'wrong generated archive diagnostics'
+        $script:ymccTraceSourceV1=@{sourceVersion='0.0.40';sourceBuild='0123456789ab';reader='unicode';reason='extract-fallback';archiveMs=321}
+    } elseif ($scenario -eq 'launch-fails') {
+        $script:ymccTraceSourceV1=@{reason=('x'*4096)}
+    }
     $script:ymccInstallStep=$null;$script:ymccTraceAuthorizedAt=$null;$script:ymccStartupFailure=$null;$script:ymccStartupExitCode=$null
     $script:ymccInstallIssues=[ordered]@{'apply-decky'=1}
+    $script:ymccResidentStopKind=$null
+    if ($scenario -eq 'commit') {
+        try { throw 'resident YeMan runtime process could not be force-closed before update: private-token' }
+        catch { Add-YmccInstallIssue 'stop-residents' $_ }
+    } elseif ($scenario -eq 'early-exit') {
+        try { throw 'unable to verify a resident updater process path: private-token' }
+        catch { Add-YmccInstallIssue 'stop-residents' $_ }
+    }
     $script:journalPhase=$null;$script:restored=$false;$script:identityReads=0;$script:childStops=0
     $success=$scenario -in @('commit','blocked-write')
     $handshakeTimeoutSeconds=if ($success -or $scenario -in @('early-exit','after-handshake-exit','rollback-fails','relaunch-fails')) { 2 } else { 0 }
@@ -120,6 +137,9 @@ function Run-Case([string]$scenario,[string]$expectedError,[string]$expectedRoll
     $raw=[IO.File]::ReadAllText($trace);$r=$raw | ConvertFrom-Json
     Need ($r.schemaVersion -eq 1 -and $r.authorizedAt -eq 1000 -and $(if ($parentBlocked) { !$r.parentExit } else { $r.parentExit -eq 'forced-owned-parent' })) 'trace identity/parent exit incorrect'
     if ($parentBlocked) { Need ($r.issues.'parent-exit' -eq 1 -and $script:journalPhase -eq 'repair-required') 'parent exit failure lost diagnostic or repair authorization' }
+    if ($scenario -eq 'commit') {
+        Need ($r.upgradeV1.reader -ceq 'unicode' -and $r.upgradeV1.archiveMs -eq 321) 'source diagnostics missing'
+    } else { Need (!$r.PSObject.Properties['upgradeV1']) 'legacy or oversize diagnostics changed trace' }
     Need ($r.issues.'apply-decky' -eq 1) 'continuation issue summary missing'
     Need (!$raw.Contains('private-token') -and !$raw.Contains('private path and token')) 'trace leaked raw exception or handshake token'
     if ($success) {

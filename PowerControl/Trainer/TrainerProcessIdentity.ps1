@@ -34,6 +34,36 @@ function Assert-TrainerSharedGameTarget([string]$ExecutablePath,[int]$ProcessId,
     }
     return $selected
 }
+function Get-TrainerD2REditor([string]$GameName,[string]$ExecutablePath,[int]$ProcessId,[string]$Created,[string]$DatabasePath) {
+    $selected=Assert-TrainerSharedGameTarget $ExecutablePath $ProcessId $Created
+    $key=Get-TrainerNameKey $GameName
+    $titleKey=Get-TrainerNameKey (ConvertTo-YmccGameTitle $selected.title)
+    # Early D2R reports can be titleless. Require the exact observed install
+    # layout plus the admitted process name; a bare stem never maps by itself.
+    if($key -eq 'd2r'){
+        if($ExecutablePath -notmatch '[\\/]Diablo II Resurrected Infernal Edition[\\/]D2R\.exe$' -or
+            (Get-TrainerNameKey (ConvertTo-YmccGameTitle $selected.name)) -ne 'd2r' -or
+            $titleKey -notin @('','d2r','diabloiiresurrected')){return $null}
+        $key='diabloiiresurrected'
+    }elseif(-not $key -or $titleKey -ne $key){return $null}
+    $rows=@(Get-GcmCatalogRows $DatabasePath 'translations.json')
+    $matched=@(Find-TrainerTitleRows $rows $key)
+    $canonical='Diablo II: Resurrected'
+    if($matched.Count -ne 1 -or $matched[0].en_US -cne $canonical -or
+        [string](Get-TrainerProperty $matched[0] 'steam_id' '') -or
+        @(Find-TrainerTitleRows $rows (Get-TrainerNameKey $canonical)).Count -ne 1){return $null}
+    $resource='GCM/GCM Trainers/Diablo II_Resurrected Character Editor [DoZerg].exe'
+    $entries=@(Get-GcmCatalogRows $DatabasePath 'gcm_trainers.json' | Where-Object {
+        (Get-TrainerNameKey $_.game_name) -eq (Get-TrainerNameKey $canonical) -or
+        (Get-TrainerProperty $_ 'gcm_url' '') -eq $resource
+    })
+    if($entries.Count -ne 1 -or $entries[0].game_name -cne $canonical -or
+        (Get-TrainerProperty $entries[0] 'gcm_url' '') -cne $resource -or
+        (Get-TrainerProperty $entries[0] 'author' '') -cne 'DoZerg' -or
+        (Get-TrainerProperty $entries[0] 'custom_name_en' '') -cne 'Character Editor'){return $null}
+    return @{method='ymcc-local-editor';gameName=$GameName;aliases=@($canonical);editorResourceId=$resource;
+        snapshotPath=$selected.snapshotPath;windowTitle=$selected.title;steamAppId=''}
+}
 function Get-TrainerSharedTargetIdentity([string]$GameName,[string]$ExecutablePath,[int]$ProcessId,[string]$Created,[string]$DatabasePath) {
     if($ProcessId -le 0 -or $Created -notmatch '^[1-9][0-9]*$'){return $null}
     $selected=Assert-TrainerSharedGameTarget $ExecutablePath $ProcessId $Created

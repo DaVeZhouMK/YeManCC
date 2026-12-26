@@ -188,7 +188,10 @@ export function freeze(repo, out, options = {}) {
   require('onGamepad-controller-scope-before-host-submit', ordered(get('inputCaptureOnGamepad'),
     ['const LegionMotionSubmissionScope controllerSubmission(', 'hostFrame = inputHostSubmitPad(']));
   require('host-binds-controller-pointer-and-frame-scope', ordered(get('inputHostSubmitPad'),
-    ['frameSubmission.controllerMotion=t_legionMotionSubmission;', 'InputFrameSubmissionScope submissionScope(']));
+    ['const bool dualSource=frameSubmission.sample.sonyRevision!=0;',
+     'frameSubmission.controllerMotion=dualSource?nullptr:t_legionMotionSubmission;',
+     'frameSubmission.windowsMotion=dualSource?nullptr:t_windowsMotionSubmission;',
+     'InputFrameSubmissionScope submissionScope((t_commonFrameSource || t_windowsMotionSubmission)?&frameSubmission:nullptr);']));
   for (const [symbol, value] of [['hidHideObserveRawInputDevice', 'resolved'], ['hidHideGetPhysicalIdentities', 'selected']])
     require(symbol + '-retires-before-selected-assignment', ordered(get(symbol), [
       `legionMotionSelectedIdentityChanging(g_hidHidePhysicalIdentity, ${value});`, `g_hidHidePhysicalIdentity = ${value};`]));

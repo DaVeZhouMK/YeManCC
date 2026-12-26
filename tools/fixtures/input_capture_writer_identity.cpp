@@ -13,6 +13,8 @@
 #include "sleep_fact_log_record.h"
 #include "input_capture_log_evidence.h"
 #include "input_capture_restart.h"
+#include "windows_motion_processing.h"
+#include "sensor_device_change.h"
 #include "log_frequency_policy.h"
 #include "log_jsonl_boundary.h"
 
@@ -662,6 +664,8 @@ namespace ymcc::neptune_source {
     };
     struct Sample {
         unsigned revision=22;
+        uint64_t tick{},power=7,rawGeneration=8;
+        unsigned topology=9,identity=10;
         struct {bool observed=true;unsigned sequence{};double gyro[3]{1,2,3},accel[3]{4,5,6};} motion;
     };
     static MotionEvidence fixtureEvidence;
@@ -685,7 +689,17 @@ static bool sgWriteFileAtomic(const std::wstring& path,const std::string& data){
 }
 #include "neptune-snapshot.h"
 
-static json controllerSampleFixture(bool controllerMotionRoute,bool deckMotionRoute,bool observed,unsigned sequence){
+struct InputCaptureGamepadSnapshot {
+        bool live=true,connectedMask=false,readContextStable=true;
+        unsigned neptuneRevision=22;
+        unsigned long long readStartedTick=0,readCompletedTick=0;
+        unsigned long long readAttemptSequence=0,readTopologyGeneration=71,readPowerGeneration=1;
+        std::string inputSource="neptune-hid";
+        struct {bool observed=true;} neptuneMotion;
+};
+#include "neptune-missing-selection.inc"
+static json controllerSampleFixture(bool controllerMotionRoute,bool deckMotionRoute,bool observed,unsigned sequence,
+                                    const InputCaptureGamepadSnapshot* t_commonFrameSource=nullptr){
     std::optional<ymcc::legion_motion::Sample> controllerMotion;
     if(observed){
         controllerMotion.emplace();
@@ -695,8 +709,8 @@ static json controllerSampleFixture(bool controllerMotionRoute,bool deckMotionRo
         controllerMotion->source.captureEpoch=17;
         controllerMotion->source.physicalIdentity=deckMotionRoute?"neptune-hid":"fixture";
     }
-    const std::optional<int> controllerProcessed=1;
-    const bool controllerMotionPair=true;
+    const std::optional<int> controllerProcessed=observed?std::optional<int>(1):std::nullopt;
+    const bool controllerMotionPair=observed;
     const auto legionMotionSelectedSensorIndex=[](){return 1u;};
     const double orientationW=1,orientationX=0,orientationY=0,orientationZ=0;
     json rec=json::object();
@@ -716,14 +730,8 @@ static int neptuneFixture(unsigned count,bool mixed,bool pending=false,bool gate
     if(fspath::exists(g_inputCapturePath)||fspath::exists(L"gyro-motion-samples.log"))return 21;
     const auto now=GetTickCount64();
     const bool deckMotionRoute=true;
-    struct Frame {
-        bool live=true,connectedMask=false,readContextStable=true;
-        unsigned neptuneRevision=22;
-        unsigned long long readAttemptSequence=0,readTopologyGeneration=71;
-        std::string inputSource="neptune-hid";
-        struct {bool observed=true;} neptuneMotion;
-    } frame;
-    const Frame* t_commonFrameSource=&frame;
+    InputCaptureGamepadSnapshot frame;
+    const InputCaptureGamepadSnapshot* t_commonFrameSource=&frame;
     const double gx=1,gy=2,gz=3,ax=4,ay=5,az=6;
     struct {std::string gyroFamily="winrt";} sensorMeta;
     const auto gate=[divergence,gyroOff](bool on){
@@ -770,6 +778,8 @@ static int neptuneFixture(unsigned count,bool mixed,bool pending=false,bool gate
         controllerMotion->context={1,2};
         controllerMotion->neptuneRevision=22;
         controllerMotion->sequence=i;
+        frame.readStartedTick=now-(i==1004?1:0);
+        frame.readCompletedTick=now;
         frame.readAttemptSequence=9000ull+i;
         const bool steamDeckUiNeutral=gateCycle && i==1000;
         struct { bool neutralCleanup; } focusPlan{gateCycle && divergence};
@@ -795,29 +805,34 @@ static int neptuneFixture(unsigned count,bool mixed,bool pending=false,bool gate
             // Exact sensor and one-second guards; only the producer clock is scripted.
             const ULONGLONG fixtureTick=now+1000+i*250ull;
 #include "neptune-cadence.inc"
-                    appendDomainLog("gyro","gyro-status-second",{
+                    json gyroStatus = {
 #include "neptune-admission.inc"
 #include "neptune-status.inc"
-                        {"sampleTickMs",statusTick},{"gyroSeq",0}});
+                        {"sampleTickMs",statusTick},{"gyroSeq",0}};
+#include "neptune-status-finish.inc"
                 }
             }
             continue;
         }
         if(i==0||i+1==count){
             const auto statusTick=GetTickCount64();
-            appendDomainLog("gyro","gyro-status-second",{
+            json gyroStatus = {
 #include "neptune-status.inc"
-                {"sampleTickMs",statusTick},{"gyroSeq",0}});
+                {"sampleTickMs",statusTick},{"gyroSeq",0}};
+#include "neptune-status-finish.inc"
         }
         if(i==0 && pending){
             controllerMotion.reset();
             motionProcessorReady=false;
             neptuneProcessorPath="no-snapshot";
             const auto statusTick=GetTickCount64();
+            std::ofstream omitted("missing-selections.jsonl");
             auto emit=[&]{
-                appendDomainLog("gyro","gyro-status-second",{
+                omitted<<controllerSampleFixture(true,true,false,0,t_commonFrameSource).dump()<<'\n';
+                json gyroStatus = {
 #include "neptune-status.inc"
-                    {"sampleTickMs",statusTick},{"motionEnabled",true},{"hostAlive",true}});
+                    {"sampleTickMs",statusTick},{"motionEnabled",true},{"hostAlive",true}};
+#include "neptune-status-finish.inc"
             };
             t_commonFrameSource=nullptr;emit();
             t_commonFrameSource=&frame;frame.live=false;emit();
@@ -1052,9 +1067,281 @@ static int writeRows(bool drainEarly,bool evict=false){
 }
 }
 
+namespace ageFixture {
+struct Part {uint64_t receipt=8500,sequence=1,timestamp100ns=2;};
+struct WindowsSensorView {Part parts[2];ymcc::windows_motion::Stamp submission;};
+static ymcc::sensors::processing::Owner g_windowsProcessingOwner;
+static unsigned clocks=0,calls=0;
+static uint64_t GetTickCount64(){return 10000ULL+clocks++;}
+static void* g_gm=nullptr;
+static auto g_gmProcess=+[](void*,float,float,float,float,float,float,float){++calls;};
+static bool inputCaptureWindowsProcessingFrameCurrent(const WindowsSensorView&){return true;}
+static void inputCaptureWindowsProcessingRetire(){throw std::runtime_error("unexpected retirement");}
+#include "windows-age-process.inc"
+static int run(){
+    auto& id=g_windowsProcessingOwner.identity;
+    id.recipe.deviceClass="HandheldCompanion.Devices.XboxROGAllyX";
+    id.metadata.gyroApi=id.metadata.accelApi="winrt";
+    for(unsigned i=0;i<6;++i){
+        WindowsSensorView view{};
+        if(i==1||i==3||i==4)view.parts[0].receipt=8499;
+        if(i==2)view.parts[1].receipt=8499;
+        id.privateSource=i==3;
+        id.metadata.accelApi=i==4?"other":"winrt";
+        clocks=calls=0;
+        std::optional<std::pair<uint64_t,bool>> windowsAgeGate;
+        const bool processed=inputCaptureWindowsProcessingProcess(view,1,2,3,4,5,6,i==5?-1.f:0.008f,&windowsAgeGate);
+        const bool expected=i==0||i==3||i==4;
+        if(processed!=expected||calls!=unsigned(expected)||clocks!=(i==5?0u:expected?2u:1u))return 65;
+        const json status={
+#include "windows-age-field.inc"
+        };
+        std::cout<<status.dump()<<'\n';
+    }
+    return 0;
+}
+}
+namespace resumeFixture {
+enum class SensorThreadRequest { Resume };
+static unsigned scenario=0;
+static std::string trace;
+struct Power {
+    char marker;
+    bool current() const {trace+=marker;return scenario!=(marker=='P'?4u:5u);}
+};
+struct Scope {Power* publicPower;Power* sleepRepairPower;unsigned retryOf;};
+struct Ticket {Scope scope;unsigned id=2;SensorThreadRequest request=SensorThreadRequest::Resume;};
+static std::mutex g_sensorThreadMx;
+static bool inputCaptureSensorResumeScopeCurrent(const Scope&){trace+='S';return scenario!=0;}
+static Power primary{'P'},repair{'H'};
+static struct Active {
+    Power* load(std::memory_order) const {
+        const bool after=trace.find('R')!=std::string::npos;
+        trace+='O';return scenario==(after?6u:1u)?nullptr:&primary;
+    }
+} g_sensorActivePower;
+static struct Mailbox {
+    bool stopRequested() const {trace+='T';return scenario==2;}
+    unsigned latestTicketId() const {trace+='L';return scenario==3?3:2;}
+} g_sensorThreadMailbox;
+static struct Suspended {
+    void store(bool value,std::memory_order){trace+=value?'!':'W';}
+    bool load(std::memory_order) const {trace+='A';return scenario==7;}
+} g_inputCaptureSensorsSuspended;
+static void inputCaptureResubscribeWinRtSensorsImpl(Power*,Power*){
+    trace+='R';
+    if(scenario==10)throw std::runtime_error("fixture");
+    if(scenario==11)throw 1;
+}
+static int run(){
+    for(scenario=0;scenario<12;++scenario){
+        trace.clear();
+        Ticket item{{&primary,scenario==9?nullptr:&repair,scenario==3||scenario==9?1u:0u}};
+        const auto ticket=&item;
+#include "resume-gate.inc"
+        json detail={
+#include "resume-field.inc"
+            ,{"success",success},{"trace",trace}};
+        std::cout<<detail.dump()<<'\n';
+    }
+    return 0;
+}
+}
+namespace hintFixture {
+static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* out,std::uint32_t bytes) noexcept {
+    if(bytes!=sizeof(*out))return 0;
+    *out={};out->generation=7;out->publicationRevision=1;
+    out->flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;
+    return 1;
+}
+static int run(){
+    ymcc::sensors::device_change::Hint g_windowsSensorDeviceChange;
+    ymcc::sleeppower::RevocationMirrors g_sharedPowerRevocations;
+    ymcc::sensors::inventory::Ticket scope{};
+    scope.power=7;scope.binding.bindingGeneration=73;
+    scope.binding.activeBinding=std::make_shared<std::atomic<std::uint64_t>>(73);
+    unsigned wakes=0;
+    const auto wake=[&]{return ++wakes!=2;};
+    const auto appendDomainLog=[](const char* domain,const char* event,const json& row){
+        if(std::string_view(domain)=="gyro"&&std::string_view(event)=="windows-sensor-device-change")
+            std::cout<<row.dump()<<'\n';
+    };
+    const auto note=[&](std::uint64_t now){
+#include "device-hint.inc"
+    };
+    auto& h=g_windowsSensorDeviceChange;
+    note(1000);note(1200);
+    if(wakes!=1||h.claim(scope,1249))return 70;
+    auto first=h.claim(scope,1250);
+    if(!first||first->serial!=1)return 71;
+    note(1300);
+    if(wakes!=2||h.claim(scope,3249))return 72;
+    h.reset();note(1400);
+    auto third=h.claim(scope,3250);
+    if(!third||third->serial!=3||wakes!=3)return 73;
+    if(h.note({},4000,&readSharedSystemPower,g_sharedPowerRevocations))return 74;
+    return 0;
+}
+}
 int wmain(int argc, wchar_t** argv) {
     if(argc==3 && std::wstring_view(argv[1])==L"--neptune"){
         const std::wstring_view scenario(argv[2]);
+        if(scenario==L"windows-age")return ageFixture::run();
+        if(scenario==L"device-hint")return hintFixture::run();
+        if(scenario==L"resume-gate")return resumeFixture::run();
+        if(scenario==L"mouse-observer"){
+            struct Request {
+                uint64_t logSequence=9007199254740993ull,power=17,started=50;
+                std::atomic<bool> visibilityStarted{false};
+                std::atomic<uint64_t> refreshedAt{0},rootReturnedAt{0},desktopResumeAt{0};
+                std::atomic<unsigned> reconnect{0};
+                bool externalLoan=false,refreshVetoRetrySpent=false;
+            } value;
+            for(unsigned i=0;i<6;++i){
+                const auto* request=i==5?nullptr:&value;
+                const bool cached=i==1;
+                if(i==4)value.logSequence=0;
+                const json pendingRequest=i==2?json("waiting"):i==3?json(nullptr):json{{"requestSequence",7}};
+                json sample=json::object();
+#include "mouse-observer.inc"
+                std::cout<<sample.dump()<<'\n';
+            }
+            return 0;
+        }
+        if(scenario==L"windows-probe"){
+            const auto appendDomainLog=[](const char* domain,const char* event,const json& detail){
+                if(std::string_view(domain)=="gyro" && std::string_view(event)=="gyro-unavailable")
+                    std::cout<<detail.dump()<<'\n';
+            };
+            for(unsigned i=0;i<4;++i){
+                const bool gyroOk=i==3,legacyPending=i==1,hcWindowsLegacyPending=i==2;
+                const uint64_t fallbackGeneration=4294967297ull+i;
+                const char* winrtProbeException=i==1?"winrt-hresult":i==2?"unknown-exception":"none";
+                const struct {bool accelPresent;} meta{i==0};
+#include "windows-probe.inc"
+            }
+            return 0;
+        }
+        if(scenario==L"controller-edges"){
+            g_inputCapturePath=(fspath::current_path()/L"input-capture.jsonl").wstring();
+            if(fspath::exists(g_inputCapturePath))return 59;
+            // Capture the real lifecycle call arguments, not a disk-write acknowledgment.
+            const auto gamepadLogControllerConnectionEdge=[](bool connected,bool changed,const json& row){
+                std::cout<<json{{"connected",connected},{"cacheChanged",changed},{"row",row}}.dump()<<'\n';
+            };
+            for(const bool live:{true,false}){
+                const ULONGLONG diagnosticReadSequence=live?4294967296ULL:4294967297ULL;
+                const DWORD g_xinputConnectedMask=live?3u:2u;
+                const DWORD physicalMask=live?3u:0u;
+                const DWORD prevAdmittedMask=live?0u:1u,admittedMask=live?1u:0u;
+                const bool connectionChanged=live;
+                if(live){
+                    const auto slots=json::array({0,1});
+#include "controller-wake.inc"
+                }else{
+#include "controller-sleep.inc"
+                }
+            }
+            return inputCaptureFlushLockedForExport()?0:58;
+        }
+        if(scenario==L"deck-cancel"){
+            // Exercise the original rejection branches only, not recording or dispatch.
+            struct Probe {
+                unsigned& trace;
+                unsigned digit,value;
+                unsigned load(std::memory_order order) const {
+                    trace=trace*10+(order==std::memory_order_acquire?digit:9u);
+                    return value;
+                }
+            };
+            unsigned seen[6]{},passed=0,events=0;
+            for(unsigned i=0;i<6;++i){
+                unsigned& trace=seen[i];
+                const unsigned source=1;
+                struct {unsigned source,generation,sequence,ruleEpoch; ULONGLONG capturedAt; bool observationPower;}
+                    receipt{source,17,i+1,9,4294967297ULL,i>0};
+                const auto sharedPowerLifecycleCurrent=[&](bool v){trace=trace*10+1;return v;};
+                const auto oemProducerCurrent=[&](unsigned,unsigned){trace=trace*10+2;return i>1;};
+                const Probe g_oemShortcutEdgeEpoch{trace,3,i>2?9u:10u};
+                const Probe g_exitRequested{trace,4,i<=3?1u:0u};
+                const Probe g_shortcutRecordingActive{trace,5,i<=4?1u:0u};
+                const auto oemProducerName=[](unsigned){return "neptune-hid";};
+                const auto appendNativeLifecycleLog=[&](std::string_view event,const json& row){
+                    if(event=="oem-producer-edge")++events;
+                    std::cout<<row.dump()<<'\n';
+                };
+#include "deck-cancel.inc"
+                ++passed;
+            }
+            return events==5 && passed==1 && seen[0]==1 && seen[1]==12 && seen[2]==123 &&
+                seen[3]==1234 && seen[4]==12345 && seen[5]==12345 ? 0:64;
+        }
+        if(scenario==L"deck-source"){
+            // Scripted input and sinks; use the actual revision latch and event body.
+            unsigned events=0,wakes=0;
+            const auto appendNativeLifecycleLog=[&](std::string_view event,const json& row){
+                if(event=="gamepad-physical-source-admission")++events;
+                std::cout<<row.dump()<<'\n';
+            };
+            const auto inputHostQueueWakePhysicalHide=[&](std::string_view reason){
+                if(reason=="neptune-source-returned")++wakes;
+            };
+            for(ULONGLONG diagnosticReadSequence=1;diagnosticReadSequence<=7;++diagnosticReadSequence){
+                const auto t=diagnosticReadSequence;
+                const bool deckVirtual=t!=1;
+                ymcc::neptune_source::Sample deckRead;
+                deckRead.tick=t==2?0:t+100;
+                deckRead.revision=t<5?21u:t<7?22u:23u;
+                deckRead.motion.observed=t!=5;
+                deckRead.motion.sequence=t==3?0u:0xffffffffu;
+#include "deck-source.inc"
+            }
+            return events==3 && wakes==3 && std::cout.good()?0:63;
+        }
+        if(scenario==L"runtime-admission"){
+            g_inputCapturePath=(fspath::current_path()/L"input-capture.jsonl").wstring();
+            if(fspath::exists(g_inputCapturePath))return 59;
+            struct : deckContextFixture::Config {
+                bool motionTriggerResolved=true,steamControlled=false;
+                std::string targetSource="fixture";
+            } g_realStickTest;
+            using deckContextFixture::inputHostConfiguredPersona;
+            using deckContextFixture::g_hcMotionSelector;
+            const auto inputCaptureMotionProofId=[](bool proven){return proven?"paired":"unproven";};
+            const std::string gyroProvider="gyro",accelProvider="accel";
+            const bool selectorBound=true,sameProvider=true;
+            bool g_realStickTestAdmissionLogged=false;
+            // Disabled tick, then each route with a latched repeat whose observations differ.
+            for(unsigned now=0;now<=10;++now){
+                if(now%2==1)g_realStickTestAdmissionLogged=false;
+                g_realStickTest.enabled=now!=0;
+                const UINT64 capabilityPower=now,capabilityBinding=now?((now-1)/2):0;
+                const bool controllerMotionRoute=now<=8,deckMotionRoute=now<=4;
+                const bool pairProven=!controllerMotionRoute;
+                g_realStickTest.steamControlled=deckMotionRoute;
+                std::optional<int> controllerMotion;
+                if(controllerMotionRoute&&(now==1||now==5))controllerMotion=1;
+#include "runtime-admission.inc"
+            }
+            return inputCaptureFlushLockedForExport()?0:58;
+        }
+        if(scenario==L"windows-pair"){
+            g_inputCapturePath=(fspath::current_path()/L"input-capture.jsonl").wstring();
+            if(fspath::exists(g_inputCapturePath))return 59;
+            struct {bool enabled=false,standaloneTestLane=false;} g_realStickTest;
+            bool g_gmPairUnprovenLogged=false;
+            const bool g_gm=true,gyro=true,accel=true,pairProven=false,live=false;
+            const bool windowsSensorViewCurrent=true,sameProvider=true,sameBindingGeneration=true;
+            const bool currentBindingGeneration=true,selectorBound=true;
+            const UINT64 activeBindingGeneration=9;
+            for(unsigned now=1;now<=5;++now){
+                const bool controllerMotionRoute=now==1;
+                if(now==4)g_gmPairUnprovenLogged=false;
+                g_realStickTest.enabled=now>=3;
+#include "windows-pair.inc"
+            }
+            return inputCaptureFlushLockedForExport()?0:58;
+        }
         if(scenario==L"context-eviction"){
             ymcc::logging::CaptureDrainEvidence reset;
             const json config={{"testLaneConfig",json::object()}};

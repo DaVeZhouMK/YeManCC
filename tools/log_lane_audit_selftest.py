@@ -6217,9 +6217,10 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
     def test_gyro_admission_cross_queue_requires_same_writer_and_qualified_cut(self):
         from verify_log_decision_summary import verify_neptune_streams
         from build_joint_log_handoff import capture_diagnostics
+        from log_lane_audit import RUNNING_NATIVE_SCOPE,NATIVE_BUILD_MARKER
         with fixture_directory() as folder:
             paths=[];archives=[]
-            def add(due,tick,start,rows,birth=self.BIRTH):
+            def add(due,tick,start,rows,birth=self.BIRTH,off=None,marker=None):
                 n=len(paths)+1
                 path=Path(folder)/f'cross-queue-{n}.zip'
                 manifest=self.manifest(id=f'37-{start}-{n}',ordinal=str(n),startedTickMs=str(start),
@@ -6233,22 +6234,33 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
                          scope='current-Native-queue-and-drain-batches;not-row-completion-or-file-delivery')
                 if due is not None:
                     q['gyroStatusDueV1']=due
+                if off is not None:
+                    q['gyroLastGateOffOrdinalV1']=off
                 data=b''.join(json.dumps(dict(self.row(gyroStatusAdmissionV1=i,sampleTickMs=i*1000),
                     writerProcessCreation100ns=birth)).encode()+b'\n' for i in rows)
+                build={}
+                if marker:
+                    build['runningNativeBuild']=dict(schemaVersion=1,evidenceScope=RUNNING_NATIVE_SCOPE,
+                        markerKnown=True,compiledMarker=NATIVE_BUILD_MARKER+marker*64,
+                        writerPid=37,writerProcessCreation100ns=birth)
                 with zipfile.ZipFile(path,'x') as z:
                     z.writestr('YeManCC-export-manifest.txt',manifest)
                     z.writestr('log-export-availability.json',json.dumps(dict(
-                        exportOperation=json.loads(manifest.split('exportOperation=')[1]),inputCaptureQueueEvidence=q)))
+                        exportOperation=json.loads(manifest.split('exportOperation=')[1]),inputCaptureQueueEvidence=q,
+                        schemaVersion=1,files=[],evidenceScope='discovery-before-snapshot-not-packed-byte-proof',**build)))
                     z.writestr(self.SAMPLE,data)
                 paths.append(path)
                 archives.append(audit_zip(path,{'baseEvents':[]}))
-            add(3,2500,1500,[1])
-            add(4,4500,4100,[2,3,4])
-            add(3,3000,1600,[1])
-            add(2,2500,1800,[1])
+            add(3,2500,1500,[1],off=0)
+            add(4,4500,4100,[2,3,4],off=1)
+            add(3,3000,1600,[1],off=2)
+            add(2,2500,1800,[1],off=1)
             add(None,2500,1700,[1])
             add(3,2500,1500,[1],'123')
             add(1,5500,5000,[1])
+            add(5,6500,6000,[1,5],off=5)
+            from route_log_field_returns import intake_receipt
+            quick=intake_receipt(paths[7],previous=paths[1],neptune_status=True)
             for order in (archives,archives[::-1]):
                 result=verify_neptune_streams(dict(archives=order,neptuneStreamReplayVersion=3),paths[::-1])
                 self.assertEqual(result['state'],'verified')
@@ -6256,7 +6268,15 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
                 def pair(i,j):
                     return next(p for p in pairs if {p['archiveSha256'],p['otherArchiveSha256']}==
                                 {archives[k]['zipSha256'] for k in (i,j)})
-                self.assertEqual(len(pairs),15)
+                self.assertEqual(len(pairs),21)
+                rising=pair(1,7)
+                observed=rising['gyroGateObservationV1']
+                self.assertEqual(observed['comparison'],'higher-than-previous-due')
+                self.assertEqual(observed,dict(quick['gyroGateObservationV1'],zipSha256=archives[7]['zipSha256']))
+                output=dict(laneAssessmentV1=dict(memberReads='reported-complete'))
+                capture_diagnostics(output,dict(inputIndex=rising['inputIndex'],archiveSha256=rising['archiveSha256']),
+                    dict(archiveIntegrity=dict(state='verified'),neptuneStreams=dict(result,replayVersion=3)))
+                self.assertIn(rising,output['gyroAdmissionPairsV1']['pairs'])
                 rollback=pair(1,6)
                 self.assertEqual(rollback['state'],'queue-counter-regression')
                 self.assertNotIn('leftInteriorSeenInRight',rollback)
@@ -6266,6 +6286,16 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
                 self.assertEqual(pair(0,3)['state'],'compared')  # same tick: no order
                 self.assertEqual(pair(4,6)['state'],'compared')  # absent counter
                 self.assertEqual(pair(2,1)['state'],'compared')  # increasing
+                gate=pair(2,1)['gyroGateObservationV1']
+                self.assertEqual(gate['comparison'],'ordinal-regression')
+                self.assertEqual((gate['previousLastGateOffOrdinal'],gate['lastGateOffOrdinal']),(2,1))
+                self.assertEqual((gate['previousZipSha256'],gate['zipSha256']),
+                                 (archives[2]['zipSha256'],archives[1]['zipSha256']))
+                self.assertEqual((gate['previousSnapshotTickMs'],gate['snapshotTickMs']),(3000,4500))
+                self.assertEqual(pair(0,2)['gyroGateObservationV1']['comparison'],'previously-counted')
+                self.assertEqual(pair(3,1)['gyroGateObservationV1']['comparison'],'unchanged')
+                for a,b in ((0,3),(4,6),(0,1),(1,6)):
+                    self.assertNotIn('gyroGateObservationV1',pair(a,b))
                 p=pair(0,1)
                 self.assertEqual(p['state'],'cross-queue-clock-conflict')
                 self.assertNotIn('leftInteriorSeenInRight',p)
@@ -6287,6 +6317,77 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
                 capture_diagnostics(row,dict(inputIndex=rollback['inputIndex'],archiveSha256=rollback['archiveSha256']),
                     dict(archiveIntegrity=dict(state='verified'),neptuneStreams=dict(result,replayVersion=3)))
                 self.assertIn(rollback,row['gyroAdmissionPairsV1']['pairs'])
+
+            add(6,7500,7000,[1,6],off=5,marker='a')
+            add(7,8500,8000,[1,7],off=6,marker='b')
+            quick=intake_receipt(paths[-1],previous=paths[-2],neptune_status=True)
+            self.assertEqual(quick['writerHealthComparisonV1']['state'],'running-marker-conflict')
+            for selected in ([7,8,9],[9,7,8]):
+                result=verify_neptune_streams(dict(archives=[archives[k] for k in selected],
+                    neptuneStreamReplayVersion=3),[paths[k] for k in selected])
+                self.assertEqual(result['state'],'verified')
+                self.assertEqual(len(result['gyroAdmissionPairsV1']['pairs']),3)
+                for p in result['gyroAdmissionPairsV1']['pairs']:
+                    self.assertEqual(p['state'],'running-marker-conflict')
+                    self.assertEqual([r['archiveSha256'] for r in p['markerEvidenceV1']],
+                                     sorted(a['zipSha256'] for a in archives[-2:]))
+                    self.assertNotIn('gyroGateObservationV1',p)
+                    self.assertNotIn('identicalOrdinals',p)
+                for w in result['queueWindowsV1']:
+                    self.assertIn('gyroStatusDueV1',w['snapshot'])
+                    self.assertEqual(w['progress']['comparison'],'running-marker-conflict')
+                    self.assertIsNone(w['progress']['delta'])
+            result=verify_neptune_streams(dict(archives=archives[7:9],neptuneStreamReplayVersion=3),paths[7:9])
+            self.assertEqual(result['gyroAdmissionPairsV1']['pairs'][0]['state'],'compared')
+
+    def test_gyro_admission_off_gate_locator_is_not_a_missing_row_explanation(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        from steamdeck_field_fixture import neptune_receipt_join,NeptuneImuFootprint,capture_queue_snapshot
+        from route_log_field_returns import intake_receipt
+        from build_joint_log_handoff import capture_diagnostics
+        with fixture_directory() as folder:
+            for off,expected in [(0,'not-observed'),(1,'outside-retained-range'),(2,'retained'),
+                                 (3,'interior-through-start'),(5,'bracket-crosses-start'),
+                                 (6,'retained'),(7,'bracket-after-start'),(9,'outside-retained-range')]:
+                path=Path(folder)/f'off-{off}.zip'
+                manifest=self.manifest(id='37-4000-1',startedTickMs='4000')
+                op=json.loads(manifest.split('exportOperation=')[1])
+                q=AuditTests.capture_queue_receipt(0)['inputCaptureQueueEvidence']
+                q.update(schema='ymcc.input-capture-queue-export/2',writerLifetimeKnown=True,
+                         writerProcessCreation100ns=self.BIRTH,snapshotTickKnown=True,snapshotTickMs=9200,
+                         activeDrainBatches=0,drainBatchesStarted=0,rowsTakenByDrains=0,
+                         evictionsTakenByDrains=0,evictionsSinceLastDrainOrReset=0,gyroStatusDueV1=9,
+                         gyroLastGateOffOrdinalV1=off,drainCounterLimit=(1<<53)-1,drainCounterSaturated=False,
+                         scope='current-Native-queue-and-drain-batches;not-row-completion-or-file-delivery')
+                doc=dict(exportOperation=op,inputCaptureQueueEvidence=q,schemaVersion=1,files=[],
+                         evidenceScope='discovery-before-snapshot-not-packed-byte-proof')
+                def line(n):
+                    return json.dumps(self.row(gyroStatusAdmissionV1=n,sampleTickMs=n*1000)).encode()+b'\n'
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',manifest)
+                    z.writestr('log-export-availability.json',json.dumps(doc))
+                    z.writestr(self.SAMPLE,line(6)+line(8))
+                    z.writestr(self.SAMPLE+'.1',line(2)+line(4))
+                with zipfile.ZipFile(path) as z:
+                    writer=(37,self.BIRTH)
+                    queue=capture_queue_snapshot(z,writer,op)
+                    sd=neptune_receipt_join(z,writer,4000,NeptuneImuFootprint(),queue=queue)
+                ar=audit_zip(path,{'baseEvents':[]})
+                result=verify_neptune_streams(dict(archives=[ar],neptuneStreamReplayVersion=3),[path])
+                handoff=dict(laneAssessmentV1=dict(memberReads='reported-complete'))
+                capture_diagnostics(handoff,dict(inputIndex=0,archiveSha256=ar['zipSha256']),
+                    dict(archiveIntegrity=dict(state='verified'),neptuneStreams=dict(result,replayVersion=3)))
+                quick=intake_receipt(path,neptune_status=True)['neptuneStatusIntakeV1']
+                for v in (quick,sd,handoff):
+                    self.assertEqual(v['gyroStatusAdmissionsV1']['interiorMissing'],1)
+                    self.assertEqual(v['gyroAdmissionQueueV1'],sd['gyroAdmissionQueueV1'])
+                view=sd['gyroAdmissionQueueV1']['lastGateOffV1']
+                self.assertEqual((view['ordinal'],view['state']),(off,expected))
+                if expected=='retained':
+                    self.assertEqual(view['row']['rawLineSha256'],hashlib.sha256(line(off)).hexdigest())
+                if off in (3,5,7):
+                    self.assertEqual([view[k]['ordinal'] for k in ('before','after')],[off-1,off+1])
+                    self.assertEqual(view['after']['rawLineSha256'],hashlib.sha256(line(off+1)).hexdigest())
 
     def test_gyro_admission_queue_boundary_is_asymmetric_and_writer_bound(self):
         from verify_log_decision_summary import verify_neptune_streams
@@ -6523,6 +6624,36 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
                 self.assertEqual(ref['rawLineSha256'],hashlib.sha256(raw).hexdigest())
                 self.assertFalse(view['partial'])
 
+    def test_deck_frame_clock_capture_relations_require_same_row(self):
+        from verify_log_decision_summary import verify_periodic_sample_counts
+        def frame(start,end,capture=80,**changes):
+            source=dict(powerGeneration=1,topologyGeneration=3,readAttemptSequence=1,
+                        live=True,inputSource='neptune-hid',snapshotKnown=True,readContextStable=True,
+                        admittedMask=0,neptuneReadV1=[2,capture,4,0],readStartedTick=start)
+            if end is not None:
+                source['readCompletedTick']=end
+            row=dict(self.row(),event='input-host-frame-evidence',pid=37,source=source,
+                     hostActive=True,powerGeneration=1,observedTick=110,formatVersion=2,diagnosticOnly=True,
+                     diagnosticRecoveryReoffer=False,snapshotReason='periodic',frameScopeSchema=1)
+            return json.dumps(dict(row,**changes)).encode()+b'\n'
+        equal=frame(80,None,frameCopiesV1=1)
+        rows=[frame(80,None),equal,frame(80,80),frame(79,81),frame(81,82),frame(77,78),
+              frame(80,80,True),frame(80,80,writerPid=38),frame(80,80,observedTick=401)]
+        with fixture_directory() as folder:
+            path=Path(folder)/'capture-clock.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                z.writestr('virtual-gamepad-frames.log',b''.join(rows))
+            ar=audit_zip(path,{'baseEvents':[]})
+            result=verify_periodic_sample_counts(dict(archives=[ar],periodicSampleProjectionVersion=4),[path])
+            frames=result['virtualFrameSnapshotsV1'][ar['zipSha256']]
+            relation=frames['neptuneReadClockV1']['captureRelationV1']
+            self.assertEqual(relation['byLane'],{'dedicatedFrame':{'both-equal-capture':2,
+                'capture-in-nonzero-window':1,'capture-before-window':1,'capture-after-window':1,
+                'clock-invalid':1,'capture-key-invalid':1}})
+            ref=relation['firstByState']['dedicatedFrame']['both-equal-capture']
+            self.assertEqual((ref['line'],ref['rawLineSha256']),(2,hashlib.sha256(equal).hexdigest()))
+
     def test_deck_frame_clock_without_status_imu_or_read_marker(self):
         from verify_log_decision_summary import verify_periodic_sample_counts
         from build_joint_log_handoff import capture_diagnostics
@@ -6551,6 +6682,8 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
             view=frames['neptuneReadClockV1']
             self.assertTrue(view['partial'])
             self.assertEqual(view['byLane'],dict(eventFileFrame=dict(restored=1),dedicatedFrame=dict(ageMismatch=1)))
+            self.assertEqual(view['captureRelationV1']['byLane'],{
+                'eventFileFrame':{'capture-key-unreported':1},'dedicatedFrame':{'capture-key-unreported':1}})
             ref=view['firstByState']['eventFileFrame']['restored']
             self.assertEqual(ref['rawLineSha256'],hashlib.sha256(raw).hexdigest())
 
@@ -7006,6 +7139,30 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
             return dict(writer,kind='controller-family-imu',family='neptune-hid',
                         powerGeneration=1,rawGeneration=2,capturedAt=80,t=t,sampleAgeMs=10,
                         neptuneRevSeqV1=[4,seq],g=dict(x=1,y=2,z=3),dps=dict(x=x,y=5,z=6))
+        from ai_log_reader import capture_volume_key,controller_motion_key
+        from verify_log_decision_summary import NeptuneMatchedCapture
+        from steamdeck_field_fixture import read_input
+        def observed(value):
+            return dict(sample(8,0),hcMatrixCandidate=dict(motionCapability=dict(controllerSampleObserved=value)))
+        for value,expected,flag in [(False,'conflictingFlags','conflict'),(1,'invalid','invalid-flags'),
+                                    (None,'invalid','invalid-flags')]:
+            bad=observed(value)
+            self.assertEqual(controller_motion_key(bad),expected)
+            self.assertEqual(capture_volume_key(bad,'export-writer',400)[3],flag)
+            for variants in ([bad,observed(True)],[observed(True),bad],[sample(8,0),bad],[bad,sample(8,0)]):
+                evidence=NeptuneMatchedCapture(400)
+                with zipfile.ZipFile(io.BytesIO(),'w') as z:
+                    for name,row in zip(('input-capture.jsonl.prev','input-capture.jsonl'),variants):
+                        data=json.dumps(row).encode()+b'\n'
+                        z.writestr(name,data)
+                        evidence.controller_rows(name,data,[(1,row)],('37',self.BIRTH))
+                    with self.assertRaisesRegex(ValueError,'conflicting controller motion sample'):
+                        read_input(z,(37,self.BIRTH),400,backlog={})
+                result=evidence.controller_result(False)
+                self.assertEqual(result['bySample'],{'conflictingSample':1})
+                first=result['firstByOutcomeV1']['conflictingSample']
+                self.assertNotEqual(first['rawLineSha256'],first['otherSampleV1']['rawLineSha256'])
+        self.assertEqual(controller_motion_key(observed(True)),controller_motion_key(sample(8,0)))
         legacy=sample(8,0)
         del legacy['controllerMotion']['seqV1']
         from verify_log_decision_summary import NeptuneMatchedCapture
@@ -7029,7 +7186,8 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
                 z.writestr('YeManCC-export-manifest.txt',self.manifest())
                 z.writestr('input-capture.jsonl.prev','\r\n'.join(map(json.dumps,[
                     sample(1,0),sample(2,1),sample(3,2),sample(4,False),sample(5,3),sample(6,4),
-                    sample(7,0),legacy,sample(9,2,401),dict(sample(10,0),writerPid=38)])))
+                    sample(7,0),legacy,sample(9,2,401),dict(sample(10,0),writerPid=38),
+                    dict(observed(False),busTick=11),dict(observed(1),busTick=12)])))
                 z.writestr('input-capture.jsonl','\n'.join(map(json.dumps,[
                     sample(1,0),sample(7,1),sample(8,0),cap(0),cap(1,101),cap(3),cap(3,x=2),
                     cap(4,x=True),dict(cap(2),writerPid=38),dict(cap(0,115),sampleAgeMs=20),
@@ -7039,7 +7197,10 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
             result=verify_neptune_streams(report,[path])
             self.assertEqual(result['state'],'verified')
             view=result['controllerSamplesV1'][ar['zipSha256']]
-            self.assertEqual(view['physical'],dict(markedRows=11,afterExportStart=1))
+            self.assertEqual(view['physical'],dict(markedRows=13,afterExportStart=1))
+            for reason in ('invalid','conflictingFlags'):
+                self.assertNotIn('captureRowsV1',view['firstByOutcomeV1'][reason])
+                self.assertNotIn('sequenceContext',view['firstByOutcomeV1'][reason])
             read=view['readClockV1']
             self.assertEqual(read['rows'],dict(sameReadLogLater=1,otherReadTickOnly=1))
             self.assertEqual(read['firstByRelation']['sameReadLogLater']['imu']['captureLogTick'],105)
@@ -7047,7 +7208,7 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
             self.assertEqual(view['firstByOutcomeV1']['matchedWithAxes']['captureRowsV1'][0]['captureLogTick'],99)
             self.assertEqual(view['duplicateRows'],1)
             self.assertEqual(view['bySample'],dict(matchedWithAxes=1,axesOnlyLater=1,noRetainedKey=1,
-                invalidSequence=1,conflictingAxes=1,invalidAxes=1,conflictingSample=2))
+                invalidSequence=1,conflictingAxes=1,invalidAxes=1,conflictingSample=2,conflictingFlags=1,invalid=1))
             refs=view['firstByOutcomeV1']
             self.assertEqual(refs['noRetainedKey']['sequenceContext'],'otherOnly')
             self.assertNotIn('captureRowsV1',refs['noRetainedKey'])
@@ -7235,6 +7396,67 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
             view=result['statusMatchTimingV1'][ar['zipSha256']]['frameReadCoverageV1']
             self.assertEqual(view['statusRows'],{'before':dict(dedicatedFrame=1,sourceKeyConflict=1,invalidSourceKey=3)})
             self.assertEqual(view['singleFrameImuKeysV1'],{'before':dict(same=1,different=1,invalid=3)})
+            self.assertEqual(view['sameReadCaptureV1']['byPeriod'],{'before':{'noRetainedKey':1}})
+            for tag,t,expected in [('exact',390,'matchedWithAxes'),('later',395,'axesOnlyLater'),
+                                   ('after',401,'captureOnlyAfterStart'),('other',390,'noRetainedKey'),
+                                   ('partial',390,None),('repeated',390,None),('multiple',390,None),
+                                   ('equal',390,'matchedWithAxes'),('startConflict',390,None),
+                                   ('endConflict',390,None),('badTicks',390,None),
+                                   ('cross-selection',390,None),('cross-after',390,'matchedWithAxes'),
+                                   ('cross-other',390,'matchedWithAxes'),('cross-false',390,'matchedWithAxes'),
+                                   ('cross-self',390,None),('cross-self-invalid',390,None),('cross-self-different',390,None)]:
+                joined=Path(folder)/('joined-'+tag+'.zip')
+                capture=dict(kind='controller-family-imu',family='neptune-hid',writerPid=37,
+                    writerProcessCreation100ns=self.BIRTH,powerGeneration=1,rawGeneration=2,
+                    capturedAt=80,t=t,sampleAgeMs=t-80,neptuneRevSeqV1=[4,2 if tag=='other' else 1],
+                    dps=dict(x=1,y=2,z=3),g=dict(x=4,y=5,z=6))
+                raw=(json.dumps(capture)+'\n').encode()
+                with zipfile.ZipFile(joined,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                    selected=status(1)
+                    if tag.startswith('cross-self'):
+                        selected['neptuneNoSampleReadV1']={'cross-self-invalid':False,
+                            'cross-self-different':[1,3,2]}.get(tag,[1,3,1])
+                    elif tag.startswith('cross-'):
+                        other=dict(status(1),neptuneSampleCurrent=False,neptuneReceiptV1=None,
+                            neptuneSelectionV1='motion-unobserved',neptuneNoSampleReadV1=[1,3,1])
+                        if tag=='cross-after':other['sampleTickMs']=401
+                        if tag=='cross-other':other['writerPid']=38
+                        if tag=='cross-false':other['neptuneNoSampleReadV1']=[1,3,True]
+                        z.writestr(self.SAMPLE+'.1',json.dumps(other))
+                    observed=frames[0]
+                    ticks={'equal':[389,389],'startConflict':[388,389],
+                           'endConflict':[389,390],'badTicks':[389,True]}.get(tag)
+                    if ticks:
+                        selected['neptuneReceiptV1']['busTicksV1']=ticks
+                        observed=dict(observed,frameCopiesV1=1,source=dict(observed['source'],
+                                      readStartedTick=389,readCompletionAgeMs=10))
+                    z.writestr(self.SAMPLE,(json.dumps(selected)+'\n')*(2 if tag=='repeated' else 1))
+                    z.writestr('virtual-gamepad-frames.log',(json.dumps(observed)+'\n')*(2 if tag=='multiple' else 1))
+                    z.writestr('input-capture.jsonl',raw+(b'{' if tag=='partial' else b''))
+                ar2=audit_zip(joined,{'baseEvents':[]})
+                proof=verify_neptune_streams(dict(archives=[ar2],neptuneStreamReplayVersion=3),[joined])
+                read=proof['statusMatchTimingV1'][ar2['zipSha256']]['frameReadCoverageV1']
+                if tag=='cross-selection' or tag.startswith('cross-self'):
+                    self.assertEqual(read['statusRows'],{'before':{'selectionConflict':1}},tag)
+                    refs=read['examplesByPeriodV1']['before']['selectionConflict']['statuses']
+                    self.assertEqual(len(refs),2 if tag=='cross-selection' else 1)
+                    if tag=='cross-selection':
+                        self.assertEqual([r['member'] for r in refs],[self.SAMPLE,self.SAMPLE+'.1'])
+                if ticks and expected is None:
+                    reason='invalidStatusClock' if tag=='badTicks' else 'readClockConflict'
+                    self.assertEqual(read['statusRows'],{'before':{reason:1}},tag)
+                    self.assertEqual(read['readClockV1']['byLane'],{'dedicatedFrame':{'restored':1}})
+                if expected is None:
+                    self.assertNotIn('sameReadCaptureV1',read,tag)
+                    continue
+                joined_view=read['sameReadCaptureV1']
+                self.assertEqual(joined_view['byPeriod'],{'before':{expected:1}},tag)
+                if tag=='exact':
+                    ref=joined_view['firstByOutcome']['matchedWithAxes']
+                    self.assertEqual(ref['capture']['rawLineSha256'],hashlib.sha256(raw).hexdigest())
+                    self.assertEqual(ref['status']['sampleTickMs'],390)
+                    self.assertEqual(ref['frame']['member'],'virtual-gamepad-frames.log')
             for outcome,line in [('dedicatedFrame',1),('sourceKeyConflict',2),('invalidSourceKey',3)]:
                 ex=view['examplesByPeriodV1']['before'][outcome]
                 self.assertEqual((ex['statuses'][0]['line'],ex['frames'][0]['line']),(line,line))
@@ -7285,6 +7507,32 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
             self.assertEqual(clock['byLane']['dedicatedFrame'],dict(restored=2,inline=2,invalidCopies=2,
                 outOfOrder=2,ageMismatch=2,invalidTicks=1,unreported=1))
             self.assertEqual(clock['firstByState']['dedicatedFrame']['ageMismatch']['line'],6)
+            omitted=Path(folder)/'frame-read-omitted.zip'
+            reasons=['no-revision','motion-unobserved','no-tick','after-observation','private',[],None,'no-tick','no-tick']
+            with zipfile.ZipFile(omitted,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                items=[]
+                for i,reason in enumerate(reasons,1):
+                    sample=frame(i)
+                    sample['source'].update(admittedMask=0,neptuneReadOmissionV1=reason)
+                    if i==8: sample['source']['neptuneReadV1']=[2,80,4,1]
+                    if i==9: sample['source']['admittedMask']=False
+                    items.append(sample)
+                z.writestr(self.SAMPLE,'\n'.join(json.dumps(status(i)) for i in range(1,10)))
+                z.writestr('virtual-gamepad-frames.log','\n'.join(map(json.dumps,items)))
+            ar=audit_zip(omitted,{'baseEvents':[]})
+            result=verify_neptune_streams(dict(archives=[ar],neptuneStreamReplayVersion=3),[omitted])
+            view=result['statusMatchTimingV1'][ar['zipSha256']]['frameReadCoverageV1']
+            self.assertEqual(view['statusRows'],{'before':dict(sourceKeyOmitted=4,invalidSourceKey=5)})
+            self.assertNotIn('sameReadCaptureV1',view)
+            self.assertNotIn('private',json.dumps(view))
+            from verify_log_decision_summary import verify_periodic_sample_counts
+            observed=verify_periodic_sample_counts(dict(archives=[ar],periodicSampleProjectionVersion=4),[omitted])
+            clock=observed['virtualFrameSnapshotsV1'][ar['zipSha256']]['neptuneReadClockV1']
+            expected={'omitted:'+r:1 for r in reasons[:4]}
+            expected['capture-key-invalid']=5
+            self.assertEqual(clock['captureRelationV1']['byLane']['dedicatedFrame'],expected)
+            self.assertEqual(clock['captureRelationV1']['firstByState']['dedicatedFrame']['omitted:no-tick']['line'],3)
             rotated=Path(folder)/'frame-read-rotated.zip'
             with zipfile.ZipFile(rotated,'x') as z:
                 z.writestr('YeManCC-export-manifest.txt',self.manifest())
@@ -7325,7 +7573,14 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
         with fixture_directory() as folder:
             for tag,data,expected in [('ok',lines([imu(-0.0)]),'same'),
                     ('conflict',lines([imu(-0.0),imu(0.0)]),'not-compared'),
+                    ('mixed-tail',lines([imu(-0.0),imu(0.0),imu(1)]).rstrip(),'not-compared'),
                     ('late',lines([imu(-0.0,401)]),'not-compared'),
+                    ('missing',lines([dict(imu(1),rawGeneration=3)]),'not-compared'),
+                    ('absent',None,'not-compared'),
+                    ('empty',b'','not-compared'),
+                    ('rotation',b'','same'),
+                    ('invalid',lines([imu(True)]),'not-compared'),
+                    ('empty-key',lines([{k:v for k,v in imu(1).items() if k not in ('g','dps')}]),'not-compared'),
                     ('tail',lines([imu(-0.0)]).rstrip(),'not-compared')]:
                 path=Path(folder)/(tag+'.zip')
                 with zipfile.ZipFile(path,'x') as z:
@@ -7333,7 +7588,10 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
                     z.writestr('log-export-availability.json',json.dumps(dict(
                         exportOperation=json.loads(self.manifest().split('exportOperation=')[1]))))
                     z.writestr(self.SAMPLE,lines(statuses))
-                    z.writestr(name,data)
+                    if data is not None:
+                        z.writestr(name,data)
+                    if tag=='rotation':
+                        z.writestr(name+'.prev',lines([imu(-0.0)]))
                 sd={}
                 with zipfile.ZipFile(path) as z:
                     read_input(z,(37,self.BIRTH),400,backlog=sd)
@@ -7349,7 +7607,26 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
                 quick=intake_receipt(path,neptune_status=True,capture_volume=True)
                 first=quick['neptuneStatusIntakeV1']['members'][self.SAMPLE]['exportWriterGroups'][0]['processorInputV1']
                 joined=sd['neptuneReceiptJoin']['processorInputsV1']
+                reasons={'invalid-status-axes':1}
+                if tag not in ('ok','rotation'):
+                    reasons[{'late':'only-after-start','conflict':'conflicting-axes','tail':'partial',
+                             'absent':'no-capture-carrier','empty':'empty-capture-carrier',
+                             'mixed-tail':'partial','missing':'no-retained-key','invalid':'invalid-axes','empty-key':'key-without-axes'}[tag]]=2
+                for report in (joined,view['processorInputsV1'],quick['neptuneStatusIntakeV1']['processorInputsV1']):
+                    blocked=report['notComparedByReasonV1']
+                    self.assertEqual({k:v['rows'] for k,v in blocked.items()},reasons)
+                    for reason,detail in blocked.items():
+                        line=3 if reason=='invalid-status-axes' else 1
+                        self.assertEqual(detail['first']['status']['line'],line)
+                        self.assertEqual(detail['first']['status']['rawLineSha256'],
+                                         hashlib.sha256(lines([statuses[line-1]])).hexdigest())
                 examples=view['notReadyExamples']['before']
+                if tag in ('absent','empty','missing'):
+                    state={'absent':'no-capture-carrier','empty':'empty-capture-carrier',
+                           'missing':'no-retained-key'}[tag]
+                    self.assertEqual(examples[0]['captureState'],state)
+                    witness=quick['neptuneStatusIntakeV1']['members'][self.SAMPLE]['exportWriterGroups'][0]
+                    self.assertEqual(witness['processorImuMatchV1']['state'],state)
                 self.assertEqual(examples[0]['processorInputV1'],first)
                 self.assertEqual(joined['examples'][0]['processorInputV1'],first)
                 self.assertEqual(first['captureComparison'],expected)
@@ -7405,6 +7682,8 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
                 self.assertEqual(len(view['notReadyExamples']['before']),4)
                 for report in (view['processorInputsV1'],sd['neptuneReceiptJoin']['processorInputsV1']):
                     self.assertEqual(report['comparisons'],{'same':4,'different':2,'not-compared':1})
+                    blocked=report['notComparedByReasonV1']['invalid-status-axes']
+                    self.assertEqual((blocked['rows'],blocked['first']['status']['line']),(1,7))
                     first=report['firstDifferenceV1']
                     self.assertEqual(first['status']['line'],5)
                     self.assertEqual(first['status']['rawLineSha256'],hashlib.sha256(line(395,-0.0)).hexdigest())
@@ -7433,9 +7712,14 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
                     z.writestr(self.SAMPLE,json.dumps(status)+'\n')
                     z.writestr(name,json.dumps(imu)+'\n')
                     z.writestr(rotation,data)
+                if tag=='truncated':
+                    from steamdeck_field_fixture import read_input
+                    with zipfile.ZipFile(path) as z, self.assertRaises(json.JSONDecodeError):
+                        read_input(z,(37,self.BIRTH),400,backlog={})
                 ar=audit_zip(path,{'baseEvents':[]})
                 result=verify_neptune_streams(dict(archives=[ar],neptuneStreamReplayVersion=3),[path])
                 view=result['statusMatchTimingV1'][ar['zipSha256']]['processorReadinessV1']
+                self.assertEqual(view['processorInputsV1']['notComparedByReasonV1']['partial']['rows'],1)
                 example=view['notReadyExamples']['before'][0]
                 self.assertEqual(example['captureState'],'partial',tag)
                 self.assertNotIn('sequenceContext',example)
@@ -7829,6 +8113,41 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
             report['neptuneStreamReplayVersion']=2
             self.assertNotIn('neutralPlanBySelectionV1',verify_neptune_streams(report,[path]))
 
+    def test_neptune_alias_counts_only_for_lane_and_admission_gaps(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        base=self.row(sourceFamily='neptune-hid',neptuneSampleCurrent=False,
+                      neptuneSelectionV1='context-unstable',motionEnabled=True,hostAlive=True,
+                      sampleTickMs=100,gyroStatusAdmissionV1=1)
+        alias=dict(base,event=None,kind='gyro-status-second',sampleTickMs=200,
+                   gyroStatusAdmissionV1=2,neptuneSelectionV1='motion-unobserved')
+        last=dict(base,sampleTickMs=300,gyroStatusAdmissionV1=3)
+        with fixture_directory() as folder:
+            path=Path(folder)/'alias.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                z.writestr(self.SAMPLE,''.join(json.dumps(r)+'\n' for r in (base,alias,last)))
+                z.writestr(self.SAMPLE+'.1',json.dumps(dict(alias,kind=None,type='gyro-status-second'))+'\n')
+            ar=audit_zip(path,{'baseEvents':[]})
+            files={f['file']:f for f in ar['files']}
+            current,old=files[self.SAMPLE],files[self.SAMPLE+'.1']
+            self.assertEqual(current['gyroStatusAliasesV1'],dict(rows=1,firstLine=2))
+            admission=ar['commonEvidence']['gyroStatusAdmissionsV1']
+            self.assertEqual(admission['state'],'incomplete-carriers')
+            self.assertEqual(admission['coverage']['aliasStatusRows'],2)
+            self.assertEqual(current['gyroSampleLaneEvidence']['exportWriterExampleLines']['periodic-sample'],[1,2,3])
+            for key in ('gyroNeptuneEvidenceV1','gyroSampleCadenceEvidence','gyroReceiptAgeEvidence'):
+                self.assertNotIn(key,old)
+            cadence=current['gyroSampleCadenceEvidence']
+            self.assertEqual(cadence['tickStates'],{'reported-tick':2})
+            self.assertFalse(cadence['writerGroups'][0]['pairCounts'])
+            view=verify_neptune_streams(dict(archives=[ar],neptuneStreamReplayVersion=3),[path])
+            self.assertEqual(view['state'],'verified')
+            self.assertEqual(view['selectionByConditionV1'][ar['zipSha256']],
+                             {'enabled-host-alive':{'context-unstable':2}})
+            old['gyroNeptuneEvidenceV1']=current['gyroNeptuneEvidenceV1']
+            replay=verify_neptune_streams(dict(archives=[ar],neptuneStreamReplayVersion=3),[path])
+            self.assertNotIn('selectionByConditionV1',replay)
+
     def test_neptune_selection_reasons_bound_to_same_status_flags(self):
         from verify_log_decision_summary import verify_neptune_streams
         from build_joint_log_handoff import capture_diagnostics
@@ -7871,6 +8190,36 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
             member=next(m for m in ar['files'] if m['file']==self.SAMPLE)
             member['gyroNeptuneEvidenceV1']['byWriter']['export-writer']['selectionByConditionV1']={}
             self.assertNotIn('selectionByConditionV1',verify_neptune_streams(report,[path]))
+
+    def test_neptune_windows_view_cannot_join_or_supply_sensor_progress(self):
+        from steamdeck_field_fixture import neptune_receipt_join,NeptuneImuFootprint
+        from ai_log_reader import gyro_route_conflict
+        capture=dict(kind='controller-family-imu',family='neptune-hid',writerPid=37,
+                     writerProcessCreation100ns=self.BIRTH,powerGeneration=1,rawGeneration=2,
+                     capturedAt=80,t=100,sampleAgeMs=19,neptuneRevSeqV1=[4,0])
+        receipt=dict(sequence=0,revision=4,powerGeneration=1,rawGeneration=2,capturedTickMs=80,ageMs=20)
+        base=self.row(sourceFamily='neptune-hid',neptuneSampleCurrent=True,sampleTickMs=100,
+                      neptuneReceiptV1=receipt,gyroReceiptAgeMs=4,accelReceiptAgeMs=2,windowsView=None)
+        view=dict(schema=1,route='default')
+        bad=dict(base,windowsView=view)
+        self.assertEqual(self.audit([('input-capture.jsonl',[capture]),(self.SAMPLE,[bad])],
+                                    neptune=True)['matchedKeys'],0)
+        self.assertEqual(self.audit([('input-capture.jsonl',[capture]),(self.SAMPLE,[base])],
+                                    neptune=True)['matchedKeys'],1)
+        for fields in (dict(neptuneSampleCurrent=True),dict(neptuneReceiptV1={}),dict(sourceFamily='neptune-hid'),
+                       dict(neptuneSelectionV1='motion-unobserved'),
+                       dict(sequenceScopeV1='windows-counters-only;neptuneReceiptV1-for-selected-sample')):
+            self.assertTrue(gyro_route_conflict(dict(windowsView=view,**fields)))
+        with fixture_directory() as folder:
+            path=Path(folder)/'dual-route.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                z.writestr(self.SAMPLE,json.dumps(bad)+'\n')
+            with zipfile.ZipFile(path) as z:
+                self.assertEqual(neptune_receipt_join(z,(37,self.BIRTH),400,NeptuneImuFootprint())['invalidRows'],1)
+            f=next(f for f in audit_zip(path,{'baseEvents':[]})['files'] if f['file']==self.SAMPLE)
+            self.assertEqual(f['gyroSampleCadenceEvidence']['tickStates'],{'route-conflict':1})
+            self.assertEqual(f['gyroReceiptAgeEvidence']['unclassifiedRows'],{'route-conflict':1})
 
     def test_neptune_conflicting_selection_cannot_join_retained_report(self):
         capture = dict(kind='controller-family-imu',family='neptune-hid',writerPid=37,
@@ -8000,6 +8349,15 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
                         modeTransportSleepInspectExtraSlices=2,modeTransportSleepOperationAtBusy='sleep.inspect')
             live=json.dumps(mode).encode()+b'\r\n'
             unrelated=json.dumps(dict(mode,processPid=38,pid=37,modeReadPath='private')).encode()+b'\n'
+            check=dict(event='connection-check',scope='steam-menu-completion',source='ymcc-quick-access',
+                       diagnosticSchema=2,processPid=37,writerProcessCreation100ns=self.BIRTH,
+                       attempted=True,connectionRequested=False,readReusedHealthy=True,
+                       readSlotWaitMs=0,readCoalesced=False,readInFlight=False)
+            probes=[check,dict(check,processPid=38,pid=37,connectionRequested=True),
+                    dict(event='connection-check',scope='qam-open',source='probe-result',attempted=False,
+                         connectionRequested=False,diagnosticSchema=2,processPid=37,writerProcessCreation100ns=self.BIRTH),
+                    dict(check,source='private',diagnosticSchema=True),dict(check,scope='frontend-boot')]
+            probe_bytes=b''.join(json.dumps(r).encode()+b'\n' for r in probes)
             stop=dict(event='bootstrap-watch',diagnosticSchema=2,scope='loader-stop',processPid=37,
                       writerProcessCreation100ns=self.BIRTH,pid=38,loaderBirth100ns='777',rawError='private')
             started=json.dumps(dict(stop,bootstrapStage='loader-stop-started')).encode()+b'\r\n'
@@ -8007,7 +8365,7 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
                 loaderStopExitKnown=False,loaderStopRootExited=True,loaderStopExitQueryErrorV1=5)).encode()+b'\n'
             with zipfile.ZipFile(path,'x') as z:
                 z.writestr('YeManCC-export-manifest.txt',self.manifest())
-                z.writestr('decky-sidebar.log',live+b'\n'.join(json.dumps(r).encode() for r in rows))
+                z.writestr('decky-sidebar.log',live+probe_bytes+b'\n'.join(json.dumps(r).encode() for r in rows))
                 z.writestr('decky-sidebar.log.1',json.dumps(dict(known,requestedOnV1=True)))
                 z.writestr('decky-sidebar.log.prev',b'bad\n[]\n'+unrelated+live[:-2])
                 z.writestr('decky-sidebar.log.previous',live)
@@ -8047,6 +8405,17 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
             self.assertNotIn('deckyLoaderV1',project())
             entry['archiveSha256']=ar['zipSha256']
             modes=project()['deckyModeReadVolumeV1']['members']
+            checks=modes['decky-sidebar.log']['menuConnectionChecksV1']['groups']
+            self.assertEqual(sum(g['rows'] for g in checks),4)
+            by_key={(g['reportedWriter'],g['source']):g for g in checks}
+            own=by_key['export-writer','ymcc-quick-access']
+            self.assertEqual(own['outcomes'],{'reported-healthy-reuse':1})
+            self.assertEqual(own['slotEligibilityV1'],{'states':{'healthy-reuse':1},'byFlags':{}})
+            self.assertEqual(own['first']['byteOffset'],len(live))
+            self.assertEqual(by_key['other-writer','ymcc-quick-access']['outcomes'],{'conflicting-reuse':1})
+            self.assertFalse(by_key['other-writer','ymcc-quick-access']['slotEligibilityV1']['byFlags'])
+            self.assertIn(('writer-unresolved','unqualified'),by_key)
+            self.assertEqual(by_key['export-writer','probe-result']['outcomes'],{'not-attempted':1})
             self.assertNotIn('private',json.dumps(modes))
             self.assertNotIn('nested/decky-sidebar.log',modes)
             self.assertEqual(modes['decky-sidebar.log.previous'],dict(state='ambiguous-or-noncanonical'))
@@ -8068,6 +8437,8 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
             from measure_log_zip_delta import measure_snapshot
             for member in measure_snapshot(path,['decky-sidebar.log','decky-sidebar.log.prev'])['members']:
                 self.assertEqual(member['deckyModeReadVolumeV1']['groups'],modes[member['member']]['groups'])
+                self.assertEqual(member['deckyModeReadVolumeV1'].get('menuConnectionChecksV1'),
+                                 modes[member['member']].get('menuConnectionChecksV1'))
             ar['commonEvidence']['runningNativeBuildV1']={'state':'tampered'}
             refused=verify_audited_zip_inputs(dict(archives=[ar]),[path])
             self.assertNotIn('deckyModeReadReplayV1',refused)
@@ -8357,6 +8728,9 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
                  'invalid-report-key':2,'invalid-clock-or-generation':1,'other-or-unknown-family':1})
             self.assertEqual(sum(v['bytes'] for v in states.values()),sum(map(len,raw)))
             self.assertEqual(states['keyed-packed']['first']['line'],3)
+            self.assertEqual(states['keyed-packed']['packingV1'],
+                dict(representedOffers=34,extraCopies=31,rowsByCopies={'16':2,'2':1}))
+            self.assertTrue(all('packingV1' not in v for k,v in states.items() if k!='keyed-packed'))
             self.assertNotIn('private',json.dumps(physical))
             hit,=view['sharedSamplePrefixesV1']
             suffix,=hit['remainingVolumeV1']['physicalVolumeV1']['groups']
@@ -8364,6 +8738,294 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
             self.assertEqual(quick['captureVolumeIntakeV1']['members'][name]['groups'],[suffix])
             self.assertEqual(suffix['imuIdentityV1']['keyed-packed']['first']['line'],4)
             self.assertEqual(suffix['imuIdentityV1']['keyed-packed']['rows'],2)
+            self.assertEqual(suffix['imuIdentityV1']['keyed-packed']['packingV1'],
+                dict(representedOffers=18,extraCopies=16,rowsByCopies={'16':1,'2':1}))
+            from route_log_field_returns import broadcast_summary
+            self.assertIn('2 行共代表 18 次入队请求，其中折叠重复 16 次',broadcast_summary(quick)['message'])
+            self.assertNotIn('入队请求',broadcast_summary(quick,brief=True)['message'])
+            old_group,=quick['captureVolumeIntakeV1']['members'][name]['groups']
+            del old_group['imuIdentityV1']['keyed-packed']['packingV1']
+            self.assertNotIn('入队请求',broadcast_summary(quick)['message'])
+
+    def test_capture_volume_imu_late_row_vs_capture_clock(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        from steamdeck_field_fixture import read_input
+        from route_log_field_returns import intake_receipt,broadcast_summary
+        name='input-capture.jsonl'
+        base=dict(kind='controller-family-imu',family='neptune-hid',writerPid=37,
+                  writerProcessCreation100ns=self.BIRTH,powerGeneration=1,rawGeneration=2,
+                  capturedAt=399,t=410,sampleAgeMs=1,neptuneRevSeqV1=[7,0])
+        records=[base,dict(base,capturedAt=400,neptuneCopiesV1=3),dict(base,capturedAt=401),base,
+                 dict(base,capturedAt=411),dict(base,capturedAt=True),dict(base,family='other')]
+        raw=[json.dumps(r).encode()+b'\r\n' for r in records]
+        with fixture_directory() as folder:
+            paths=[];archives=[]
+            for i,data in enumerate((raw[:1],raw)):
+                path=Path(folder)/f'tick-split-{i}.zip'
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                    z.writestr('log-export-availability.json',json.dumps(dict(
+                        exportOperation=json.loads(self.manifest().split('exportOperation=')[1]))))
+                    z.writestr(name,b''.join(data))
+                paths.append(path)
+                archives.append(audit_zip(path,{'baseEvents':[]}))
+            sd={}
+            with zipfile.ZipFile(paths[-1]) as z:
+                read_input(z,(37,self.BIRTH),400,backlog=sd)
+            result=verify_neptune_streams(dict(archives=archives,neptuneStreamReplayVersion=3),paths)
+            view=result['captureVolumeByArchiveV1'][archives[-1]['zipSha256']]
+            physical=view['members'][name]['physicalVolumeV1']
+            self.assertEqual(physical,sd['memberFootprints'][name]['physicalVolumeV1'])
+            hit,=view['sharedSamplePrefixesV1']
+            quick=intake_receipt(paths[-1],previous=paths[0],capture_volume=True)
+            suffix=hit['remainingVolumeV1']['physicalVolumeV1']['groups']
+            self.assertIn('早于开始 1、与开始同刻 1、晚于开始 1、时钟或代次无效 2',broadcast_summary(quick)['message'])
+            self.assertNotIn('采集时间',broadcast_summary(quick,brief=True)['message'])
+            self.assertEqual(suffix,quick['captureVolumeIntakeV1']['members'][name]['groups'])
+            for i,groups in enumerate((physical['groups'],suffix)):
+                group,=groups
+                cut=group['capturedAtVsExportStartV1']
+                self.assertEqual({k:v['rows'] for k,v in cut.items()},
+                                 {'before':2-i,'tied':1,'after':1,'invalid-clock-or-generation':2})
+                self.assertEqual(cut['before']['first']['line'],4 if i else 1)
+                self.assertEqual(sum(v['bytes'] for v in cut.values()),sum(map(len,raw[i:-1])))
+                self.assertEqual(group['imuIdentityV1']['keyed']['rows'],3-i)
+                self.assertEqual(group['imuIdentityV1']['keyed']['first']['line'],3 if i else 1)
+                self.assertEqual(group['imuIdentityV1']['keyed-packed']['packingV1']['extraCopies'],2)
+                self.assertEqual(cut['tied']['rows'],1)
+
+    def test_capture_packed_clock_partition_survives_prefix_and_mixed_copies(self):
+        from unittest.mock import patch
+        from route_log_field_returns import intake_receipt,broadcast_summary
+        from verify_log_decision_summary import verify_neptune_streams
+        from steamdeck_field_fixture import read_input
+        name='input-capture.jsonl'
+        base=dict(kind='controller-family-imu',family='neptune-hid',writerPid=37,
+                  writerProcessCreation100ns=self.BIRTH,powerGeneration=1,rawGeneration=2,
+                  t=410,sampleAgeMs=1,neptuneRevSeqV1=[7,0])
+        rows=[dict(base,capturedAt=t,neptuneCopiesV1=n) for t,n in
+              [(399,16),(400,3),(401,2),(399,4),(401,2),(399,5),(411,8),(400,17)]]
+        rows.extend([dict(base,capturedAt=399),dict(rows[0],writerPid=38),dict(rows[0],t=400)])
+        raw=[json.dumps(r).encode()+b'\r\n' for r in rows]
+        with fixture_directory() as folder:
+            paths=[];archives=[]
+            for i,data in enumerate((raw[:1],raw)):
+                path=Path(folder)/f'packed-clock-{i}.zip'
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                    z.writestr('log-export-availability.json',json.dumps(dict(
+                        exportOperation=json.loads(self.manifest().split('exportOperation=')[1]))))
+                    z.writestr(name,b''.join(data))
+                paths.append(path)
+                archives.append(audit_zip(path,{'baseEvents':[]}))
+            sd={}
+            with zipfile.ZipFile(path) as z:
+                read_input(z,(37,self.BIRTH),400,backlog=sd)
+            replay=verify_neptune_streams(dict(archives=archives,neptuneStreamReplayVersion=3),paths)
+            view=replay['captureVolumeByArchiveV1'][archives[-1]['zipSha256']]
+            whole=view['members'][name]['physicalVolumeV1']
+            self.assertEqual(whole,sd['memberFootprints'][name]['physicalVolumeV1'])
+            hit,=view['sharedSamplePrefixesV1']
+            suffix=hit['remainingVolumeV1']['physicalVolumeV1']['groups']
+            quick=intake_receipt(path,previous=paths[0],capture_volume=True)
+            self.assertEqual(suffix,quick['captureVolumeIntakeV1']['members'][name]['groups'])
+            for i,groups in enumerate((whole['groups'],suffix)):
+                for g in groups:
+                    packed=g['imuIdentityV1']['keyed-packed']
+                    if g['tickVsExportStart']!='after':
+                        self.assertNotIn('packedCaptureClockV1',packed)
+                        continue
+                    clocks=packed['packedCaptureClockV1']
+                    self.assertEqual(clocks['before']['rowsByCopies'],
+                                     {'4':1,'5':1} if i else {'16':1,'4':1,'5':1})
+                    self.assertEqual(clocks['after']['rowsByCopies'],{'2':2})
+                    self.assertEqual({k:v['representedOffers'] for k,v in clocks.items()},
+                                     dict(before=9 if i else 25,tied=3,after=4))
+                    self.assertEqual(clocks['before']['first']['line'],4 if i else 1)
+                    for field in ('rows','bytes','representedOffers','extraCopies'):
+                        self.assertEqual(sum(v[field] for v in clocks.values()),
+                                         (packed if field in ('rows','bytes') else packed['packingV1'])[field])
+                    self.assertEqual(packed['bytes'],sum(map(len,raw[i:6])))
+            message=broadcast_summary(quick)['message']
+            self.assertIn('6 行共代表 32 次入队请求，其中折叠重复 26 次',message)
+            self.assertIn('拆分入队请求：早于开始 9、与开始同刻 3、晚于开始 4',message)
+            self.assertNotIn('入队请求',broadcast_summary(quick,brief=True)['message'])
+            after,=[g for g in quick['captureVolumeIntakeV1']['members'][name]['groups']
+                    if g['tickVsExportStart']=='after']
+            part=after['imuIdentityV1']['keyed-packed']
+            before=part['packedCaptureClockV1']['before']
+            tied=part['packedCaptureClockV1']['tied']
+            # A balanced reassignment keeps the grand total and both row
+            # bounds valid, but contradicts the run sizes in the source.
+            with patch.dict(before,representedOffers=8,extraCopies=6), patch.dict(tied,representedOffers=4,extraCopies=3):
+                self.assertNotIn('拆分入队请求',broadcast_summary(quick)['message'])
+            with patch.dict(before,rowsByCopies={'3':1,'6':1}):
+                self.assertNotIn('拆分入队请求',broadcast_summary(quick)['message'])
+            with patch.dict(before,rowsByCopies={'4':True,'5':1}):
+                self.assertNotIn('拆分入队请求',broadcast_summary(quick)['message'])
+            with patch.dict(before):
+                del before['rowsByCopies']
+                self.assertNotIn('拆分入队请求',broadcast_summary(quick)['message'])
+                self.assertIn('32 次入队请求',broadcast_summary(quick)['message'])
+            for field,value in [('representedOffers',10),('rows',True),('extraCopies',0),('bytes',1)]:
+                with patch.dict(before,{field:value}):
+                    self.assertNotIn('拆分入队请求',broadcast_summary(quick)['message'])
+            del part['packedCaptureClockV1']
+            self.assertNotIn('拆分入队请求',broadcast_summary(quick)['message'])
+            self.assertIn('32 次入队请求',broadcast_summary(quick)['message'])
+            part['packingV1']['rowsByCopies']['2']=True
+            self.assertNotIn('入队请求',broadcast_summary(quick)['message'])
+
+    def test_capture_selector_route_is_not_observed_input_or_output(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        from steamdeck_field_fixture import read_input
+        from route_log_field_returns import intake_receipt
+        from measure_log_zip_delta import measure_snapshot
+        name='input-capture.jsonl'
+        cap=dict(schema=1,sourceRoute='controller-specific',controllerSampleObserved=False,
+                 virtualOutputProven=False,physicalAcceptanceVerified=False,modelSelectorBound=False)
+        base=dict(kind='hc-motion-selector-receipt',writerPid=37,writerProcessCreation100ns=self.BIRTH,
+                  t=300,powerGeneration=2,sensorBindingGeneration=0,hcSelectorResolved=False,
+                  providerBindingProven=False,hostOutputAdmitted=False,motionCapability=cap,dmiProduct='private')
+        rows=[base,dict(base,motionCapability=dict(cap,sourceRoute='windows-sensors',modelSelectorBound=True)),
+              dict(base,hostOutputAdmitted=True),dict(base,motionCapability=dict(cap,controllerSampleObserved=True)),
+              dict(base,powerGeneration=True),dict(base,motionCapability=dict(cap,sourceRoute=['private'])),
+              dict(base,writerPid=38),{k:v for k,v in base.items() if k!='motionCapability'},
+              dict(base,powerGeneration=3,sensorBindingGeneration=2),
+              dict(base,writerProcessCreation100ns='private',powerGeneration=4)]
+        raw=[json.dumps(r).encode()+b'\r\n' for r in rows]
+        with fixture_directory() as folder:
+            paths=[]
+            for i,data in enumerate((raw[0],b''.join(raw))):
+                path=Path(folder)/f'selector-{i}.zip'
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                    z.writestr('log-export-availability.json',json.dumps(dict(
+                        exportOperation=json.loads(self.manifest().split('exportOperation=')[1]))))
+                    z.writestr(name,data)
+                paths.append(path)
+            sd={}
+            with zipfile.ZipFile(path) as z:
+                read_input(z,(37,self.BIRTH),400,backlog=sd)
+            ar=audit_zip(path,{'baseEvents':[]})
+            replay=verify_neptune_streams(dict(archives=[ar],neptuneStreamReplayVersion=3),[path])
+            physical=replay['captureVolumeByArchiveV1'][ar['zipSha256']]['members'][name]['physicalVolumeV1']
+            self.assertEqual(physical,sd['memberFootprints'][name]['physicalVolumeV1'])
+            self.assertEqual(physical,measure_snapshot(path,[name])['members'][0]['physicalVolumeV1'])
+            quick=intake_receipt(path,previous=paths[0],capture_volume=True)['captureVolumeIntakeV1']['members'][name]
+            self.assertNotIn('private',json.dumps([physical,quick]))
+            self.assertEqual(sum(g['rows'] for g in quick['groups']),9)
+            groups=quick['exportWriterSelectorsV1']
+            self.assertEqual(sum(g['rows'] for g in groups),8)
+            self.assertEqual({g['first']['line']:g['selectorStateV1'] for g in groups},
+                             {1:'reported',2:'reported',3:'conflict',5:'invalid',6:'unrecognized-route',8:'incomplete',9:'reported'})
+            first,=[g for g in groups if g['region']=='prefix']
+            self.assertEqual(first['selectorRouteV1'],'controller-specific')
+            self.assertEqual(first['first']['rawLineSha256'],hashlib.sha256(raw[0]).hexdigest())
+            identity=dict(writerPid=37,writerProcessCreation100ns=self.BIRTH,powerGeneration=2,sensorBindingGeneration=0)
+            self.assertEqual(first['first']['selectorContextV1'],identity)
+            refs={g['first']['line']:g['first'] for g in quick['groups']}
+            self.assertEqual(refs[9]['selectorContextV1'],dict(identity,powerGeneration=3,sensorBindingGeneration=2))
+            self.assertEqual(refs[7]['selectorContextV1'],dict(identity,writerPid=38))
+            self.assertNotIn('selectorContextV1',refs[10])
+            self.assertNotIn('selectorContextV1',refs[5])
+            self.assertNotIn('private',json.dumps(quick))
+            pair=measure_snapshot(paths[-1],[name])['members'][0]['physicalVolumeV1']
+            merged,=[g for g in pair['groups'] if g['first']['line']==1]
+            self.assertEqual(merged['rows'],2)
+            self.assertEqual(merged['first']['selectorContextV1'],identity)
+            different=merged['firstDistinctContextV1']
+            self.assertEqual(different,refs[9])
+            self.assertNotIn('firstValidContextV1',merged)
+            self.assertFalse(any('firstDistinctContextV1' in g for g in groups))
+
+    def test_capture_controller_edge_raw_slots_are_not_admitted_slots(self):
+        from ai_log_reader import capture_volume_key,capture_volume_add
+        groups={}
+        edge=dict(rawMask=3,previousAdmittedMask=0,admittedMask=1,live=True,cacheChanged=True)
+        wake=dict(kind='controller-wake',reason='xinput-connect',slots=[0,1],t=10)
+        sleep=dict(kind='controller-sleep',reason='xinput-disconnect',t=12)
+        cases=[(wake,'legacy','unknown'),
+               (dict(wake,controllerEdgeV1=edge),'masks-differ','changed'),
+               (dict(wake,controllerEdgeV1=dict(edge,admittedMask=0)),'live-without-admitted-slot','changed'),
+               (dict(wake,controllerEdgeV1=dict(edge,rawMask=True)),'invalid','unknown'),
+               (dict(wake,controllerEdgeV1=edge,slots=[False,1]),'conflict','unknown'),
+               (dict(wake,controllerEdgeV1=edge,slots=[0]),'conflict','unknown'),
+               (dict(sleep,controllerEdgeV1=edge),'conflict','unknown'),
+               (dict(sleep,controllerEdgeV1=dict(rawMask=2,previousAdmittedMask=1,admittedMask=0,
+                    live=False,cacheChanged=False)),'raw-present-no-admission','unchanged')]
+        for i,(row,state,cache) in enumerate(cases,1):
+            key=capture_volume_key(row,'export-writer',11)
+            capture_volume_add(groups,key,'input-capture.jsonl',i,0,json.dumps(row).encode()+b'\n')
+            self.assertEqual(groups[key]['controllerEdgeStateV1'],state)
+            self.assertEqual(groups[key]['controllerCacheV1'],cache)
+        self.assertEqual(sum(g['rows'] for g in groups.values()),len(cases))
+
+    def test_capture_edge_mask_stage_requires_current_subsets(self):
+        from ai_log_reader import capture_volume_key
+        edge=dict(rawMask=7,previousAdmittedMask=0,admittedMask=1,live=True,cacheChanged=False)
+        wake=dict(kind='controller-wake',reason='xinput-connect',slots=[0,1,2],t=10)
+        for physical,current,expected in [(7,7,'unchanged'),(7,1,'admission-filtered'),
+                (1,1,'identity-filtered'),(3,1,'both-filtered'),(2,1,'conflict'),
+                (9,1,'conflict'),(False,1,'invalid'),(16,1,'invalid'),(7,8,'unverified')]:
+            row=dict(wake,controllerEdgeV1=dict(edge,physicalMaskV1=physical,admittedMask=current))
+            key=capture_volume_key(row,'export-writer',11)
+            self.assertEqual(key[5],expected)
+            if current==8:
+                self.assertEqual(key[3],'conflict')
+        sleep=dict(kind='controller-sleep',reason='xinput-disconnect',t=11,
+                   controllerEdgeV1=dict(edge,rawMask=2,previousAdmittedMask=8,physicalMaskV1=0,
+                                         admittedMask=0,live=False))
+        self.assertEqual(capture_volume_key(sleep,'export-writer',12)[5],'identity-filtered')
+
+    def test_capture_windows_pair_notice_separate_from_samples_and_prefix(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        from steamdeck_field_fixture import read_input
+        from route_log_field_returns import intake_receipt
+        from measure_log_zip_delta import measure_snapshot
+        name='input-capture.jsonl'
+        base=dict(kind='sample-pair-unproven',writerPid=37,writerProcessCreation100ns=self.BIRTH,
+                  t=390,reason='physical-input-not-live',sourceLive=False,windowsSensorViewCurrent=True,
+                  gyro=True,accel=True,sameProvider=True,sameBindingGeneration=True,
+                  currentBindingGeneration=True,activeBindingGeneration=9,selectorBound=True,safeZero=True)
+        rows=[base,dict(base,sourceLive=True),dict(base,sourceLive=0),
+              dict(base,reason='sensor-provider-mismatch',sameProvider=False),
+              dict(base,reason=['private']),dict(base,reason='motion-runtime-disabled'),
+              {k:v for k,v in base.items() if k!='sourceLive'},dict(base,writerPid=38),
+              dict(base,reason='motion-runtime-disabled',motionRuntimeEnabledV1=False),
+              dict(base,reason='motion-runtime-disabled',motionRuntimeEnabledV1=True),
+              dict(base,motionRuntimeEnabledV1=False),dict(base,motionRuntimeEnabledV1=0)]
+        raw=[json.dumps(r).encode()+b'\r\n' for r in rows]
+        with fixture_directory() as folder:
+            paths=[]
+            for i,data in enumerate((raw[0],b''.join(raw))):
+                path=Path(folder)/f'pair-notice-{i}.zip'
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                    z.writestr('log-export-availability.json',json.dumps(dict(
+                        exportOperation=json.loads(self.manifest().split('exportOperation=')[1]))))
+                    z.writestr(name,data)
+                paths.append(path)
+            sd={}
+            with zipfile.ZipFile(path) as z:
+                read_input(z,(37,self.BIRTH),400,backlog=sd)
+            ar=audit_zip(path,{'baseEvents':[]})
+            replay=verify_neptune_streams(dict(archives=[ar],neptuneStreamReplayVersion=3),[path])
+            physical=replay['captureVolumeByArchiveV1'][ar['zipSha256']]['members'][name]['physicalVolumeV1']
+            self.assertEqual(physical,sd['memberFootprints'][name]['physicalVolumeV1'])
+            self.assertEqual(physical,measure_snapshot(path,[name])['members'][0]['physicalVolumeV1'])
+            self.assertNotIn('private',json.dumps(physical))
+            quick=intake_receipt(path,previous=paths[0],capture_volume=True)['captureVolumeIntakeV1']['members'][name]
+            notices=quick['exportWriterPairNoticesV1']
+            self.assertEqual(sum(g['rows'] for g in quick['groups']),11)
+            self.assertEqual({g['first']['line']:g['pairReasonCheckV1'] for g in notices},
+                {1:'consistent',2:'conflict',3:'invalid',4:'conflict',5:'unrecognized',
+                 6:'runtime-switch-unreported',7:'incomplete',9:'consistent',10:'conflict',11:'conflict',12:'invalid'})
+            self.assertEqual({g['first']['line']:g['runtimeSwitchV1'] for g in notices if g['first']['line']>=9},
+                             {9:'off',10:'on',11:'off',12:'invalid'})
+            first,=[g for g in notices if g['region']=='prefix']
+            self.assertEqual(first['first']['rawLineSha256'],hashlib.sha256(raw[0]).hexdigest())
+            self.assertEqual(first['pairReasonV1'],'physical-input-not-live')
 
     def test_capture_volume_admission_owner_is_not_inferred_from_switches(self):
         from verify_log_decision_summary import verify_neptune_streams
@@ -8373,6 +9035,12 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
                   t=399,motionAdmissionRouteV1='neptune-snapshot',pairProven=False,
                   motionActionEnabled=True,targetGyroEnabled=True,motionEnabled=True)
         rows=[base]+[dict(base,triggerOwner=v) for v in ('ymcc','steam','steam',None,['private'])]
+        observation=dict(powerGeneration=3,sensorBindingGeneration=0)
+        rows[0].update(observation)
+        rows[1]['selectorObservationV1']=dict(observation,powerGeneration=True)
+        rows[2]['selectorObservationV1']=dict(observation,private='private')
+        rows[3]['selectorObservationV1']=dict(observation,powerGeneration=4)
+        rows[4]['selectorObservationV1']=[]
         raw=[json.dumps(r).encode()+b'\n' for r in rows]
         with fixture_directory() as folder:
             path=Path(folder)/'trigger-owner.zip'
@@ -8390,6 +9058,14 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
             self.assertEqual({k:g['rows'] for k,g in groups.items()},
                              {'unreported':1,'ymcc':1,'steam':2,'invalid':2})
             self.assertEqual(groups['steam']['first']['line'],3)
+            self.assertEqual(groups['steam']['first']['selectorContextV1'],
+                             dict(observation,writerPid=37,writerProcessCreation100ns=self.BIRTH))
+            changed=groups['steam']['firstDistinctContextV1']
+            self.assertEqual((changed['line'],changed['byteOffset'],changed['rawLineSha256']),
+                             (4,sum(map(len,raw[:3])),hashlib.sha256(raw[3]).hexdigest()))
+            self.assertEqual(changed['selectorContextV1']['powerGeneration'],4)
+            for owner in ('unreported','ymcc','invalid'):
+                self.assertNotIn('selectorContextV1',groups[owner]['first'])
             self.assertEqual(groups['ymcc']['first']['rawLineSha256'],hashlib.sha256(raw[1]).hexdigest())
             self.assertNotIn('private',json.dumps(physical))
 
@@ -8492,11 +9168,16 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
         from build_joint_log_handoff import capture_diagnostics
         with fixture_directory() as folder:
             paths=[];archives=[];seen={};sd=[]
-            def add(n,tick,count,last,birth=self.BIRTH,stage='stream-write',legacy=False):
+            def add(n,tick,count,last,birth=self.BIRTH,stage='stream-write',legacy=False,marker=None):
                 manifest=self.manifest(ordinal=str(n),id=f'37-400-{n}',writerProcessCreation100ns=birth)
                 op=json.loads(manifest.split('exportOperation=')[1])
                 doc=AuditTests.capture_failure_receipt()
                 doc['exportOperation']=op
+                if marker:
+                    from log_lane_audit import RUNNING_NATIVE_SCOPE,NATIVE_BUILD_MARKER
+                    doc['runningNativeBuild']=dict(schemaVersion=1,evidenceScope=RUNNING_NATIVE_SCOPE,
+                        markerKnown=True,compiledMarker=NATIVE_BUILD_MARKER+marker*64,
+                        writerPid=37,writerProcessCreation100ns=birth)
                 io=doc['inputCaptureLogFailureEvidence']
                 counts=dict.fromkeys(io['countsByStage'],0)
                 counts['stream-write']=count
@@ -8547,6 +9228,18 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
             self.assertEqual(sd[1]['additionalObservations'],0)
             self.assertEqual((sd[5]['previousOrdinal'],sd[5]['delta']['stream-write']),(2,2))
             self.assertEqual((sd[7]['previousOrdinal'],sd[7]['additionalObservations']),(6,1))
+            add(13,530,5,510,marker='a')
+            add(14,540,6,520,marker='b')
+            report=dict(archives=archives,neptuneStreamReplayVersion=3)
+            replay=verify_neptune_streams(report,paths)
+            self.assertEqual(replay['state'],'verified')
+            windows={w['inputIndex']:w['progress'] for w in replay['captureIoWindowsV1']}
+            self.assertNotIn(8,windows)
+            self.assertEqual(windows[9]['comparison'],'initial')
+            for i in (0,1,12,13):
+                self.assertEqual(windows[i]['comparison'],'running-marker-conflict')
+                self.assertIsNone(windows[i]['delta'])
+                self.assertNotIn('additionalObservations',windows[i])
 
     def test_capture_io_handoff_replays_receipt_without_queue_or_birth_backfill(self):
         from verify_log_decision_summary import verify_neptune_streams
@@ -8805,9 +9498,10 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
         a=json.dumps(base).encode()+b'\n'
         b=json.dumps(dict(base,dropped=7)).encode()+b'\r\n'
         rotations=[('input-capture.jsonl',a+a),('input-capture.jsonl.prev',b)]
+        tail=[rotations[0],(rotations[1][0],b.rstrip())]
         expected=None
         with fixture_directory() as folder:
-            for i,order in enumerate((rotations,rotations[::-1])):
+            for i,order in enumerate((rotations,rotations[::-1],tail,tail[::-1])):
                 path=Path(folder)/f'notice-conflict-{i}.zip'
                 op=json.loads(self.manifest().split('exportOperation=')[1])
                 with zipfile.ZipFile(path,'x') as z:
@@ -8824,6 +9518,16 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
                 capture_diagnostics(row,dict(inputIndex=0,archiveSha256=ar['zipSha256']),
                     dict(archiveIntegrity=dict(state='verified'),neptuneStreams=dict(result,replayVersion=3)))
                 quick=intake_receipt(path,capture_volume=True)['captureVolumeIntakeV1']['noticeBatchesV1']
+                for window in (sd['noticeWindowV1'],row['captureQueueNoticesV1']['noticeWindowV1']):
+                    if i<2:
+                        self.assertNotIn('completeLinesOnlyV1',window)
+                    else:
+                        self.assertEqual(window['evictionBatchV1']['state'],'inconsistent')
+                        self.assertEqual(window['completeLinesOnlyV1']['evictionBatchV1'],quick)
+                        self.assertNotIn('conflictEvidenceV1',quick)
+                        self.assertEqual(quick['rows']['repeated'],1)
+                if i>=2:
+                    continue
                 for v in (sd['noticeWindowV1']['evictionBatchV1'],quick,
                           row['captureQueueNoticesV1']['noticeWindowV1']['evictionBatchV1']):
                     self.assertEqual(v['rows'],dict(disputed=1,conflict=1,repeated=1))
@@ -9062,6 +9766,7 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
                                            queuedRowsRemoved=0,takenRowsSkipped=0,takenDropNoticesSkipped=0)
                     q['contextEvictionsClearedV1']=int(n>=5)
                     q['gyroStatusDueV1']=int(n>=5)
+                    q['gyroLastGateOffOrdinalV1']=int(n>=5)
                     from log_lane_audit import CAPTURE_DRAIN_FAILURE_KEYS
                     q['drainFailuresV1']=dict.fromkeys(CAPTURE_DRAIN_FAILURE_KEYS,0)
                 with zipfile.ZipFile(path,'x') as z:
@@ -9096,6 +9801,10 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
             self.assertEqual(progress[5]['gyroStatusDueV1']['previousOrdinal'],3)
             self.assertEqual(progress[5]['gyroStatusDueV1']['delta'],dict(admissions=1))
             self.assertEqual(progress[6]['gyroStatusDueV1']['comparison'],'initial')
+            self.assertEqual(progress[5]['gyroGateObservationV1']['comparison'],'higher-than-previous-due')
+            self.assertEqual(progress[5]['gyroGateObservationV1']['previousOrdinal'],3)
+            self.assertEqual(progress[6]['gyroGateObservationV1']['comparison'],'initial')
+            self.assertNotIn('gyroGateObservationV1',progress[4])
             clear_key='contextEvictionsClearedV1'
             self.assertNotIn(clear_key,progress[1])
             self.assertNotIn(clear_key,progress[4])
@@ -17024,6 +17733,34 @@ class SummonSelectionDefaultsTests(unittest.TestCase):
 
 
 class ScreenMenuOriginTests(unittest.TestCase):
+    def test_screen_standalone_pairing_partitions_reported_writer(self):
+        event='screen-standalone-special'
+        op=dict(schema=1,id='37-400-1',writerPid=37,writerProcessCreation100ns='123',
+                ordinal='1',startedTickMs='400',scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        common=dict(event=event,pid=37,writerProcessCreation100ns='123',action=2,
+                    virtual=False,generation=1,requestId=1,signal='none')
+        q=dict(common,phase='queued',queueAccepted=True)
+        done=dict(common,phase='completed',status='steam-menu-unavailable')
+        rows=[dict(done,writerProcessCreation100ns='124'),q,dict(q,pid=38),dict(done,pid=38),
+              dict(done,pid=True),dict(q,requestId=False),dict(done,requestId=2),dict(q,requestId=2)]
+        with fixture_directory() as folder:
+            path=Path(folder)/'screen-writers.zip'
+            with zipfile.ZipFile(path,'w') as z:
+                z.writestr('YeManCC-export-manifest.txt','processId=37\nexportOperation='+json.dumps(op)+'\n')
+                z.writestr('native-lifecycle.log',b''.join(json.dumps(r).encode()+b'\r\n' for r in rows))
+            report=audit_zip(path,{'baseEvents':[event]})
+        view=next(f for f in report['files'] if f['file']=='native-lifecycle.log')['screenStandaloneLaneCoverage']
+        groups=view['byReportedWriterV1']
+        own=groups['export-writer']
+        self.assertEqual(own['states']['unverified-receipt'],1)
+        self.assertEqual(own['requestCoverage']['requestsByState'],{'accepted-queue-only':1,'paired-receipts':1})
+        self.assertEqual(own['requestCoverage']['pairedTerminalBeforeQueue'],1)
+        self.assertEqual(own['requestCoverage']['pairedNonAcceptedExamples'][0]['queueLine'],8)
+        self.assertEqual(groups['same-pid-other-birth']['requestCoverage']['requestsByState'],{'terminal-only':1})
+        self.assertEqual(groups['other-writer']['requestCoverage']['requestsByState'],{'paired-receipts':1})
+        self.assertEqual(groups['writer-unresolved']['requestCoverage']['receiptsWithoutWriterIdentity'],1)
+        self.assertEqual(sum(sum(g['states'].values()) for g in groups.values()),len(rows))
+
     def test_paired_qam_unavailable_stages_preserve_missing_empty_and_conflicting_fields(self):
         from log_lane_audit import screen_standalone_request_coverage
 

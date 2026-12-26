@@ -16,6 +16,20 @@ export function pinMotionProcessorBuild(out,program,debug=false) {
   return pinBuild(out,program,names);
 }
 
+export function pinInputFrameBuild(out) {
+  return pinBuild(out,'fixture',['fixture.obj']);
+}
+
+export function pinColdReturnBuild(out) {
+  return pinBuild(out,'ColdExecutionFixture',['fixture.obj']);
+}
+
+export function pinMotionConsumerBuild(out) {
+  const files=['consumer.obj'];
+  if(fs.lstatSync(path.join(out,'consumer.pdb'),{throwIfNoEntry:false}))files.push('consumer.pdb');
+  return pinBuild(out,'consumer',files);
+}
+
 export function pinEarlyStartBuild(out) {
   return pinBuild(out,'consumer',['consumer.obj']);
 }

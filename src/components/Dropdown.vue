@@ -13,6 +13,7 @@ export interface DropdownOption {
   disabled?: boolean;
   /** Optional visual grouping; headers are never selectable or gamepad targets. */
   group?: string;
+  groupNumber?: number;
 }
 
 const props = defineProps<{
@@ -121,7 +122,7 @@ function getMenuWidth(triggerWidth: number, scale: number): number {
 
   for (const option of props.options) {
     const selected = option.value === props.modelValue;
-    let width = measureOptionText(uiText(option.label), optionFont, selected ? 600 : 400);
+    let width = measureOptionText((option.groupNumber ? option.groupNumber + ". " : "") + uiText(option.label), optionFont, selected ? 600 : 400);
     if (option.sub) {
       width += subGap + measureOptionText(uiText(option.sub), optionFont, 400);
     }
@@ -499,7 +500,7 @@ function onGpNav(e: Event) {
             @click="select(i, captureKeyFeedbackActivationPower($event), ($event.currentTarget as HTMLElement).parentElement)"
           >
             <span class="dd-opt-label">
-              {{ o.label }}
+              <span v-if="o.groupNumber" aria-hidden="true">{{ o.groupNumber }}. </span>{{ o.label }}
               <span v-if="o.sub" class="dd-opt-sub">{{ o.sub }}</span>
             </span>
             <svg v-if="o.value === modelValue" class="dd-check" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">

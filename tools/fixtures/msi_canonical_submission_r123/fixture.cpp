@@ -11,6 +11,7 @@
 #include "json.hpp"
 #include "controller_hid_source_lane.h"
 #include "neptune_gamepad.h"
+#include "sony_dual_surface.h"
 #include "input_frame_submission.h"
 #include "touch_haptic_dispatch.h"
 #include "game_feedback_receipt.h"
@@ -74,9 +75,16 @@ static MsiSampleGate g_msiSampleGate;
 enum class YmccFamily { MsiClaw,ValveSteamDeck };
 static struct {YmccFamily family=YmccFamily::MsiClaw;} g_machineIdentity;
 namespace ymcc::neptune_source {
+@@DECK_TRIGGERS@@
 @@DECK_SAMPLE@@
 template<class... Args> static Sample read(Args&&...){throw std::logic_error("unexpected Deck read in MSI fixture");}
 }
+// MSI-only fixture: these independent routes must remain inactive.
+namespace ymcc::sonydual {
+struct Frame { XINPUT_GAMEPAD pad{}; Surface surface{}; uint64_t revision{},tick{}; };
+static bool read(Frame&){throw std::logic_error("unexpected Sony read in MSI fixture");}
+}
+static std::atomic<unsigned long long> g_inputHostEpochMirror{0};
 @@CAPTURE_TYPE@@
 // Feedback routing is outside this source-publication proof; no output backend runs.
 static void inputCaptureStampFeedbackSourceLocked(InputCaptureGamepadSnapshot& sample,ymcc::capabilities::controller::InputBinding){sample.feedbackSource={};}
@@ -119,6 +127,8 @@ static void readState(){
  [[maybe_unused]] const bool discoveryPass=false;
 @@READ_BEGIN@@
 @@READ_LOCALS@@
+ const bool deckVirtual=false,rogGuideOwned=false;
+ const bool dualVirtual=false; // Isolated MSI route, no Sony virtual owner.
  unsigned admittedMask=0;bool externalPriority=false;
 @@FALLBACK@@
 @@READ_SEQUENCE@@

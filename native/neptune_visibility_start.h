@@ -231,13 +231,21 @@ static void recoverNative(uint64_t power,uint64_t raw,uint64_t intent) {
     appendNativeLifecycleLog("hidhide.neptune-native-reader",{{"bound",bound},{"rawGeneration",raw},
         {"power",power},{"reason","raw-source-missing"},{"visibilityChanged",false}});
 }
+// A late device can arrive after all three cold probes, on the same power.
+// A real arrival or a new output intent grants one coalesced follow-up, not
+// three more scans. Invalidating the resolver cache alone is not an arrival.
+static std::atomic<uint64_t> nativeArrival{0};
+static void arrived() noexcept {nativeArrival.fetch_add(1,std::memory_order_release);}
 struct DiscoveryBudget {
-    uint64_t power{};
+    uint64_t power{},lastArrival{},lastIntent{};
     unsigned attempts{};
-    bool request(uint64_t next,bool missing) {
+    bool request(uint64_t next,bool missing,uint64_t arrival,uint64_t intent) {
         if(!next)return false;
         if(power!=next || !missing){power=next;attempts=0;}
-        if(!missing || attempts>=3)return false;
+        const bool changed=arrival!=lastArrival || intent!=lastIntent;
+        lastArrival=arrival;lastIntent=intent;
+        if(!missing)return false;
+        if(attempts>=3)return changed;
         ++attempts;
         return true;
     }
@@ -245,9 +253,20 @@ struct DiscoveryBudget {
 static void checkNative() {
     // Serialized 1s BUS statistics boundary, no new timer or per-key probe.
     static DiscoveryBudget budget;
+    static bool retryAdmission=false;
     const auto power=currentPowerGeneration();
-    if(!budget.request(power,!work && nativeAvailable()))return;
-    const uint64_t raw=g_hidResolveCacheGeneration.load(),intent=g_inputHostVirtualIntentRevision.load();
-    (void)gamepadSerialSubmitCurrentPower([=]{recoverNative(power,raw,intent);});
+    // The serial worker rejects a live Host. Do not spend the OFF edge
+    // against a predecessor which has not even released the reader yet.
+    if(!power || g_inputHostEpochMirror.load(std::memory_order_acquire))return;
+    const uint64_t intent=g_inputHostVirtualIntentRevision.load();
+    const bool missing=!work && nativeAvailable();
+    const bool due=budget.request(power,missing,nativeArrival.load(std::memory_order_acquire),intent);
+    const bool retry=retryAdmission;
+    retryAdmission=false;
+    if(!due && !(retry && missing))return;
+    const uint64_t raw=g_hidResolveCacheGeneration.load();
+    // A rejected queue submission is not a scan. Allow one later boundary
+    // to submit fresh context; no stored callback or unbounded retry loop.
+    if(!gamepadSerialSubmitCurrentPower([=]{recoverNative(power,raw,intent);}))retryAdmission=due;
 }
 } // namespace neptuneVisibility

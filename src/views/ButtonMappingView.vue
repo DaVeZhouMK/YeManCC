@@ -417,8 +417,15 @@ const showPhysicalDeck = computed(() => physicalDeck.value &&
 const outputNeedsSteam = (value: string) => needsSteam(value) && !(physicalDeck.value && value === 'steamdeck');
 const directDeck = computed(() => physicalDeck.value && !displayTargetEnabled.value &&
   displayPersona.value === 'disabled' && snapshot.value?.gyroMotion.activePreset === 'steam');
-const channelStatus = computed<VirtualOutputPresentation>(() => directDeck.value && virtualOutputStatus.value.text === '虚拟手柄-未开启'
-  ? {tone:'off',text:'内置直连',detail:'Steam Deck 真机手柄'} : virtualOutputStatus.value);
+const channelStatus = computed<VirtualOutputPresentation>(() => {
+  const status = virtualOutputStatus.value;
+  if (status.text !== '虚拟手柄-未开启') return status;
+  if (directDeck.value) return {tone:'off',text:'内置直连',detail:'Steam Deck 真机手柄'};
+  // A running Steam process and a local XInput frame are not visibility receipts.
+  if (onLocalPad.value && rogOffer.value && !setupSnapshot.value.hidHideUnsupportedVersion)
+    return {tone:'warning',text:'虚拟手柄-已关闭，内置手柄仍隐藏',detail:'请检查上方的 HidHide 提示。'};
+  return status;
+});
 const selectedOutput = computed(() => showPhysicalDeck.value ? 'steamdeck' : displayPersona.value);
 const linkEnabled = computed(() => snapshot.value?.gyroMotion.virtualPadLink !== false);
 function toggleLink(event: MouseEvent) {
@@ -687,14 +694,14 @@ function onPersona(value: string | number, event: MouseEvent): void {
 // hide requires its own deliberate action and a matching native offer.
 const rogOffer = ref(0), rogRepairBusy = ref(false), rogRepairNote = ref('');
 const rogVisibilityHint = ref('');
-// Native offers use a monotonically increasing Host epoch. A missing offer
-// clears the display but must not erase knowledge of a newer or settled Host.
+// Native offer IDs increase across inventory changes, wake and Host replacement.
+// A missing offer clears the display, not the newest or settled ID.
 let newestRogOffer = 0, settledRogOffer = 0;
 // Only the native foreground watch / in-flight refresh pause the action.
 // An empty XInput mask alone is never authority to block a HID repair.
 const rogOwnerBusy = computed(() => rogVisibilityHint.value === 'isolation' || rogVisibilityHint.value === 'refresh');
 const rogRepairHint = computed(() => {
-  if (rogVisibilityHint.value === 'isolation') return '请先关闭上方的“呼出隔离”，等内置手柄重新连接。';
+  if (rogVisibilityHint.value === 'isolation') return '请先关闭“呼出隔离”和“模拟鼠标”，等内置手柄重新连接。';
   if (rogVisibilityHint.value === 'refresh') return '正在归还手柄，刷新结束后即可操作。';
   if (rogVisibilityHint.value === 'no-input') return '暂未读到本机输入。如果刚关闭隔离，请稍候再试。';
   return '';
@@ -719,7 +726,7 @@ async function returnRogVisibility(event: MouseEvent) {
     const result = await invoke<{ok: boolean; reason: string}>('gamepad.rog.returnVisibility',
       { offer, ...power.wire }, { timeoutMs: 15000 });
     if (!current()) return;
-    if (result.ok) {
+    if (result.ok === true && (result.reason === 'exact-game-path-clear' || result.reason === 'already-clear')) {
       settledRogOffer = offer;
       rogOffer.value = 0;
       rogVisibilityHint.value = '';
@@ -730,6 +737,10 @@ async function returnRogVisibility(event: MouseEvent) {
       rogRepairNote.value = '尚未确认原内置手柄，未更改隐藏设置。请等手柄重新连接后再试。';
     } else if (result.reason === 'busy') {
       rogRepairNote.value = '手柄正在切换，请稍后重试。';
+    } else if (result.reason === 'configuration-changed' || result.reason === 'expired') {
+      rogRepairNote.value = '手柄或隐藏名单已变化，未执行旧操作。请重新核对 HidHide 设置。';
+    } else if (result.reason === 'readback-unknown' || result.reason === 'readback-mismatch') {
+      rogRepairNote.value = '未能确认隐藏名单的变化。请再次点击恢复，核对内置手柄是否仍被隐藏。';
     } else {
       rogRepairNote.value = '未能确认解除隐藏。请检查 HidHide 配置及内置手柄连接。';
     }
@@ -949,11 +960,11 @@ function closeShortcutEditor(restoreFocus: boolean): void {
           <strong>{{ environmentNotice.title }}</strong><span class="environment-instructions">{{ environmentNotice.description }}</span>
         </div>
         <div v-if="onLocalPad && rogOffer && !setupSnapshot.hidHideUnsupportedVersion" class="fault-line">
-          <strong>HidHide 仍在隐藏内置手柄</strong>
-          <span>Steam 和游戏可能看不到它。如果其他软件需要这项隐藏，请保留原设置。</span>
+          <strong role="status">内置手柄被隐藏，Steam 和游戏可能找不到手柄</strong>
+          <span>关闭虚拟手柄不会解除这条 HidHide 记录。若不是其他软件有意隐藏，请点下方恢复。</span>
           <span v-if="rogRepairHint" role="status">{{ rogRepairHint }}</span>
           <button type="button" class="rog-repair" :disabled="rogRepairBlocked" @click="returnRogVisibility">
-            {{ rogRepairBusy ? '正在核对…' : '仅解除内置手柄隐藏' }}
+            {{ rogRepairBusy ? '正在核对…' : '恢复内置手柄（仅解除隐藏）' }}
           </button>
         </div>
         <p v-if="onLocalPad && rogRepairNote" class="field-hint" role="status">{{ rogRepairNote }}</p>
@@ -1026,7 +1037,7 @@ function closeShortcutEditor(restoreFocus: boolean): void {
 .persona-actions .persona-btn{flex:1 1 0;min-width:0;min-height:38px;padding:0 8px;border:1px solid rgba(255,255,255,.06);border-radius:8px;background:var(--bg-input);color:var(--text);font-size:11px;font-weight:700;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;white-space:nowrap;transition:background .12s,color .12s,border-color .12s}
 .persona-actions .persona-btn:hover:not(:disabled){color:var(--text)}
 .persona-actions .persona-btn.active{color:var(--accent);border-color:color-mix(in srgb,var(--accent) 45%,transparent);background:color-mix(in srgb,var(--accent) 10%,var(--bg-input))}
-.rog-repair{justify-self:start;margin-top:4px;padding:6px 10px;border:1px solid currentColor;border-radius:var(--radius-ctrl);background:transparent;color:#ffc46b;font:inherit;font-size:12px;cursor:pointer}
+.rog-repair{justify-self:start;margin-top:4px;min-height:36px;padding:6px 12px;border:1px solid currentColor;border-radius:var(--radius-ctrl);background:rgba(244,163,61,.08);color:#ffc46b;font:inherit;font-size:12px;font-weight:600;cursor:pointer}
 .rog-repair:disabled{opacity:.55;cursor:default}
 .rog-repair:not(:disabled):hover{background:rgba(244,163,61,.12)}
 .persona-actions .persona-btn:disabled{opacity:.42;cursor:default}.fault-line{display:grid;gap:3px;margin:-2px 0 9px;padding:8px 9px;border-radius:var(--radius-ctrl)}.fault-line{border:1px solid rgba(244,163,61,.45);background:color-mix(in srgb,#f4a33d 10%,transparent)}.fault-line strong{color:#ffc46b;font-size:11px}.fault-line span{color:var(--text-dim);font-size:10px;line-height:1.45}.bubble-label{display:block;margin:0 0 8px;color:var(--text-dim);font-size:11px;font-weight:700}/* 能力反馈行（2026-09-30）：替换原来的「背键映射常开」说明文字。 */

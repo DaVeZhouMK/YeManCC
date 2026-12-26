@@ -131,6 +131,17 @@ function Get-YmccDeckyInstallIssueKind($Failure) {
 function Add-YmccInstallIssue([string]$Step, $Failure, [switch]$Core) {
     if (!$script:ymccInstallIssues) { $script:ymccInstallIssues=[ordered]@{} }
     $script:ymccInstallIssues[$Step]=1+[int]$script:ymccInstallIssues[$Step]
+    if ($Step -ceq 'stop-residents') {
+        # Never trust or retain executable names or exception text. A failure
+        # here remains diagnostic, not permission to stop additional processes.
+        try {
+            $script:ymccResidentStopKind=switch -CaseSensitive -Regex ([string]$Failure.Exception.Message) {
+                '^unable to verify a resident updater process path: ' { 'identity-unconfirmed'; break }
+                '^resident YeMan runtime process could not be force-closed before update: ' { 'exit-timeout'; break }
+                default { 'unclassified' }
+            }
+        } catch { }
+    }
     if ($Step -cin @('apply-input','plan-decky','apply-decky')) {
         try {
             $kind=Get-YmccDeckyInstallIssueKind $Failure
@@ -871,6 +882,16 @@ function Write-YmccInstallTrace([string]$Outcome='running', $Failure=$null,
         }
         $bytes=[Text.UTF8Encoding]::new($false,$true).GetBytes(($row | ConvertTo-Json -Compress))
         if ($bytes.Length -gt 4096) { return }
+        # Optional, fixed native diagnostics never change journal eligibility.
+        # Preserve the original bounded record even if extra data cannot fit.
+        try {
+            if ($script:ymccTraceSourceV1 -or $script:ymccResidentStopKind) {
+                if ($script:ymccTraceSourceV1) { $row.upgradeV1=$script:ymccTraceSourceV1 }
+                if ($script:ymccResidentStopKind) { $row.residentStopKindV1=$script:ymccResidentStopKind }
+                $extra=[Text.UTF8Encoding]::new($false,$true).GetBytes(($row | ConvertTo-Json -Compress))
+                if ($extra.Length -le 4096) { $bytes=$extra }
+            }
+        } catch { }
         $parent=Split-Path -Parent $recoveryJournal
         Assert-YmccRecoveryAcl $parent
         $path=Resolve-YmccDeckyPath $parent ((Split-Path -Leaf $recoveryJournal)+'.install-trace.json')

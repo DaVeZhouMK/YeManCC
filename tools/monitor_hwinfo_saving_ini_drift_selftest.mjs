@@ -104,11 +104,11 @@ static std::optional<Proof> sharedProof(unsigned, SensorRuntimeCheck* runtime, b
 ${statusBody.replace('proof=sharedProof(', 'proof=fixture::sharedProof(').replace('clockMs()', 'statusClockMs()')}
 
 int run(const char* output) {
-    const std::string inputs = "SensorsSM=1\r\nPresentMon=1\r\nSensorAveragingInterval=0\r\n";
+    const std::string inputs = "SensorsSM=1\r\nPresentMon=0\r\nSensorAveragingInterval=0\r\n";
     const std::string settings = "[Settings]\r\nSensorInterval=3000\r\nSmartScanRate=5000\r\nEcScanRate=5000\r\n";
     const std::string initial = settings + inputs + "RememberPreferences=1\r\n";
     const std::string disabledPrefs = settings + inputs + "RememberPreferences=0\r\n";
-    const std::string equivalent = "[sEtTiNgS]\n presentmon = 1\n sensoraveraginginterval=0\n"
+    const std::string equivalent = "[sEtTiNgS]\n presentmon = 0\n sensoraveraginginterval=0\n"
         "ecscanrate=5000\n rememberpreferences = 1\n sensorssm=1\n smartscanrate=5000\n sensorinterval=3000\n";
     const std::string changedInterval = "[Settings]\r\nSensorInterval=1000\r\nSmartScanRate=1000\r\nEcScanRate=1000\r\n" + inputs;
     const std::string changedEc = "[Settings]\r\nSensorInterval=3000\r\nSmartScanRate=5000\r\nEcScanRate=3000\r\n" + inputs;

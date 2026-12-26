@@ -808,6 +808,9 @@ async function prepareBootSelection(id: BootModeId, document: BootModeDocument, 
 }
 class BootMouseUnavailable extends Error {
 }
+// Native can accept a policy while still waiting for desktop input ownership.
+// That is a readback obligation, not permission to stop/start the backend again.
+class BootMousePending extends BootMouseUnavailable {}
 function assertSteamStartup(observed: Awaited<ReturnType<typeof readBootSteamStartup>>, enabled: boolean): BootConfig {
     if (observed.enabled !== enabled || observed.conflict || !confirmedSteamStartupFile(observed.file, enabled) ||
         enabled &&
@@ -829,6 +832,15 @@ async function bootMouseReply(owner: MouseOwnerCheck, pending: Promise<MouseMode
     if (state.ok && state.reason !== 'power-transition') onApplied?.();
     if (owner.mousePower && (state.reason === 'power-transition' || !owner.mousePower.current()))
         throw new SettingsPowerSuperseded('开机模拟鼠标的电源许可已失效');
+    if (state.superseded) throw Error('模拟鼠标请求已被替换');
+    return state;
+}
+function mousePolicyPending(state: MouseModeState) {
+    return state.pending || state.desktopInputPending || state.reason === 'desktop_exclusive_input_pending' ||
+        state.reason === 'desktop_visibility_return_pending';
+}
+function requireSettledMousePolicy(state: MouseModeState) {
+    if (state.ok && mousePolicyPending(state)) throw new BootMousePending('模拟鼠标等待原生确认');
     return state;
 }
 async function requireBootActionOwner(owner?:MouseOwnerCheck):Promise<void> {
@@ -892,14 +904,14 @@ async function applyMouse(value: BootModeSnapshot['input'], isCurrent: MouseOwne
         throw Error('模拟鼠标所属模式已变化');
     const preset = intent.backend === 'ymcc' && typeof value.desktopMousePreset === 'number' ? value.desktopMousePreset : undefined;
     if (preset !== undefined || intent.policy === 'auto') {
-        const result = await bootMouseReply(isCurrent, setMouseModePolicy(intent.policy, isCurrent.bootContext?.(), undefined, undefined, preset, isCurrent.mousePower), onApplied);
+        const result = requireSettledMousePolicy(await bootMouseReply(isCurrent, setMouseModePolicy(intent.policy, isCurrent.bootContext?.(), undefined, undefined, preset, isCurrent.mousePower), onApplied));
         if (result.controlAllowed === false)
             throw new BootMouseUnavailable(result.error || result.reason || '鼠标提供程序尚未连接');
         if (!result.ok || result.mode !== intent.policy || result.stateKnown === false ||
             intent.backend !== null && result.backend !== intent.backend ||
             preset !== undefined && result.desktopMousePreset !== preset)
             throw Error(result.error || '模拟鼠标策略、后端或模板未确认');
-    } else assertMouseState(await bootMouseReply(isCurrent, setMouseModeEnabled(true, isCurrent.bootContext?.(), isCurrent.mousePower), onApplied), true);
+    } else assertMouseState(requireSettledMousePolicy(await bootMouseReply(isCurrent, setMouseModeEnabled(true, isCurrent.bootContext?.(), isCurrent.mousePower), onApplied)), true);
 }
 async function restoreMouse(value: any, isCurrent: MouseOwnerCheck = () => true) {
     const settings = await readOnce(loadConfirmedBootSettings, '开机模式设置');
@@ -921,7 +933,7 @@ async function restoreMouse(value: any, isCurrent: MouseOwnerCheck = () => true)
     if (!await isCurrent()) throw Error('模拟鼠标所属模式已变化，未恢复旧状态');
     if (value.mousePolicy === 'auto') {
         const preset = typeof value.desktopMousePreset === 'number' ? value.desktopMousePreset : undefined;
-        const result = await bootMouseReply(isCurrent, setMouseModePolicy('auto', isCurrent.bootContext?.(), undefined, undefined, preset, isCurrent.mousePower));
+        const result = requireSettledMousePolicy(await bootMouseReply(isCurrent, setMouseModePolicy('auto', isCurrent.bootContext?.(), undefined, undefined, preset, isCurrent.mousePower)));
         if (result.controlAllowed === false)
             throw new BootMouseUnavailable(result.error || result.reason || '原鼠标提供程序尚未连接');
         if (!result.ok || result.mode !== 'auto' || result.stateKnown === false ||
@@ -965,7 +977,7 @@ export function cancelBootModeDeferredMouse(): void {
     previous?.stop.forEach(stop => stop());
 }
 function deferBootMouse(input: BootModeSnapshot['input'], receipt: BootModeReceipt, generation: number,
-    baseline: BootModeSnapshot, gamepad: UnifiedSettings['gamepad'], onCommitted: (snapshot: BootConfig) => void): void {
+    baseline: BootModeSnapshot, gamepad: UnifiedSettings['gamepad'], onCommitted: (snapshot: BootConfig) => void, awaitingPolicy = false): void {
     cancelBootModeDeferredMouse();
     const preference = savedMousePreference(gamepad);
     const request: DeferredBootMouse = { generation, mode: receipt.mode, input: cloneBootValue(input), receipt, stop: [] };
@@ -984,6 +996,7 @@ function deferBootMouse(input: BootModeSnapshot['input'], receipt: BootModeRecei
     let rejectedPowerKey: string | undefined;
     // Ready may arrive while an old write is still settling in the shared queue.
     let resumePending = false;
+    let readingPolicy = false;
     const wake = (observedPower?: ReturnType<typeof powerAttempt>) => {
         if (!current()) {
             if (deferredMouse === request)
@@ -1031,7 +1044,12 @@ function deferBootMouse(input: BootModeSnapshot['input'], receipt: BootModeRecei
                         cancelBootModeDeferredMouse();
                     return;
                 }
+                readingPolicy = awaitingPolicy;
                 const state = await readOnce(getMouseModeState, '模拟鼠标状态', true, scope);
+                readingPolicy = false;
+                // A newer notification invalidates even a positive sample. Re-read
+                // through the existing serialized owner, never resubmit the policy.
+                if (awaitingPolicy && resumePending) return;
                 // Steam may have masked the physical machine capability during initial capture.
                 const skipDeckMouse = physicalDeckMouseOff(state) && skipsDeckMouse(input);
                 if (!admitted() || (!skipDeckMouse && state.controlAllowed === false) || state.stateKnown === false || state.pending)
@@ -1058,7 +1076,16 @@ function deferBootMouse(input: BootModeSnapshot['input'], receipt: BootModeRecei
                 guarded.bootContext = () => mouseBootContext(verified);
                 guarded.dispatchCurrent = admitted;
                 guarded.mousePower = attemptPower;
-                if (!skipDeckMouse) {
+                if (!skipDeckMouse && awaitingPolicy) {
+                    const intent = bootMouseIntent(input);
+                    const preset = intent?.backend === 'ymcc' ? input.desktopMousePreset : undefined;
+                    if (!intent || state.ok !== true || state.superseded || mousePolicyPending(state) || state.stateKnown !== true ||
+                        // A backend GET can lose the pending reason but retain the
+                        // requested state. A deliberate foreground pause requests OFF.
+                        (state.requestedOn === true && state.on !== true) ||
+                        state.mode !== intent.policy || (intent.backend && state.backend !== intent.backend) ||
+                        (state.desktopMousePreset ?? null) !== (preset ?? null)) return;
+                } else if (!skipDeckMouse) {
                     await applyMouse(input, guarded, scope, () => { mouseApplied = true; });
                     mouseApplied = true;
                 }
@@ -1132,6 +1159,7 @@ function deferBootMouse(input: BootModeSnapshot['input'], receipt: BootModeRecei
                     if (mouseApplied && current()) cancelBootModeDeferredMouse();
                     return;
                 }
+                if (error instanceof BootMousePending) awaitingPolicy = true;
                 if (error instanceof BootMouseUnavailable)
                     return;
                 receipt.pending = receipt.pending.filter(row => row !== MOUSE_WAITING);
@@ -1139,6 +1167,7 @@ function deferBootMouse(input: BootModeSnapshot['input'], receipt: BootModeRecei
                 await finishReceipt();
             }
             finally {
+                readingPolicy = false;
                 attempt = undefined;
                 if (resumePending) {
                     resumePending = false;
@@ -1147,7 +1176,10 @@ function deferBootMouse(input: BootModeSnapshot['input'], receipt: BootModeRecei
             }
         });
     };
-    const wakeFromMouse = () => wake();
+    const wakeFromMouse = () => {
+        if (readingPolicy) resumePending = true;
+        else wake();
+    };
     request.stop.push(on('mouseMode.changed', wakeFromMouse), on('gamepad.mouse-toggle', wakeFromMouse), () => attempt?.controller.abort());
     request.stop.push(onSharedPowerLifecycle(() => {
         const power = powerAttempt();
@@ -2093,7 +2125,7 @@ function syncStartupReceipt(confirmed: BootStartupResult, claim: BootStartupRece
 export function observeBootModeRuntimeReceipts(): () => void {
     let active = true;
     let performanceVersion = 0;
-    let performanceProof: { signature: string; context: ContinuousPerformanceApplicationContext; side: 'ac' | 'dc'; version: number; permit: StartupPower } | undefined;
+    let performanceProof: { signature: string; gameIdentity: string; context: ContinuousPerformanceApplicationContext; side: 'ac' | 'dc'; version: number; permit: StartupPower } | undefined;
     let performanceQueued = false, performanceDirty = false;
     const generation = getSettingsGeneration();
     let proofKey: { publication: number; value: InputApplicationProof } | undefined;
@@ -2111,7 +2143,11 @@ export function observeBootModeRuntimeReceipts(): () => void {
     };
     const observePerformance = async (observed: NonNullable<typeof performanceProof>) => {
         const { signature, context, side, version, permit } = observed;
-        const power = { wire: permit.wire, current: () => permit.current() && current() && performanceProof === observed && version === performanceVersion && isGameStatusCurrent() };
+        // A game handoff can precede the next performance event. Keep the
+        // original identity bound through the settings queue and final publication.
+        const power = { wire: permit.wire, current: () => permit.current() && current() &&
+            performanceProof === observed && version === performanceVersion && isGameStatusCurrent() &&
+            performanceGameIdentity() === observed.gameIdentity };
         const accepts = (settings: UnifiedSettings): BootStartupResult | undefined => {
             if (!power.current()) return;
             const writeId = settings.extensions?.bootModesClaimWriteId;
@@ -2217,7 +2253,7 @@ export function observeBootModeRuntimeReceipts(): () => void {
             // but only a global receipt bound to a claim can confirm startup.
             if (!context || parsed[0]?.[0] !== 'global') return;
             const version = ++performanceVersion;
-            performanceProof = { signature, context: Object.freeze({ ...context }), side: parsed[2], version, permit };
+            performanceProof = { signature, gameIdentity: parsed[1], context: Object.freeze({ ...context }), side: parsed[2], version, permit };
         } catch { return; }
         enqueuePerformance();
     }, retirePerformanceProof);
@@ -3020,7 +3056,7 @@ async function applyBootModeInQueue(id: BootModeId, document: BootModeDocument, 
     let inputRevision = beforeSettings.input.revision;
     let inputHash = computeInputConfigHash(beforeSettings.input);
     recordInputRequest(receipt, beforeSettings.input, unresolved);
-    let deferMouse = false;
+    let deferMouse = false, awaitingPolicy = false;
     if (mouseChanged)
         steps.push({ id: 'mouse-stop', apply: async () => {
                 try {
@@ -3058,6 +3094,7 @@ async function applyBootModeInQueue(id: BootModeId, document: BootModeDocument, 
                         receipt.pending.push('模拟鼠标：由 Steam 管理，桌面鼠标布局状态未确认');
                     else {
                         deferMouse = true;
+                        awaitingPolicy = error instanceof BootMousePending;
                         receipt.pending.push(MOUSE_WAITING);
                     }
                 }
@@ -3260,7 +3297,7 @@ async function applyBootModeInQueue(id: BootModeId, document: BootModeDocument, 
             const expected = object(claimedInputOwner[0]).activeSnapshot;
             if (owner && expected && same(expected.input, { ...next.input, mouse: null }))
                 expected.input = confirmed;
-        });
+        }, awaitingPolicy);
     await publishReceipt(receipt, owner?.power);
     if (owner) owner.markActive = async () => {
         const power = owner.power;

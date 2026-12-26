@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { createHash, webcrypto } from 'node:crypto';
-import { build } from 'esbuild';
+import { build, transformSync } from 'esbuild';
 import { bindFanFixtureTemp, checkedFanFixtureOutput } from './fixtures/fan_bridge_clock_runner.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
@@ -16,7 +16,7 @@ const diagnosticSource = override ? path.resolve(override) : path.join(root, 'sr
 bindFanFixtureTemp();
 const digest = p => createHash('sha256').update(fs.readFileSync(p)).digest('hex');
 const bindingPaths = [diagnosticSource, ...[
-  'src/bridge/fanFeature.ts', 'src/bridge/fanHost.ts', 'src/bridge/ipc.ts',
+  'src/views/SettingsView.vue', 'src/bridge/fanFeature.ts', 'src/bridge/fanHost.ts', 'src/bridge/ipc.ts',
   'src/bridge/api.ts', 'src/bridge/powerLifecycleState.ts', 'tools/fixtures/fan_no_io_host.ts',
 ].map(p => path.join(root, p))];
 const sourceBinding = bindingPaths.map(p => ({ path: p, sha256: digest(p) }));
@@ -85,7 +85,11 @@ function fixture(mode = 'missing', savedLogging = true) {
       if (msg.cmd === 'fanLog.write') { queueMicrotask(() => deliver(msg, {ok:true})); return; }
       if (msg.cmd !== 'fanLog.setEnabled') throw Error('Unexpected IPC: '+msg.cmd);
       if (Object.hasOwn(msg.args ?? {}, 'enabled')) {
-        queueMicrotask(() => deliver(msg, {enabled:msg.args.enabled})); return;
+        const reply={enabled:msg.args.enabled};
+        if(mode.startsWith('save-')) Object.assign(reply,{ok:false,reason:'settings-save-unconfirmed',
+          runtimeApplied:mode!=='save-incomplete'});
+        if(mode==='save-opposite') reply.enabled=!msg.args.enabled;
+        queueMicrotask(() => deliver(msg, reply)); return;
       }
       held = value => deliver(msg, {enabled:value});
       if (mode === 'missing') return;
@@ -222,6 +226,116 @@ await check('late readonly reply cannot undo the later explicit logging choice o
     assert.deepEqual(plain(writeCalls(f)[0].args),{enabled:false,powerScope:[1,2,3],powerPublicationRevision:4});
     assert.equal(f.timers.size,0);
   } finally {release(); await f.done();}
+});
+for(const [mode,enabled] of [['save-failed',true],['save-failed',false],['save-incomplete',true],['save-opposite',true]]){
+  await check('legacy fan write: '+mode+' enabled='+enabled,async()=>{
+    const f=fixture(mode,!enabled);
+    const release=f.api.onSharedPowerLifecycle(()=>{});
+    try {
+      await f.flush();
+      f.api.adoptUnifiedDiagnosticGate(!enabled);
+      const applied=mode==='save-failed';
+      await assert.rejects(f.api.setFanDiagnosticLoggingEnabled(enabled),applied?/\u91cd\u542f/:/\u672a\u80fd\u5e94\u7528/);
+      await f.flush();
+      assert.equal(f.api.fanDiagnosticLoggingEnabled.value,applied?enabled:!enabled);
+      assert.equal(f.api.getFanFeatureSettings().diagnosticLoggingEnabled,applied?enabled:!enabled);
+      assert.equal(f.data.saves.length,0);
+      assert.equal(writeCalls(f).length,1);
+      assert.equal(queryCalls(f).length,0);
+    } finally {release(); await f.done();}
+  });
+}
+const settingsView=fs.readFileSync(path.join(root,'src/views/SettingsView.vue'),'utf8');
+const panel=transformSync(settingsView.slice(settingsView.indexOf('const detailLoggingEnabled = ref(false);'),
+  settingsView.indexOf('async function exportAllLogs(')),{loader:'ts'}).code;
+function diagnostics(f) {
+  const calls=[];
+  let mode='normal';
+  const context={...f.api,ref:value=>({value}),watch(){},settingsFeedbackEpoch:0,
+    settingsActive:{value:true},settingsSection:{value:'diagnostics'},isUiVisible:()=>true,
+    observeDetailGateStage(){},errMsg:{value:''},captureSharedPowerPublicationPermit:()=>({wire:{},current:()=>true}),
+    invoke:async(cmd,args)=>{
+      calls.push(cmd);
+      if(cmd==='logs.domainGetEnabled') {
+        if(mode==='conflict')return {virtual:true,gyro:false};
+        if(mode==='rejected-read')return {ok:false,virtual:true};
+        if(mode==='malformed-read')return {virtual:'true'};
+        return {virtual:true,gyro:true};
+      }
+      assert.equal(cmd,'logs.domainSetEnabled');
+      if(mode==='denied')return {ok:false,reason:'denied',virtual:args.enabled};
+      return {ok:mode==='normal',virtual:args.enabled,gyro:args.enabled,
+        ...(mode==='partial'?{runtimeApplied:true,reason:'settings-save-unconfirmed'}:{})};
+    }};
+  const ui=vm.runInNewContext(panel+'\n({toggleDetailLogging,loadDetailLogging,detailLoggingEnabled})',context);
+  return {...ui,calls,setMode:value=>{mode=value;}};
+}
+await check('invalid or conflicting unified reads cannot open either logging gate',async()=>{
+  const f=fixture('off');
+  try {
+    await f.api.initializeFanFeature();
+    const ui=diagnostics(f);
+    for(const mode of ['conflict','rejected-read','malformed-read']){
+      ui.setMode(mode);await ui.loadDetailLogging();
+      assert.equal(ui.detailLoggingEnabled.value,false);
+      assert.equal(f.api.fanDiagnosticLoggingEnabled.value,false);
+    }
+    assert.equal(writeCalls(f).length,0);assert.equal(f.data.saves.length,0);
+  } finally {await f.done();}
+});
+await check('real unified settings switch controls the lazy Fan sender without another write',async()=>{
+  const f=fixture('off');
+  try {
+    await f.api.initializeFanFeature();
+    const ui=diagnostics(f);
+    assert.deepEqual(plain(f.api.getRendererFanGateEvidence()),{enabled:false,observed:true});
+    let builds=0,accepted=0;
+    const observe=()=>f.api.fanDiagnosticLogLazy('api.test',()=>({n:++builds}));
+    observe();assert.equal(builds,0);
+    for(const [enabled,mode,want] of [[true,'normal',true],[false,'denied',true],
+        [false,'normal',false],[true,'partial',true],[false,'partial',false]]) {
+      ui.setMode(mode);
+      await ui.toggleDetailLogging(enabled,()=>++accepted);
+      assert.equal(ui.detailLoggingEnabled.value,want);
+      const snapshot=f.api.getRendererFanGateEvidence();
+      assert.deepEqual(plain(snapshot),{enabled:want,observed:true});
+      snapshot.enabled=!want;
+      assert.equal(f.api.getRendererFanGateEvidence().enabled,want);
+      assert.equal(f.api.fanDiagnosticLoggingEnabled.value,want);
+      assert.equal(f.api.getFanFeatureSettings().diagnosticLoggingEnabled,want);
+      const before=builds;observe();await f.flush();assert.equal(builds,before+Number(want));
+    }
+    assert.equal(accepted,2);
+    assert.equal(f.calls.filter(c=>c.cmd==='fanLog.write').length,3);
+    assert.equal(ui.calls.length,5);
+    assert.equal(queryCalls(f).length,1);assert.equal(writeCalls(f).length,0);
+    assert.equal(f.starts,0);assert.equal(f.data.saves.length,0);
+  } finally {await f.done();}
+});
+for(const enabled of [true,false])await check('pending Fan initialization cannot overwrite unified '+enabled,async()=>{
+  const f=fixture();
+  try {
+    const init=f.observe(f.api.initializeFanFeature());await f.flush();
+    assert.equal(queryCalls(f).length,1);
+    const ui=diagnostics(f);
+    if(enabled)await ui.loadDetailLogging();
+    else await ui.toggleDetailLogging(false,()=>{});
+    f.lateReply(!enabled);await f.flush();
+    assert.equal(init.status,'fulfilled');
+    assert.equal(f.api.fanDiagnosticLoggingEnabled.value,enabled);
+    assert.equal(init.value.diagnosticLoggingEnabled,enabled);
+    assert.equal(writeCalls(f).length,0);assert.equal(f.data.saves.length,0);
+  } finally {await f.done();}
+});
+await check('malformed optional logging response stays unknown',async()=>{
+  const f=fixture();
+  try {
+    const p=f.observe(f.api.readFanDiagnosticLogging());await f.flush();
+    f.lateReply('false');await f.flush();
+    assert.deepEqual(plain(f.api.getRendererFanGateEvidence()),{enabled:false,observed:false});
+    assert.equal(f.calls.length,1);
+    assert.equal(p.status,'fulfilled');assert.equal(p.value,null);
+  } finally {await f.done();}
 });
 for (const b of sourceBinding) assert.equal(digest(b.path),b.sha256,'source changed during verification: '+b.path);
 const report={ok:rows.every(r=>r.ok),checks:rows.length,failed:rows.filter(r=>!r.ok).length,

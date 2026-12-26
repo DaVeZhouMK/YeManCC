@@ -322,7 +322,7 @@ using System.Collections;
 using System.Collections.Generic;
 namespace Ymcc {
  public sealed class HwinfoRootAcquisitionRead {
-  public Hashtable Choices = new Hashtable { {"PresentMon",1}, {"NvClockMeasuring",0}, {"USBC_PD",0} };
+  public Hashtable Choices = new Hashtable { {"PresentMon",0}, {"NvClockMeasuring",0}, {"USBC_PD",0} };
   public string State = "default:absent";
  }
  public static class HwinfoRootAcquisitionJson {
@@ -428,7 +428,8 @@ namespace Ymcc {
 function Get-HWiNFOAcquisitionOverrides([ref]$ReadState) {
     # The script is deployed inside the authoritative PowerControl root. This
     # read never grants permission to repair/overwrite settings or sensor debt.
-    $defaults = @{ PresentMon = 1; NvClockMeasuring = 0; USBC_PD = 0 }
+    # Frame capture now belongs solely to the native PresentMon reader.
+    $defaults = @{ PresentMon = 0; NvClockMeasuring = 0; USBC_PD = 0 }
     try {
         Initialize-HWiNFORootAcquisitionJson
         $result = [Ymcc.HwinfoRootAcquisitionJson]::Load((Join-Path $PSScriptRoot 'yeman-settings.json'))
@@ -444,7 +445,7 @@ function Get-HWiNFOAcquisitionOverrides([ref]$ReadState) {
 function Get-HWiNFOManagedIni {
     # Baseline supplied by the user: YeMan/HWiNFO64.INI (2026-10-16).
     # Historical Average is unused by our consumers. Use the default incremental
-    # average, preserving current values and Presented FPS/Low/frame-time metrics.
+    # average. The native PM reader, not this producer, owns the frame timeline.
     # Keep background/no-dialog settings in code so recovery does not depend
     # on a mutable external template. This enables sharing; it does not alter
     # HWiNFO licensing or guarantee an unlimited shared-memory lifetime.

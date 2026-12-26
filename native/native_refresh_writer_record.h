@@ -10,6 +10,8 @@ namespace ymcc::nativeRefreshWriter {
 using ProcessIdentity=targetReturn::ProcessIdentity;
 inline constexpr unsigned kSchemaVersion=1;
 inline constexpr unsigned kVisibilitySchemaVersion=2;
+inline constexpr char kAllyXVisibility[]="rog-rc72la-mi05";
+inline constexpr char kXboxAllyXVisibility[]="rog-rc73xa-mi05";
 inline constexpr std::size_t maxVisibilityPaths=16, maxVisibilityLocations=16;
 inline constexpr const char* kWriterFence="inherited-exclusive-owner-file-v1";
 inline constexpr std::size_t maxRecordBytes=64*1024, maxAttemptIdBytes=100;
@@ -38,6 +40,10 @@ struct Visibility {
     std::vector<VisibilityPath> paths;
     bool startupRootObservedHidden=false; // exact issued root observed before cold unhide
 };
+inline bool legacyAllyVisibility(const Visibility& v) noexcept {
+    return (v.profile==kXboxAllyXVisibility && v.transactionId.starts_with("nv-rc73xa-legacy-")) ||
+        (v.profile==kAllyXVisibility && v.transactionId.starts_with("nv-rc72la-legacy-"));
+}
 struct Record {
     unsigned schemaVersion=kSchemaVersion;
     std::string writerFence=kWriterFence;
@@ -80,14 +86,27 @@ inline bool visibilityInstance(std::string_view value,bool root=false){
     return id[21]=='\\'||(id[21]=='&'&&id[22]!='\\'&&
         id.find("VID_",21)==std::string::npos&&id.find("PID_",21)==std::string::npos);
 }
+// RC72LA / RC73XA: a single game leaf, never its parent, another interface, a
+// virtual device, a legacy-log import or a startup port-refresh grant.
+inline bool allyXInstance(std::string_view value,bool root=false){
+    if(!targetReturn::detail::instance(value))return false;
+    const auto id=targetReturn::detail::fold(value);
+    return id.rfind(root?"USB\\VID_0B05&PID_1B4C\\":"HID\\VID_0B05&PID_1B4C&MI_05&IG_00\\",0)==0 &&
+        id.find_first_of("#{}")==std::string::npos && id.find("HIDMAESTRO")==std::string::npos &&
+        id.find("VIGEM")==std::string::npos && id.find("VIRTUAL")==std::string::npos;
+}
 inline bool visibility(const Visibility& v){
+    const bool xbox=v.profile==kXboxAllyXVisibility;
+    const bool ally=xbox || v.profile==kAllyXVisibility;
+    if(ally && (v.transactionId.rfind(xbox?"nv-rc73xa-":"nv-rc72la-",0)!=0 || v.startupRootObservedHidden || v.paths.size()>1))return false;
     if(v.transactionId.size()>maxAttemptIdBytes||!targetReturn::detail::token(v.transactionId)||
-       !targetReturn::detail::process(v.parent)||v.profile!="gpd"||!visibilityInstance(v.physicalRoot,true)||
+       !targetReturn::detail::process(v.parent)||
+       (ally ? !allyXInstance(v.physicalRoot,true) : (v.profile!="gpd" || !visibilityInstance(v.physicalRoot,true)))||
        v.locationPaths.empty()||v.locationPaths.size()>maxVisibilityLocations||v.paths.size()>maxVisibilityPaths||
        (v.startupRootObservedHidden&&v.transactionId.rfind("nv-",0)!=0))return false;
     std::set<std::string> locations,paths;
     for(const auto& location:v.locationPaths)if(!text(location,1024)||!locations.insert(targetReturn::detail::fold(location)).second)return false;
-    for(const auto& path:v.paths)if(!visibilityInstance(path.instanceId)||
+    for(const auto& path:v.paths)if(!(ally?allyXInstance(path.instanceId):visibilityInstance(path.instanceId))||
         (path.phase!=VisibilityPathPhase::Reserved&&path.phase!=VisibilityPathPhase::MayHaveIssued)||
         !paths.insert(targetReturn::detail::fold(path.instanceId)).second)return false;
     return true;
@@ -260,7 +279,7 @@ inline bool reserveVisibility(const Record& current,std::uint64_t expectedRevisi
     if(expectedRevision!=current.revision)return detail::fail(error,"stale-revision");
     // A new explicit isolation can supersede a refresh-only tail atomically.
     // It must never replace unsettled configuration or a live writer.
-    if(current.nativeVisibility && !startupRefreshOnly(current))return detail::fail(error,"visibility-already-active");
+    if(current.nativeVisibility && (allReserved.profile!=current.nativeVisibility->profile || !startupRefreshOnly(current)))return detail::fail(error,"visibility-already-active");
     if(!detail::visibility(allReserved)||allReserved.paths.empty()||allReserved.startupRootObservedHidden)return detail::fail(error,"visibility-reservation-invalid");
     for(const auto& path:allReserved.paths)if(path.phase!=VisibilityPathPhase::Reserved)return detail::fail(error,"visibility-reservation-must-be-reserved");
     Record candidate=current;candidate.schemaVersion=kVisibilitySchemaVersion;candidate.nativeVisibility=allReserved;
@@ -274,7 +293,8 @@ inline bool migrateLegacyVisibility(const Record& current,std::uint64_t expected
     if(expectedRevision!=current.revision)return detail::fail(error,"stale-revision");
     if(current.schemaVersion!=kSchemaVersion || current.active || current.nativeVisibility)
         return detail::fail(error,"legacy-empty-schema1-required");
-    if(!detail::visibility(issued)||issued.paths.empty()||issued.startupRootObservedHidden)return detail::fail(error,"legacy-visibility-invalid");
+    if((issued.profile!="gpd" && !legacyAllyVisibility(issued)) || !detail::visibility(issued) ||
+       issued.paths.empty() || issued.startupRootObservedHidden)return detail::fail(error,"legacy-visibility-invalid");
     for(const auto& path:issued.paths)if(path.phase!=VisibilityPathPhase::MayHaveIssued)
         return detail::fail(error,"legacy-all-issued-required");
     Record candidate=current;candidate.schemaVersion=kVisibilitySchemaVersion;candidate.nativeVisibility=issued;
@@ -290,7 +310,7 @@ inline bool exactVisibility(const Record& current,std::uint64_t expectedRevision
 }
 inline bool reserveVisibilityPath(const Record& current,std::uint64_t expectedRevision,const std::string& transactionId,const std::string& instanceId,Record& out,std::string* error=nullptr){
     if(!detail::exactVisibility(current,expectedRevision,transactionId,error))return false;
-    if(!detail::visibilityInstance(instanceId)||current.nativeVisibility->paths.size()>=maxVisibilityPaths)return detail::fail(error,"visibility-path-invalid-or-limit");
+    if(current.nativeVisibility->profile!="gpd"||!detail::visibilityInstance(instanceId)||current.nativeVisibility->paths.size()>=maxVisibilityPaths)return detail::fail(error,"visibility-path-invalid-or-limit");
     for(const auto& path:current.nativeVisibility->paths)if(targetReturn::detail::fold(path.instanceId)==targetReturn::detail::fold(instanceId))return detail::fail(error,"visibility-path-already-reserved");
     Record candidate=current;candidate.nativeVisibility->paths.push_back({instanceId,VisibilityPathPhase::Reserved});
     if(!detail::bump(candidate,error))return false;out=std::move(candidate);return true;

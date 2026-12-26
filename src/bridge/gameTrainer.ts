@@ -24,6 +24,7 @@ function subscribeTrainerRequestRevocation(power: TrainerPowerPermit, retire: ()
 export interface GameTrainerIdentity {
   method: string;
   steamAppId?: string;
+  editorResourceId?: string;
   manifestPath?: string;
   librarySourcePath?: string;
   aliases?: string[];
@@ -240,7 +241,7 @@ function validateTrainerResult(value:Record<string,any>,title:string):GcmSearchR
   if(value.identity!==undefined){
     if(!trainerObject(value.identity))throw new TrainerConfigError('修改器身份回执不是对象');
     const identity=value.identity;
-    for(const key of ['method','steamAppId','manifestPath','librarySourcePath','executablePath','executableSha256','windowTitle','gameName','snapshotPath'])
+    for(const key of ['method','steamAppId','editorResourceId','manifestPath','librarySourcePath','executablePath','executableSha256','windowTitle','gameName','snapshotPath'])
       if(identity[key]!==undefined&&typeof identity[key]!=='string')throw new TrainerConfigError('修改器身份回执文本字段无效');
     if(identity.processId!==undefined&&(!Number.isSafeInteger(identity.processId)||identity.processId<=0))throw new TrainerConfigError('修改器进程PID回执无效');
     if(identity.processCreated!==undefined&&(typeof identity.processCreated!=='string'||!/^[1-9][0-9]*$/.test(identity.processCreated)))throw new TrainerConfigError('修改器进程出生身份回执无效');
@@ -368,6 +369,11 @@ export function subscribeGameTrainerState(cb: () => void): () => void {
 function resultTrainer(result: GcmSearchResult): InstalledGameTrainer | null {
   if (result.ok !== true || result.state !== 'ready' || typeof result.trainerPath !== 'string' || !result.trainerPath
     || typeof result.trainerFolder !== 'string' || !result.trainerFolder || typeof result.trainerGameName !== 'string' || !result.trainerGameName) return null;
+  if (result.identity?.method === 'ymcc-local-editor' &&
+      (result.downloaded !== false || result.downloadOutcome !== 'reused-local' ||
+       result.gcmResourceId !== 'GCM/GCM Trainers/Diablo II_Resurrected Character Editor [DoZerg].exe' ||
+       result.identity.editorResourceId !== result.gcmResourceId || result.trainerGameName !== 'Diablo II: Resurrected' ||
+       !/\.exe$/i.test(result.trainerPath))) return null;
   const path = result.trainerPath.replace(/\//g, '\\');
   const folder = result.trainerFolder.replace(/\//g, '\\').replace(/\\+$/, '');
   if (!/^(?:[a-z]:\\|\\\\)/i.test(path) || !/\.(exe|ct|cetrainer)$/i.test(path)
@@ -375,7 +381,7 @@ function resultTrainer(result: GcmSearchResult): InstalledGameTrainer | null {
   return { gameName: result.trainerGameName, origin: result.origin || 'local', gcmResourceId: result.gcmResourceId, path, folder, modified: Date.now(), sha256: result.sha256, identity: copyResult(result).identity };
 }
 function isLiveGameIdentity(identity: GameTrainerIdentity | undefined): boolean {
-  return identity?.method === 'ymcc-game-target' || identity?.method === 'native-window-title';
+  return identity?.method === 'ymcc-local-editor' || identity?.method === 'ymcc-game-target' || identity?.method === 'native-window-title';
 }
 function matchesRunningGame(identity: GameTrainerIdentity | undefined, processPath: string, target: GameTrainerProcessTarget): boolean {
   return !!identity && Number.isSafeInteger(identity.processId) && identity.processId! > 0
@@ -386,7 +392,15 @@ function matchesRunningGame(identity: GameTrainerIdentity | undefined, processPa
     && /^[a-f0-9]{64}$/i.test(identity.executableSha256 || '');
 }
 function hasConfirmedIdentity(identity: GameTrainerIdentity | undefined, gameName: string, processPath: string): boolean {
-  if (!identity || !/^[1-9][0-9]{0,9}$/.test(identity.steamAppId || '') || Number(identity.steamAppId) > 2147483647) return false;
+  if (!identity) return false;
+  if (identity.method === 'ymcc-local-editor') {
+    const key = trainerGameKey(gameName);
+    const title = trainerGameKey(identity.windowTitle || '');
+    const early = key === 'd2r' && /[\\/]Diablo II Resurrected Infernal Edition[\\/]D2R\.exe$/i.test(processPath)
+      && ['', 'd2r', 'diabloiiresurrected'].includes(title);
+    if (identity.steamAppId || !/[\\/]D2R\.exe$/i.test(processPath) ||
+        (!early && (!title || title !== key || key === 'd2r'))) return false;
+  } else if (!/^[1-9][0-9]{0,9}$/.test(identity.steamAppId || '') || Number(identity.steamAppId) > 2147483647) return false;
   const absolute = (value: string | undefined) => typeof value === 'string' && /^(?:[a-z]:[\\/]|\\\\)/i.test(value);
   if (identity.method === 'steam-appid' || identity.method === 'steam-manifest') return absolute(identity.manifestPath);
   if (identity.method === 'custom-library-appid' || identity.method === 'custom-library-install-metadata') return absolute(identity.librarySourcePath);
@@ -394,7 +408,7 @@ function hasConfirmedIdentity(identity: GameTrainerIdentity | undefined, gameNam
     && trainerTaskKey('', identity.executablePath) === trainerTaskKey('', processPath)
     && Number.isSafeInteger(identity.processId) && identity.processId! > 0 && typeof identity.processCreated === 'string' && /^[1-9][0-9]*$/.test(identity.processCreated)
     && /^[a-f0-9]{64}$/i.test(identity.executableSha256 || '')
-    && (identity.method === 'ymcc-game-target' ? absolute(identity.snapshotPath) && trainerGameKey(identity.gameName || '') === trainerGameKey(gameName) : trainerGameKey(identity.windowTitle || '') === trainerGameKey(gameName));
+    && (identity.method !== 'native-window-title' ? absolute(identity.snapshotPath) && trainerGameKey(identity.gameName || '') === trainerGameKey(gameName) : trainerGameKey(identity.windowTitle || '') === trainerGameKey(gameName));
   // exact-title can originate from a process stem. Legacy exe-binding receipts
   // do not say whether their original binding was verified or merely name-based.
   return false;
@@ -403,6 +417,7 @@ function hasConfirmedIdentity(identity: GameTrainerIdentity | undefined, gameNam
 export function getReadyGameTrainer(gameName: string, processPath: string, processTarget?: GameTrainerProcessTarget): InstalledGameTrainer | null {
   if (!trainerGameKey(gameName) || !/^(?:[a-z]:[\\/]|\\\\)/i.test(processPath)) return null;
   const state = getGameTrainerState(gameName, processPath);
+  if (state?.identity?.method === 'ymcc-local-editor' && !processTarget) return null;
   if (processTarget && !matchesRunningGame(state?.identity, processPath, processTarget)) return null;
   return state && hasConfirmedIdentity(state.identity, gameName, processPath) && /^[a-f0-9]{64}$/i.test(state.sha256 || '') ? resultTrainer(state) : null;
 }
@@ -741,6 +756,8 @@ export function openOrSearchGameTrainer(gameName: string, onProgress?: (progress
     if (options.isTargetCurrent && getReadyGameTrainer(gameName, processPath, options.processTarget)) {
       return { ...await startReadyGameTrainerLaunch(gameName, processPath, { ...options, isTargetCurrent: options.isTargetCurrent }, generation, power), search };
     }
+    if (search.state === 'ready' && search.identity?.method === 'ymcc-local-editor')
+      throw new Error('角色编辑器需要核对当前游戏进程，请重新打开游戏菜单');
     const trainer = resultTrainer(search);
     if (!trainer) throw new Error(search.message || search.error || '暂未找到可启动的修改器');
     if (!(await trainerConfigIO(fs.exists(trainer.path),'核对修改器文件'))) throw new Error('修改器文件已被移除，请重新准备');

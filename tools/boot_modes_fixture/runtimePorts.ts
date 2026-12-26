@@ -109,7 +109,13 @@ export function applyTheme(theme:any){record('theme.apply',theme);}
 // Mirrors native mouseModeSteamDeckBlocked(): effective game override and still-bound/build personas win over the new global default.
 export function nativeMouseSteamBlocked(){const target=settings.input.gameOverride?.outputTarget??settings.input.outputTarget;return target?.persona==='steamdeck'||state.boundPersona==='steamdeck'||state.buildPersona==='steamdeck';}
 function nativeSteamMouseState(operation:boolean){return {ok:!operation,backend:state.mouse.backend,provider:'steam',on:false,stateKnown:false,controlAllowed:false,mappingVerified:false,verification:'unobserved',reason:'steamdeck_managed',error:operation?'SteamDeck 虚拟手柄启用时鼠标由 Steam 管理，不能开启 YMCC 模拟鼠标。':''};}
-export async function getMouseModeState(){state.mouseReads++;await hooks.mouseRead?.();return nativeMouseSteamBlocked()?{...nativeSteamMouseState(false),mode:state.mouse.mode}:copy(state.mouse);}
+export async function getMouseModeState(){
+ state.mouseReads++;
+ await hooks.mouseRead?.();
+ const sampled=nativeMouseSteamBlocked()?{...nativeSteamMouseState(false),mode:state.mouse.mode}:copy(state.mouse);
+ if(hooks.mouseAfterSample)await hooks.mouseAfterSample();
+ return sampled;
+}
 function bootMouseExpired(context?:any,current=settings){
  if(!context)return null;
  const project=projectBootPreferenceExtensions;

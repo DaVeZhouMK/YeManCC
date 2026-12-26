@@ -78,7 +78,7 @@ assert(first>=0 && last>first);
 const reads=[];
 const context={
  settingsActive:ref(true),settingsSection:ref('appearance'),isUiVisible:()=>true,
- detailMaintenanceBusy:ref(false),detailLoggingEnabled:ref(false),detailLogReadRevision:0,settingsFeedbackEpoch:0,
+ adoptUnifiedDiagnosticGate(){},detailMaintenanceBusy:ref(false),detailLoggingEnabled:ref(false),detailLogNeedsReadback:ref(false),detailLogReadRevision:0,settingsFeedbackEpoch:0,
  captureSharedPowerPublicationPermit:()=>({current:()=>true}),
  invoke:async cmd=>{reads.push(cmd);return {virtual:true};}
 };

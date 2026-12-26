@@ -1182,6 +1182,7 @@ static ymcc::targetReturn::coldExecution::Result inputHostTargetReturnColdPassLo
     }
     return result;
 }
+static bool inputHostLegacyAllyConfirmLocked(const ymcc::nativeRefreshWriter::Visibility&,bool* observedClear=nullptr);
 #include "native_visibility_cold_runtime.h"
 
 static void inputHostNativeVisibilityResumeStartupRefreshLocked(uint64_t ticket){
@@ -1196,6 +1197,10 @@ static void inputHostTargetReturnQueueColdStartup() {
     using namespace ymcc::inputHost::targetReturnRuntime;
     std::lock_guard<InputHostMutex> lock(g_inputHostMx);
     (void)open();
-    if(g_inputHostBootConfigRetry || state.coldHistoryPending || nativeForegroundProfile()==ymcc::nativeForeground::Profile::Gpd)
+    // The early OFF hint can be absent (old/default config), or run before
+    // machine admission. The authoritative OFF load gets one local record
+    // check on the existing worker even when the Hosted ledger is empty.
+    if(g_inputHostBootConfigRetry || state.coldHistoryPending || nativeForegroundProfile()==ymcc::nativeForeground::Profile::Gpd ||
+       (!nativeAllyXVisibilityProfile().empty() && inputHostConfiguredPersona()=="disabled"))
         inputHostQueueLifecycleWork("startup-owned-return");
 }

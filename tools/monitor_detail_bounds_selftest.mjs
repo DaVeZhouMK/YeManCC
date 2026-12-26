@@ -8,6 +8,14 @@ const root=process.cwd();
 await withHwinfoFixtureOutput(process.env.YMCC_MONITOR_DETAIL_OUT,'detail-bounds',(out)=>{
  if(fs.readdirSync(out).length||/[%"\r\n]/.test(out))throw Error('Fresh ordinary fixture output required');
  const {vc,env}=monitorWorkspaceMsvc(out);
+ // Project only the recorder into a fixture namespace. Keep the real queue,
+ // export reader and original recorder compiled alongside it.
+ const header=fs.readFileSync(path.join(root,'native/monitor_detail_log.h'),'utf8');
+ const begin=header.indexOf('class StrictFile {'),end=header.indexOf('struct QueueDeps {',begin);
+ const rename='std::filesystem::rename(active_,backup,ec);';
+ const recorder=header.slice(begin,end);
+ if(begin<0||end<0||recorder.split(rename).length!==2)throw Error('Recorder rename projection drift');
+ const projected=recorder.replace(rename,'probeRename(active_,backup,ec);');
 const native=String.raw`
 #include <windows.h>
 #include <future>
@@ -22,6 +30,27 @@ const native=String.raw`
 #include "monitor_export_state.h"
 #include "log_export_evidence.h"
 #include "steam_log_export.h"
+namespace candidate {
+using namespace ymcc::monitordetail;
+void probeRename(const std::filesystem::path& src,const std::filesystem::path& dst,std::error_code& ec){
+    const auto name=std::filesystem::absolute(dst).wstring();
+    const DWORD len=static_cast<DWORD>(name.size()*sizeof(wchar_t));
+    const DWORD size=static_cast<DWORD>(sizeof(FILE_RENAME_INFO))+len;
+    std::vector<unsigned char> storage(size);
+    auto* info=reinterpret_cast<FILE_RENAME_INFO*>(storage.data());
+    info->Flags=FILE_RENAME_FLAG_REPLACE_IF_EXISTS|FILE_RENAME_FLAG_POSIX_SEMANTICS;
+    info->FileNameLength=len;
+    std::memcpy(info->FileName,name.data(),len);
+    HANDLE source=CreateFileW(src.c_str(),DELETE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+                              nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(source==INVALID_HANDLE_VALUE){ec.assign(GetLastError(),std::system_category());return;}
+    const bool moved=SetFileInformationByHandle(source,FileRenameInfoEx,info,size)!=FALSE;
+    const DWORD code=moved?ERROR_SUCCESS:GetLastError();
+    CloseHandle(source);
+    ec.assign(code,std::system_category());
+}
+${projected}
+}
 using namespace ymcc::monitordetail;
 using json=nlohmann::json;
 int main(int argc,char**argv){if(argc<2)return 3;
@@ -36,7 +65,7 @@ int main(int argc,char**argv){if(argc<2)return 3;
     const DWORD status=WaitForSingleObject(gate,5000);CloseHandle(gate);
     return status==WAIT_OBJECT_0?0:13;
  }
- const std::filesystem::path root=argv[1];std::filesystem::create_directories(root);int failures=0;unsigned launchedChildren=0,terminalChildren=0;json checks=json::array();auto check=[&](const char* name,bool ok){checks.push_back({{"name",name},{"ok",ok}});if(!ok){++failures;std::cerr<<"FAIL "<<name<<"\n";}};
+ const std::filesystem::path root=argv[1];std::filesystem::create_directories(root);int failures=0;bool backupOverlapRotated=false;unsigned launchedChildren=0,terminalChildren=0;json checks=json::array();auto check=[&](const char* name,bool ok){checks.push_back({{"name",name},{"ok",ok}});if(!ok){++failures;std::cerr<<"FAIL "<<name<<"\n";}};
 {
  // Exit only this isolated writer, without unwinding its stream destructors.
  const auto p=root/"exit-current.log",q=root/"exit-flushed.log",r=root/"exit-control.log";
@@ -240,13 +269,21 @@ struct Harness{bool enabled=false,reject=false;std::vector<std::function<void()>
 {
  // Only launch this offline fixture. The child never opens either log;
  // vary inheritance while holding the parent writer open through creation.
- for(int mode:{0,1,2,3}){
+ for(int variant:{0,1,2,3,4,5}){
+    // ROG/Win5 report launch uses DETACHED_PROCESS. The console mode is
+    // independent of the inherited handle list; test both with private children.
+    const bool detached=variant>=4;
+    const int mode=detached?(variant==4?1:3):variant;
+    const auto launchCheck=[&](const char* label,bool ok){
+        const auto key=std::string(detached?"detached ":"")+label;
+        check(key.c_str(),ok);
+    };
     const bool limited=mode==3,withPipe=limited||mode==1;
     const BOOL inherit=mode!=0;
     const bool closedFirst=mode==2;
     const auto readLog=[](const auto& path){std::ifstream in(path,std::ios::binary);return std::string(std::istreambuf_iterator<char>(in),{});};
-    const auto log=root/(limited?"inherit-list.log":closedFirst?"inherit-closed.log":inherit?"inherit-on.log":"inherit-off.log");
-    const auto name=std::string("Local\\YMCCMonitorGate-")+std::to_string(GetCurrentProcessId())+"-"+std::to_string(mode);
+    const auto log=root/(detached?(limited?"detach-list.log":"detach-on.log"):limited?"inherit-list.log":closedFirst?"inherit-closed.log":inherit?"inherit-on.log":"inherit-off.log");
+    const auto name=std::string("Local\\YMCCMonitorGate-")+std::to_string(GetCurrentProcessId())+"-"+std::to_string(variant);
     const auto gate=CreateEventA(nullptr,TRUE,FALSE,name.c_str());
     if(!gate||GetLastError()==ERROR_ALREADY_EXISTS)return 14;
     Limits limits;limits.fileBytes=128;limits.recordBytes=128;
@@ -280,7 +317,7 @@ struct Harness{bool enabled=false,reject=false;std::vector<std::function<void()>
     }
     // Scaled input-capture rotation: actual JSONL open, MoveFileEx and
     // retry counters. Only the clock and threshold are synthetic.
-    const auto input=root/("input-"+std::to_string(mode)+".jsonl");
+    const auto input=root/("input-"+std::to_string(variant)+".jsonl");
     auto prev=input;prev+=L".prev";
     const std::string old="{\"old\":1}\n",crossed=prior+"\n",next="{\"input\":2}\n";
     {std::ofstream out(prev,std::ios::binary);out<<old;}
@@ -291,7 +328,7 @@ struct Harness{bool enabled=false,reject=false;std::vector<std::function<void()>
     ymcc::logging::CaptureLogFailureEvidence evidence;
     if(closedFirst){owner.close();capture.close();}
     const bool started=CreateProcessW(image,command.data(),nullptr,nullptr,inherit,
-        CREATE_NO_WINDOW|(limited?EXTENDED_STARTUPINFO_PRESENT:0),nullptr,nullptr,&si,&pi)!=0;
+        (detached?DETACHED_PROCESS:CREATE_NO_WINDOW)|(limited?EXTENDED_STARTUPINFO_PRESENT:0),nullptr,nullptr,&si,&pi)!=0;
     if(limited)DeleteProcThreadAttributeList(ex.lpAttributeList);
     if(withPipe)CloseHandle(writer);
     if(!started)return 16;
@@ -306,6 +343,24 @@ struct Harness{bool enabled=false,reject=false;std::vector<std::function<void()>
     bool intact=reopen()&&opened==(moved?0:crossed.size())&&bool(capture<<next<<std::flush);
     capture.close();
     intact=intact&&!capture.fail()&&readLog(input)==(moved?next:crossed+next)&&readLog(prev)==(moved?crossed:old);
+    // Same held child, synthetic writer ticks; not a real export duration.
+    const auto errorAtFirst=owner.failureEvidence();
+    const bool firstRefusal=mode==1&&owner.failures()==1&&owner.rotations()==0&&errorAtFirst["last"]["stage"]=="active-rename"&&
+        errorAtFirst["last"]["errorCode"]==ERROR_SHARING_VIOLATION&&readLog(log)==prior+"\n";
+    unsigned attempts=1;
+    bool repeated=true;
+    if(mode==1&&!rotated){
+        for(unsigned i=1;i<9;++i){
+            const auto now=1000ULL+i*8125ULL/8;
+            const bool accepted=owner.append("{\"next\":1}",now);
+            owner.close();++attempts;
+            const auto observed=owner.failureEvidence();
+            repeated=repeated&&!accepted&&owner.failures()==attempts&&owner.rotations()==0&&
+                observed["first"]==errorAtFirst["first"]&&observed["last"]["tick"]==now&&
+                observed["last"]["stage"]=="active-rename"&&
+                observed["last"]["errorCode"]==ERROR_SHARING_VIOLATION&&readLog(log)==prior+"\n";
+        }
+    }
     const bool live=WaitForSingleObject(pi.hProcess,0)==WAIT_TIMEOUT;
     SetEvent(gate);
     DWORD exitCode=0;
@@ -322,9 +377,9 @@ struct Harness{bool enabled=false,reject=false;std::vector<std::function<void()>
         const bool delivered=retired&&PeekNamedPipe(reader,nullptr,0,nullptr,&available,nullptr)&&available==2&&
             ReadFile(reader,out,2,&n,nullptr)&&n==2&&std::string_view(out,2)=="OE";
         CloseHandle(reader);
-        check(limited?"allowlist delivers both output streams":"broad inheritance delivers both output streams",delivered);
+        launchCheck(limited?"allowlist delivers both output streams":"broad inheritance delivers both output streams",delivered);
     }
-    std::cout<<"input rotation "<<mode<<" moved="<<moved<<" error="<<moveError<<"\n";
+    std::cout<<"input rotation "<<variant<<" moved="<<moved<<" error="<<moveError<<"\n";
     if(!moved){
         intact=intact&&mode==1&&moveError==ERROR_SHARING_VIOLATION&&!evidence.rotationDue(447545)&&
             evidence.rotationDue(447546)&&retired&&MoveFileExW(input.c_str(),prev.c_str(),MOVEFILE_REPLACE_EXISTING);
@@ -335,18 +390,22 @@ struct Harness{bool enabled=false,reject=false;std::vector<std::function<void()>
         }
     }
     const auto stats=evidence.snapshot(false,true).rotation;
-    check(limited?"capture pipe-only immediate rotation":mode==0?"capture no inheritance":mode==1?"capture inherited writer preserves overflow and retries":"capture preclosed writer",
+    launchCheck(limited?"capture pipe-only immediate rotation":mode==0?"capture no inheritance":mode==1?"capture inherited writer preserves overflow and retries":"capture preclosed writer",
         live&&retired&&intact&&stats.replaced==1&&stats.replaceFailures==(moved?0u:1u)&&!stats.retryDelayed);
     const auto error=owner.failureEvidence();
-    std::cout<<"inheritance "<<mode<<" rotated="<<rotated<<" last="<<error["last"].dump()<<"\n";
-    check(limited?"allowlist child held through rename":closedFirst?"closed writer before inheriting child launch":inherit?"inheriting child held through rename":"non-inheriting child held through rename",seeded&&live&&retired);
-    check(limited?"allowlist allows immediate rotation":closedFirst?"closed writer allows immediate rotation":inherit?"inheritance control preserves original on sharing refusal":"no inheritance allows immediate rotation",
+    std::cout<<"inheritance "<<variant<<" rotated="<<rotated<<" last="<<error["last"].dump()<<"\n";
+    launchCheck(limited?"allowlist child held through rename":closedFirst?"closed writer before inheriting child launch":inherit?"inheriting child held through rename":"non-inheriting child held through rename",seeded&&live&&retired);
+    launchCheck(limited?"allowlist allows immediate rotation":closedFirst?"closed writer allows immediate rotation":inherit?"inheritance control preserves original on sharing refusal":"no inheritance allows immediate rotation",
        rotated?owner.rotations()==1&&owner.failures()==0:
-        mode==1&&owner.failures()==1&&owner.rotations()==0&&error["last"]["stage"]=="active-rename"&&
-        error["last"]["errorCode"]==ERROR_SHARING_VIOLATION&&readLog(log)==prior+"\n");
-    const bool ok=rotated||owner.append("{\"next\":1}",2000);owner.close();
+        firstRefusal);
+    if(mode==1){
+        launchCheck("single child overlap has consistent attempt history",live&&retired&&repeated&&
+            (rotated?attempts==1&&owner.failures()==0:attempts==9&&owner.failures()==9));
+        std::cout<<"single child attempts="<<attempts<<" failed="<<owner.failures()<<"\n";
+    }
+    const bool ok=rotated||owner.append("{\"next\":1}",attempts==9?10125:2000);owner.close();
     auto saved=log;saved+=L".1";
-    check(limited?"allowlist preserves both generations":closedFirst?"preclosed writer preserves both generations":inherit?"writer recovers after inheriting child exits":"no-inherit control needs no retry",ok&&owner.rotations()==1&&
+    launchCheck(limited?"allowlist preserves both generations":closedFirst?"preclosed writer preserves both generations":inherit?"writer recovers after inheriting child exits":"no-inherit control needs no retry",ok&&owner.rotations()==1&&
         readLog(saved)==prior+"\n"&&readLog(log)=="{\"next\":1}\n");
  }
 }
@@ -484,6 +543,57 @@ struct Harness{bool enabled=false,reject=false;std::vector<std::function<void()>
  const std::string original=std::string(117,' ')+"{}\n",prior="{\"old\":true}\n",row="{\"sample\":2}";
  {std::ofstream out(active,std::ios::binary);out<<original;}
  {std::ofstream out(backup,std::ios::binary);out<<prior;}
+ // Isolate Win32 destination replacement from the recorder, exporter and queue.
+ // Keep the real overlap assertion independent even if the OS also refuses.
+ {
+    const auto src=root/"replace-control.log",dst=root/"replace-control.log.1";
+    {std::ofstream f(src,std::ios::binary);f<<original;}
+    {std::ofstream f(dst,std::ios::binary);f<<prior;}
+    HANDLE h=CreateFileW(dst.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+                         nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_SEQUENTIAL_SCAN,nullptr);
+    const bool opened=h!=INVALID_HANDLE_VALUE;
+    const bool moved=opened&&MoveFileExW(src.c_str(),dst.c_str(),MOVEFILE_REPLACE_EXISTING);
+    const DWORD code=moved?ERROR_SUCCESS:GetLastError();
+    char bytes[64]{};DWORD count=0;
+    const bool held=opened&&ReadFile(h,bytes,sizeof(bytes),&count,nullptr)&&std::string(bytes,count)==prior;
+    const bool closed=opened&&CloseHandle(h);
+    const bool state=moved?(!std::filesystem::exists(src)&&read(dst)==original):
+       ((code==ERROR_ACCESS_DENIED||code==ERROR_SHARING_VIOLATION)&&read(src)==original&&read(dst)==prior);
+    check("direct replacement preserves open reader and both generation identities",held&&closed&&state);
+    const bool settled=moved||(closed&&MoveFileExW(src.c_str(),dst.c_str(),MOVEFILE_REPLACE_EXISTING));
+    check("direct replacement settles after destination close",settled&&!std::filesystem::exists(src)&&read(dst)==original);
+    std::cout<<"direct replacement opened="<<opened<<" moved="<<moved<<" code="<<code<<" settled="<<settled<<"\n";
+ }
+ // Fixture only: compare extended rename against both destination share modes.
+ for(bool shareDelete:{false,true}){
+    const auto src=root/"rename-probe.log",dst=root/"rename-probe.log.1";
+    {std::ofstream f(src,std::ios::binary);f<<original;}
+    {std::ofstream f(dst,std::ios::binary);f<<prior;}
+    constexpr DWORD shares=FILE_SHARE_READ|FILE_SHARE_WRITE;
+    HANDLE reader=CreateFileW(dst.c_str(),GENERIC_READ,shares|(shareDelete?FILE_SHARE_DELETE:0),
+                              nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_SEQUENTIAL_SCAN,nullptr);
+    HANDLE source=CreateFileW(src.c_str(),DELETE,shares|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+    const auto name=std::filesystem::absolute(dst).wstring();
+    const DWORD len=static_cast<DWORD>(name.size()*sizeof(wchar_t));
+    const DWORD size=static_cast<DWORD>(sizeof(FILE_RENAME_INFO))+len;
+    std::vector<unsigned char> storage(size);
+    auto* info=reinterpret_cast<FILE_RENAME_INFO*>(storage.data());
+    info->Flags=FILE_RENAME_FLAG_REPLACE_IF_EXISTS|FILE_RENAME_FLAG_POSIX_SEMANTICS;
+    info->FileNameLength=len;
+    std::memcpy(info->FileName,name.data(),len);
+    const bool ready=reader!=INVALID_HANDLE_VALUE&&source!=INVALID_HANDLE_VALUE;
+    const bool moved=ready&&SetFileInformationByHandle(source,FileRenameInfoEx,info,size);
+    const DWORD code=moved?ERROR_SUCCESS:GetLastError();
+    const bool closed=source!=INVALID_HANDLE_VALUE&&CloseHandle(source);
+    char bytes[64]{};DWORD count=0;
+    const bool held=ready&&ReadFile(reader,bytes,sizeof(bytes),&count,nullptr)&&std::string(bytes,count)==prior;
+    const bool state=moved?(!std::filesystem::exists(src)&&read(dst)==original):
+        (read(src)==original&&read(dst)==prior);
+    const bool released=reader!=INVALID_HANDLE_VALUE&&CloseHandle(reader);
+    std::cout<<"rename probe shareDelete="<<shareDelete<<" moved="<<moved<<" code="<<code<<" held="<<held<<" state="<<state<<"\n";
+    check(shareDelete?"extended rename keeps shared reader on old generation":"extended rename respects deny-delete reader",
+          ready&&closed&&released&&held&&state&&(shareDelete?moved:(!moved&&(code==ERROR_ACCESS_DENIED||code==ERROR_SHARING_VIOLATION))));
+ }
  Limits limits;limits.recordBytes=64;limits.fileBytes=128;
  StrictFile file([&]{return active;},limits);
  const auto guard=CreateFileW(backup.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
@@ -505,6 +615,7 @@ struct Harness{bool enabled=false,reject=false;std::vector<std::function<void()>
  const bool copied=snapshotSharedLog(backup,copy,error,0,&evidence,nullptr,"monitorWriterBoundary",schedule);
  check("backup export reads original generation during replacement",attempted&&copied&&error==0&&read(copy)==prior);
  std::cout<<"backup export overlap rotated="<<rotated<<" evidence="<<file.failureEvidence().dump()<<"\n";
+ backupOverlapRotated=rotated;
  check("backup export handle permits replacement",rotated&&file.rotations()==1&&read(backup)==original&&read(active)==row+"\n");
  if(!rotated){
     const auto errorAtRotation=file.failureEvidence().at("last");
@@ -519,6 +630,154 @@ struct Harness{bool enabled=false,reject=false;std::vector<std::function<void()>
     check("after backup export closes next eligible append rotates and keeps staged bytes",intact);
     std::cout<<"backup retry at +1000ms intact="<<intact<<" failures="<<file.failures()<<"\n";
  }
+}
+{
+ // Drive the real queue through the same overlap. A retry admits a new
+ // sample; it must not silently report an earlier rejected row as written.
+ using namespace ymcc::logexport;
+ const auto runOverlap=[&]<class Recorder>(const char* stem,bool probe,bool deny){
+ const auto active=root/stem,backup=root/(std::string(stem)+".1"),copy=root/(probe?std::string(stem)+".stage":"queued-overlap.stage");
+ const auto bytes=[](const auto& p){std::ifstream f(p,std::ios::binary);return std::string(std::istreambuf_iterator<char>(f),{});};
+ const std::string prior="{\"old\":true}\n",first=std::string(117,' ')+"{}",second="{\"sample\":2}",third="{\"sample\":3}";
+ {std::ofstream f(backup,std::ios::binary);f<<prior;}
+ Limits l;l.recordBytes=128;l.fileBytes=128;
+ Recorder file([&]{return active;},l);
+ std::uint64_t tick=0;
+ Queue q({[]{return true;},[](auto){return true;},[&](auto line){return file.append(line,tick);},
+          [&]{return file.flush();},[&]{file.close();}},l);
+ std::optional<SampleKey> last;
+ const auto push=[&](std::uint64_t seq,const std::string& row){
+    tick=(seq-1)*1000;
+    auto permit=q.permit(tick);
+    if(!permit||!q.offer(row,*permit,SampleKey{7,8,9,seq,static_cast<std::int64_t>(tick)}))return false;
+    q.drain();q.flushForExport(&last);return true;
+ };
+ check(deny?"candidate denied start":probe?"candidate shared start":"queued backup starts with committed first sample",push(1,first)&&last&&last->seq==1);
+ bool attempted=false,queued=false;
+ SnapshotCopyEvidence evidence;DWORD error=0;
+ const auto overlap=[&]{
+    if(!attempted&&evidence.sourceSizeKnown){attempted=true;queued=push(2,second);}
+    return false;
+ };
+ const HANDLE blocker=deny?CreateFileW(backup.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,
+     nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr):INVALID_HANDLE_VALUE;
+ const bool copied=snapshotSharedLog(backup,copy,error,0,&evidence,nullptr,"monitorWriterBoundary",overlap);
+ const bool dropped=file.rotations()==0;
+ if(probe){
+    const bool released=!deny||(blocker!=INVALID_HANDLE_VALUE&&CloseHandle(blocker));
+    check(deny?"candidate blocked rotation preserves both generations":"candidate shared rotation commits during export",
+          released&&dropped==deny&&file.failures()==(deny?1:0)&&bytes(copy)==prior&&
+          bytes(backup)==(deny?prior:first+"\n")&&bytes(active)==(deny?first:second)+"\n");
+ }
+ const auto mid=q.stats();
+ check(deny?"candidate denied overlap":probe?"candidate shared overlap":"queued backup overlap accounts for committed sample only",attempted&&queued&&copied&&!error&&bytes(copy)==prior&&
+    mid["accepted"]==2&&mid["written"]==(dropped?1:2)&&mid["droppedIo"]==(dropped?1:0)&&
+    mid["pendingRows"]==0&&mid["pendingBytes"]==0&&last&&last->seq==(dropped?1:2));
+ const bool next=push(3,third);file.close();
+ const auto end=q.stats();
+ check(deny?"candidate denied recovery":probe?"candidate shared recovery":"queued backup recovery never replays a dropped row",next&&last&&last->seq==3&&end["accepted"]==3&&
+    end["written"]==(dropped?2:3)&&end["droppedIo"]==(dropped?1:0)&&end["pendingRows"]==0&&
+    file.rotations()==1&&bytes(copy)==prior&&bytes(backup)==first+"\n"&&bytes(active)==(dropped?"":second+"\n")+third+"\n");
+ std::cout<<stem<<" queued overlap dropped="<<dropped<<" writes="<<end["written"]<<" drops="<<end["droppedIo"]<<"\n";
+ };
+ runOverlap.operator()<StrictFile>("queued-overlap.log",false,false);
+ runOverlap.operator()<candidate::StrictFile>("queued-shared.log",true,false);
+ runOverlap.operator()<candidate::StrictFile>("queued-denied.log",true,true);
+}
+{
+ // ROG PID 19172: only the first/last ticks and aggregate count are observed.
+ // Intermediate ticks and the reader lifetime below are synthetic controls.
+ for(bool allowDelete:{false,true}){
+    const auto active=root/(allowDelete?"series-shared.log":"series-blocked.log");
+    auto backup=active;backup+=L".1";
+    const auto bytes=[](const auto& p){std::ifstream f(p,std::ios::binary);return std::string(std::istreambuf_iterator<char>(f),{});};
+    const std::string seed=std::string(118,' ')+"{}\n",prior="{\"old\":1}\n";
+    {std::ofstream f(active,std::ios::binary);f<<seed;}
+    {std::ofstream f(backup,std::ios::binary);f<<prior;}
+    const auto reader=CreateFileW(active.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|
+       (allowDelete?FILE_SHARE_DELETE:0),nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(reader==INVALID_HANDLE_VALUE)return 37;
+    Limits limits;limits.fileBytes=128;limits.recordBytes=64;
+    StrictFile file([&]{return active;},limits);
+    std::uint64_t tick=0;
+    Queue q({[]{return true;},[](auto){return true;},[&](auto line){return file.append(line,tick);},
+             [&]{return file.flush();},[&]{file.close();}},limits);
+    std::optional<SampleKey> last;
+    std::string expected;
+    bool valid=true;
+    const auto submit=[&](unsigned i){
+        const auto row=std::string("{\"n\":")+std::to_string(i)+"}";
+        auto permit=q.permit(tick);
+        if(!permit||!q.offer(row,*permit,SampleKey{1,1,1,i,static_cast<std::int64_t>(tick)}))return false;
+        q.drain();q.flushForExport(&last);
+        if(allowDelete||i==10)expected+=row+"\n";
+        const auto stats=q.stats();
+        const auto lost=allowDelete?0u:(i<10?i:9u);
+        return stats["accepted"]==i&&stats["written"]==i-lost&&stats["droppedIo"]==lost&&
+               stats["pendingRows"]==0&&stats["pendingBytes"]==0&&file.failures()==lost&&
+               (i==lost?!last:last&&last->seq==i);
+    };
+    for(unsigned i=1;i<=9;++i){
+        tick=42698609ULL+(i-1)*8125ULL/8;
+        valid=submit(i)&&valid;
+    }
+    file.close();
+    const auto facts=file.failureEvidence();
+    if(!CloseHandle(reader))return 38;
+    if(allowDelete)valid=valid&&file.rotations()==1&&bytes(backup)==seed&&bytes(active)==expected;
+    else valid=valid&&file.rotations()==0&&bytes(active)==seed&&bytes(backup)==prior&&
+        facts["first"]["tick"]==42698609&&facts["last"]["tick"]==42706734&&
+        facts["first"]["stage"]=="active-rename"&&facts["last"]["stage"]=="active-rename"&&
+        facts["first"]["errorCode"]==ERROR_SHARING_VIOLATION&&facts["last"]["errorCode"]==ERROR_SHARING_VIOLATION;
+    check(allowDelete?"shared reader keeps nine queued writes":"deny-delete reader accounts for nine queued IO drops",valid);
+    tick+=1000;
+    const bool recovered=submit(10);file.close();
+    check(allowDelete?"shared series keeps all ten rows":"blocked series recovers only the next row",
+          recovered&&file.rotations()==1&&bytes(backup)==seed&&bytes(active)==expected);
+ }
+}
+{
+ // Same 1 Hz admissions as the series test, but a single delayed drain.
+ // Backoff is driven by writer time, not by each sample's observation time.
+ const auto active=root/"stalled-series.log";
+ auto backup=active;backup+=L".1";
+ const std::string seed=std::string(118,' ')+"{}\n",prior="{\"old\":1}\n";
+ {std::ofstream f(active,std::ios::binary);f<<seed;}
+ {std::ofstream f(backup,std::ios::binary);f<<prior;}
+ const auto bytes=[](const auto& p){std::ifstream f(p,std::ios::binary);return std::string(std::istreambuf_iterator<char>(f),{});};
+ const auto guard=CreateFileW(active.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,
+     nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+ if(guard==INVALID_HANDLE_VALUE)return 39;
+ Limits l;l.fileBytes=128;l.recordBytes=64;
+ StrictFile file([&]{return active;},l);
+ std::uint64_t writerTick=9000;
+ std::function<void()> job;
+ Queue q({[]{return true;},[&](auto run){job=std::move(run);return true;},
+     [&](auto line){return file.append(line,writerTick);},[&]{return file.flush();},[&]{file.close();}},l);
+ const auto admit=[&](unsigned seq){
+    auto p=q.permit(1000ULL*seq);
+    return p&&q.offer(std::string("{\"n\":")+std::to_string(seq)+"}",*p,SampleKey{1,1,1,seq,1000LL*seq});
+ };
+ bool all=true;
+ for(unsigned n=1;n<=9;++n)all=admit(n)&&all;
+ check("stalled series admits nine rows before writer starts",all&&job&&q.stats()["pendingRows"]==9&&file.failures()==0);
+ if(!job)return 40;
+ job();
+ if(!CloseHandle(guard))return 41;
+ std::optional<SampleKey> last;q.flushForExport(&last);
+ const auto stats=q.stats(),e=file.failureEvidence();
+ check("single blocked drain drops nine rows with one rename failure",
+    !last&&stats["accepted"]==9&&stats["written"]==0&&stats["droppedIo"]==9&&stats["pendingRows"]==0&&
+    stats["pendingBytes"]==0&&file.failures()==1&&e["first"]==e["last"]&&e["first"]["tick"]==9000&&
+    e["first"]["stage"]=="active-rename"&&e["first"]["errorCode"]==ERROR_SHARING_VIOLATION&&
+    bytes(active)==seed&&bytes(backup)==prior);
+ writerTick=10000;job={};
+ const bool next=admit(10);
+ if(job)job();
+ q.flushForExport(&last);file.close();
+ check("stalled series next eligible row rotates without stale replay",next&&job&&last&&last->seq==10&&
+    file.failures()==1&&file.rotations()==1&&q.stats()["written"]==1&&q.stats()["droppedIo"]==9&&
+    bytes(active)=="{\"n\":10}\n"&&bytes(backup)==seed);
 }
 {
  // ACTIVE_RENAME_RETENTION_CONTROL_BEGIN
@@ -684,7 +943,7 @@ struct Harness{bool enabled=false,reject=false;std::vector<std::function<void()>
  auto oversized=summary;oversized["forged"]=std::string(1024*1024,'x');const auto fallback=ymcc::monitorexport::encode(oversized);check("final export cap yields complete JSON rather than byte-truncated JSON",fallback.size()+1<=32768&&!json::parse(fallback,nullptr,false).is_discarded()&&json::parse(fallback)["summaryOmitted"]==true);
  check("export inspector recognizes detailed monitor file and its rotation as JSONL",ymcc::logexport::jsonLinesEvidenceName("monitor-detail.log")&&ymcc::logexport::jsonLinesEvidenceName("monitor-detail.log.1"));
 }
-json result={{"launchedChildren",launchedChildren},{"terminalChildren",terminalChildren},{"ok",failures==0},{"cases",checks},{"failures",failures},{"hardwareReads",false},{"installedFilesChanged",false}};std::ofstream(root/"DETAIL-BOUNDS-RESULT.json")<<result.dump(2);std::cout<<"Detailed monitor: "<<checks.size()<<" cases, "<<failures<<" failed\n";return failures?2:0;
+json result={{"launchedChildren",launchedChildren},{"terminalChildren",terminalChildren},{"backupOverlapRotated",backupOverlapRotated},{"ok",failures==0},{"cases",checks},{"failures",failures},{"hardwareReads",false},{"installedFilesChanged",false}};std::ofstream(root/"DETAIL-BOUNDS-RESULT.json")<<result.dump(2);std::cout<<"Detailed monitor: "<<checks.size()<<" cases, "<<failures<<" failed\n";return failures?2:0;
 }
 `;
 fs.writeFileSync(out+'/detail-bounds.cpp',native);
@@ -715,8 +974,14 @@ const readerStatus=execute('reader',exe,[fixtures],0)??0;
 const result=JSON.parse(fs.readFileSync(path.join(fixtures,'DETAIL-BOUNDS-RESULT.json'),'utf8'));
 // A completed native assertion failure still needs a complete receipt.
 // Do not let extra retry checks mask a missing inheritance or reader control.
+ const retryCases=[
+  'refusal while exporting backup preserves both sources',
+  'retry before deadline does not mutate files or inflate failure counter',
+  'after backup export closes next eligible append rotates and keeps staged bytes'
+ ];
 function validateReceipt(result,status){
  const required=[
+  'single child overlap has consistent attempt history',
   'allowlist delivers both output streams','broad inheritance delivers both output streams',
   'capture pipe-only immediate rotation','allowlist child held through rename',
   'allowlist allows immediate rotation','allowlist preserves both generations',
@@ -734,16 +999,40 @@ function validateReceipt(result,status){
   'backup deny-delete preserves both log generations','backup export reads original generation during replacement',
   'backup complete releases before return','backup mid-copy cancel releases and removes partial',
   'backup post-close cancel removes staged bytes',
+  'stalled series admits nine rows before writer starts','single blocked drain drops nine rows with one rename failure',
+  'stalled series next eligible row rotates without stale replay',
+  'shared reader keeps nine queued writes','deny-delete reader accounts for nine queued IO drops',
+  'shared series keeps all ten rows','blocked series recovers only the next row',
+  'candidate denied start','candidate shared start','candidate denied overlap','candidate shared overlap',
+  'candidate denied recovery','candidate shared recovery','candidate blocked rotation preserves both generations',
+  'candidate shared rotation commits during export',
+  'queued backup starts with committed first sample','queued backup overlap accounts for committed sample only',
+  'queued backup recovery never replays a dropped row',
+  'extended rename keeps shared reader on old generation','extended rename respects deny-delete reader',
+  'direct replacement preserves open reader and both generation identities','direct replacement settles after destination close',
   'backup export handle permits replacement','close emits all accepted monitor rows in order'
  ];
  const rows=result?.cases;
- if(result?.launchedChildren!==4||result?.terminalChildren!==result.launchedChildren)
+ for(const name of ['allowlist delivers both output streams','broad inheritance delivers both output streams',
+    'capture pipe-only immediate rotation','capture inherited writer preserves overflow and retries',
+    'allowlist child held through rename','inheriting child held through rename',
+    'allowlist allows immediate rotation','inheritance control preserves original on sharing refusal',
+    'allowlist preserves both generations','writer recovers after inheriting child exits',
+    'single child overlap has consistent attempt history'])required.push('detached '+name);
+ if(result?.launchedChildren!==6||result?.terminalChildren!==result.launchedChildren)
   throw Error('Incomplete fixture child termination evidence');
  if(!Array.isArray(rows)||rows.length<138||rows.some(c=>typeof c?.name!=='string'||!c.name||typeof c.ok!=='boolean')||
     result.hardwareReads!==false||result.installedFilesChanged!==false)
   throw Error('Incomplete detail bounds receipt');
  for(const name of required)if(rows.filter(c=>c.name===name).length!==1)
   throw Error('Missing or duplicate detail bounds case: '+name);
+ if(typeof result.backupOverlapRotated!=='boolean')throw Error('Missing backup overlap outcome');
+ const rotation=rows.find(c=>c.name==='backup export handle permits replacement');
+ if(!result.backupOverlapRotated&&rotation.ok)throw Error('Inconsistent backup replacement outcome');
+ for(const name of retryCases){
+  const expected=result.backupOverlapRotated?0:1;
+  if(rows.filter(c=>c.name===name).length!==expected)throw Error('Invalid backup retry evidence: '+name);
+ }
  const failed=rows.filter(c=>!c.ok);
  if(result.failures!==failed.length||result.ok!==(failed.length===0)||status!==(failed.length?2:0))
   throw Error('Inconsistent detail bounds exit or failure count');
@@ -751,6 +1040,19 @@ function validateReceipt(result,status){
 }
 const failed=validateReceipt(result,readerStatus);
 readerPending=false;
+// Mutate copies only. A valid native FAIL must not conceal missing retry evidence.
+const invalid=[{...result,backupOverlapRotated:undefined},{...result,backupOverlapRotated:!result.backupOverlapRotated}];
+for(const name of retryCases){
+ const row=result.cases.find(c=>c.name===name);
+ invalid.push({...result,cases:[...result.cases,row??{name,ok:true}]});
+ if(row)invalid.push({...result,cases:result.cases.filter(c=>c!==row)});
+}
+for(const sample of invalid){
+ try{validateReceipt(sample,readerStatus);}
+ catch(error){if(/backup (overlap|replacement|retry)/.test(error.message))continue;throw error;}
+ throw Error('Invalid backup receipt accepted');
+}
+console.log('Backup receipt controls rejected:',invalid.length);
 console.log('Receipt verified:',result.cases.length,'cases;',failed.length,'failed');
 if(failed.length)throw Error('Detail bounds failed: '+failed.map(c=>c.name).join('; '));
 if(!process.env.YMCC_MONITOR_DETAIL_OUT){

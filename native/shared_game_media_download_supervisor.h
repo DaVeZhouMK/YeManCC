@@ -315,6 +315,10 @@ class Supervisor {
     // later shortcut claim in this child still refuses missing facts.
     auto source=queue_.canLaunchSelectedVideoWithoutSteamSource(token)?nullptr:
         ymcc::steaminfo::transfer::Export::capture(ymcc::steaminfo::acquireSourceV2());
+    if(!source&&queue_.waitForShortcutSource(token,requirePower)){
+      queue_.end(token,"deferred","media-steam-facts-unavailable");
+      return;
+    }
     SourceJob closeJob(std::move(source));
     if(!closeJob.transfer().prepare(token))throw std::runtime_error("media-shared-power-unavailable");
     const HANDLE job=closeJob.get();

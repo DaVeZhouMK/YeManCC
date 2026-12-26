@@ -24,10 +24,10 @@ import IntegratedPage from '@/components/IntegratedPage.vue';
 import {useRoute} from 'vue-router';
 const settingsRoute=useRoute();
 import { tdpDiagnosticDeliveryFailures, tdpDiagnosticDeliveryEvidence } from '@/bridge/tdpStaticDiagnostics';
-import { frontendDiagnosticDeliveryFailures, frontendDiagnosticDeliveryEvidence } from '@/robust/frontendDiagnostics';
+import { frontendDiagnosticDeliveryFailures, frontendDiagnosticDeliveryEvidence, observeDetailGateStage, observeDetailGateRecovery, observeDetailGatePower } from '@/robust/frontendDiagnostics';
 import { getBootModeStartupEvidence } from '@/bridge/bootModes';
 import { resetAllUserSettings } from '@/bridge/settingsRepository';
-import { captureSharedPowerPublicationPermit, getSharedPowerLifecycleDiagnostics } from '@/bridge/powerLifecycleState';
+import { captureSharedPowerPublicationPermit, getSharedPowerLifecycleDiagnostics, requestSharedPowerLifecycleReconcile } from '@/bridge/powerLifecycleState';
 import { getSharedPowerLifecycle, onSharedPowerLifecycle, requestSharedPowerLifecycleReadyConfirmation, sharedPowerOperationKey, sharedPowerPublicationKey, sharedPowerWriteScope } from '@/bridge/powerLifecycleState';
 import { ref, inject, nextTick, onMounted, onActivated, onDeactivated, onBeforeUnmount, computed, watch, defineAsyncComponent } from 'vue';
 import Toggle from '@/components/Toggle.vue';
@@ -36,7 +36,7 @@ import { setRadialTestingPreference } from '@/radial/testing';
 import SegButton from '@/components/SegButton.vue';
 import { msiControllerShieldGet, msiControllerShieldSet, updateAccelGet, updateAccelToggle, sleepFactsSetEnabled, sleepFactsClearLog, sleepFactsExportLog, type MsiControllerShieldState, type UpdateAccelState, type SleepFactStatus } from '@/bridge/yeman';
 import { shell, fs, dialog, domainLogs } from '@/bridge/api';
-import { invoke } from '@/bridge/ipc';
+import { invoke, IpcTimeoutError, IpcPostError, IpcRemoteError } from '@/bridge/ipc';
 import { rememberOrdinaryExportReply, takeOrdinaryExportReplyEvidence, type OrdinaryExportOperation } from '@/bridge/ordinaryExportReplyEvidence';
 import { APP_VERSION } from '@/version';
 import InlineIcon from '@/components/InlineIcon.vue';
@@ -62,10 +62,11 @@ import { getDynamicBackgroundConfig } from '@/bridge/dynamicBackground';
 import { getUiSetting, loadUiSettings, refreshUiDynamicBackgroundEnabled, setUiDynamicBackgroundEnabled, setUiScopedSwitch, refreshUiScopedSwitch, setUiWindowPlacement, refreshUiWindowPlacement } from '@/bridge/uiSettings';
 import {
   getFanFeatureSettings,
+  adoptUnifiedDiagnosticGate,
   initializeFanFeature,
   setFanDiagnosticLoggingEnabled,
 } from '@/bridge/fanFeature';
-import { clearFanDiagnosticLogs, exportFanDiagnosticLogs, fanDiagnosticLog } from '@/bridge/fanDiagnostics';
+import { clearFanDiagnosticLogs, exportFanDiagnosticLogs, fanDiagnosticLog, getRendererFanGateEvidence } from '@/bridge/fanDiagnostics';
 import {
   clearInputDiagnosticLogs,
   observeInputDiagnosticsUi,
@@ -743,6 +744,7 @@ watch(settingsActive, (active, _, onCleanup) => {
     } else if (source !== 'initial' && state.visible) {
       reconcileMsiShieldPower();
       reconcileScopedUiPreferences();
+      if (settingsSection.value === 'diagnostics') requestSharedPowerLifecycleReconcile('diagnostic-log-visible');
       void loadDetailLogging();
     }
   }));
@@ -885,27 +887,44 @@ const inputLogStatus = ref('');
 // ── 诊断日志（2026-09-17 合并批：旧 5 开关 → 1 个详细开关 + 整包导出）──
 // 默认档（常开、无 UI）：仅错误与关键事件；详细档：全量诊断明细。
 const detailLoggingEnabled = ref(false);
+// Retain the last known value internally, but never invert it after a lost
+// write reply until a new read confirms both halves of the runtime gate.
+const detailLogNeedsReadback = ref(false);
+const detailLogRefreshing = ref(false);
 const detailLogBusy = ref(false);
 const detailMaintenanceBusy = ref(false);
 // Export feedback belongs below the diagnostic card's buttons, not in a popup.
 const detailLogStatus = ref('');
 let detailLogReadRevision = 0;
+const detailLogUnknown = '日志设置未能确认保存：当前状态未知，请点击“高频日志 · 待确认”刷新。';
+const detailLogStillUnknown = '仍无法确认高频日志状态，未再次写入。请稍后点击刷新，或直接导出日志。';
+const detailLogRuntimeOnly = '日志设置未能确认保存：已读回本次运行的开关状态，重启后请检查。';
 function detailLoggingVisible(): boolean {
   return settingsActive.value && settingsSection.value === 'diagnostics' && isUiVisible();
 }
-async function loadDetailLogging(): Promise<void> {
+async function loadDetailLogging(requireBoth = false): Promise<'on' | 'off' | 'skipped' | 'timeout' | 'unconfirmed'> {
   const permit = captureSharedPowerPublicationPermit();
-  if (!permit || !detailLoggingVisible() || detailMaintenanceBusy.value) return;
+  if (!permit || !detailLoggingVisible() || detailMaintenanceBusy.value) return 'skipped';
   const revision = ++detailLogReadRevision;
   const epoch = settingsFeedbackEpoch;
   try {
-    const reply = await invoke<{ virtual?: boolean }>('logs.domainGetEnabled');
+    const reply = await invoke<{ virtual?: boolean; gyro?: boolean; ok?: boolean; reason?: unknown }>(
+      'logs.domainGetEnabled', {}, { timeoutMs: 2000 });
     if (revision === detailLogReadRevision && epoch === settingsFeedbackEpoch && permit.current() &&
-        detailLoggingVisible() && !detailMaintenanceBusy.value && typeof reply.virtual === 'boolean') {
+        detailLoggingVisible() && !detailMaintenanceBusy.value && (reply?.ok === undefined || reply.ok === true) &&
+        typeof reply?.virtual === 'boolean' && reply.reason === undefined &&
+        ((!requireBoth && !detailLogNeedsReadback.value && reply.gyro === undefined) || reply.gyro === reply.virtual)) {
       detailLoggingEnabled.value = reply.virtual;
+      if (detailLogNeedsReadback.value && (errMsg.value === detailLogUnknown || errMsg.value === detailLogStillUnknown))
+        errMsg.value = detailLogRuntimeOnly;
+      detailLogNeedsReadback.value = false;
+      adoptUnifiedDiagnosticGate(reply.virtual);
+      return reply.virtual ? 'on' : 'off';
     }
-  } catch {
+    return 'unconfirmed';
+  } catch (error) {
     // Keep the last confirmed setting until the next read.
+    return error instanceof IpcTimeoutError ? 'timeout' : 'unconfirmed';
   }
 }
 watch([settingsActive, settingsSection], ([active, section], _, onCleanup) => {
@@ -922,12 +941,34 @@ watch([settingsActive, settingsSection], ([active, section], _, onCleanup) => {
     observePublicationRevision: true, observeNotificationSequence: true, observeSuspendSerial: true,
   }));
   refresh();
+  // A hidden WebView can miss a Ready publication. Refresh once on entry,
+  // without turning the settings page into a power poller.
+  requestSharedPowerLifecycleReconcile('diagnostic-log-entry');
 }, { flush: 'sync' });
 watch(detailMaintenanceBusy, busy => {
   ++detailLogReadRevision;
   if (!busy) void loadDetailLogging();
 }, { flush: 'sync' });
+async function refreshUnconfirmedDetailLog(): Promise<void> {
+  if (detailLogRefreshing.value || detailLogBusy.value || detailMaintenanceBusy.value || !detailLoggingVisible()) return;
+  const epoch = settingsFeedbackEpoch;
+  const priorError = errMsg.value;
+  detailLogRefreshing.value = true;
+  try {
+    const result = await loadDetailLogging(true);
+    if (epoch !== settingsFeedbackEpoch || !detailLoggingVisible() || detailMaintenanceBusy.value || detailLogBusy.value) return;
+    if (result === 'skipped') requestSharedPowerLifecycleReconcile('diagnostic-log-manual-read');
+    if (detailLogNeedsReadback.value && errMsg.value === priorError)
+      errMsg.value = detailLogStillUnknown;
+  } finally {
+    detailLogRefreshing.value = false;
+  }
+}
 function onDetailLoggingClick(event: MouseEvent): void {
+  if (detailLogNeedsReadback.value) {
+    void refreshUnconfirmedDetailLog();
+    return;
+  }
   const epoch = settingsFeedbackEpoch;
   void feedbackOnSwitch(event, !detailLoggingEnabled.value, () => detailLoggingEnabled.value,
     (next, accepted) => toggleDetailLogging(next, () => { if (epoch === settingsFeedbackEpoch) accepted(); }));
@@ -939,28 +980,127 @@ async function toggleDetailLogging(next: boolean, accepted: () => void): Promise
   const epoch = settingsFeedbackEpoch;
   ++detailLogReadRevision;
   try {
-    const permit = captureSharedPowerPublicationPermit();
-    const expired = '电源状态已变化，请在唤醒后重试';
-    if (!permit?.current()) throw new Error(expired);
-    const r = await invoke<{ ok?: boolean; virtual?: boolean; reason?: string }>('logs.domainSetEnabled', {
-      domain: 'virtual',
-      enabled: next,
-      ...permit.wire,
-    });
-    if (r.reason === 'power-transition') throw new Error(expired);
-    if (r.ok !== true || typeof r.virtual !== 'boolean') throw new Error(r.reason || '日志设置未能确认保存');
+    let permit = captureSharedPowerPublicationPermit();
+    const expired = '未能确认电源状态，未更改高频日志，请稍后或唤醒后重试';
+    if (!permit?.current()) {
+      observeDetailGateStage(next, 'noPermit');
+      requestSharedPowerLifecycleReconcile('diagnostic-log-no-permit');
+      throw new Error('电源状态尚未确认，已请求同步，请稍后或唤醒后重试');
+    }
+    type GateReply = { ok?: boolean; virtual?: boolean; gyro?: boolean; runtimeApplied?: boolean; reason?: string };
+    const unknownReply = async (invocation: number, cause: Parameters<typeof observeDetailGateRecovery>[1] = 'invalid-reply'): Promise<null> => {
+      ++detailLogReadRevision;
+      detailLogNeedsReadback.value = true;
+      observeDetailGateStage(next, 'replyUnknown');
+      const finish = observeDetailGateRecovery(next, cause, invocation);
+      // Retiring the local wait does not cancel Native. Never replay this write.
+      // A fresh read can update only the runtime display, not confirm persistence.
+      const readback = epoch === settingsFeedbackEpoch && detailLoggingVisible() && !detailMaintenanceBusy.value
+        ? await loadDetailLogging(true) : 'skipped';
+      finish(readback);
+      if (epoch === settingsFeedbackEpoch)
+        errMsg.value = detailLogNeedsReadback.value ? detailLogUnknown : detailLogRuntimeOnly;
+      return null;
+    };
+    let invocation = 0;
+    const write = async (grant: NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>) => {
+      invocation = observeDetailGateStage(next, 'invoked');
+      let reply: GateReply;
+      try {
+        reply = await invoke<GateReply>('logs.domainSetEnabled', {
+          domain: 'virtual', enabled: next, ...grant.wire,
+        }, { timeoutMs: 8000 });
+      } catch (error) {
+        return unknownReply(invocation, error instanceof IpcTimeoutError ? 'timeout' :
+          error instanceof IpcPostError ? 'post-failed' : error instanceof IpcRemoteError ? 'native-error' : 'invoke-error');
+      }
+      if (reply?.ok === false) {
+        if (reply.reason === 'power-transition' &&
+            (reply.runtimeApplied !== undefined || reply.virtual !== undefined || reply.gyro !== undefined))
+          return unknownReply(invocation);
+        observeDetailGateStage(next, reply.reason === 'power-transition' ? 'powerRejected' : 'otherRejected');
+      } else if (reply?.ok === true && typeof reply.virtual === 'boolean' &&
+                 (reply.gyro === undefined || reply.gyro === reply.virtual) &&
+                 reply.reason === undefined && (reply.runtimeApplied === undefined || reply.runtimeApplied === true)) {
+        observeDetailGateStage(next, reply.virtual === next ? 'confirmed' : 'opposite');
+      } else return unknownReply(invocation);
+      return reply;
+    };
+    let r = await write(permit);
+    if (!r) return;
+    // Native returns this explicit refusal only BEFORE any setting is changed.
+    // Never replay a timeout, an ambiguous reply or an action across a power edge.
+    if (r.ok === false && r.reason === 'power-transition') {
+      const record = observeDetailGatePower(next, invocation);
+      const original = permit;
+      if (epoch !== settingsFeedbackEpoch) record('inactive');
+      else if (captureSharedPowerPublicationPermit()?.operationKey !== original.operationKey) record('scope-unavailable');
+      else if (!detailLoggingVisible() || detailMaintenanceBusy.value) record('inactive');
+      else {
+        const refreshed = await confirmDetailLogPublication();
+        if (!refreshed) record('unconfirmed');
+        else if (refreshed.operationKey !== original.operationKey) record('scope-changed');
+        else if (!(refreshed.wire.powerPublicationRevision > original.wire.powerPublicationRevision)) record('revision-not-newer');
+        else if (epoch !== settingsFeedbackEpoch || !detailLoggingVisible() || detailMaintenanceBusy.value) record('inactive');
+        else if (!refreshed.current()) record('revoked');
+        else {
+          permit = refreshed;
+          ++detailLogReadRevision;
+          observeDetailGateStage(next, 'retried');
+          record('retried');
+          r = await write(permit);
+          if (!r) return;
+          if (r.ok === false && r.reason === 'power-transition') record('rejected-again');
+        }
+      }
+    }
+    if (r?.reason === 'power-transition') throw new Error(expired);
+    if (r?.ok === false && r.reason === 'settings-save-unconfirmed' &&
+        r.runtimeApplied === true && r.virtual === next && r.gyro === next) {
+      // The runtime gate already changed. Never replay this request as a power refusal.
+      if (epoch !== settingsFeedbackEpoch || !permit.current() || !detailLoggingVisible() || detailMaintenanceBusy.value) {
+        void loadDetailLogging();
+        return;
+      }
+      ++detailLogReadRevision;
+      detailLoggingEnabled.value = next;
+      adoptUnifiedDiagnosticGate(next);
+      errMsg.value = (next ? '本次运行已开启' : '本次运行已关闭') + '高频日志，但未能确认保存，重启后请检查开关。';
+      return;
+    }
+    if (r?.ok !== true || typeof r.virtual !== 'boolean') throw new Error(r?.reason || '日志设置未能确认保存');
     if (epoch !== settingsFeedbackEpoch || !permit.current()) {
       void loadDetailLogging();
       return;
     }
     ++detailLogReadRevision;
     detailLoggingEnabled.value = r.virtual;
-    if (r.virtual === next) accepted();
+    adoptUnifiedDiagnosticGate(r.virtual);
+    if (r.virtual !== next) throw new Error('当前开关状态与请求不一致，请重新检查。');
+    accepted();
   } catch (e) {
     // Keep failures visible without acknowledging the requested switch change.
     if (epoch === settingsFeedbackEpoch) errMsg.value = '日志设置失败：' + (e instanceof Error ? e.message : String(e));
   } finally {
     detailLogBusy.value = false;
+  }
+}
+async function confirmDetailLogPublication() {
+  type Permit = ReturnType<typeof captureSharedPowerPublicationPermit>;
+  let cancel: (() => void) | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await new Promise<Permit>(resolve => {
+      timer = setTimeout(() => resolve(null), 1500);
+      cancel = requestSharedPowerLifecycleReadyConfirmation(state => {
+        const confirmed = sharedPowerPublicationKey(state);
+        resolve(confirmed && confirmed === sharedPowerPublicationKey(getSharedPowerLifecycle())
+          ? captureSharedPowerPublicationPermit() : null);
+      });
+    });
+  } finally {
+    clearTimeout(timer);
+    cancel?.();
   }
 }
 async function exportAllLogs(event: MouseEvent): Promise<void> {
@@ -971,13 +1111,29 @@ async function exportAllLogs(event: MouseEvent): Promise<void> {
   detailLogBusy.value = true;
   detailLogStatus.value = '正在打包全部日志…';
   try {
-    const permit = captureSharedPowerPublicationPermit();
+    let permit = captureSharedPowerPublicationPermit();
     if (!permit) {
-      detailLogStatus.value = '电源状态已变化，请在唤醒后重新导出日志';
-      return;
+      const state = getSharedPowerLifecycle();
+      const key = sharedPowerOperationKey(state);
+      // Missing publication during a Ready readback is not proof of sleep.
+      // Only confirm the same admission, before taking evidence or sending IPC.
+      if (key && state?.scopeReadbackPending && detailLoggingVisible()) {
+        detailLogStatus.value = '正在确认电源状态…';
+        const confirmed = await confirmDetailLogPublication();
+        if (epoch !== settingsFeedbackEpoch || !detailLoggingVisible() || detailMaintenanceBusy.value) {
+          detailLogStatus.value = '已取消，未开始导出。';
+          return;
+        }
+        if (confirmed?.operationKey === key && confirmed.current()) permit = confirmed;
+      }
+      if (!permit) {
+        requestSharedPowerLifecycleReconcile('diagnostic-export-no-permit');
+        detailLogStatus.value = '暂未确认电源状态，未开始导出。请稍后或唤醒后重新导出日志。';
+        return;
+      }
     }
     const args = { ...permit.wire, tdpDiagnosticDeliveryFailures: tdpDiagnosticDeliveryFailures(), tdpDiagnosticDeliveryEvidence: tdpDiagnosticDeliveryEvidence(), frontendDiagnosticDeliveryFailures: frontendDiagnosticDeliveryFailures(), frontendDiagnosticDeliveryEvidence: frontendDiagnosticDeliveryEvidence(), sharedPowerLifecycleDiagnostics: getSharedPowerLifecycleDiagnostics(), priorOrdinaryExportReply: takeOrdinaryExportReplyEvidence(),
-      bootModeStartup: getBootModeStartupEvidence() };
+      rendererFanGateV1: getRendererFanGateEvidence(), bootModeStartup: getBootModeStartupEvidence() };
     const started = performance.now();
     const r = await invoke<{
       ok?: boolean; path?: string; count?: number; reason?: string;
@@ -993,6 +1149,12 @@ async function exportAllLogs(event: MouseEvent): Promise<void> {
     );
     rememberOrdinaryExportReply(r, performance.now() - started);
     if (r?.ok === false) {
+      if (r.reason === 'power-transition') {
+        // Work may already have started. Refresh permission for the next click only.
+        requestSharedPowerLifecycleReconcile('diagnostic-export-revoked');
+        detailLogStatus.value = '导出期间电源状态未能持续确认，请稍后或唤醒后重新导出日志。';
+        return;
+      }
       if (r.reason === 'promoted-archive-unreadable') {
         detailLogStatus.value = describeUnverifiedLogArchive(r.unverifiedPath, r.cleanupOk);
         return;
@@ -1742,7 +1904,10 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
  <template #diagnostics="{ active }"><div class="diagnostics-flow"><section class="card fan-log-card" aria-label="诊断日志">
       <h3 class="card-title">诊断日志</h3>
       <div class="fan-log-actions">
-        <button class="fan-log-action" :class="{ enabled: detailLoggingEnabled }" type="button" :disabled="detailLogBusy || detailMaintenanceBusy" :aria-pressed="detailLoggingEnabled" data-key-feedback-own-cue @click="onDetailLoggingClick">{{ detailLoggingEnabled ? '高频日志 · 开' : '高频日志 · 关' }}</button>
+        <button class="fan-log-action" :class="{ enabled: !detailLogNeedsReadback && detailLoggingEnabled }" type="button"
+          :disabled="detailLogBusy || detailMaintenanceBusy" :aria-pressed="detailLogNeedsReadback ? undefined : detailLoggingEnabled"
+          :aria-busy="detailLogRefreshing" :title="detailLogNeedsReadback ? '仅读取当前状态，不更改开关' : undefined"
+          data-key-feedback-own-cue @click="onDetailLoggingClick">{{ detailLogNeedsReadback ? (detailLogRefreshing ? '高频日志 · 刷新中' : '高频日志 · 待确认') : detailLoggingEnabled ? '高频日志 · 开' : '高频日志 · 关' }}</button>
         <DiagnosticLogPauseClearButton :active="active && settingsActive" :disabled="detailLogBusy" @busy-change="value=>detailMaintenanceBusy=value" @status="value=>detailLogStatus=value" @error="value=>errMsg=value" />
         <button class="fan-log-action" type="button" :disabled="detailLogBusy || detailMaintenanceBusy" title="包含 Windows 电源报告查询" data-key-feedback-own-cue @click="exportAllLogs">导出日志</button>
       </div>

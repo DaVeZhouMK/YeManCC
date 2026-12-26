@@ -1,10 +1,11 @@
 <script setup lang="ts">
+import MonitorWaveScroll from './MonitorWaveScroll.vue';
 import MonitorBatteryPlug from './MonitorBatteryPlug.vue';
 import {computed} from 'vue';
 import {instrumentCopy,type InstrumentLanguage} from '@/bridge/monitorHudInstruments';
 import {hudValue,type HudData,type HudMetricId} from '@/bridge/monitorHudModel';
 
-const props=defineProps<{language?:InstrumentLanguage;viewportWidth?:number;backdrop?:number;scale:number;data:HudData;fpsValid:boolean;losslessFps:boolean;paths:readonly string[]}>();
+const props=defineProps<{held?:{fps:string;low:string};language?:InstrumentLanguage;viewportWidth?:number;backdrop?:number;scale:number;data:HudData;fpsValid:boolean;losslessFps:boolean;paths:readonly string[]}>();
 const lang=computed(()=>props.language??'en');
 const copy=computed(()=>instrumentCopy[lang.value]);
 const labels=computed<Record<string,string>>(()=>({
@@ -49,7 +50,7 @@ const geometry=computed(()=>{
   return {total,pad,inset,cpu,gpuX,ram,vram,batt:vram+190+pad};
 });
 // Don't stretch the first two or three real samples over the whole plot.
-const plotWidth=computed(()=>150*Math.min(1,Math.max(0,props.data.frameTimes.length-1)/11));
+const plotWidth=150;
 const columns=computed(()=>{
   const a=geometry.value;
   type Slot=[HudMetricId,number,string];
@@ -71,13 +72,16 @@ const columns=computed(()=>{
        style="display:block;flex:none;pointer-events:none;user-select:none" font-family="'YMCC Unispace',monospace" font-weight="bold" font-size="24" fill="#fffaf0">
     <rect width="100%" height="40" fill="#090909" :fill-opacity="backdrop??1"/>
     <g :transform="`translate(${geometry.inset},0)`">
-      <g data-hud-metric="fps" :data-fps-state="fpsValid?'live':'unknown'">
+      <g data-hud-metric="fps" :data-fps-state="fpsValid?'live':held?'held':'unknown'">
         <text x="10" y="29" :font-size="lang==='ja'?17:losslessFps?17:24" fill="#ff7456" v-text="losslessFps?copy.generated:copy.fps"/>
-        <text x="130" y="29" text-anchor="end">{{fpsValid?hudValue(data,'fps'):'—'}}</text>
+        <text x="130" y="29" text-anchor="end">{{fpsValid?hudValue(data,'fps'):held?.fps??'—'}}</text>
       </g>
       <path :d="`M${143+geometry.pad/2} 8V32`" stroke="#989898"/>
-      <svg v-if="plotWidth>0" :x="306+geometry.pad-plotWidth" y="10" :width="plotWidth" height="20" data-hud-metric="frametimeGraph" viewBox="0 0 240 40" preserveAspectRatio="none">
+      <svg :x="306+geometry.pad-plotWidth" y="10" :width="plotWidth" height="20" data-hud-metric="frametimeGraph" overflow="hidden" viewBox="0 0 240 40" preserveAspectRatio="none">
+        <path v-if="!paths.length" d="M0 20H240" stroke="#c1e9a2" opacity=".35" stroke-dasharray="3 5" vector-effect="non-scaling-stroke"/>
+        <MonitorWaveScroll :data="data" :enabled="!held && !!paths.length">
         <polyline v-for="(points,i) in paths" :key="i" :points="points" stroke="#c1e9a2" stroke-width="1.6" fill="none"/>
+        </MonitorWaveScroll>
       </svg>
       <g v-for="col in columns" :key="col.label" :transform="`translate(${col.x},0)`">
         <path :d="`M${-6-geometry.pad/2} 8V32`" :stroke="col.color"/>

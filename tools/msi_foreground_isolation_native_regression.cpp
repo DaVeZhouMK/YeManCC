@@ -35,6 +35,16 @@ static DWORD desktopMouseFixtureWindowThread(HWND window,LPDWORD pid) noexcept {
 // an actual PnP call, and the controlled diagnostic facts remain an IO input.
 
 #include "../native/main.cpp"
+// The monitor is an independent translation unit. Never let this offline
+// controller fixture open a monitor session; fail even on a stray flush.
+namespace ymcc::pm {
+struct Reader::Impl {};
+Reader::Reader() noexcept { std::terminate(); }
+Reader::~Reader()=default;
+void Reader::reset() noexcept { std::terminate(); }
+void Reader::flushPending() noexcept { std::terminate(); }
+Result Reader::sample(Target,Target,const std::string&,U,bool,double,bool,bool) noexcept { std::terminate(); }
+}
 // Fixture support after the original #include ../native/main.cpp. No product
 // function is renamed/replaced, including ObserveNativeWait/query/returned/Start.
 struct GpdPreHostChildCleanup {
@@ -587,8 +597,8 @@ static unsigned desktopMouseLeaseChecks() {
     g_hardwareWriteGate=true;g_inputReady=true;g_powerGeneration=3;g_powerLifecycle=PowerLifecycle::Ready;
     g_desktopMouseBackendSelected=true;g_mousePolicyMode=1;
     // RC73XA: same HID game instance, two interface classes, no USB container path.
-    enum class Ally { Stable, Classic, ClassicX, Alias, LatePort, LateConnector, LateScan, Xbox, Foreign, Conflict, AliasOnly, Virtual, SecondRoot, WrongGame, ExternalClassic, Incomplete, NoFilter, PendingReturn, Rebind };
-    for(auto test:{Ally::Stable,Ally::Classic,Ally::ClassicX,Ally::Alias,Ally::LatePort,Ally::LateConnector,Ally::LateScan,Ally::Xbox,Ally::Foreign,Ally::Conflict,Ally::AliasOnly,Ally::Virtual,Ally::SecondRoot,
+    enum class Ally { Stable, Inherited, InheritedChanged, InheritedClassicX, Classic, ClassicX, Alias, LatePort, LateConnector, LateScan, Xbox, Foreign, Conflict, AliasOnly, Virtual, SecondRoot, WrongGame, ExternalClassic, Incomplete, NoFilter, PendingReturn, Rebind };
+    for(auto test:{Ally::Stable,Ally::Inherited,Ally::InheritedChanged,Ally::InheritedClassicX,Ally::Classic,Ally::ClassicX,Ally::Alias,Ally::LatePort,Ally::LateConnector,Ally::LateScan,Ally::Xbox,Ally::Foreign,Ally::Conflict,Ally::AliasOnly,Ally::Virtual,Ally::SecondRoot,
                    Ally::WrongGame,Ally::ExternalClassic,Ally::Incomplete,Ally::NoFilter,Ally::PendingReturn,Ally::Rebind}){
         const bool lateClassic=test>=Ally::LatePort && test<=Ally::LateScan;
         const bool classic=lateClassic || test==Ally::Classic || test==Ally::ExternalClassic ||
@@ -601,7 +611,7 @@ static unsigned desktopMouseLeaseChecks() {
         if(classic){
             g_machineIdentity.family=YmccFamily::AsusRogAllyClassic;g_machineIdentity.product="RC71L";
             g_machineIdentity.deviceClass="HandheldCompanion.Devices.ROGAlly";
-        }else if(test==Ally::ClassicX){
+        }else if(test==Ally::ClassicX || test==Ally::InheritedClassicX){
             g_machineIdentity.family=YmccFamily::AsusRogAllyXClassic;g_machineIdentity.product="RC72LA";
             g_machineIdentity.deviceClass="HandheldCompanion.Devices.ROGAllyX";
         }else if(test==Ally::Xbox){
@@ -619,7 +629,11 @@ static unsigned desktopMouseLeaseChecks() {
         pad.sourcePath=classic?R"(\\?\hid#vid_045e&pid_028e&ig_00#PAD#{4d1e55b2-f16f-11cf-88cb-001111000030})":
             allyX?R"(\\?\hid#vid_0b05&pid_1abe&mi_05&ig_00#PAD#{4d1e55b2-f16f-11cf-88cb-001111000030})":
             R"(\\?\hid#vid_0b05&pid_1b4c&mi_05&ig_00#8&2be06c40&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030})";
+        // RC73XA 224233 edge 14: an earlier process left the same game
+        // interface hidden. No authority to clear it and no inverse change.
+        const bool prehidden=test==Ally::Inherited || test==Ally::InheritedChanged || test==Ally::InheritedClassicX;
         std::vector<std::wstring> hidden{inherited};
+        if(prehidden)hidden.push_back(U2W(game));
         unsigned cycles=0,returns=0,inventories=0,writes=0;
         bool changed=false;
         auto& io=g_msiNativeForegroundTestIo;
@@ -715,7 +729,9 @@ static unsigned desktopMouseLeaseChecks() {
             need("ROG foreign/virtual/ambiguous/unverified cannot hide or claim",
                 !cycles && !writes && !lease.active && !nativeDesktopMouseClaimOutput());
         }else{
-            need("ROG only gaming paths hidden while helper pending",cycles==1 && writes==(classic?2u:1u) && hidden.size()==writes+1 &&
+            if(prehidden)need("224233 inherited MI05 keeps entering isolation without a hide",
+                cycles==1 && !writes && lease.owned.empty() && hidden.size()==2 && !nativeDesktopMouseClaimOutput());
+            else need("ROG only gaming paths hidden while helper pending",cycles==1 && writes==(classic?2u:1u) && hidden.size()==writes+1 &&
                 hidHideContainsPath(hidden,game) && !nativeDesktopMouseClaimOutput());
             nativeDesktopMouseNoteTopologyChange();runOne();
             if(test==Ally::PendingReturn){nativeDesktopMouseReturn();runOne();}
@@ -741,15 +757,20 @@ static unsigned desktopMouseLeaseChecks() {
                 slot.disconnect();g_xinputSlotIdentityResolvedEpoch[0]=0;g_nativeDesktopMouseCandidate.store({});
             }else need("ROG withdrawal, filter loss or changed route cannot claim",!nativeDesktopMouseClaimOutput());
         }
+        if(test==Ally::InheritedChanged)hidden.push_back(L"HID\\ANOTHER");
+        const auto beforeReturn=hidden;
         if(g_nativeDesktopMouseRequest.load()){nativeDesktopMouseReturn();runOne();}
-        need("ROG release preserves foreign hidden entries",!lease.active && hidden==std::vector<std::wstring>{inherited} &&
+        if(prehidden)need("224233 no inverse cycle on unchanged MI05 only; no automatic unhide or lingering mouse",
+            !lease.active && !writes && hidden==beforeReturn && cycles==1 && returns==unsigned(test==Ally::InheritedChanged) &&
+            !(g_nativeDesktopMouseVisibilityEpoch.load()&1) && !g_nativeDesktopMouseRefreshed.load());
+        else need("ROG release preserves foreign hidden entries",!lease.active && hidden==std::vector<std::wstring>{inherited} &&
             returns==(cycles?1u:0u) && !(g_nativeDesktopMouseVisibilityEpoch.load()&1) && !g_nativeDesktopMouseRefreshed.load());
         g_msiNativeForegroundTestIo={};g_msiForegroundTestIo={};g_desktopMouseFocusIdentity.store({});
     }
     // Replay the Claw composite path with no container XUSB shortcut. The
     // sampler supplies the child route; only lifecycle I/O is substituted.
-    enum class Claw { Stable, Rotate, SlowRotate, OtherRoute, WrongParent, OtherMi, Mixed, Unknown, SecondChange, MissingFilter, ReturnPending };
-    for(auto test:{Claw::Stable,Claw::Rotate,Claw::SlowRotate,Claw::OtherRoute,Claw::WrongParent,Claw::OtherMi,Claw::Mixed,
+    enum class Claw { Stable, EarlyDrop, LateDrop, LocationLost, GenericFailure, LateSource, ReadRecovery, ReadFailure, Rotate, SlowRotate, OtherRoute, WrongParent, OtherMi, Mixed, Unknown, SecondChange, MissingFilter, ReturnPending };
+    for(auto test:{Claw::Stable,Claw::EarlyDrop,Claw::LateDrop,Claw::LocationLost,Claw::GenericFailure,Claw::LateSource,Claw::ReadRecovery,Claw::ReadFailure,Claw::Rotate,Claw::SlowRotate,Claw::OtherRoute,Claw::WrongParent,Claw::OtherMi,Claw::Mixed,
                    Claw::Unknown,Claw::SecondChange,Claw::MissingFilter,Claw::ReturnPending}){
         g_machineIdentity.family=YmccFamily::MsiClaw;g_machineIdentity.manufacturer="MICRO-STAR INTERNATIONAL CO., LTD.";
         g_machineIdentity.product=test==Claw::Stable?"MS-1T8K":"MS-1T52";
@@ -761,7 +782,9 @@ static unsigned desktopMouseLeaseChecks() {
         const std::string second="HID\\VID_0DB0&PID_1901&IG_00\\SECOND";
         const std::wstring route=L"\\\\?\\usb#vid_0db0&pid_1901&mi_00#child#{fixture}";
         auto leaf=first;
-        const bool rotating=test==Claw::Rotate || test==Claw::SlowRotate;
+        const bool retryRead=test==Claw::ReadRecovery || test==Claw::ReadFailure;
+        const bool drop=test==Claw::EarlyDrop || test==Claw::LateDrop;
+        const bool rotating=test==Claw::LateSource || test==Claw::ReadRecovery || test==Claw::Rotate || test==Claw::SlowRotate;
         ULONGLONG inventoryReadyAt=0;
         std::vector<std::wstring> hidden{inherited};
         unsigned cycles=0,returns=0,inventories=0,writes=0;
@@ -770,6 +793,7 @@ static unsigned desktopMouseLeaseChecks() {
             return id==base?std::vector<std::wstring>{L"PCIROOT(0)#USBROOT(0)#USB(2)"}:std::vector<std::wstring>{};};
         io.coldReturn=[](const char*){return true;};
         io.sourceDiscovery=[&](std::vector<HidHidePhysicalIdentity>& found){
+            if(test==Claw::LateSource && g_gpdPreHostFixtureTick<inventoryReadyAt)return true;
             HidHidePhysicalIdentity pad;pad.resolved=true;pad.vendorId=0x0db0;pad.productId=0x1901;
             pad.usagePage=1;pad.usage=5;pad.baseContainerDeviceInstanceId=base;pad.deviceInstanceId=leaf;
             found.push_back(pad);
@@ -791,7 +815,11 @@ static unsigned desktopMouseLeaseChecks() {
             child.interfacePath=test==Claw::OtherRoute?L"external":route;
             MsiNativeForegroundXusbInventory result;result.complete=true;result.interfaces={child};return result;
         };
+        if(test==Claw::LateSource)inventoryReadyAt=g_gpdPreHostFixtureTick+950;
+        io.snapshotTimesOut=retryRead;
+        unsigned snapshots=0;
         io.snapshot=[&](HidHideVisibilitySnapshot& state){
+            if(retryRead && (++snapshots==1 || test==Claw::ReadFailure))return false;
             state.valid=state.cloaking=true;state.inverseRaw="off";state.hidden=hidden;
             state.applications={hidHideCurrentModulePath()};return true;};
         io.visibility=[&](const std::wstring& path,bool hide){
@@ -816,7 +844,40 @@ static unsigned desktopMouseLeaseChecks() {
         focus->desktopOnly=true;focus->mode=ymcc::mousePolicy::Mode::Auto;focus->context.identityKnown=true;
         g_desktopMouseFocusIdentity.store(focus);
         nativeDesktopMouseSetRequest(req);runOne();
-        if(test>=Claw::OtherRoute && test<=Claw::Unknown){
+        if(test==Claw::LateSource){
+            const auto due=g_desktopRefreshProofDue.load();
+            need("MSI empty discovery keeps a single delayed probe",due==g_gpdPreHostFixtureTick+1200 && !cycles && !writes);
+            g_gpdPreHostFixtureTick+=728;msiNativeForegroundMaintenance();
+            need("MSI waits past slot return for HID",!inventories && !writes && g_inputHostLifecycleWorkQueue.empty());
+            g_gpdPreHostFixtureTick=due;msiNativeForegroundMaintenance();runOne();
+        }
+        if(retryRead){
+            const auto due=g_desktopRefreshProofDue.load();
+            need("MSI failed pre-hide read waits without writes",due==g_gpdPreHostFixtureTick+450 &&
+                snapshots==1 && !cycles && !writes && !nativeDesktopMouseClaimOutput());
+            g_gpdPreHostFixtureTick=due-1;msiNativeForegroundMaintenance();
+            need("MSI no early query",snapshots==1 && g_inputHostLifecycleWorkQueue.empty());
+            g_gpdPreHostFixtureTick=due;msiNativeForegroundMaintenance();runOne();
+            need("MSI retry rediscovers route",inventories==2 && snapshots>=2);
+        }
+        if(test==Claw::LocationLost || test==Claw::GenericFailure){
+            need("MSI root helper is still pending",lease.active && lease.syntheticCycle && !returns);
+            // Substitute a terminal GetExitCodeProcess receipt at the device boundary.
+            lease.syntheticCycle=false;g_msiNativeForegroundCyclePending=false;
+            lease.helperExitQueryAttempted=lease.helperExitQuerySucceeded=true;
+            lease.helperExitCode=test==Claw::LocationLost?5:6;
+            lease.helperFailure="helper-terminal-nonzero-exit";
+            msiNativeForegroundQueue();runOne();
+            const auto expected=NativeDesktopMouseRequest::kLeaseReturned |
+                (test==Claw::LocationLost?NativeDesktopMouseRequest::kRefreshVetoReturned:0u);
+            need("MSI only location veto reoffers after successful return",
+                !lease.active && returns==1 && req->reconnect.load()==expected && !nativeDesktopMouseClaimOutput());
+        }else if(test==Claw::ReadFailure){
+            g_gpdPreHostFixtureTick+=1000;
+            for(unsigned i=0;i<1000;++i)msiNativeForegroundMaintenance();
+            need("MSI repeated query failure stays parked",snapshots==2 && !cycles && !writes && !lease.active &&
+                !g_desktopRefreshProofDue.load() && g_inputHostLifecycleWorkQueue.empty() && !nativeDesktopMouseClaimOutput());
+        }else if(test>=Claw::OtherRoute && test<=Claw::Unknown){
             need("MSI ambiguous/foreign child or mixed DInput cannot hide or claim",
                 !cycles && !writes && !lease.active && !nativeDesktopMouseClaimOutput());
         }else{
@@ -824,7 +885,7 @@ static unsigned desktopMouseLeaseChecks() {
                 cycles==1 && hidden.size()==4 && hidHideContainsPath(hidden,mi) && hidHideContainsPath(hidden,first) &&
                 hidHideContainsPath(hidden,base) && !nativeDesktopMouseClaimOutput());
             nativeDesktopMouseNoteTopologyChange();runOne();
-            need("MSI topology during pending helper cannot start a parallel probe",inventories==1 && cycles==1 && !returns);
+            need("MSI topology during pending helper cannot start a parallel probe",inventories==(retryRead?2u:1u) && cycles==1 && !returns);
             if(test==Claw::ReturnPending){nativeDesktopMouseReturn();runOne();}
             if(rotating || test==Claw::SecondChange)leaf=second;
             // Model incomplete inventory through the longest observed C8
@@ -858,7 +919,7 @@ static unsigned desktopMouseLeaseChecks() {
                 leaf=rotating?first:"HID\\VID_0DB0&PID_1901&IG_02\\THIRD";
                 settle();
             }
-            if(test==Claw::Stable || rotating){
+            if(test==Claw::Stable || rotating || drop){
                 need("MSI refreshed route still needs a fresh physical sample",
                     g_nativeDesktopMouseRefreshed.load()==req && !nativeDesktopMouseClaimOutput());
                 const auto identity=g_xinputSlotIdentityEpoch.load();
@@ -878,7 +939,20 @@ static unsigned desktopMouseLeaseChecks() {
                 need("MSI provider claim follows current route and filter proof",nativeDesktopMouseClaimOutput());
                 const auto reads=inventories;
                 for(unsigned i=0;i<1000;++i)msiNativeForegroundMaintenance();
-                need("MSI idle does not enumerate or cycle",reads==inventories && cycles==(test==Claw::Stable?1u:2u));
+                need("MSI idle does not enumerate or cycle",reads==inventories && cycles==(rotating?2u:1u));
+                if(drop){
+                    g_gpdPreHostFixtureTick=req->refreshedAt.load()+(test==Claw::EarlyDrop?87:2001);
+                    inventoryReadyAt=g_gpdPreHostFixtureTick+500;
+                    nativeDesktopMouseNoteTopologyChange();runOne();
+                    need("MSI topology loss waits for provider stop without authorizing retry",
+                        req->input.load()==ymcc::mousePolicy::ExclusiveInputStopping && !req->reconnect.load() && !returns);
+                    inventoryReadyAt=0;
+                    nativeDesktopMouseReturn(true);runOne();
+                    const auto expected=NativeDesktopMouseRequest::kLeaseReturned |
+                        (test==Claw::EarlyDrop?NativeDesktopMouseRequest::kEarlyTopologyReturned:0u);
+                    need("MSI only early topology loss reoffers after inverse cycle",
+                        !lease.active && returns==1 && req->reconnect.load()==expected && !nativeDesktopMouseClaimOutput());
+                }
                 std::lock_guard readLock(g_gamepadReadMx);
                 slot.disconnect();g_xinputSlotIdentityResolvedEpoch[0]=0;g_nativeDesktopMouseCandidate.store({});
             }else need("MSI withdrawal, third IG or missing filter cannot claim",!nativeDesktopMouseClaimOutput());

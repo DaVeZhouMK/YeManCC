@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef, onMounted, onActivated, onDeactivated, onUnmounted, watch, nextTick } from 'vue';
+import MonitorWaveScroll from './MonitorWaveScroll.vue';
 import MonitorSteamOs from './MonitorSteamOs.vue';
 import MonitorBatteryPlug from './MonitorBatteryPlug.vue';
 import MonitorRtssClassic from './MonitorRtssClassic.vue';
@@ -8,7 +9,7 @@ import { monitorLocale } from '@/locale/render';
 import { createHudFpsVisibilityGate } from '@/bridge/monitorHudFpsVisibility';
 import { coreTileLayout, coreTileUsage } from '@/bridge/monitorCoreTiles';
 import { HUD_METRICS, HUD_PERCENT_GRAPHS, hudBaseLayout, hudPlugVisible, hudFontFamily, hudPercentValue, hudTemperatureWarning, hudMetricDigitSlots, hudTextScale, HUD_VALUE_SCALE_MAX, hudMetricAvailable, hudVisibleFields, sameHudFields, sameHudRenderData, percentBar, type HudMetricId, type HudAppearance, type HudMetricToggles, type HudData } from '@/bridge/monitorHudModel';
-import { createFrameTimeCurveCache, isLosslessFpsSource } from '@/bridge/monitorFrameTime';
+import { displayWave, isDisplayWave, isPmFpsSource, createFrameTimeCurveCache, isLosslessFpsSource } from '@/bridge/monitorFrameTime';
 import { HUD_TIFA_UNDERLAY } from '@/bridge/monitorHudUnderlayDemo';
 import { HUD_AC8_UNDERLAY } from '@/bridge/monitorHudUnderlayAc8';
 const props = defineProps<{ appearance: HudAppearance; fields: HudMetricToggles; data: HudData; viewportWidth?:number; fitSingleRow?: boolean }>();
@@ -20,15 +21,42 @@ watch(() => props.data, data => fpsGate.accept(data), { immediate: true, flush: 
 onActivated(() => fpsGate.accept(props.data));
 onDeactivated(() => fpsGate.reset());
 onUnmounted(() => fpsGate.dispose());
+// Remember occupied slots only, never the data. A dropped packet must not
+// remove rows or make the rest of the panel jump while FPS is recovering.
+const reservedFrameSlots = shallowRef<Partial<HudMetricToggles>>({});
+watch([()=>props.appearance.layout,()=>props.data.hardwareSession,()=>props.fields.fps1,
+  ()=>props.fields.frametime,()=>props.fields.frametimeGraph],()=>{reservedFrameSlots.value={};},{flush:'sync'});
+watch([fpsReady,()=>props.data,()=>props.fields,()=>props.appearance.layout],()=>{
+  if(!fpsReady.value || !hudMetricAvailable(props.data,'fps'))return;
+  for(const id of ['fps1','frametime','frametimeGraph'] as const){
+    if(props.fields[id] && !reservedFrameSlots.value[id] && hudMetricAvailable(props.data,id))
+      reservedFrameSlots.value={...reservedFrameSlots.value,[id]:true};
+  }
+},{immediate:true,flush:'sync'});
 const visibleFields = computed<HudMetricToggles>((previous) => {
   // Keep the selected FPS shell; dependent statistics still require genuine FPS.
   const next = hudVisibleFields(props.fields, props.data, props.appearance.hideUnavailable === true, fpsReady.value);
+  for(const id of ['fps1','frametime','frametimeGraph'] as const)
+    if(props.fields[id] && reservedFrameSlots.value[id])next[id]=true;
   // Fully evaluate availability before reusing the previous value so Vue keeps
   // complete dependencies while stable availability avoids group/layout work.
   return previous && sameHudFields(previous, next) ? previous : next;
 });
 const fpsValid = computed(() => fpsReady.value && hudMetricAvailable(props.data, 'fps'));
-const losslessFps = computed(() => fpsValid.value && isLosslessFpsSource(props.data.fpsSource));
+// Render-only freeze. Never renew an FPS proof, sample a curve from it,
+// or send the retained text back through the shared snapshot/controls.
+const digitLifetimeMs=5000;
+type Digits={target:string;source:string;at:number;fps:string;low:string;frame:{text:string;unit:string};wave:{paths:readonly string[];ticks:string}};
+let lastDigits:Digits|undefined;
+const held=shallowRef<Digits>();
+let digitTimer:number|undefined;
+function resetDigits(){
+  if(digitTimer!==undefined)window.clearTimeout(digitTimer);
+  digitTimer=undefined;lastDigits=undefined;held.value=undefined;
+}
+onDeactivated(resetDigits);
+onUnmounted(resetDigits);
+const losslessFps = computed(() => isLosslessFpsSource(fpsValid.value?props.data.fpsSource:held.value?.source));
 // Keep proof admission above live; only the render-read immutable view may stay stable.
 // Full signatures keep direct reactive previews and all appearance switches live.
 const renderAppearance = computed(() => JSON.stringify(props.appearance));
@@ -39,14 +67,36 @@ const renderData = computed<HudData>((previous) => {
 });
 const cachedFrameCurve = createFrameTimeCurveCache();
 const classicFrameCurve = createFrameTimeCurveCache(true);
-const framePaths = computed(() => !visibleFields.value.frametimeGraph || !fpsValid.value || !(Number(renderData.value.values.fps) > 0) ? [] : (props.appearance.layout==='rtssClassic'?classicFrameCurve:cachedFrameCurve)(renderData.value.frameTimes));
-const graphVisible = computed(() => framePaths.value.length > 0);
-// Close each genuine polyline separately; missing samples must leave gaps.
-const curveFills=computed(()=>framePaths.value.map(points=>{
-  const start=points.slice(0,points.indexOf(','));
-  const end=points.slice(points.lastIndexOf(' ')+1,points.lastIndexOf(','));
-  return start+',40 '+points+' '+end+',40';
-}));
+const liveWave = computed(() => {
+  const d=renderData.value;
+  if(!visibleFields.value.frametimeGraph || !fpsValid.value || !(Number(d.values.fps)>0))return {paths:[],ticks:''};
+  if(isDisplayWave(d.fpsSource))return displayWave(d.frameTimes,d.frameKinds);
+  return {paths:(props.appearance.layout==='rtssClassic'?classicFrameCurve:cachedFrameCurve)(d.frameTimes),ticks:''};
+});
+watch([()=>props.data,fpsReady,()=>props.appearance.language],()=>{
+  const d=props.data,at=d.fpsObservedAt,now=Date.now();
+  if(d.source!=='ymcc-uniform'||!d.digitTarget||!d.digitTarget.startsWith(d.hardwareSession+'|')||
+     (d.fpsTarget!==undefined && d.fpsTarget!==d.digitTarget)){resetDigits();return;}
+  if(fpsValid.value && isPmFpsSource(d.fpsSource) && d.fpsSource && d.fpsTarget===d.digitTarget &&
+     at!==undefined && at<=now && d.freshUntil?.fps===at+2500 && now<at+2500){
+    resetDigits();
+    const lang=props.appearance.language==='follow'?monitorLocale():props.appearance.language??'en';
+    lastDigits={target:d.digitTarget,source:d.fpsSource,at,fps:instrumentReading(d,'fps',lang).text,
+      low:instrumentReading(d,'fps1',lang).text,frame:instrumentReading(d,'frametime',lang),wave:liveWave.value};
+    return;
+  }
+  const saved=lastDigits;
+  if(!saved || saved.target!==d.digitTarget || (d.fpsSource!==undefined && d.fpsSource!==saved.source) ||
+    (d.values.fps!=null && (at!==saved.at || typeof d.values.fps!=='number' || !Number.isFinite(d.values.fps) || d.values.fps<1)) ||
+    now<saved.at || now>=saved.at+digitLifetimeMs){resetDigits();return;}
+  if(held.value===saved)return;
+  held.value=saved;
+  digitTimer=window.setTimeout(()=>{if(held.value===saved)resetDigits();},saved.at+digitLifetimeMs-now);
+},{immediate:true});
+// A held plot is the last rendered geometry, not a repeated sample.
+const waveform=computed(()=>held.value && props.fields.frametimeGraph ? held.value.wave : liveWave.value);
+const framePaths=computed(()=>waveform.value.paths);
+const graphVisible = computed(() => framePaths.value.length > 0 || !!(props.fields.frametimeGraph && reservedFrameSlots.value.frametimeGraph));
 const emptyHidden = computed(() => props.appearance.hideUnavailable === true && !groups.value.length);
 // The HUD language is pinned unless the player explicitly selects Follow.
 const language = computed(() => props.appearance.language==='follow' ? monitorLocale() : props.appearance.language ?? 'en');
@@ -70,7 +120,8 @@ const readings = computed(() => {
   const values:Partial<Record<HudMetricId,ReturnType<typeof instrumentReading>>> = {};
   for(const m of HUD_METRICS) {
     if(visibleFields.value[m.id] && m.id!=='cpuCores' && m.id!=='frametimeGraph' && !m.id.endsWith('Bar') &&
-       (m.id!=='fps' || fpsValid.value))values[m.id]=instrumentReading(renderData.value,m.id,language.value);
+       (m.id!=='fps' || fpsValid.value))values[m.id]=!fpsValid.value && (m.id==='fps1'||m.id==='frametime')
+         ? (m.id==='frametime' && held.value ? held.value.frame : {text:held.value?.low??'—',unit:''}) : instrumentReading(renderData.value,m.id,language.value);
   }
   return values;
 });
@@ -266,10 +317,10 @@ onUnmounted(()=>{fpsShellObserver?.disconnect();fpsShellObserver=null;});
 
 </script>
 <template>
-  <MonitorSteamOs :language="language" :backdrop="appearance.steamBackdrop" v-if="appearance.layout==='steamOs'" :viewport-width="viewportWidth" :data="renderData" :fps-valid="fpsValid" :lossless-fps="losslessFps" :paths="framePaths" :scale="appearance.scale" />
-  <MonitorRtssClassic :language="language" :backdrop="appearance.retroBackdrop" v-else-if="appearance.layout==='rtssClassic'" :data="renderData" :fps-valid="fpsValid" :lossless-fps="losslessFps" :paths="framePaths" :scale="appearance.scale" />
+  <MonitorSteamOs :held="held" :language="language" :backdrop="appearance.steamBackdrop" v-if="appearance.layout==='steamOs'" :viewport-width="viewportWidth" :data="renderData" :fps-valid="fpsValid" :lossless-fps="losslessFps" :paths="framePaths" :scale="appearance.scale" />
+  <MonitorRtssClassic :held="held" :ticks="waveform.ticks" :language="language" :backdrop="appearance.retroBackdrop" v-else-if="appearance.layout==='rtssClassic'" :data="renderData" :fps-valid="fpsValid" :lossless-fps="losslessFps" :paths="framePaths" :scale="appearance.scale" />
   <div v-else ref="board" data-monitor-hud="ymcc" :data-hud-layout="appearance.layout"
-    v-memo="[sameHudRenderData(renderData,renderData,fields)?renderData:{},renderAppearance,renderFields,language,fpsValid,visibleFields,framePaths,boardStyle,fpsShell,underlayBounds]"
+    v-memo="[sameHudRenderData(renderData,renderData,fields)?renderData:{},renderAppearance,renderFields,language,fpsValid,held,visibleFields,framePaths,boardStyle,fpsShell,underlayBounds]"
     class="ymcc-hud" :class="['ymcc-hud--'+baseLayout, 'skin-'+skin, {
       'hud-wide':singleRow, 'hud-tall':vertical, 'hud-pill':capsule, 'hud-compact':compact,
       'hud-stacked':singleRow && skin!=='blue', 'hud-has-fps':visibleFields.fps,
@@ -283,10 +334,10 @@ onUnmounted(()=>{fpsShellObserver?.disconnect();fpsShellObserver=null;});
       :data-hud-group="group.group" :data-hud-section="group.key" :style="group.key==='frame'?fpsShellStyle:undefined">
       <div v-for="row in group.rows" :key="row.kind+':'+(row.cells[0]?.id??'')" class="hud-row"
         :class="'hud-row-'+row.kind" :style="row.kind==='head'?{'--hud-head-count':Math.max(1,row.cells.length)}:undefined" :data-pair="row.cells.length===2 || undefined">
-        <div v-if="row.kind==='hero'" class="hud-fps" data-hud-metric="fps" :data-fps-state="fpsValid?'live':'unknown'">
+        <div v-if="row.kind==='hero'" class="hud-fps" data-hud-metric="fps" :data-fps-state="fpsValid?'live':held?'held':'unknown'">
           <svg v-if="!singleRow" class="hud-symbol" viewBox="0 0 24 24" aria-hidden="true"><path :d="instrumentPaths.pulse"/></svg>
           <span class="hud-fps-label" v-text="fpsLabel"></span>
-          <strong :class="{'hud-fps-placeholder':!fpsValid}" v-text="fpsValid?readings.fps?.text:'—'"></strong>
+          <strong :class="{'hud-fps-placeholder':!fpsValid&&!held}" v-text="fpsValid?readings.fps?.text:held?.fps??'—'"></strong>
         </div>
         <div v-else-if="row.kind==='cores'" class="hud-chart" data-hud-metric="cpuCores">
           <div class="hud-core-bars" :style="{'--hud-core-cols':coreLayout.columns}" role="img"
@@ -337,11 +388,11 @@ onUnmounted(()=>{fpsShellObserver?.disconnect();fpsShellObserver=null;});
             </div>
           </div>
           <div v-if="row.kind==='trend' && graphVisible" class="hud-chart hud-chart--fps" data-hud-metric="frametimeGraph">
-            <svg viewBox="0 0 240 40" preserveAspectRatio="none" role="img" :aria-label="copy.frametimeGraph" data-curve-state="live">
-              <g v-for="(path,i) in framePaths" :key="i">
-                <polygon :points="curveFills[i]" fill="currentColor" opacity=".16"/>
-                <polyline :points="path" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
-              </g>
+            <svg viewBox="0 0 240 40" preserveAspectRatio="none" role="img" :aria-label="copy.frametimeGraph" :data-curve-state="framePaths.length?(held?'held':'live'):'unknown'" overflow="hidden">
+              <path v-if="!framePaths.length" d="M0 20H240" stroke="currentColor" opacity=".35" stroke-dasharray="3 5" vector-effect="non-scaling-stroke"/>
+              <MonitorWaveScroll :data="renderData" :enabled="!held && !!framePaths.length">
+              <polyline v-for="(path,i) in framePaths" :key="i" :points="path" fill="none" stroke="currentColor" stroke-width="1" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
+              </MonitorWaveScroll>
             </svg>
           </div>
         </template>
@@ -372,7 +423,7 @@ onUnmounted(()=>{fpsShellObserver?.disconnect();fpsShellObserver=null;});
 /* Shared geometry is content-sized: a disabled sensor costs no space. */
 .ymcc-hud {
   --ink:#f1f7ff; --low:#afc8de; --line:#90c2ef3b; --hot:#6fc5ff; --track:#8cbfe332; --teal:#71ebcf;
-  --num:var(--ink); --wave:#6bceff; --accent-meter:var(--hot); --hud-accent:var(--hot);
+  --num:var(--ink); --accent-meter:var(--hot); --hud-accent:var(--hot);
   --back:linear-gradient(150deg,#162b43,#0c1929 54%,#09131e); --edge:#75bdf883; --footer:#26415ca6;
   --outer:calc(9px + var(--hud-gap) * .5); --space:calc(4px + var(--hud-gap) * .6);
   --small:calc(12px * var(--hud-text-scale)); --normal:calc(14px * var(--hud-text-scale));
@@ -385,12 +436,12 @@ onUnmounted(()=>{fpsShellObserver?.disconnect();fpsShellObserver=null;});
 .ymcc-hud * {box-sizing:border-box;}
 .skin-red {
   --ink:#fff3e3; --low:#ffaf81; --line:#c03526; --hot:#ff6c32; --track:#532020; --teal:#62f9b1;
-  --wave:var(--teal); --accent-meter:var(--teal); --num:#fff13e; --edge:#ff453c; --footer:#50161aa6;
+  --accent-meter:var(--teal); --num:#fff13e; --edge:#ff453c; --footer:#50161aa6;
   --back:linear-gradient(150deg,#2e0909,#160608 44%,#0f0606);
 }
 .skin-gold {
   --ink:#f7f8ef; --low:#c0cdd4; --line:#4e5e66; --hot:#ffe739; --track:#405057; --teal:#65ebf4;
-  --wave:var(--teal); --accent-meter:var(--teal); --edge:var(--hot); --footer:#28373da6;
+  --accent-meter:var(--teal); --edge:var(--hot); --footer:#28373da6;
   --back:linear-gradient(150deg,#20292d,#101519 60%,#0e1318);
 }
 .hud-plate,.hud-image-underlay {position:absolute;inset:0;pointer-events:none;border-radius:inherit;}
@@ -444,8 +495,8 @@ onUnmounted(()=>{fpsShellObserver?.disconnect();fpsShellObserver=null;});
 .skin-red .hud-fps strong {letter-spacing:.015em;}
 .skin-gold .hud-fps strong {letter-spacing:-.04em;}
 .hud-fps strong.hud-fps-placeholder {text-align:center;}
-.hud-chart--fps {position:relative;color:var(--wave);width:68px;height:25px;}
-.hud-chart--fps svg {position:absolute;inset:0;display:block;width:100%;height:100%;overflow:visible;}
+.hud-chart--fps {position:relative;overflow:hidden;color:#f1f6fb;width:68px;height:25px;}
+.hud-chart--fps svg {position:absolute;inset:0;display:block;width:100%;height:100%;overflow:hidden;}
 :is(.hud-tall,.skin-red) .hud-chart--fps {
   background:linear-gradient(90deg,color-mix(in srgb,var(--line) 50%,transparent) 1px,transparent 1px) 0 0/11.11% 100%,
              linear-gradient(color-mix(in srgb,var(--line) 50%,transparent) 1px,transparent 1px) 0 0/100% 33.33%;

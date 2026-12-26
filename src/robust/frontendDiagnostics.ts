@@ -105,6 +105,44 @@ export function observeQuickPauseRead(ready: boolean, target: { pid: number; pro
   } catch { /* Diagnostics cannot change menu availability. */ }
 }
 
+// The settings page can refuse a request before Native sees it. Count
+// renderer stages, never payloads. A retry is also an invocation.
+function emptyGateStages() {
+  return { noPermit: 0, invoked: 0, retried: 0, powerRejected: 0, otherRejected: 0, opposite: 0, replyUnknown: 0, confirmed: 0 };
+}
+const gateStages = { enable: emptyGateStages(), disable: emptyGateStages() };
+export function observeDetailGateStage(enabled: boolean, stage: keyof ReturnType<typeof emptyGateStages>): number {
+  const row = enabled ? gateStages.enable : gateStages.disable;
+  row[stage] = addOne(row[stage]);
+  return row[stage];
+}
+
+type GatePowerDecision = 'pending' | 'scope-unavailable' | 'inactive' | 'unconfirmed' |
+  'scope-changed' | 'revision-not-newer' | 'revoked' | 'retried' | 'rejected-again';
+let lastGatePower: { direction: 'enable' | 'disable'; invocation: number; decision: GatePowerDecision } | undefined;
+export function observeDetailGatePower(enabled: boolean, invocation: number) {
+  const observation: NonNullable<typeof lastGatePower> = {
+    direction: enabled ? 'enable' : 'disable', invocation, decision: 'pending',
+  };
+  lastGatePower = observation;
+  return (decision: GatePowerDecision) => { observation.decision = decision; };
+}
+
+type GateRecovery = {
+  direction: 'enable' | 'disable';
+  invocation: number;
+  cause: 'timeout' | 'post-failed' | 'native-error' | 'invoke-error' | 'invalid-reply';
+  readback: 'on' | 'off' | 'unconfirmed' | 'skipped' | 'timeout' | 'pending';
+};
+let lastGateRecovery: GateRecovery | undefined;
+export function observeDetailGateRecovery(enabled: boolean, cause: GateRecovery['cause'], invocation: number) {
+  const direction = enabled ? 'enable' : 'disable';
+  const observation: GateRecovery = { direction, invocation, cause, readback: 'pending' };
+  lastGateRecovery = observation;
+  // A late read can update its own record only, not a newer failure.
+  return (readback: Exclude<GateRecovery['readback'], 'pending'>) => { observation.readback = readback; };
+}
+
 export function frontendDiagnosticDeliveryEvidence() {
   return {
     schema: 1, scope: 'current-renderer-module-lifetime;not-native-write-proof',
@@ -113,6 +151,9 @@ export function frontendDiagnosticDeliveryEvidence() {
       counts: Object.fromEntries(deliveryOutcomes.map((outcome, j) => [outcome, deliveryCounts[i][j]])),
       capacityRejectedRequests: capacityRejectedByChannel[i],
     })),
+    ...(lastGatePower ? { rendererGatePowerV1: { ...lastGatePower } } : {}),
+    ...(lastGateRecovery ? { rendererGateRecoveryV1: { ...lastGateRecovery } } : {}),
+    rendererGateStagesV1: { enable: { ...gateStages.enable }, disable: { ...gateStages.disable } },
     quickPauseReads: { schema: 1, rows: quickPauseReads.map(row => ({ ...row })) },
     overlaySessionEntry: { schema: 1, counterLimit: Number.MAX_SAFE_INTEGER,
       scope: 'completed-renderer-native-ui-input-session-gate;module-lifetime',

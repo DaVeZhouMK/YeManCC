@@ -61,16 +61,33 @@ if args.wake_cpp_reference:
     reference=args.wake_cpp_reference.resolve(strict=True)
     source_name=str(reference)
     if reference==workspace/'模拟夹具-唯一保留/恢复.zip' and (args.api_only or args.identity_compatibility_only):
-        import zipfile
+        import os
         member='Testing/YMCC/Evidence/Build/Sim/Runs/SleepTie-133043-117/wake/sleep_wake_resume_native_selftest.cpp'
         if reference.stat().st_size>16*1024*1024 or args.wake_cpp_sha256!='655741bad989736b28d6272d59976df92bcfa0b1ded185198d2f717b87453bd9':
             raise RuntimeError('wake archive size or identity mismatch')
-        with zipfile.ZipFile(reference) as archive:
-            entries=[entry for entry in archive.infolist() if entry.filename==member]
-            if len(entries)!=1 or entries[0].file_size!=164098:
-                raise RuntimeError('wake archive member missing, ambiguous or wrong size')
-            with archive.open(entries[0]) as stream:
-                raw=stream.read(164099)
+        env = dict(os.environ, TEMP=str(out), TMP=str(out), TMPDIR=str(out),
+                   YMCC_REPLAY_READER=str(root/'tools/fixtures/open_recovery_zip.ps1'),
+                   YMCC_REPLAY_ARCHIVE=str(reference), YMCC_REPLAY_NAME=member)
+        command = r'''
+        $ErrorActionPreference='Stop'
+        $z=& $env:YMCC_REPLAY_READER $env:YMCC_REPLAY_ARCHIVE
+        try {
+            $entries=@($z.Entries | Where-Object FullName -CEQ $env:YMCC_REPLAY_NAME)
+            if($entries.Count -ne 1 -or $entries[0].Length -ne 164098){throw 'Invalid wake member'}
+            $s=$entries[0].Open()
+            try {
+                $data=[byte[]]::new(164098)
+                $s.ReadExactly($data,0,$data.Length)
+                if($s.ReadByte() -ne -1){throw 'Unexpected wake length'}
+                [Console]::OpenStandardOutput().Write($data,0,$data.Length)
+            } finally {$s.Dispose()}
+        } finally {$z.Dispose()}
+        '''
+        raw=subprocess.run([str(workspace/'Environment/Toolchains/PowerShell/7.4.6/pwsh.exe'),
+                            '-NoProfile','-NonInteractive','-Command',command],
+                           env=env,cwd=out,stdout=subprocess.PIPE,check=True,timeout=20).stdout
+        if len(raw)!=164098:
+            raise RuntimeError('wake archive member wrong size')
         source_name+='!/'+member
     elif reference.name=='sleep_wake_resume_native_selftest.cpp':
         raw=reference.read_bytes()

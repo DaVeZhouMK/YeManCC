@@ -119,7 +119,7 @@ inline bool monitorInputSettingsMatch(const std::vector<Entry>& validated){
     for(const auto& e:validated){
         unsigned n=0;
         if(e.identity==L"settings\x1fsensorssm")shared=number(e.value,n)&&n==1;
-        if(e.identity==L"settings\x1fpresentmon")presentMon=number(e.value,n)&&n==1;
+        if(e.identity==L"settings\x1fpresentmon")presentMon=number(e.value,n)&&n==0;
         if(e.identity==L"settings\x1fsensoraveraginginterval")averaging=number(e.value,n)&&n==0;
     }
     return shared&&presentMon&&averaging;
@@ -128,9 +128,9 @@ inline bool monitorInputSettingsMatch(const Ini& ini){return monitorInputSetting
 inline Ini managedIni(std::optional<bool> snapshotPolling={}){
     // User-supplied stable background template, embedded in the YMCC image.
     // Historical Average is not consumed by YMCC, FanHost or our RTSS templates.
-    // Use the default incremental average; keep current/Presented metrics intact.
+    // Use incremental hardware averages only. The independent PM reader owns frames.
     // Enabling sharing does not alter HWiNFO licensing or its free timeout.
-    std::string text="[Settings]\r\nSensorsOnly=1\r\nNegativeTempsOK=1\r\nMinimalizeSensors=1\r\nMinimalizeSensorsClose=1\r\nAutoUpdate=0\r\nShowFans0RPM=1\r\nMinimalizeMainWnd=1\r\nShowWelcomeAndProgress=0\r\nPreferAMDADL=1\r\nTheme=1\r\nSensorsFontFace=Segoe UI\r\nSensorsFontHeight=17\r\nSensorsSM=1\r\nWakeGPUs=0\r\nAC97CodecID=0\r\niMEsupport=0\r\nSVID_VR=0\r\nHighestIdeAddress=-1\r\nCSMI_SAS_Support=0\r\nSWSMI=0\r\nUseHPET=0\r\nBusClkPolling=0\r\nLPC=0\r\nEC=0\r\nSMART=0\r\nATAStats=0\r\nSupportCorsairAsetek=0\r\nDebugDirect=0\r\nSMBus=0\r\nGPUI2C=0\r\nEcScanRate=5000\r\nSmartScanRate=5000\r\nSensorInterval=3000\r\nSensorAveragingInterval=0\r\nPresentMon=1\r\nNvClockMeasuring=0\r\nUSBC_PD=0\r\n";
+    std::string text="[Settings]\r\nSensorsOnly=1\r\nNegativeTempsOK=1\r\nMinimalizeSensors=1\r\nMinimalizeSensorsClose=1\r\nAutoUpdate=0\r\nShowFans0RPM=1\r\nMinimalizeMainWnd=1\r\nShowWelcomeAndProgress=0\r\nPreferAMDADL=1\r\nTheme=1\r\nSensorsFontFace=Segoe UI\r\nSensorsFontHeight=17\r\nSensorsSM=1\r\nWakeGPUs=0\r\nAC97CodecID=0\r\niMEsupport=0\r\nSVID_VR=0\r\nHighestIdeAddress=-1\r\nCSMI_SAS_Support=0\r\nSWSMI=0\r\nUseHPET=0\r\nBusClkPolling=0\r\nLPC=0\r\nEC=0\r\nSMART=0\r\nATAStats=0\r\nSupportCorsairAsetek=0\r\nDebugDirect=0\r\nSMBus=0\r\nGPUI2C=0\r\nEcScanRate=5000\r\nSmartScanRate=5000\r\nSensorInterval=3000\r\nSensorAveragingInterval=0\r\nPresentMon=0\r\nNvClockMeasuring=0\r\nUSBC_PD=0\r\n";
     if(snapshotPolling)text+=std::string("SnapshotPolling=")+(*snapshotPolling?"1":"0")+"\r\n";
     auto ini=decodeIni(text);ini.encoding=Ini::Utf8;return ini;
 }

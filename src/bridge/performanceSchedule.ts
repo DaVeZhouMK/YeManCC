@@ -1,5 +1,5 @@
 import { isControllerPersona, migrateControllerPersona } from './controllerPersona';
-import { powerSourceMode } from './powerSource';
+import { powerSourceEpoch, powerSourceMode } from './powerSource';
 import { observePerformanceReceipt } from './tdpStaticDiagnostics';
 import { beginSharedPowerLifecycleReadback, captureSharedPowerPublicationPermit, getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from './powerLifecycleState';
 import { performanceConsumptionSignature, normalizeHyperThreadMode, normalizeControlPowerSchemes, type ControlPowerSchemes, defaultContinuousBank, normalizeContinuousControls, normalizeContinuousBank, patchContinuousBank, automaticCpuControls, manualCpuMinimum, continuousCoreAt, stepContinuousCore, toPowerCoreMode, type ContinuousCoreState,
@@ -136,7 +136,7 @@ type PerformanceAppliedListener = (signature: string, context?: ContinuousPerfor
 const appliedListeners = new Set<PerformanceAppliedListener>();
 const appliedInvalidationListeners = new Set<() => void>();
 let rememberedManualIntent = '';
-let completedPerformanceIntent: { signature: string; generation: number } | undefined;
+let completedPerformanceIntent: { signature: string; generation: number; sourceEpoch: number } | undefined;
 // Only an original partial bank can join a later TDP ACK with its completed CPU part.
 let pendingPerformanceApplication: { acceptTdp(receipt: ContinuousPerformanceApplication['tdp'], power: ScheduleWriteOwner, current: () => boolean): Promise<void> } | undefined;
 export function onContinuousPerformanceApplied(listener: PerformanceAppliedListener, onInvalidated?: () => void): () => void {
@@ -152,7 +152,7 @@ function invalidateContinuousPerformanceApplied(): void {
 }
 function publishContinuousPerformanceApplied(signature: string, context?: ContinuousPerformanceApplicationContext, power?: PerformanceReceiptPower): void {
   pendingPerformanceApplication = undefined;
-  completedPerformanceIntent = { signature, generation: getSettingsGeneration() };
+  completedPerformanceIntent = { signature, generation: getSettingsGeneration(), sourceEpoch: powerSourceEpoch };
   for (const listener of appliedListeners) { try { listener(signature, context, power); } catch { /* observer cannot revoke completed work */ } }
 }
 const warningListeners = new Set<(warning: PerformanceScheduleWarning) => void>();
@@ -1228,6 +1228,7 @@ export async function reconcilePerformanceScheduleTdp(admit: () => boolean = () 
         lifecycle.publicationRevision !== getSharedPowerLifecycle()?.publicationRevision) return false;
     const side = await readWakePerformance(reader, () => detectPowerModeReliable());
     if (!side) return false;
+    const sourceEpoch = powerSourceEpoch;
     const config = await loadScopedPerformanceSchedule(reader), revision = getSettingsSectionRevision('performanceSchedule');
     // The custom-file owner keeps its queue through any dispatched migration.
     const custom = await ensureScopedGameCustomConfig(reader).catch(error => {
@@ -1250,7 +1251,7 @@ export async function reconcilePerformanceScheduleTdp(admit: () => boolean = () 
     const current = () => powerCurrent() && operation === scheduleOpGen && runningScheduleOpGen === operation &&
       generation === getSettingsGeneration() && revision !== null && getSettingsSectionRevision('performanceSchedule') === revision &&
       !scheduleSuspended && configCache?.suspended !== true &&
-      powerSourceMode.value === side && profileAdmitted() &&
+      powerSourceEpoch === sourceEpoch && powerSourceMode.value === side && profileAdmitted() &&
       (gameReady ? isGameStatusCurrent() && (game ? isCurrentGameTarget(game) : getPolicyGame() === null) : !hasDedicated()) &&
       (() => {
         const latestEntry = key ? gameCustomCache?.entries[key] : undefined;
@@ -2932,8 +2933,13 @@ async function applyContinuousBankUnsafe(side: PowerSide, requested: ContinuousS
   wake?: WakePerformanceAttempt): Promise<boolean> {
   const bank = normalizeContinuousBank(requested, side), generation = getSettingsGeneration(), operation = runningScheduleOpGen;
   wake?.observeOwner?.(expectedTarget ? 'dedicated' : 'global', bank.mode);
-  const bankOwnerPower = runningSchedulePower;
-  if (!bankOwnerPower?.current()) return false;
+  const operationPower = runningSchedulePower;
+  if (!operationPower?.current()) return false;
+  // Capture the selected supply before the first bank write. Returning to
+  // the same side during an asynchronous command cannot validate its ACK.
+  const bankSourceEpoch = powerSourceEpoch;
+  const bankOwnerPower: ScheduleWriteOwner = { ...operationPower,
+    current: () => operationPower.current() && powerSourceEpoch === bankSourceEpoch };
   const { scope: bankPower, publication: bankPublication } = bankOwnerPower;
   const game = await readWakePerformance(wake, () => detectPolicyGame()), gameKey = game ? gamePolicyKey(game) : '';
   const tdpDataReady = () => bank.tdpValid !== false && bank.tdp >= getTdpHardwareMinimum() && (!game || gameCustomRecovery.status === 'ready');
@@ -2992,8 +2998,12 @@ async function applyContinuousBankUnsafe(side: PowerSide, requested: ContinuousS
     const signature = appliedSignature();
     if (signature) {
       rememberedManualIntent = bank.mode === 'manual' && bank.cpuValid !== false && bank.tdpValid !== false ? signature : '';
+      // AC/DC changes need not advance the Windows sleep publication.
+      // A delayed boot receipt must still belong to this exact supply interval.
+      const sourceEpoch = powerSourceEpoch;
       publishContinuousPerformanceApplied(signature, startupStillCurrent ? receiptStartup : undefined, {
-        wire: { powerScope: receiptPower.scope, powerPublicationRevision: receiptPower.publication }, current: receiptPower.current,
+        wire: { powerScope: receiptPower.scope, powerPublicationRevision: receiptPower.publication },
+        current: () => receiptPower.current() && powerSourceEpoch === sourceEpoch && powerSourceMode.value === side,
       });
     }
   };
@@ -3001,10 +3011,11 @@ async function applyContinuousBankUnsafe(side: PowerSide, requested: ContinuousS
     if (!current) return false;
     notifyApplied();
     if (tdpApplication && !tdpApplication.ok && (systemManaged || cpuConfirmed)) {
-      const revision = getSettingsSectionRevision('performanceSchedule'), signature = appliedSignature();
+      const revision = getSettingsSectionRevision('performanceSchedule'), signature = appliedSignature(), sourceEpoch = powerSourceEpoch;
       const pending: NonNullable<typeof pendingPerformanceApplication> = { async acceptTdp(receipt, power, current) {
         // The CPU witness stays in its original admission; the TDP ACK owns the current publication.
-        const owns = () => pendingPerformanceApplication === pending && power.key === bankOwnerPower.key && power.current() && current() && revision !== null &&
+        const owns = () => pendingPerformanceApplication === pending && powerSourceEpoch === sourceEpoch &&
+          power.key === bankOwnerPower.key && power.current() && current() && revision !== null &&
           revision === getSettingsSectionRevision('performanceSchedule') && generation === getSettingsGeneration();
         if (!receipt.ok || !owns() || !await checkpoint() || !owns()) return;
         const globalFrames = await loadGlobalFrameRates(undefined, undefined, undefined, { requireReady: true });
@@ -3059,7 +3070,8 @@ async function applyContinuousBankUnsafe(side: PowerSide, requested: ContinuousS
   // Automatic startup may reuse its receipt; remembered manual broadcasts may
   // reuse the same completed intent. A committed wake omits this receipt.
   const completed = completedStartupIntent?.();
-  if (completed && completed === appliedSignature() && completed === completedPerformanceIntent?.signature && completedPerformanceIntent.generation === generation) {
+  if (completed && completed === appliedSignature() && completed === completedPerformanceIntent?.signature && completedPerformanceIntent.generation === generation &&
+      completedPerformanceIntent.sourceEpoch === powerSourceEpoch) {
     onCompleted?.(); // Reuse only this service's existing complete application witness.
     return true;
   }
@@ -3262,6 +3274,9 @@ async function applyContinuousBankUnsafe(side: PowerSide, requested: ContinuousS
   let residentRevoked = false;
   let bankApplied = false;
   const residentContextCurrent = () => {
+    // Known AC/DC changes retire the owner via invalidateFloatPowerSource.
+    // Unknown samples deliver no side event: pause without polling or revoking.
+    if (powerSourceMode.value === null || activeCoreRule !== bankOwner) return false;
     if (!bankApplied && !bankOwnerPower.current()) return false;
     if (sharedPowerOperationKey(getSharedPowerLifecycle()) !== bankOwnerPower.key || !isGameStatusCurrent() || residentRevoked || scheduleSuspended || (admit && !admit()) || generation !== getSettingsGeneration()) return false;
     if (game ? !isCurrentGameTarget(game) : getPolicyGame() !== null) return false;
@@ -3299,7 +3314,9 @@ async function applyContinuousBankUnsafe(side: PowerSide, requested: ContinuousS
     acceptedWatts === null ? undefined : { requested: watts, accepted: acceptedWatts }, receipt => {
       // Complete the missing initial TDP part once. Healthy float writes do not
       // re-read settings or republish the already completed startup witness.
-      if (tdpApplication?.ok || !residentCheckpoint.isCurrent()) return;
+      // The resident loop can resume after a temporary unknown supply, but
+      // a later float write cannot complete the previous interval's CPU proof.
+      if (tdpApplication?.ok || powerSourceEpoch !== bankSourceEpoch || !residentCheckpoint.isCurrent()) return;
       tdpApplication = { ...receipt, ok: true, proof: 'write-ack' };
       notifyApplied();
     }, bankOwnerPower);

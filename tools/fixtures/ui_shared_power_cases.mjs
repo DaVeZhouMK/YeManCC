@@ -3548,7 +3548,7 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
   });
   await test('diagnostics: actual Settings export passes cached schema through its one existing invoke',async()=>{
    const settings=fs.readFileSync(path.join(root,'src/views/SettingsView.vue'),'utf8');
-   assert.match(settings,/import \{ captureSharedPowerPublicationPermit, getSharedPowerLifecycleDiagnostics \} from '@\/bridge\/powerLifecycleState'/);
+   assert.match(settings,/import \{ captureSharedPowerPublicationPermit, getSharedPowerLifecycleDiagnostics, requestSharedPowerLifecycleReconcile \} from '@\/bridge\/powerLifecycleState'/);
    const body=settings.match(/^async function exportAllLogs\(event: MouseEvent\): Promise<void> \{[\s\S]*?^\}/m)?.[0];assert(body,'actual Settings export function');
    const compiled=await build({stdin:{contents:body+'\nexport {exportAllLogs};',loader:'ts'},write:false,platform:'node',format:'cjs'});
    const calls=[],replies=[],feedback=[],m={exports:{}},reply={ok:true,path:'R:/inert.zip',count:1};
@@ -3558,7 +3558,7 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
     captureKeyFeedbackPopupActivation:actual=>{assert.equal(actual,event);return origin;},sendKeyFeedback:(...args)=>feedback.push(args),
     tdpDiagnosticDeliveryFailures:()=>0,frontendDiagnosticDeliveryFailures:()=>0,
     tdpDiagnosticDeliveryEvidence:()=>null,frontendDiagnosticDeliveryEvidence:()=>null,takeOrdinaryExportReplyEvidence:()=>null,
-    getBootModeStartupEvidence:()=>null,
+    getRendererFanGateEvidence:()=>({enabled:false,observed:false}),getBootModeStartupEvidence:()=>null,
     rememberOrdinaryExportReply:(...args)=>replies.push(args),
     captureSharedPowerPublicationPermit:()=>({wire:{powerScope:[1,2,3],powerPublicationRevision:4}}),
     getSharedPowerLifecycleDiagnostics:module.exports.getSharedPowerLifecycleDiagnostics,invoke:async(...args)=>{calls.push(args);assert.equal(args[0],'logs.exportAll');return reply;}};

@@ -917,6 +917,15 @@ static bool inputHostStart() {
     }
     const auto inheritedWriterPath=nativeRefreshWriterRecordPath();
     const auto inheritedWriterHistory=ymcc::nativeRefreshWriter::load(inheritedWriterPath,inputHostTargetReturnMachineBinding());
+    // Reuse the existing read; no extra probe for a normal SD start.
+    const auto allyDuty=[](const ymcc::nativeRefreshWriter::Record& record){
+        return record.nativeVisibility && record.nativeVisibility->profile==nativeAllyXVisibilityProfile();
+    };
+    if(inheritedWriterHistory.record && allyDuty(*inheritedWriterHistory.record) &&
+       !g_inputHostProcess && !g_hidHideVisibilityJournal.active){
+        std::lock_guard leaseLock(g_msiNativeForegroundMx);
+        if(!g_msiNativeForegroundLease.active && !inputHostNativeVisibilityColdReturnOrQueueLocked("start-before-writer-fence"))return false;
+    }
     // A healthy same-persona idempotent Start may have no player ticket and
     // performs no new writer work. Preserve its original live-Host branch.
     if(requestTicket && (nativeForegroundProfile()==ymcc::nativeForeground::Profile::Gpd ||
@@ -942,8 +951,9 @@ static bool inputHostStart() {
                     inheritedWriterPath,inputHostTargetReturnMachineBinding())));
                 if(!session->ready()){failure=session->error().reason;error=session->error().win32Error;}
                 else if(!ymcc::nativeRefreshWriter::LaunchScope::reconcilePrevious(*session,error,failure)){}
-                else if(nativeForegroundProfile()==ymcc::nativeForeground::Profile::Gpd && !currentDonor &&
-                        session->record()->nativeVisibility && !ymcc::nativeRefreshWriter::startupRefreshOnly(*session->record()))
+                else if(!currentDonor && session->record()->nativeVisibility &&
+                        (nativeForegroundProfile()==ymcc::nativeForeground::Profile::Gpd || allyDuty(*session->record())) &&
+                        !ymcc::nativeRefreshWriter::startupRefreshOnly(*session->record()))
                     failure="native-visibility-return-still-owned";
                 else{
                     const auto readyNow=inputHostStartProtectionNow();const auto readyView=g_virtualStartProtection.view(readyNow);

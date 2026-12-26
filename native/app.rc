@@ -40,3 +40,6 @@ BEGIN
         VALUE "Translation", 0x804, 1200
     END
 END
+
+// MIT redistribution notice for the linked PresentData core.
+"YMCC_PRESENTMON_LICENSE" RCDATA "presentmon\\LICENSE.txt"

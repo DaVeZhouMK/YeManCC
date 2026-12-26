@@ -156,6 +156,7 @@ function canRunInMemory(args){
   'sleep publication retires boot Steam handoff and scene delay without rebinding on Ready',
   'Steam process existence without a confirmed instance remains pending until connection identity is available',
   'boot shortcut launch receipts retain their original Ready publication',
+  'performance receipt rejects a reused PID and accepts the current game only',
   'performance receipt survives a rejected old commit after public Ready',
  ]);
  const selected=new Set();
@@ -499,7 +500,69 @@ await test('boot selection and bank reset compare saved mouse intent independent
  }
  return rows;
 });
-await test('global mouse defaults to automatic YMCC and explicit scene overrides remain independent',async()=>{
+await test('global mouse defaults to automatic YMCC and explicit scene overrides remain independent',async ready=>{
+ for(const mode of m.BOOT_MODE_IDS){
+  const a=await runtimeBundle(out);await ready(a);
+  const q=a.ports;
+  try{
+   Object.assign(q.settings.gamepad,{mouseMode:'auto',mouseBackend:'ymcc'});
+   Object.assign(q.state.mouse,{mode:'off',on:false,backend:'ymcc',pending:false});
+   const doc=a.model.createBootModeDocument(await a.boot.captureBootModeSnapshot());
+   Object.assign(doc,{boot:mode,bootEnabled:true});
+   q.settings.extensions.bootModes=doc;
+   q.hooks.mouseWrite=(_ctx,value)=>{
+    if(value==='auto')Object.assign(q.state.mouse,mode==='global'?{pending:true}:
+      {pending:false,stateKnown:false,reason:mode==='steam'?'desktop_visibility_return_pending':'desktop_exclusive_input_pending'});
+   };
+   await a.boot.restoreSelectedBootMode();
+   await a.boot.loadBootModes({overviewOnly:true});
+   const ext=q.settings.extensions;
+   assert.equal(q.calls.filter(c=>c.op==='mouse.policy').length,1,mode);
+   assert(!ext.bootModesStartupResult.applied.includes('模拟鼠标'),mode+' pending was marked applied');
+   assert(ext.bootModesStartupResult.pending.some(v=>v.includes('等待提供程序连接')),mode);
+   assert.equal(ext.bootModes.activeSnapshot.input.mouse,null,mode);
+   assert.equal(q.settings.gamepad.mouseMode,'auto');
+   delete q.hooks.mouseWrite;
+   const calls=()=>q.calls.filter(c=>['mouse.policy','mouse.enable','mouse.backend'].includes(c.op)).length;
+   const prior=calls();
+   Object.assign(q.state.mouse,{pending:false,stateKnown:true,mode:'auto',on:false,reason:'backend_stopped',policyReason:'ymcc_foreground_paused'});
+   for(const stale of [{backend:'joyxoff'},{mode:'off'},{desktopMousePreset:2},{superseded:true},{desktopInputPending:true},{requestedOn:true},{reason:'desktop_exclusive_input_pending'}]){
+    const saved=structuredClone(q.state.mouse);
+    Object.assign(q.state.mouse,stale);
+    await q.emitMemoryIpc('mouseMode.changed',structuredClone(q.state.mouse));
+    await a.boot.loadBootModes({overviewOnly:true});
+    assert.equal(q.settings.extensions.bootModes.activeSnapshot.input.mouse,null,mode+' '+JSON.stringify(stale));
+    q.state.mouse=saved;
+   }
+   // The inverse race must not commit a superseded positive sample either.
+   const beforeLoss=q.state.mouseReads;
+   q.hooks.mouseAfterSample=async()=>{
+    delete q.hooks.mouseAfterSample;
+    q.state.mouse.pending=true;
+    await q.emitMemoryIpc('mouseMode.changed',q.state.mouse);
+   };
+   await q.emitMemoryIpc('mouseMode.changed',q.state.mouse);
+   for(let n=0;n<5;n++)await new Promise(resolve=>setImmediate(resolve));
+   assert.equal(q.state.mouseReads,beforeLoss+2,mode+' revalidate a superseded positive sample');
+   assert.equal(q.settings.extensions.bootModes.activeSnapshot.input.mouse,null,mode+' stale positive sample');
+   // The final ready event arrives after the GET sampled pending but before its reply.
+   const reads=q.state.mouseReads;
+   q.state.mouse.pending=true;
+   q.hooks.mouseAfterSample=async()=>{
+    delete q.hooks.mouseAfterSample;
+    q.state.mouse.pending=false;
+    await Promise.all(['mouseMode.changed','gamepad.mouse-toggle'].map(event=>q.emitMemoryIpc(event,q.state.mouse)));
+    assert.equal(q.state.mouseReads,reads+1,mode+' concurrent read');
+   };
+   await q.emitMemoryIpc('mouseMode.changed',structuredClone(q.state.mouse));
+   for(let n=0;n<5;n++)await new Promise(resolve=>setImmediate(resolve));
+   await a.boot.loadBootModes({overviewOnly:true});
+   assert.equal(q.settings.extensions.bootModes.activeSnapshot.input.mouse,'auto',mode+' missed final mouse event');
+   assert.equal(q.state.mouseReads,reads+2,mode+' coalesce final notifications');
+   assert(q.settings.extensions.bootModesStartupResult.applied.includes('模拟鼠标'),mode);
+   assert.equal(calls(),prior,mode+' must only read back the submitted policy');
+  }finally{a.boot.cancelBootModeDeferredMouse();}
+ }
  const {compileSettingsConsumer,createSettingsFixture}=await import('./fixtures/settings_baseline.mjs');
  const compiled=await compileSettingsConsumer(process.cwd());
  const baseline=await b.captureBootModeSnapshot();
@@ -1830,6 +1893,18 @@ await test('legacy HUD without a bank selector keeps independent A and B appeara
    if(shape!=='lock-only')delete global.ymccVisibility
    const restored=owner.normalizeMonitorOutput(global)
    assert.equal(restored.ymcc.scale,1.25,selector+' '+shape+' mirror hid the selected template')
+   for(const controls of [{language:'ja'},{...global.ymcc,language:'zh-CN'}]){
+    const legacy={...global,ymcc:controls,ymccVisibility:'game-running'}
+    delete legacy.ymccLanguage
+    const recovered=owner.normalizeMonitorOutput(legacy)
+    assert.equal(recovered.ymcc.scale,1.25,selector+' language mirror hid the selected template')
+    assert.equal(recovered.ymcc.font,'mono')
+    assert.equal(recovered.ymcc.language,controls.language)
+    assert.equal(recovered.ymcc.visibility,'game-running')
+    const explicitLanguage=owner.normalizeMonitorOutput({...legacy,ymccLanguage:'en',ymcc:{...controls,scale:.85}})
+    assert.equal(explicitLanguage.ymcc.language,'en')
+    assert.equal(explicitLanguage.ymcc.scale,.85)
+   }
    if(shape!=='timing-only')assert.equal(restored.ymcc.dragLocked,true)
    assert.equal(restored.ymcc.font,'mono')
    assert.equal(restored.ymccVisibility,'game-focused')
@@ -1966,13 +2041,13 @@ await test('explicit HUD enable restores the chosen timing instead of the dorman
   if(shape==='flat')delete doc.global.monitor.preferences.ymccVisibility;
   doc.current='steam';
   doc.scenes.steam.overrides.monitor={preferences:{ymccTemplate:bank,ymcc:{scale:.65}}};
-  const memory=createSettingsFixture(compiled,{extensions:{bootModes:doc},rtss:{monitorOutput:live}},undefined,{
+  const memory=createSettingsFixture(compiled,{extensions:{bootModes:doc},rtss:{monitorOutput:live,osdBlocked:false}},undefined,{
    monitorEditorReply:({path,content})=>{memory.seed(path,content);return {ok:true,content,stamp:content}}
   });
   await memory.repo.loadSettings();
   owner.state.editorWrite=memory.repo.updateMonitorEditorWithReceipt;
   let accepted=0,saved;
-  const ctx={prefs:structuredClone(live),active:true,feedbackEpoch:1,readEpoch:0,outputChoiceWork:undefined,
+  const ctx={prefs:structuredClone(live),osdBlockPreference:{value:false},active:true,feedbackEpoch:1,readEpoch:0,outputChoiceWork:undefined,
    loading:{value:false},busy:{value:false},failed:{value:false},templateControlsDisabled:{value:false},outputChoiceBusy:{},status:{},
    monitorEditorContext:owner.monitorEditorContext,saveMonitorEditorChanges:owner.monitor.saveMonitorEditorChanges,
    HUD_VISIBILITIES:owner.HUD_VISIBILITIES,
@@ -1992,6 +2067,8 @@ await test('explicit HUD enable restores the chosen timing instead of the dorman
   }
   await vm.runInNewContext(js+"\nmode==='master'?commitMaster(true,accept):chooseVisibility(mode,accept)",ctx);
   assert.equal(accepted,1,String(ctx.status.value));
+  assert.equal(ctx.osdBlockPreference.value,true,bank+'/'+mode+' master transition re-arms external OSD block');
+  assert.equal(JSON.parse(memory.text()).rtss.osdBlocked,true,bank+'/'+mode+' persisted external OSD block');
   assert.equal(memory.state.calls.filter(c=>c.cmd==='settings.monitorEditor.write').length,1);
   const reopened=createSettingsFixture(compiled,memory.text());
   const stored=structuredClone((await reopened.repo.loadSettings()).extensions.bootModes);

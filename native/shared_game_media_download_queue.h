@@ -2045,6 +2045,31 @@ public:
     if(stringField(j["current"],"key")==key)j["current"]["requestBindingRevision"]=to;
     save(j,false);return true;
   }
+  // No exported Steam session: don't launch a host just to reject every
+  // shortcut in turn. Never delay independent work or a scoped video choice.
+  bool waitForShortcutSource(const std::string& token,const std::function<bool()>& current={}) {
+    Lock lock(root_);
+    if(current&&!current())return false;
+    auto j=load();
+    // A hand-picked clip can also join an existing bulk request. Leave
+    // that claim to the worker's exact binding/revision check.
+    if(!allowed(j,token)||scopedManual(j)||(manualRun(j)&&j.contains("manualTargetRevisions"))||j.value("sessionClaimed",false)||
+       j.value("workerPid",DWORD{})||j.value("catalogPending",false))return false;
+    const auto time=now();
+    bool any=false;
+    for(const auto& job:j["jobs"]){
+      if(!runnable(job,time))continue;
+      if(stringField(job,"catalogSource")!="steam-shortcut"||job.contains("sharedSleepWindow"))return false;
+      any=true;
+    }
+    if(!any)return false;
+    for(auto& job:j["jobs"])if(runnable(job,time)){
+      job["lastError"]="media-steam-facts-unavailable";
+      job["retryAt"]=time+retryMs;
+    }
+    save(j,false,nullptr,nullptr,nullptr,current);
+    return true;
+  }
   // A source-free launch is only an optimization. The child must still
   // prove the exact manual claim before bypassing shortcut membership.
   bool canLaunchSelectedVideoWithoutSteamSource(const std::string& token) const {
@@ -2416,6 +2441,13 @@ public:
         }
       }
       if(keepManualRetry)j["manualState"]=phase;
+      // Preserve only the original bulk window, never renew or widen it.
+      if(phase=="deferred"&&reason=="media-steam-facts-unavailable"&&manualRun(j)&&!scopedManual(j)&&
+         allowed(j,token)&&stringField(j,"manualSession")==token&&
+         stringField(j,"manualSessionRequest")==stringField(j,"manualRequestId")&&!manualWorkComplete(j)){
+        keepManualRetry=true;
+        j["manualState"]="deferred";
+      }
       if(!keepManualRetry&&j.value("manualUntil",int64_t{0})>0&&j.value("manualSession",std::string{})==token&&
           ((j.value("manualSessionRequest",std::string{})==j.value("manualRequestId",std::string{})&&(phase!="completed"||!manualRun(j)||manualWorkComplete(j)))||manualWorkComplete(j))){j["manualUntil"]=0;j["manualState"]=phase;}
       j["phase"] = phase;

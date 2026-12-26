@@ -112,7 +112,10 @@ static ymcc::sleeppower::KernelEntryAdmission sgSleepTimeoutRecordKernel(int id,
                                        bool continuing=false,bool sessionEnded=false,
                                        ymcc::sleeppower::KernelCycleIdentity identity={},
                                        bool nativeSuspendBoundary=false,ymcc::sleeppower::AcSplitAccounting acSplit={}) noexcept {
-    ymcc::sleeppower::KernelCycleSample sample{at<=sgNowFileTime()?at:0,generation,reason,0,continuing,sessionEnded,0,identity};
+    const auto observed=sgNowFileTime();
+    ymcc::sleeppower::KernelCycleSample sample{at<=observed?at:0,generation,reason,0,continuing,sessionEnded,0,identity};
+    // Historical replay never admits a 506 at this ingress.
+    if(id==506&&reason==1)sample.noteButtonClock(GetTickCount64(),observed);
     sample.acSplit=acSplit;
     return g_sgKernelCycles.record(id,sample,nativeSuspendBoundary);
 }

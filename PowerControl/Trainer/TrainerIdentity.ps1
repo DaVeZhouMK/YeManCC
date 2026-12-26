@@ -46,6 +46,12 @@ function Resolve-TrainerIdentity([string]$GameName,[string]$ExecutablePath,[stri
         $result.method=[string](Get-TrainerProperty $custom 'method' 'custom-library-appid');$result.steamAppId=$custom.appId;$result.librarySourcePath=$custom.sourcePath
         return $result
     }
+    # Only after Steam, the shared target and custom library have declined.
+    # D2R's GCM entry is an offline character editor, not a downloadable trainer.
+    if($GameProcessId -gt 0 -and [IO.Path]::GetFileName($ExecutablePath) -ieq 'D2R.exe'){
+        $editor=Get-TrainerD2REditor $GameName $ExecutablePath $GameProcessId $GameProcessCreated $DatabasePath
+        if($editor){return $editor}
+    }
     $aliases=@(Resolve-TrainerAliases $GameName $DatabasePath)
     $result.aliases=$aliases
     if($ExecutablePath){

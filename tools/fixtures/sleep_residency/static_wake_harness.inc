@@ -688,6 +688,37 @@ inline unsigned run() {
             auto value=item(key,"software",Json::array({"AWAYMODE","DISPLAY","SYSTEM"}));
             value["target"]={{"type",type},{"name",name}};return value;
         };
+        for(int variant=0;variant<7;++variant){
+            const std::string key="PROCESS\nsteam.exe";
+            auto originalCaller=caller(key,"PROCESS","Steam.exe");
+            originalCaller["name"]="Steam.exe";
+            Memory probe;probe.add(originalCaller,Json::array());
+            expect(Policy(probe.ports()).scan()["ok"]==true&&probe.writes==1,"original Steam override applied once");
+            auto& saved=probe.disk["entries"][0];
+            saved["stage"]="retry-pending";saved["error"]="candidate-identity-changed";
+            auto& found=probe.candidates[0];
+            found["name"]="steam.exe";found["target"]["name"]="steam.exe";
+            if(variant==1)found["target"]["type"]="SERVICE";
+            if(variant==2)found["target"]["name"]="steam.exe.bak";
+            if(variant==3)found["target"]["extra"]=1;
+            if(variant==4)found["expected"]=Json::array({"SYSTEM"});
+            if(variant==5)probe.current[key]=Json::array({"DISPLAY"});
+            if(variant==6)probe.failReadAt=probe.reads+1;
+            const auto observed=probe.observations;
+            const auto outcome=Policy(probe.snapshotPorts()).scan();
+            const auto& after=probe.disk["entries"][0];
+            expect(probe.writes==1&&after["target"]==originalCaller["target"]&&after["baseline"]==Json::array(),
+                   "rescan preserves original Steam target and baseline without rewriting");
+            if(variant==0){
+                expect(outcome["ok"]==true&&after["stage"]=="applied"&&after["owned"]==true&&
+                       after["error"]==""&&probe.observations==observed,"case-only recovery requires fresh original read");
+                expect(Policy(probe.ports()).restore()["ok"]==true&&probe.current[key]==Json::array()&&probe.writes==2,
+                       "OFF restores original empty baseline once");
+            }else if(variant==5){
+                expect(after["owned"]==false&&after["stage"]=="external-change"&&probe.observations==observed,
+                       "case changes never override a user's edit");
+            }else expect(outcome["ok"]==false&&after["stage"]=="retry-pending","identity or fresh read failure stays blocked");
+        }
         const auto ordinary=caller("ordinary-a","PROCESS","system-worker.exe"),ordinary2=caller("ordinary-b","PROCESS","other.exe");
         const auto steam=caller("steam-process","PROCESS","StEaM.ExE"),web=caller("steam-web","PROCESS","steamwebhelper.exe");
         const auto service=caller("steam-service","SERVICE","STEAM CLIENT SERVICE");

@@ -121,6 +121,57 @@ def run_input_capture_writer_identity_case(args):
     if 'statusTick - g_gyroStatusLastTick >= 1000' not in cadence or cadence.count('GetTickCount64()')!=1:
         raise ValueError('unexpected status gate or cadence')
     (run/'neptune-cadence.inc').write_text(cadence.replace('GetTickCount64()','fixtureTick'),encoding='utf-8')
+    pair_guard='if (!controllerMotionRoute && g_gm && gyro && accel && !pairProven && !g_gmPairUnprovenLogged) {'
+    (run/'windows-pair.inc').write_text(extract(main,pair_guard),encoding='utf-8')
+    process=extract(main,'static bool inputCaptureWindowsProcessingProcess(')
+    if process.count('GetTickCount64()')!=2:
+        raise ValueError('unexpected Windows processor clocks')
+    (run/'windows-age-process.inc').write_text(process,encoding='utf-8')
+    (run/'windows-age-field.inc').write_text(extract(main,'{"windowsAgeGateV1",windowsAgeGate ?'),encoding='utf-8')
+    (run/'windows-probe.inc').write_text(extract(main,'if (!gyroOk) {'),encoding='utf-8')
+    mouse=extract(main,'static void mousePolicyLogContext(const json& state,const json& pendingRequest) noexcept {')
+    (run/'mouse-observer.inc').write_text(extract(mouse,'if(request){'),encoding='utf-8')
+    actor=extract(main,'while (const auto ticket=g_sensorThreadMailbox.take()) {')
+    branch=actor[actor.index('bool success=true;'):actor.index('try {\n')]
+    branch+='try { switch(ticket->request){\n'+actor[actor.index('case SensorThreadRequest::Resume:'):
+             actor.index('case SensorThreadRequest::Resubscribe:')]+ '}}'
+    for sig in ('catch (const std::exception& error) {','catch (...) {'):
+        handler=extract(actor[actor.index('} catch (const std::exception& error) {'):],sig)
+        if sig=='catch (...) {':
+            handler=extract(actor[actor.index('} catch (...) {\n                    success=false;'):],sig)
+        branch+=handler[:handler.index('try {writeLog')]+(' (void)error;' if 'error' in sig else '')+'}'
+    (run/'resume-gate.inc').write_text(branch,encoding='utf-8')
+    (run/'resume-field.inc').write_text(extract(actor,'{"resumeGateV1",'),encoding='utf-8')
+    note=extract(main,'static void inputCaptureNoteWindowsSensorDeviceChange() noexcept {')
+    tail=note[note.index('std::uint64_t queuedHint=0;'):note.index('}catch')]
+    (run/'device-hint.inc').write_text(tail.replace('GetTickCount64()','now').replace(
+        'SetEvent(g_sensorThreadWake)','wake()'),encoding='utf-8')
+    admission_guard='if (g_realStickTest.enabled && !g_realStickTestAdmissionLogged) {'
+    if main.count(admission_guard)!=1:
+        raise ValueError('unexpected motion admission guard')
+    (run/'runtime-admission.inc').write_text(extract(main,admission_guard),encoding='utf-8')
+    deck_guard='if (deckVirtual && deckRead.tick) {'
+    if main.count(deck_guard)!=1:
+        raise ValueError('unexpected Deck source guard')
+    (run/'deck-source.inc').write_text(extract(main,deck_guard),encoding='utf-8')
+    power_guard='if (!sharedPowerLifecycleCurrent(receipt.observationPower)) {'
+    cancel_guard='const char* oemCancelGate = !oemProducerCurrent('
+    if main.count(cancel_guard)!=1 or main.count(power_guard)!=1:
+        raise ValueError('unexpected OEM cancellation gate')
+    (run/'deck-cancel.inc').write_text(extract(main,power_guard)+'\n'+extract(main,cancel_guard),encoding='utf-8')
+    for edge in ('wake','sleep'):
+        tag='inputCaptureAppend({{"t", (unsigned long long)GetTickCount64()}, {"kind", "controller-'+edge+'"}'
+        if main.count(tag)!=1:raise ValueError('unexpected controller edge append')
+        capture_call=extract(main,tag)+');'
+        resident_tag='gamepadLogControllerConnectionEdge('+('true' if edge=='wake' else 'false')+',connectionChanged,{'
+        adjacent=main[main.index(tag)+len(capture_call):].lstrip()
+        if not adjacent.startswith(resident_tag):
+            raise ValueError('unexpected controller lifecycle append')
+        resident_call=extract(adjacent,resident_tag)+');'
+        calls=capture_call+'\n'+resident_call
+        if not main.startswith(capture_call,main.index(tag)) or not adjacent.startswith(resident_call):
+            raise ValueError('controller edge call boundary changed')
+        (run/('controller-'+edge+'.inc')).write_text(calls+'\n',encoding='utf-8')
     admission = main.index('                {"gyroStatusAdmissionV1", statusAdmission},',status_guard)
     (run/'neptune-admission.inc').write_text(main[admission:main.index('\n',admission)]+'\n',encoding='utf-8')
     status_start = main.index('                {"sourceFamily", deckMotionRoute ?')
@@ -136,7 +187,11 @@ def run_input_capture_writer_identity_case(args):
     (run/'neptune-capture.inc').write_text(imu_body, encoding='utf-8')
     ready=main.index('                {"processorReady", motionProcessorReady},',status_guard,status_start)
     (run/'neptune-status.inc').write_text(main[ready:main.index('\n',ready)+1]+main[status_start:status_end], encoding='utf-8')
+    finish_start=main.index('            // Only an unselected stable Deck read',status_end)
+    finish_end=main.index('            appendDomainLogRecord("gyro", "gyro-status-second", std::move(gyroStatus));',finish_start)
+    (run/'neptune-status-finish.inc').write_text(main[finish_start:main.index('\n',finish_end)+1],encoding='utf-8')
     section=main[main.index('rec["matrixAdmission"] = hcMatrixAdmitted;',status_end):]
+    (run/'neptune-missing-selection.inc').write_text(extract(main,'static const char* neptuneMissingSelectionReason('),encoding='utf-8')
     (run/'neptune-controller.inc').write_text(extract(section,'if (controllerMotionRoute) {'),encoding='utf-8')
     from input_capture_recipe_selftest import HARNESS, context_source
     declarations=HARNESS[HARNESS.index('struct Selector {'):HARNESS.index('int main() {')]
@@ -161,6 +216,119 @@ def run_input_capture_writer_identity_case(args):
             raise RuntimeError(f'{name} failed with exit {result.returncode}: {run}')
     writer = json.loads(result.stdout)
     motion_checks = {}
+    mouse_result=subprocess.run([str(exe),'--neptune','mouse-observer'],cwd=run,capture_output=True,timeout=15)
+    (run/'mouse-observer.stdout').write_bytes(mouse_result.stdout)
+    (run/'mouse-observer.stderr').write_bytes(mouse_result.stderr)
+    mouse_result.check_returncode()
+    snapshots=[json.loads(row) for row in mouse_result.stdout.splitlines()]
+    motion_checks['mouseObserver']=(len(snapshots)==6 and snapshots[-1]=={} and
+        snapshots[0].get('desktopIsolationSequenceV1')==2**53+1 and
+        all('desktopIsolationSequenceV1' not in item for item in snapshots[1:]) and
+        all(item.get('desktopIsolationRequestPower')==17 for item in snapshots[:-1]))
+    resume=subprocess.run([str(exe),'--neptune','resume-gate'],cwd=run,capture_output=True,timeout=15)
+    (run/'resume-gate.stdout').write_bytes(resume.stdout)
+    (run/'resume-gate.stderr').write_bytes(resume.stderr)
+    resume.check_returncode()
+    expected=['scope-not-current','owner-changed','stop-requested','retry-superseded',
+              'public-power-retired','repair-power-retired','owner-changed-after-call','suspended-after-call',
+              'checks-passed','checks-passed','standard-exception','unknown-exception']
+    traces=['S','SO','SOT','SOTL','SOTWRP','SOTWRPH','SOTWRPHO','SOTWRPHOA',
+            'SOTWRPHOA','SOTLWRPOA','SOTWR','SOTWR']
+    motion_checks['resumeGate']=[json.loads(row) for row in resume.stdout.splitlines()]==[
+        dict(resumeGateV1=gate,success=gate=='checks-passed',trace=trace)
+        for gate,trace in zip(expected,traces)]
+    hint=subprocess.run([str(exe),'--neptune','device-hint'],cwd=run,capture_output=True,timeout=15)
+    (run/'device-hint.stdout').write_bytes(hint.stdout)
+    (run/'device-hint.stderr').write_bytes(hint.stderr)
+    hint.check_returncode()
+    motion_checks['queuedHint']=[json.loads(row) for row in hint.stdout.splitlines()]==[
+        dict(phase='hint-queued',wakeSignalled=i!=2,queuedHintV1=i,bindingGeneration=73,
+             powerGeneration=7,completed=False) for i in (1,2,3)]
+    probe=subprocess.run([str(exe),'--neptune','windows-probe'],cwd=run,capture_output=True,timeout=15)
+    (run/'windows-probe.stdout').write_bytes(probe.stdout)
+    (run/'windows-probe.stderr').write_bytes(probe.stderr)
+    probe.check_returncode()
+    motion_checks['windowsProbe']=[json.loads(row) for row in probe.stdout.splitlines()]==[
+        dict(family='winrt',reason='no-default-gyrometer',sensorApiFallbackPending=i==1,
+             winrtProbeV1=dict(generation=4294967297+i,caught=kind,accelPresent=i==0,hcFallbackPending=i==2))
+        for i,kind in enumerate(('none','winrt-hresult','unknown-exception'))]
+    age=subprocess.run([str(exe),'--neptune','windows-age'],cwd=run,capture_output=True,timeout=15)
+    (run/'windows-age.stdout').write_bytes(age.stdout)
+    (run/'windows-age.stderr').write_bytes(age.stderr)
+    age.check_returncode()
+    motion_checks['windowsAgeGate']=[json.loads(row) for row in age.stdout.splitlines()]==[
+        dict(windowsAgeGateV1=None if accepted is None else dict(checkedAt=10000,accepted=accepted))
+        for accepted in (True,False,False,True,True,None)]
+    cancellation=subprocess.run([str(exe),'--neptune','deck-cancel'],cwd=run,capture_output=True,timeout=15)
+    (run/'deck-cancel.stdout').write_bytes(cancellation.stdout)
+    (run/'deck-cancel.stderr').write_bytes(cancellation.stderr)
+    cancellation.check_returncode()
+    gates=['power-range-retired','source-not-current','rule-epoch-changed','exit-requested','recording-active']
+    motion_checks['deckCancelGate']=[json.loads(v) for v in cancellation.stdout.splitlines()]==[
+        dict(source='neptune-hid',sourceGeneration=17,sequence=i+1,ruleEpoch=9,capturedAt=4294967297,
+             status='cancelled',reason='source-rule-recording-or-exit-cancel' if i else gates[0],
+             oemCancelGateV1=gate) for i,gate in enumerate(gates)]
+    source_result=subprocess.run([str(exe),'--neptune','deck-source'],cwd=run,
+                                 capture_output=True,timeout=15)
+    (run/'deck-source.stdout').write_bytes(source_result.stdout)
+    (run/'deck-source.stderr').write_bytes(source_result.stderr)
+    source_result.check_returncode()
+    source_rows=[json.loads(line) for line in source_result.stdout.splitlines()]
+    motion_checks['deckSourceRead']=source_rows==[
+        dict(sourceKind='neptune-hid',sourceMask=0,sourceSlot=-1,generation=revision,
+             policy='deck-physical-hid-no-xinput',neptuneSourceReadV1=dict(
+                 readSequence=t,sourceTick=t+100,powerGeneration=7,rawGeneration=8,topology=9,identity=10,
+                 motionObserved=sequence is not None,motionSequence=sequence))
+        for t,revision,sequence in [(3,21,0),(5,22,None),(7,23,4294967295)]]
+    admission_dir=run/'runtime-admission'
+    admission_dir.mkdir()
+    subprocess.run([str(exe),'--neptune','runtime-admission'],cwd=admission_dir,timeout=15,check=True)
+    from ai_log_reader import capture_volume_key,capture_volume_add,_reported_writer_bucket
+    groups={}
+    offset=0
+    for number,admission_line in enumerate((admission_dir/'input-capture.jsonl').read_bytes().splitlines(True),1):
+        row=json.loads(admission_line)
+        if number==1:
+            identity=str(row['writerPid']),row['writerProcessCreation100ns']
+        owner=_reported_writer_bucket(row['writerPid'],row['writerProcessCreation100ns'],identity)
+        key=capture_volume_key(row,owner,20)
+        capture_volume_add(groups,key,'input-capture.jsonl',number,offset,admission_line,row=row)
+        offset+=len(admission_line)
+    routes=['neptune-snapshot','neptune-no-snapshot','legion-snapshot','legion-no-snapshot','windows']
+    motion_checks['selectorObservation']=len(groups)==5 and all(
+        g['kind']=='hc-motion-runtime-admission' and g['reportedWriter']=='export-writer' and g['rows']==1
+        and g['motionAdmissionRouteV1']==routes[i] and g['windowsPairState']==('proven' if i==4 else 'not-applicable')
+        and g['triggerOwner']==('steam' if i<2 else 'ymcc')
+        and g['first']['selectorContextV1']==dict(writerPid=int(identity[0]),writerProcessCreation100ns=identity[1],
+            powerGeneration=2*i+1,sensorBindingGeneration=i)
+        for i,g in enumerate(groups.values()))
+    edge_dir=run/'controller-edges'
+    edge_dir.mkdir()
+    edge_result=subprocess.run([str(exe),'--neptune','controller-edges'],cwd=edge_dir,timeout=15,capture_output=True)
+    (edge_dir/'resident-arguments.jsonl').write_bytes(edge_result.stdout)
+    (edge_dir/'fixture.stderr').write_bytes(edge_result.stderr)
+    edge_result.check_returncode()
+    edges=[json.loads(line) for line in (edge_dir/'input-capture.jsonl').read_bytes().splitlines()]
+    resident_args=[json.loads(line) for line in edge_result.stdout.splitlines()]
+    motion_checks['controllerResidentAttempts']=len(edges)==2 and resident_args==[
+        dict(connected=True,cacheChanged=True,row=dict(connectedMask=3,admittedMask=1,slots=[0,1],
+            controllerReadAttemptV1=edges[0]['controllerEdgeV1']['readAttemptSequenceV1'])),
+        dict(connected=False,cacheChanged=False,row=dict(reason='xinput-disconnect',
+            controllerReadAttemptV1=edges[1]['controllerEdgeV1']['readAttemptSequenceV1']))]
+    motion_checks['controllerEdges']=([r['kind'] for r in edges]==['controller-wake','controller-sleep'] and
+        [r.get('controllerEdgeV1') for r in edges]==[
+            dict(readAttemptSequenceV1=4294967296,rawMask=3,physicalMaskV1=3,previousAdmittedMask=0,admittedMask=1,live=True,cacheChanged=True),
+            dict(readAttemptSequenceV1=4294967297,rawMask=2,physicalMaskV1=0,previousAdmittedMask=1,admittedMask=0,live=False,cacheChanged=False)]
+        and edges[0]['slots']==[0,1] and 'slots' not in edges[1])
+    pair_dir=run/'windows-pair'
+    pair_dir.mkdir()
+    subprocess.run([str(exe),'--neptune','windows-pair'],cwd=pair_dir,timeout=15,check=True)
+    from ai_log_reader import _windows_pair_notice
+    pair_rows=[json.loads(line) for line in (pair_dir/'input-capture.jsonl').read_bytes().splitlines()]
+    motion_checks['windowsPairGate']=(
+        [r.get('motionRuntimeEnabledV1') for r in pair_rows]==[False,True] and
+        [_windows_pair_notice(r) for r in pair_rows]==[('motion-runtime-disabled','consistent'),
+                                                       ('physical-input-not-live','consistent')])
     # Real Native queue snapshots and flushed members; only the export
     # envelope is synthetic. Never attach a later file to a pending snapshot.
     from verify_log_decision_summary import verify_neptune_streams
@@ -480,6 +648,9 @@ def run_input_capture_writer_identity_case(args):
     motion_checks['gyroDomainOff']=([q['gyroStatusDueV1'] for q in off]==[0,2,2] and
         [q['sensorDetailEnabledV1'] for q in off]==[False,True,False] and
         not (off_dir/'gyro-motion-samples.log').exists() and not (off_dir/'gyro-motion.log').exists())
+    motion_checks['gyroGateOffOrdinal']=(
+        [q['gyroLastGateOffOrdinalV1'] for q in off]==[0,2,2] and
+        all(q['gyroLastGateOffOrdinalV1']==0 for q in gates+gap))
     def due_windows(series):
         history={}
         windows=[]
@@ -576,6 +747,19 @@ def run_input_capture_writer_identity_case(args):
             observed = links['captureQueueSnapshotV1']
             evidence = next(f['gyroNeptuneEvidenceV1'] for f in audit['files'] if f['file']=='gyro-motion-samples.log')
             labels = evidence['byWriter']['export-writer']['selectionByConditionV1']
+            status_rows=list(map(json.loads,(folder/'status-boundary.log').read_bytes().splitlines()))
+            omitted=[json.loads(line)['controllerMotion'] for line in (folder/'missing-selections.jsonl').read_bytes().splitlines()]
+            from ai_log_reader import NEPTUNE_NO_SNAPSHOT_REASONS
+            motion_checks['missingSelection']=(tuple(m['missingSelectionV1'] for m in omitted)==NEPTUNE_NO_SNAPSHOT_REASONS
+                and [m['missingSelectionV1'] for m in omitted]==[r['neptuneSelectionV1'] for r in status_rows if not r['neptuneSampleCurrent']]
+                and all(m['sampleObserved'] is False and 'seqV1' not in m for m in omitted)
+                and all('missingSelectionV1' not in s['controllerMotion'] for s in samples[:4])
+                and samples[4]['controllerMotion']['missingSelectionV1']=='frame-unavailable')
+            motion_checks['unselectedRead']=(len(status_rows)==9 and
+                all((r.get('neptuneNoSampleReadV1')==[1,71,9000] if r['neptuneSelectionV1'] in
+                    ('revision-unavailable','motion-unobserved','submission-check-rejected')
+                    else 'neptuneNoSampleReadV1' not in r)
+                    and (r['neptuneReceiptV1'] is None)==(not r['neptuneSampleCurrent']) for r in status_rows))
             motion_checks['selection'] = (labels['unknown']=={'current':2} and
                 labels['enabled-host-alive']==dict.fromkeys(('frame-unavailable','frame-ineligible',
                 'context-unstable','revision-unavailable','provider-mismatch','motion-unobserved',
@@ -720,6 +904,18 @@ def run_input_capture_writer_identity_case(args):
                   gyroStatusAdmission=motion_checks['gyroStatusAdmission'],
                   gyroStatusAdmissionReplay=motion_checks['gyroAdmission-cycle'] and motion_checks['gyroAdmission-divergence'],
                   gyroDomainOff=motion_checks['gyroDomainOff'],
+                  windowsPairGate=motion_checks['windowsPairGate'],
+                  controllerEdges=motion_checks['controllerEdges'],
+                  controllerResidentAttempts=motion_checks['controllerResidentAttempts'],
+                  selectorObservation=motion_checks['selectorObservation'],
+                  deckSourceRead=motion_checks['deckSourceRead'],
+                  deckCancelGate=motion_checks['deckCancelGate'],
+                  windowsAgeGate=motion_checks['windowsAgeGate'],
+                  windowsProbe=motion_checks['windowsProbe'],
+                  queuedHint=motion_checks['queuedHint'],
+                  resumeGate=motion_checks['resumeGate'],
+                  mouseObserver=motion_checks['mouseObserver'],
+                  gyroGateOffOrdinal=motion_checks['gyroGateOffOrdinal'],
                   gyroDueProgress=motion_checks['gyroDueProgress'],
                   deckControllerRotation=motion_checks['controllerRotation'],
                   deckContextRotation=motion_checks['contextRotation'],
@@ -735,6 +931,9 @@ def run_input_capture_writer_identity_case(args):
                   deckClearContextProgress=motion_checks['clearContextProgress'],
                   deckControllerSequence=([s['controllerMotion'].get('seqV1') for s in samples[:3]]==[0,1,4294967295]
                       and all('seqV1' not in s['controllerMotion'] for s in samples[3:5]) and samples[5]=={}),
+                  neptuneBusTicksAtStatus=(len(gate_status)==2 and all(
+                      r['neptuneReceiptV1'].get('busTicksV1')==[r['neptuneReceiptV1']['capturedTickMs']-index,
+                          r['neptuneReceiptV1']['capturedTickMs']] for index,r in enumerate(gate_status))),
                   neptuneFrameReadAtStatus=([r['neptuneReceiptV1'].get('frameReadV1') for r in gate_status]
                       ==[dict(attempt=10000,topology=71),dict(attempt=10004,topology=71)]),
                   neutralPlanAtStatus=([r.get('outputNeutralPlanV1') for r in gate_status]==['deck-ui','none']
@@ -750,6 +949,8 @@ def run_input_capture_writer_identity_case(args):
                       and all(s.get('neptuneTailCopiesV1')==0 for s in snapshots)),
                   neptuneRetainedPackedWindow=motion_checks['retainedPackedWindow'],
                   neptuneClearPendingCopies=cleared['beforeFresh'].get('neptuneExtraCopiesDroppedV1')==0,
+                  neptuneNoSampleReadThroughZip=motion_checks['unselectedRead'],
+                  neptuneMissingSelectionSample=motion_checks['missingSelection'],
                   neptuneSelectionThroughZip=motion_checks['selection'],
                   windowSurvivedRotation=window['replaced'] and retained['state']=='receipt-only' and
                     retained['previousComparison']=='missing' and retained['reported']==window['moved']['restartWindowV1']
@@ -1766,6 +1967,7 @@ def run_decky_mode_health_case(args):
     phase=getattr(args,'decky_log_phase',None)
     if phase not in (None,'memo-exception','memo-last-commit','jsonl-boundary','failure-counters','loader-lifecycle','lossless-action-trace'):raise ValueError('unknown original Decky logging phase')
     phaseInputs={ROOT/'native/log_jsonl_boundary.h':(ROOT/'native/log_jsonl_boundary.h').read_bytes()}
+    phaseInputs[ROOT/'native/decky_sidebar_diagnostics.h']=(ROOT/'native/decky_sidebar_diagnostics.h').read_bytes()
     import ast, shutil, time
     started=time.monotonic()
     output=args.output_dir.resolve();output.mkdir(parents=True,exist_ok=True)
@@ -1833,6 +2035,37 @@ int wmain(int argc,wchar_t** argv){
 /*ORIGINAL_DECKY*/
     }
 /*ORIGINAL_SINK*/
+    reset(root,L"menu-reuse");
+    json menuCheck={{"scope","steam-menu-completion"},{"source","ymcc-steam-button"},{"attempted",true},
+        {"connectionRequested",false},{"readSlotWaitMs",0u},{"readCoalesced",false},{"readInFlight",false},
+        {"readReusedHealthy",true}};
+    deckySidebarDiagnostic("connection-check",menuCheck,true);
+    menuCheck["source"]="ymcc-quick-access";
+    deckySidebarDiagnostic("connection-check",menuCheck,true);
+    menuCheck["readReusedHealthy"]=false;
+    deckySidebarDiagnostic("connection-check",menuCheck,true);
+    menuCheck["scope"]="qam-open";menuCheck["source"]="probe-result";menuCheck["readReusedHealthy"]=true;
+    deckySidebarDiagnostic("connection-check",menuCheck,true);
+    const auto menuRows=readRows(L"decky-sidebar.log");
+    check("menu-reuse-no-extra-rows",menuRows.size()==4);
+    check("menu-reuse-main",menuRows.size()==4&&menuRows[0].value("readReusedHealthy",false));
+    check("menu-reuse-quick",menuRows.size()==4&&menuRows[1].value("readReusedHealthy",false));
+    check("menu-reuse-false-and-probe-omitted",menuRows.size()==4&&!menuRows[2].contains("readReusedHealthy")&&!menuRows[3].contains("readReusedHealthy"));
+    reset(root,L"manual-open");
+    menuCheck.erase("readReusedHealthy");
+    menuCheck["manualOpen"]=true;
+    deckySidebarDiagnostic("connection-check",menuCheck,true);
+    menuCheck["scope"]="steam-menu-completion";menuCheck["source"]="ymcc-quick-access";
+    deckySidebarDiagnostic("connection-check",menuCheck,true);
+    menuCheck["source"]="ymcc-steam-button";menuCheck["manualOpen"]=false;
+    deckySidebarDiagnostic("connection-check",menuCheck,true);
+    menuCheck["manualOpen"]=1;
+    deckySidebarDiagnostic("connection-check",menuCheck,true);
+    const auto manualRows=readRows(L"decky-sidebar.log");
+    check("manual-open-no-extra-rows",manualRows.size()==4);
+    check("manual-open-quick-true",manualRows.size()==4&&manualRows[1].value("manualOpen",false));
+    check("manual-open-steam-false",manualRows.size()==4&&!manualRows[2].value("manualOpen",true));
+    check("manual-open-probe-and-nonboolean-omitted",manualRows.size()==4&&!manualRows[0].contains("manualOpen")&&!manualRows[3].contains("manualOpen"));
     reset(root,L"cached-mode");
     json healthy={{"elapsedMs",0u},{"modeReadPath","budget-cache"},{"reason",""},{"launchMode","bigpicture"},{"modeKnown",true},{"modeRunning",true},{"modeIdentityConfirmed",true},
         {"deckyBackendKnown",true},{"deckyBackendConnected",true},{"deckyClientKnown",true},{"deckyClientConnected",true},{"deckyHooksKnown",true},{"deckyHooksInstalled",true},
@@ -2527,7 +2760,8 @@ def run_native_sink_failure_case(args):
             if selected.count('@@ACTUAL_COMMAND_WRAPPER@@')!=1:raise ValueError('command logger fixture token changed')
             code=code[:code.index('int wmain(')]+selected.replace('@@ACTUAL_COMMAND_WRAPPER@@',extract(source,'static void inputHostCommandResultLog(const json& row) noexcept {'),1)
         else:code=code[:code.index('int wmain(')]+(ROOT/'tools/fixtures/log_frequency_classifier_text.inc').read_text(encoding='utf-8-sig').replace('\r\n','\n')
-    if args.native_sink_case in ('common-frame-recovery','quarantine-source'):
+    current_writer_dependencies=args.native_sink_case in ('common-frame-recovery','quarantine-source','snapshots')
+    if current_writer_dependencies:
         # Use the production dependencies of the current Native classifier and log writer.
         frame_headers = ['hidhide_snapshot_target_log.h', 'model_adaptation_summary.h',
                          'gamepad_driver_setup.h', 'screen_touchpad_log_scope.h',
@@ -2861,6 +3095,8 @@ using HidHideQuarantineResultLog = ymcc::logging::HidHideQuarantineResultLogStat
     if args.native_sink_case=='startup-finite' and getattr(args,'startup_finite_phase',None)=='calibration-restore':sourcePaths.extend([ROOT/'tools/fixtures/log_frequency_calibration_restore.inc',ROOT/'native/hc_model_motion_catalog.h',ROOT/'native/reviewed_gyro_calibration.h',ROOT/'native/windows_motion_submission.h'])
     elif args.native_sink_case=='startup-finite' and getattr(args,'startup_finite_phase',None)=='lifecycle-outcomes':sourcePaths.append(ROOT/'tools/fixtures/log_frequency_lifecycle_outcomes.inc')
     elif args.native_sink_case=='startup-finite':sourcePaths.extend([ROOT/'tools/fixtures/log_frequency_feedback_stop.inc',ROOT/'native/xinput_identity_refresh_policy.h'] if getattr(args,'startup_finite_phase',None)=='feedback-stop' else [ROOT/'tools/fixtures/log_frequency_startup_finite.inc',ROOT/'native/steam_overlay_startup.h'])
+    if args.native_sink_case=='snapshots':
+        sourcePaths.extend(ROOT/'native'/name for name in (*frame_headers,'log_ai_index.h','log_export_evidence.h'))
     if args.native_sink_case=='common-frame-recovery':
         sourcePaths.extend(ROOT/'native'/name for name in frame_headers)
         sourcePaths.extend([ROOT/'tools/fixtures/log_frequency_common_frame_recovery.inc',ROOT/'native/log_ai_index.h',ROOT/'native/log_export_evidence.h',ROOT/'native/common_frame_log_scope.h'])
@@ -3005,7 +3241,7 @@ using HidHideQuarantineResultLog = ymcc::logging::HidHideQuarantineResultLogStat
         cpp=run/(variant+'.cpp');exe=run/(variant+'.exe');put(cpp,text)
         command=[recipe['compiler'],'/nologo','/std:c++20','/utf-8','/EHsc','/MT','/O2','/W4','/WX','/wd4505','/showIncludes',
             '/I'+str(ROOT/'native'),'/I'+str(ROOT/'deps/json'),'/I'+str(ROOT/'tools'),str(cpp),'/Fo'+str(run/(variant+'.obj')),'/Fe'+str(exe),'/link','/VERBOSE:LIB','kernel32.lib','advapi32.lib','user32.lib']
-        if args.native_sink_case in ('common-frame-recovery','quarantine-source'):command.insert(1,'/bigobj')
+        if current_writer_dependencies:command.insert(1,'/bigobj')
         if args.native_sink_case=='sensor-retirement':command+=['runtimeobject.lib','oleaut32.lib']
         save(run/(variant+'.command.json'),command);built=subprocess.run(command,cwd=run,env=env,capture_output=True,timeout=90)
         put(run/(variant+'.compile.stdout.raw'),built.stdout);put(run/(variant+'.compile.stderr.raw'),built.stderr);save(run/(variant+'.COMPILE.json'),dict(exitCode=built.returncode))
@@ -3049,7 +3285,10 @@ using HidHideQuarantineResultLog = ymcc::logging::HidHideQuarantineResultLogStat
         elif variant=='missing-mirror-scope':
             if ran.returncode!=2 or failed!=['postwrite mirror exception is not misclassified as Native file sink exception']:raise ValueError('missing mirror scope was not rejected')
         elif ran.returncode!=2 or failed!=['actual open failure is counted in event lane']:raise ValueError('missing open evidence was not rejected by original assertion')
-        if args.snapshot_phase and (result.get('selectedCase')!='native-sink-snapshots' or result.get('selectedPhase')!=args.snapshot_phase or len(result['checks'])!=7):raise ValueError('native snapshot selection mismatch')
+        if args.snapshot_phase and (result.get('selectedCase')!='native-sink-snapshots' or
+                result.get('selectedPhase')!=args.snapshot_phase or len(result['checks'])!=8 or
+                result['checks'][-1]['name']!='read attempts survive both resident paths without manufacturing a cached connection edge'):
+            raise ValueError('native snapshot selection mismatch')
         if result['handlesBefore']!=result['handlesAfter']:raise ValueError('native sink private handles not returned')
         results.append(dict(variant=variant,nativeExitCode=ran.returncode,result=pin(run/(variant+'.RESULT.json')),graph=pin(run/(variant+'.GRAPH.json'))))
     for item in pins+tools:
@@ -3325,7 +3564,7 @@ static const std::wstring POWER_CONTROL_DIR=L"isolated-fixture-root";
 static unsigned long long recoveryStateOwnProcessStartKey(){FILETIME born{},end{},kernel{},user{};if(!GetProcessTimes(GetCurrentProcess(),&born,&end,&kernel,&user))return 0;return (static_cast<unsigned long long>(born.dwHighDateTime)<<32)|born.dwLowDateTime;}
 static void deckySidebarDiagnostic(const char*,const json&,bool,const ymcc::steamfailure::FailureContext* = nullptr);
 static std::mutex g_domainLogGateWriteMx;
-static void domainLogsSaveConfig() { ++configWrites; }
+static bool domainLogsSaveConfig() { ++configWrites; return true; }
 static void fanDiagnosticsApplyEnabled(bool on) { g_fanLogEnabled.store(on); }
 static void appendDomainLog(const char*, const char*, const json&) { ++domainRows; }
 static void flushDomainLogs(bool) {} // Real domain buffering has a separate R20 offline gate.

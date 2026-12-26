@@ -34,6 +34,16 @@ struct Identity {
 };
 struct FrameProof {std::uint64_t processedTick=0,gyroSequence=0,accelSequence=0,gyroReceipt=0,accelReceipt=0,gyroTimestamp=0,accelTimestamp=0;std::shared_ptr<const windows_motion::PublicationFence> publication;};
 struct Receipt {Identity identity;FrameProof frame;};
+// RC73XA 182348: the default WinRT callbacks can stop for seconds
+// while BUS and the processor stay live. A new BUS tick is not a new IMU
+// sample. Use the existing 1.5 s sensor liveness window, not axis changes.
+inline bool acceptsMotionPair(const Identity& id,std::uint64_t now,
+                              std::uint64_t gyro,std::uint64_t accel) noexcept {
+ const auto fresh=[now](std::uint64_t tick){return tick && tick<=now && now-tick<=1500;};
+ if(fresh(gyro) && fresh(accel))return true;
+ return id.privateSource || id.recipe.deviceClass!="HandheldCompanion.Devices.XboxROGAllyX" ||
+        id.metadata.gyroApi!="winrt" || id.metadata.accelApi!="winrt";
+}
 // Readers see values and revocation tokens only, never a GM/native sensor handle.
 class ReceiptCache final {
  const Identity identity_;mutable std::mutex mutex_;std::optional<FrameProof> frame_;
@@ -46,8 +56,8 @@ public:
      !frame_->processedTick||frame_->processedTick>now||now-frame_->processedTick>1500||
      !frame_->gyroSequence||!frame_->accelSequence||!frame_->gyroReceipt||!frame_->accelReceipt||
      frame_->gyroReceipt>now||frame_->accelReceipt>now||!frame_->gyroTimestamp||!frame_->accelTimestamp)return std::nullopt;
-  // Existing default captures keep their established latest-value semantics.
-  if(identity_.privateSource&&(now-frame_->gyroReceipt>1500||now-frame_->accelReceipt>1500))return std::nullopt;
+  if(identity_.privateSource ? (now-frame_->gyroReceipt>1500||now-frame_->accelReceipt>1500)
+                             : !acceptsMotionPair(identity_,now,frame_->gyroReceipt,frame_->accelReceipt))return std::nullopt;
   return Receipt{identity_,*frame_};
  }
 };

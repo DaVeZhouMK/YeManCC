@@ -84,7 +84,8 @@ export function createPerformanceMemoryFixture({side='ac',mode='manual',dedicate
   };
   let floating=float,ownerLease=null,ownerSide=null,ownerWatts=0,activeScheme='test-yeman',switchFailure=false;
   const gameListeners=new Set();
-  const sourceMode={value:side};
+  let supply=side,supplyEpoch=0;
+  const sourceMode={get value(){return supply},set value(next){if(next!==supply)++supplyEpoch;supply=next}};
   const batteryPresent={value:ports.template==='desktop'?false:true},batteryListeners=new Set();
   const snapshots=evaluatePerformanceModule(source('src/bridge/settingsSnapshot.ts'),{'vue':require('vue')});
   const bootPreferences=evaluatePerformanceModule(source('src/bridge/bootModeGlobalPreferences.ts'),{
@@ -150,7 +151,7 @@ export function createPerformanceMemoryFixture({side='ac',mode='manual',dedicate
   }}});
   const newSchedule=()=>evaluatePerformanceModule(source('src/bridge/performanceSchedule.ts'),{
     './tdpStaticDiagnostics':{observePerformanceReceipt:ports.observePerformanceReceipt??(()=>{})},
-    './bootModeGlobalPreferences':bootPreferences,'./controllerPersona':persona,'./performanceControls':models,'./powerSource':{powerSourceMode:sourceMode},
+    './bootModeGlobalPreferences':bootPreferences,'./controllerPersona':persona,'./performanceControls':models,'./powerSource':{powerSourceMode:sourceMode,get powerSourceEpoch(){return supplyEpoch}},
     // Static fixtures model an already-mounted app; explicit lifecycle ports
     // must obtain their authority through the actual subscription/readback.
     './powerLifecycleState':{...sharedPower,getSharedPowerLifecycle:getSchedulePower},
@@ -161,6 +162,7 @@ export function createPerformanceMemoryFixture({side='ac',mode='manual',dedicate
     './autofloat':{reassertContinuousFloatTdp:async()=>{if(!floating)return null;if(!ownerLease||!await ownerLease())return false;return yeman.setTdp(ownerSide,ownerWatts,{isCurrent:()=>ownerLease?.isCurrent?.()!==false})},pauseContinuousFloatForTdpEdit:async()=>{if(!ownerLease)return null;const prior=ownerLease;return {current:()=>ownerLease===prior,accept:(_requested,accepted)=>{ownerWatts=accepted??0},release(){}}},getFloatInfo:()=>({enabled:floating,tdpApplied:ownerWatts,tdpOwnerCurrent:!!ownerLease&&ownerLease.isCurrent?.()!==false,tdpControlObservedAt:ports.floatObservedAt??ports.now??Date.now()}),disableFloat:async()=>{effects.push('stop-float');floating=false;ownerLease=null},updateContinuousFloatCoreRules:()=>effects.push('update-core-rules'),holdContinuousFloatAfterCoreChange:()=>effects.push('hold-core'),enableContinuousFloat:async(_bank,side,_target,current,applyCore,_initial,_onAccepted,power)=>{
       effects.push('start-float');floating=true;ownerLease=current;ownerSide=side;ownerWatts=_bank.tdp;
       ports.onFloatTarget?.(side,_target);
+      ports.onFloatReceipt?.(_onAccepted,_bank.tdp);
       ports.onFloatCore?.(async watts=>{
         if(ownerLease!==current||!await current())return;
         ownerWatts=watts;

@@ -130,7 +130,7 @@ try {
             $embedded = Get-HWiNFOManagedIni
             $reference = Read-HWiNFOIni '__REFERENCE__'
             $a = Value-Map $embedded; $b = Value-Map $reference
-            Assert ($a.Count -eq $b.Count + 3 -and $a['Settings/PresentMon'] -eq '1' -and $a['Settings/NvClockMeasuring'] -eq '0' -and $a['Settings/USBC_PD'] -eq '0') 'Required FPS/base key count changed'
+            Assert ($a.Count -eq $b.Count + 3 -and $a['Settings/PresentMon'] -eq '0' -and $a['Settings/NvClockMeasuring'] -eq '0' -and $a['Settings/USBC_PD'] -eq '0') 'Hardware-only policy/base key count changed'
             Assert ($b['Settings/SensorAveragingInterval'] -ceq '1000') 'Stable reference averaging baseline drifted'
             foreach ($key in $b.Keys) {
                 $expected = if ($key -ceq 'Settings/SensorAveragingInterval') { '0' } else { $b[$key] }
@@ -139,7 +139,7 @@ try {
             # One explicit managed exception; every other byte must retain the stable template.
             $referenceText = [Text.Encoding]::UTF8.GetString($reference.Bytes)
             Assert ([regex]::Matches($referenceText, '(?m)^SensorAveragingInterval=1000\r?$').Count -eq 1) 'Reference averaging key missing/duplicated'
-            $expectedBytes = [Text.Encoding]::UTF8.GetBytes($referenceText.Replace('SensorAveragingInterval=1000', 'SensorAveragingInterval=0') + "PresentMon=1${bt}r${bt}nNvClockMeasuring=0${bt}r${bt}nUSBC_PD=0${bt}r${bt}n")
+            $expectedBytes = [Text.Encoding]::UTF8.GetBytes($referenceText.Replace('SensorAveragingInterval=1000', 'SensorAveragingInterval=0') + "PresentMon=0${bt}r${bt}nNvClockMeasuring=0${bt}r${bt}nUSBC_PD=0${bt}r${bt}n")
             Assert ([Convert]::ToBase64String($embedded.Bytes) -ceq [Convert]::ToBase64String($expectedBytes)) 'Embedded baseline bytes differ outside the explicit averaging exception'
         }
         Test-Case 'recovery works when the complete external YeMan folder is absent' {
@@ -163,7 +163,7 @@ try {
             Assert ($v['Settings/ShowWelcomeAndProgress'] -eq '0' -and $v['Settings/AutoUpdate'] -eq '0') 'Popup baseline changed'
             Assert ($v['Settings/Custom'] -eq 'keep' -and $v['User/Name'] -eq 'preserved') 'Unknown user values lost'
         }
-        Test-Case 'missing destination uses the stable baseline plus required FPS protection' {
+        Test-Case 'missing destination uses the stable baseline plus hardware-only policy protection' {
             $state.Running.Clear(); [IO.File]::Delete($dstPath)
             Assert ((Invoke-HWiNFORecoveryEntry) -eq 0) 'Cold embedded recovery failed'
             Assert ([Convert]::ToBase64String([IO.File]::ReadAllBytes($dstPath)) -ceq [Convert]::ToBase64String((Get-HWiNFOManagedIni).Bytes)) 'Cold configuration differs from managed stable baseline'

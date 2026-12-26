@@ -1,5 +1,6 @@
 // Display-only gate: no reads, no polling, one latest value and at most one timer.
 // Control/autofloat reads intentionally retain their own existing cadence.
+import { PM_WAVE_LIMIT } from './monitorFrameTime';
 import type { MonitorSnapshotView } from './monitorData';
 export const MONITOR_DISPLAY_INTERVAL_MS = 1000;
 export interface DisplayFeedDeps<T> {
@@ -141,7 +142,7 @@ export function monitorSnapshotDisplayKey(value: MonitorSnapshotView | null): st
     value.fps?.processCreated, value.fps?.fpsSource, value.fps?.fpsObservedAt, value.fps?.fpsValidUntil, value.fps?.fpsPollPeriodMs,
     value.fps?.hardwareObservedAt, value.fps?.hardwareValidUntil, value.fps?.hardwarePollPeriodMs,
     value.fps?.fps1Source, value.fps?.fps1ObservedAt, value.fps?.fps1ValidUntil, value.fps?.fps1PollPeriodMs,
-    value.fps?.frametime, value.fps?.frameTimeSource, value.fps?.frameTimeTs, value.fps?.frameTimeValidUntil, value.fps?.frameTimePollPeriodMs].join('|');
+    value.fps?.frametime, value.fps?.frameKinds, value.fps?.frameTimeSource, value.fps?.frameTimeTs, value.fps?.frameTimeValidUntil, value.fps?.frameTimePollPeriodMs].join('|');
   // Modern publications have an authoritative advancing sequence. The old
   // file/seq-zero path also needs bounded array contents, not only timestamps.
   if (value.source !== 'files' && value.seq > 0) return key;
@@ -152,5 +153,5 @@ export function monitorSnapshotDisplayKey(value: MonitorSnapshotView | null): st
     for(let i=0;i<count;++i){const item=input[start+i];text+='|'+(typeof item==='string'?JSON.stringify(item.slice(0,24)):typeof item==='number'&&Number.isFinite(item)?String(item):'');}
     return text;
   };
-  return key+'|cores:'+arrayKey(value.top?.coreUsage,16)+'|labels:'+arrayKey(value.top?.coreLabels,16)+'|frames:'+arrayKey(value.fps?.frameTimes,120,true);
+  return key+'|cores:'+arrayKey(value.top?.coreUsage,16)+'|labels:'+arrayKey(value.top?.coreLabels,16)+'|frames:'+arrayKey(value.fps?.frameTimes,PM_WAVE_LIMIT,true);
 }

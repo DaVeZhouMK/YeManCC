@@ -26,6 +26,22 @@ int wmain(int argc, wchar_t** argv) {
         check(launch.at("errorKind") == "startup-launch" && launch.at("win32Code") == 5, "launch error code");
         check(exportInstallTrace(readCase(L"timeout"), journal).at("errorKind") == "handshake-timeout", "timeout projection");
         check(exportInstallTrace(readCase(L"commit"), journal).at("outcome") == "committed", "commit projection");
+        const auto commit = readCase(L"commit");
+        const auto hint = exportInstallTrace(commit,journal).at("upgradeV1");
+        check(hint == Json{{"sourceVersion","0.0.40"},{"sourceBuild","0123456789ab"},
+              {"reader","unicode"},{"reason","extract-fallback"},{"archiveMs",321}}, "actual upgrade receipt");
+        check(exportInstallTrace(commit,journal).at("residentStopKindV1")=="exit-timeout" &&
+              out.at("residentStopKindV1")=="identity-unconfirmed", "classify resident stop without names");
+        auto malformed=commit;
+        malformed.value["residentStopKindV1"]="private-token";
+        malformed.value["upgradeV1"]={{"sourceVersion","private"},{"sourceBuild","zzz"},
+              {"reader","tar"},{"reason","private"},{"archiveMs",-1},{"path","private"}};
+        const auto sanitized=exportInstallTrace(malformed,journal);
+        check(sanitized.at("status")=="matched"&&!sanitized.contains("upgradeV1")&&!sanitized.contains("residentStopKindV1"),"ignore damaged optional receipt");
+        auto core=image;
+        core.value["step"]="commit";core.value["errorKind"]="core-changed-during-startup";
+        check(exportInstallTrace(core,journal).at("errorKind")=="core-changed-during-startup","post-start core mismatch remains diagnosable");
+        check(exportInstallTrace(commit,Json::object())==Json{{"status","uncorrelated"}},"never bind archive diagnostics to absent journal");
         auto parent = exportInstallTrace(readCase(L"parent-timeout"), journal);
         check(parent.at("status") == "matched" && parent.at("errorKind") == "parent-exit-unconfirmed" &&
               parent.at("rollback") == "not-required" && parent.at("relaunch") == "not-attempted" &&

@@ -10,7 +10,7 @@ $source = Join-Path $project 'native/main.cpp'
 $receipt = [ordered]@{
     status='RUNNING'; mainSha256=(Get-FileHash -LiteralPath $source).Hash
     policy='NOT_RUN'; cache='NOT_RUN'; manifest='NOT_RUN'; manifestUI='NOT_RUN'; pump='NOT_RUN'; rollback='NOT_RUN'
-    archiveRetry='NOT_RUN'; policyRace='NOT_RUN'; manualPriority='NOT_RUN'; archivePower='NOT_RUN'
+    archiveRetry='NOT_RUN'; policyRace='NOT_RUN'; manualPriority='NOT_RUN'; archivePower='NOT_RUN'; traceProjection='NOT_RUN'
     productInstall='NOT_RUN'; hardware='NOT_RUN'
 }
 try {
@@ -100,6 +100,23 @@ try {
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'updater_install_trace_selftest.ps1') -EvidenceDir (Join-Path $root 'trace') | Out-Host
     if ($LASTEXITCODE) { throw "Installer rollback/trace failed: $LASTEXITCODE" }
     $receipt.rollback='PASS'
+    # Read the actual helper's trace, not a synthetic success label. Use
+    # absolute paths: the native state reader deliberately refuses relative IO.
+    $receipt.traceProjection='RUNNING'
+    $traceRoot=Join-Path $root 'trace'
+    $traceCompile='cl /nologo /std:c++20 /EHsc /utf-8 /MT /I"'+$project+'\native" /I"'+$project+'\deps\json" "'+$PSScriptRoot+'\updater_install_trace_fixture.cpp" /Fe:trace.exe /link advapi32.lib'
+    Push-Location -LiteralPath $traceRoot
+    try {
+        @('@echo off',$setup,$traceCompile) | Set-Content -LiteralPath project-trace.cmd -Encoding ascii
+        & .\project-trace.cmd | Out-Host
+        if ($LASTEXITCODE) { throw 'Installer trace projection compile failed.' }
+        $result=& .\trace.exe $traceRoot | Tee-Object -FilePath trace-projection.log
+        if ($LASTEXITCODE -or $result -notmatch '^PASS: ([0-9]+) native trace projection checks$' -or [int]$Matches[1] -lt 26) {
+            throw 'Installer trace projection failed or incomplete.'
+        }
+        $receipt.traceChecks=[int]$Matches[1]
+        $receipt.traceProjection='PASS'
+    } finally { Pop-Location }
     if ((Get-FileHash -LiteralPath $source).Hash -cne $receipt.mainSha256) { throw 'Updater source changed during release checks.' }
     $receipt.status='PASS'
     Write-Output 'UPDATER_RELEASE_CHECKS_OK'

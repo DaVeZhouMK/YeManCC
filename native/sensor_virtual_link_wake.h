@@ -60,6 +60,14 @@ public:
              seenConfig_.load(std::memory_order_acquire)!=config_.load(std::memory_order_acquire) ||
              seenHost_.load(std::memory_order_acquire)!=host || seenPower_.load(std::memory_order_acquire)!=power);
     }
+    // Retain the original accepted Host scope. A cancelled/changed publication
+    // cannot authorize a same-number successor. This never arms another wake.
+    std::shared_ptr<PowerScope> acceptedScope(std::uint64_t host,std::uint64_t power,std::uint64_t config) const {
+        std::lock_guard<std::mutex> lock(mx_);
+        if(!host || !power || !config || pending_ || config!=configuration() || seenConfig_.load()!=config ||
+           seenHost_.load()!=host || seenPower_.load()!=power || !powerCurrent(seenScopeOwner_,power))return {};
+        return seenScopeOwner_;
+    }
     bool accepted(std::uint64_t host,std::uint64_t power,const windows_motion::Stamp& binding,std::uint64_t now,
                   std::uint64_t expectedConfig,const std::shared_ptr<PowerScope>& scope) {
         if(!expectedConfig || !needsReady(host,power,scope.get()))return false;

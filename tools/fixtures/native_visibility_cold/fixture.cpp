@@ -12,7 +12,20 @@ using json=nlohmann::json;
 namespace nw=ymcc::nativeRefreshWriter;
 static std::wstring U2W(const std::string& s){return std::wstring(s.begin(),s.end());}
 static std::string W2U(const std::wstring& s){return std::string(s.begin(),s.end());}
-struct HidHideVisibilitySnapshot {bool valid=true;std::vector<std::wstring> hidden;};
+struct HidHideVisibilitySnapshot {
+ bool valid=true,cloaking=true;
+ std::string inverseRaw="off";
+ std::vector<std::wstring> hidden,applications{L"fixture-reader"};
+};
+static bool inputHostLegacyAllyConfirmLocked(const nw::Visibility&,bool* observedClear=nullptr);
+static std::string hidHideInverseApplicationListState(const std::string& value){return value;}
+static std::wstring hidHideCurrentModulePath(){return L"fixture-reader";}
+static bool legacyExternalPort=false,legacyInverse=false;
+static int externalPriorityUsbPortKind(const std::string&){return legacyExternalPort?1:0;}
+static std::atomic<std::uint64_t> g_inputHostEpochCounter{0},g_nativeDesktopMouseVisibilityEpoch{0};
+static bool g_wakeHoldPhysicalUnhide=false,g_inputHostSwitchVerificationPending=false;
+static struct {bool virtualTargetEnabled=false;} g_realStickTest;
+static struct {bool pendingSuspend()const{return false;}} g_sleepPowerDispatch;
 static bool hidHideContainsPath(const std::vector<std::wstring>& a,const std::string& b){return std::find(a.begin(),a.end(),U2W(b))!=a.end();}
 static void hidHideAppendTarget(std::vector<std::string>& a,const std::string& b){if(std::find(a.begin(),a.end(),b)==a.end())a.push_back(b);}
 struct FakeMutex {bool held=true;bool ownedByCurrentThread()const{return held;}} g_inputHostMx;
@@ -22,8 +35,8 @@ static std::atomic<bool> g_inputReady{true},g_msiNativeForegroundPowerHold{false
 static std::uint64_t g_inputHostSwitchRecoveryStartDeadline=0,powerGeneration=1;
 static std::atomic<std::uint64_t> g_inputHostVirtualIntentRevision{1};
 static std::atomic<std::uint64_t> g_inputHostVirtualIntentWriters{0},g_sharedPowerSuspendSerial{0};
-static bool sgVirtualWriterAllowedNow(){throw std::logic_error("boot configuration not selected");}
-static bool inputHostTargetReturnColdHidden(std::vector<std::string>&){throw std::logic_error("boot visibility reader not selected");}
+static bool sgVirtualWriterAllowedNow();
+static bool inputHostTargetReturnColdHidden(std::vector<std::string>&);
 static std::atomic<bool> g_externalPriorityVirtualSuspended{false},g_shortcutRecordingActive{false};
 static std::uint64_t requestId=1;
 static std::string configuredPersona="disabled";
@@ -41,6 +54,13 @@ static uint64_t currentPowerGeneration(){return powerGeneration;}
 static uint64_t inputHostStartProtectionNow(){return 100;}
 static auto profile=ymcc::nativeForeground::Profile::Gpd;
 static auto nativeForegroundProfile(){return profile;}
+static bool classicAllyX=false;
+static bool xboxAllyX=false;
+static std::string_view nativeAllyXVisibilityProfile(){
+ if(profile!=ymcc::nativeForeground::Profile::Rog)return {};
+ if(xboxAllyX)return "rog-rc73xa-mi05";
+ return classicAllyX?"rog-rc72la-mi05":"";
+}
 static bool targetSettled=true;
 static bool inputHostTargetReturnHistorySettledLocked(){return targetSettled;}
 static bool inputHostTargetReturnStartupRootRefreshedLocked(const std::string&,uint64_t,uint64_t,uint64_t){return false;}
@@ -64,13 +84,23 @@ static int snapshotCalls=0,unhideCalls=0,ancestryCalls=0,absenceCalls=0;
 static int failUnhideAt=0,failSnapshotAt=0;
 static bool absence=true,ancestry=true,writersQuiet=true;
 static std::function<void(int)> onSnapshot,onUnhide;
+static bool sgVirtualWriterAllowedNow(){
+ if(!classicAllyX && !xboxAllyX)throw std::logic_error("boot configuration not selected");
+ return true;
+}
+static bool inputHostTargetReturnColdHidden(std::vector<std::string>& out){
+ if(!classicAllyX && !xboxAllyX)throw std::logic_error("boot visibility reader not selected");
+ ++snapshotCalls;if(onSnapshot)onSnapshot(snapshotCalls);
+ if(snapshotCalls==failSnapshotAt)return false;
+ out.clear();for(const auto& path:hidden)out.push_back(W2U(path));return true;
+}
 static std::wstring nativeRefreshWriterRecordPath(){return recordPath;}
 static std::wstring app_data_dir(){return logDirectory;}
 static std::string inputHostTargetReturnMachineBinding(){return "windows-machine-guid:private-cold-fixture";}
 static std::vector<std::wstring> msiForegroundIsolationLocations(const std::string& root){std::vector<std::wstring> v;if(root==rootId)for(const auto& s:locations)v.push_back(U2W(s));return v;}
 namespace ymcc::msi {inline bool samePhysicalLocation(const std::vector<std::wstring>& a,const std::vector<std::wstring>& b){return a==b;}}
 static void appendNativeLifecycleLog(const char*,const json& j){events.push_back(j);}
-static bool msiNativeForegroundSnapshot(HidHideVisibilitySnapshot& s){++snapshotCalls;if(onSnapshot)onSnapshot(snapshotCalls);s.valid=snapshotCalls!=failSnapshotAt;s.hidden=hidden;return s.valid;}
+static bool msiNativeForegroundSnapshot(HidHideVisibilitySnapshot& s){++snapshotCalls;if(onSnapshot)onSnapshot(snapshotCalls);s.valid=snapshotCalls!=failSnapshotAt;s.hidden=hidden;s.inverseRaw=legacyInverse?"on":"off";return s.valid;}
 static bool msiNativeForegroundVisibility(const std::wstring& p,bool hide){if(hide)throw std::runtime_error("unexpected-hide");++unhideCalls;if(onUnhide)onUnhide(unhideCalls);if(unhideCalls==failUnhideAt)return false;hidden.erase(std::remove(hidden.begin(),hidden.end(),p),hidden.end());return true;}
 namespace ymcc::inputHost::targetReturnRuntime {static bool physicalWritersQuiescent(){return writersQuiet;}}
 struct AbsenceLeaf {bool value;bool absent()const{return value;}};
@@ -120,6 +150,19 @@ static Probe fixtureColdProbe(const ProcessIdentity& identity){
 #undef nativeVisibilityReturn
 #undef probeRecordedOwner
 #endif
+
+#include "virtual_target_return_session.h"
+#include "hidhide_cli_writer_store.h"
+namespace ymcc::inputHost::targetReturnRuntime {
+ static struct {
+  std::unique_ptr<ymcc::targetReturn::Session> session;
+  std::wstring path;
+  std::vector<int> targets,physicals,proven;
+  bool coldHistoryPending=false;
+ } state;
+}
+static std::wstring hidHideCliWriterRecordPath(){return (fspath::path(logDirectory)/"cli.json").wstring();}
+#include "rog_legacy_visibility_runtime.h"
 
 static int checks=0,cases=0;
 static void check(bool v,const char* name){++checks;if(!v){std::cout<<"FAIL "<<name<<"\n";throw std::runtime_error(name);}std::cout<<"PASS "<<name<<"\n";}
@@ -274,8 +317,222 @@ static int runEmptyTail(const fspath::path& work,const std::vector<std::string>&
 }
 #endif
 
+// 2026-12-25 155552: a real RC72LA native hide followed by end-session,
+// then the same MI05 appeared unowned. No log file grants recovery rights.
+static int allyXScope(const fspath::path& work,bool xbox){
+ namespace cold=ymcc::inputHost::nativeVisibilityReturn;
+ const std::string game="HID\\VID_0B05&PID_1B4C&MI_05&IG_00\\8&FIXTURE&0&0000";
+ const std::wstring other=L"HID\\VID_F00D&PID_0001\\OTHER";
+ const auto make=[&](const std::string& shape){
+  reset(work,shape.c_str());clearPending();classicAllyX=!xbox;xboxAllyX=xbox;
+  profile=ymcc::nativeForeground::machineProfile("ASUSTEK COMPUTER INC.",xbox?"RC73XA":"RC72LA");
+  rootId="USB\\VID_0B05&PID_1B4C\\6&FIXTURE&0&2";
+  nw::Visibility v;v.profile=xbox?"rog-rc73xa-mi05":"rog-rc72la-mi05";
+  v.transactionId=xbox?"nv-rc73xa-offline-1":"nv-rc72la-offline-1";
+  v.parent={GetCurrentProcessId(),"1"};v.physicalRoot=rootId;v.locationPaths=locations;v.beforeCloaking=true;
+  v.paths={{game,nw::VisibilityPathPhase::Reserved}};
+  if(shape=="live")v.parent=*ymcc::targetReturn::process::capture(GetCurrentProcess());
+  return v;
+ };
+ for(const std::string shape:{"wrong-root","root-key","other-key","second-key","legacy","refresh","gpd-key"}){
+  auto v=make(shape);
+  if(shape=="wrong-root")v.physicalRoot="USB\\VID_045E&PID_028E\\OTHER";
+  if(shape=="root-key")v.paths[0].instanceId=rootId;
+  if(shape=="other-key")v.paths[0].instanceId="HID\\VID_0B05&PID_1B4C&MI_04&IG_00\\BAD";
+  if(shape=="second-key")v.paths.push_back({game+"2",nw::VisibilityPathPhase::Reserved});
+  if(shape=="legacy")v.transactionId="legacy-1";
+  if(shape=="refresh")v.startupRootObservedHidden=true;
+  if(shape=="gpd-key")v.profile="gpd";
+  nw::Record r;r.machineBinding=inputHostTargetReturnMachineBinding();r.schemaVersion=nw::kVisibilitySchemaVersion;
+  r.nativeVisibility=v;check(!nw::validRecord(r),"ally-only-exact-single-game-grammar");
+ }
+ for(const std::string shape:{"prehidden","reserved","issued","already-clear","live","writer-busy","fail-unhide",
+       "fail-readback","intent-changed","power-changed","wrong-board","gpd-board","sd-start","mismatch","wrong-history","record-locked","session-locked","boot-hold"}){
+  auto v=make(shape);hidden={other,U2W(rootId),U2W(game)};
+  if(shape=="already-clear")hidden.pop_back();
+  if(shape=="wrong-history"){
+   rootId="USB\\VID_045E&PID_028E\\7&ABC&0&1";seed(true);rootId=v.physicalRoot;
+  }
+  else if(shape!="prehidden"){
+   auto s=nw::Session::open(recordPath,inputHostTargetReturnMachineBinding());
+   check(s.ready() && s.reserveVisibility(s.record()->revision,v),"ally-real-reservation");
+   if(shape!="reserved")check(s.markVisibilityMayHaveIssued(s.record()->revision,v.transactionId,game),"ally-real-issued");
+  }
+  if(shape=="writer-busy")writersQuiet=false;
+  if(shape=="intent-changed")onSnapshot=[](int){++g_inputHostVirtualIntentRevision;};
+  if(shape=="power-changed")onSnapshot=[](int){++powerGeneration;};
+  if(shape=="fail-unhide")failUnhideAt=1;
+  if(shape=="fail-readback")failSnapshotAt=2;
+  if(shape=="wrong-board"){classicAllyX=xbox;xboxAllyX=!xbox;}
+  if(shape=="gpd-board")profile=ymcc::nativeForeground::Profile::Gpd;
+  const auto prior=hidden;const auto before=bytes(recordPath);
+  const auto run=[&]{
+   if(shape=="sd-start" || shape=="mismatch"){
+    configuredPersona="steamdeck";ancestry=shape!="mismatch";return callCold(false,"start-before-writer-fence");
+   }
+   if(shape=="wrong-board" || shape=="gpd-board")return callCold(false,"foreign-profile");
+   const cold::Context boot{powerGeneration,g_inputHostVirtualIntentRevision.load(),requestId,"disabled",0};
+   g_inputReady=false;
+   return cold::returnColdLocked("boot-config-before-warmup",false,false,0,&boot);
+  };
+  if(shape=="record-locked"){
+   // An unreadable hint is not absence. No driver writes and no invented debt.
+   const HANDLE held=CreateFileW(recordPath.c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+   check(held!=INVALID_HANDLE_VALUE,"ally-contention-fixture-open");
+   const bool first=run();CloseHandle(held);
+   check(!first && !cold::pending && !snapshotCalls && !unhideCalls && before==bytes(recordPath),
+      "ally-unreadable-record-keeps-boot-retry-without-manufacturing-debt");
+  }
+  if(shape=="session-locked"){
+   auto held=nw::Session::open(recordPath,inputHostTargetReturnMachineBinding());
+   check(held.ready(),"ally-owner-fixture-open");
+   check(!run() && cold::pending && !unhideCalls && !snapshotCalls && before==bytes(recordPath),
+      "ally-valid-duty-remains-pending-during-owner-contention");
+  }
+  if(shape=="boot-hold"){
+   g_msiNativeForegroundPowerHold=true;
+   check(!run() && cold::pending && !unhideCalls && !snapshotCalls && before==bytes(recordPath),
+      "ally-valid-duty-survives-power-hold");
+   g_msiNativeForegroundPowerHold=false;
+  }
+  const bool ok=run();
+  if(shape=="record-locked" || shape=="session-locked" || shape=="boot-hold"){
+   check(ok && !cold::pending && !disk().record->nativeVisibility && unhideCalls==1 &&
+       hidden==std::vector<std::wstring>{other,U2W(rootId)} && snapshotCalls==2 && !ancestryCalls && !absenceCalls,
+       "ally-contention-release-one-owned-return");
+   check(run() && !cold::pending && unhideCalls==1 && snapshotCalls==2,"ally-settled-retry-inert");
+  }else if(shape=="issued" || shape=="sd-start" || shape=="already-clear" || shape=="reserved"){
+   check(ok && !cold::pending && disk().record && !disk().record->nativeVisibility,"ally-only-retire-confirmed-return");
+   check(unhideCalls==int(shape=="issued"||shape=="sd-start") &&
+       hidden==(shape=="reserved"?prior:std::vector<std::wstring>{other,U2W(rootId)}),"ally-only-remove-owned-leaf");
+   if(shape=="issued")check(snapshotCalls==2 && !ancestryCalls && !absenceCalls,"ally-boot-uses-record-before-enumeration");
+   if(shape=="reserved")check(!snapshotCalls,"ally-no-issued-mark-no-driver-access");
+   if(shape=="sd-start")check(ancestryCalls && absenceCalls,"ally-normal-start-requires-path-and-target-checks");
+  }else if(shape=="prehidden" || shape=="wrong-board" || shape=="gpd-board" || shape=="wrong-history"){
+   check(ok && !cold::pending && hidden==prior && !snapshotCalls,"ally-no-adoption-no-new-gate");
+   noWrites(before,"ally-no-foreign-return");
+  }else{
+   check(!ok && cold::pending && bytes(recordPath)==before,"ally-unverified-preserves-disk-duty");
+   if(shape=="fail-unhide" || shape=="fail-readback"){
+    check(unhideCalls==1,"ally-first-attempt-only");
+    check(run() && unhideCalls==(shape=="fail-readback"?1:2) && !disk().record->nativeVisibility,
+       "ally-retry-readback-without-repeating-an-already-clear-write");
+   }else check(!unhideCalls && hidden==prior,"ally-no-effect-when-retired-or-uncertain");
+  }
+  check(!startupRefreshOffers,"ally-no-composite-reset");
+ }
+ // 232805: staged under the existing cold fixture, with real local
+ // Sessions and records. Only hardware and app-global leaves are simulated.
+ namespace legacy=ymcc::rogLegacyVisibility;
+ namespace target=ymcc::targetReturn;
+ const auto initialChecks=checks,initialCases=cases;
+ for(const std::string shape:{"end-session","abnormal","no-cli","old-returned","wrong-birth","no-issued","foreign-ledger",
+       "revision-changed","unrelated-leaf","already-modern","no-end","live-owner","dirty-tail","wrong-port","inverse",
+       "unknown-ancestry","foreign-root-hide","target-present","held-writer","late-leaf","retry-unhide","lost-ack","sleep-gap","visible-again","retry-budget"}){
+  auto v=make(shape);legacy::startup={};legacyExternalPort=legacyInverse=false;
+  hidden={other,U2W(game)};
+  auto& owner=legacy::hosted::state;owner.session.reset();
+  owner.path=(fspath::path(logDirectory)/"target.json").wstring();
+  target::Record record;record.machineBinding=inputHostTargetReturnMachineBinding();record.revision=414;
+  if(!target::store(owner.path,record).committed())throw std::runtime_error("target store");
+  owner.session.reset(new target::Session(target::Session::open(owner.path,record.machineBinding)));
+  ymcc::hidhideCliWriter::Record cli;cli.machineBinding=shape=="foreign-ledger"?"windows-machine-guid:other":record.machineBinding;
+  if(!ymcc::hidhideCliWriter::store(hidHideCliWriterRecordPath(),cli).committed())throw std::runtime_error("CLI store");
+  if(shape=="live-owner")v.parent=*target::process::capture(GetCurrentProcess());
+  json base={{"pid",v.parent.pid},{"writerProcessCreation100ns",v.parent.creationTime},{"powerGeneration",11}};
+  const auto row=[&](const char* event,json fields){
+   auto value=base;value["event"]=event;value.update(fields);return value;
+  };
+  json clear={{"schema",1},{"snapshotRead",true},{"selectedPathsComplete",true},{"selectedHiddenCount",0},
+   {"ownedStillHiddenCount",0},{"unownedSelectedHiddenCount",0},{"selectedConfiguration","no-filter-for-selected-paths"}};
+  auto owned=clear;owned["selectedConfiguration"]="hidden-from-unlisted-readers";owned["selectedHiddenCount"]=1;owned["ownedStillHiddenCount"]=1;
+  auto before=row("native-foreground-isolation",{{"family","rog"},{"edge",75},{"sourceRoot",rootId},{"desktopMouse",true},
+   {"locationPaths",locations},{"desktopMouseBackend","ymcc"},{"phase","before-hide"},{"configurationReturned",false},
+   {"beforeConfigurationEvidence",clear},{"ownedPaths",json::array()},{"xusbGameTargets",json::array({game})}});
+  auto accepted=before;accepted["phase"]="config-cycle-accepted";accepted["cycleAccepted"]=true;accepted["cycleForRestore"]=false;
+  accepted["helperExitCode"]=0;accepted["ownedPaths"]=json::array({game});accepted["helperGameTarget"]=game;
+  accepted["hiddenConfigurationEvidence"]=owned;
+  if(shape=="wrong-birth")accepted["writerProcessCreation100ns"]="2";
+  if(shape=="unrelated-leaf")accepted["ownedPaths"]=json::array({"HID\\FOREIGN"});
+  if(shape=="no-issued")accepted["hiddenConfigurationEvidence"]=clear;
+  std::ofstream prev(fspath::path(logDirectory)/"native-lifecycle.log.1",std::ios::binary);
+  prev<<row("machine-identity",{{"resolved",true},{"product",xbox?"RC73XA":"RC72LA"},
+   {"deviceClass",xbox?"HandheldCompanion.Devices.XboxROGAllyX":"HandheldCompanion.Devices.ROGAllyX"}}).dump()<<"\n";
+  prev<<row("input-host-target-return-record",{{"phase","loaded"},{"recordPath",W2U(owner.path)},{"historyBindingMatched",true},
+   {"reason","historical-duties-loaded"},{"ready",true},{"revision",shape=="revision-changed"?412:414},{"origins",0}}).dump()<<"\n";
+  prev<<before.dump()<<"\n";
+  if(shape!="no-cli")prev<<row("hidhide-cli-writer",{{"phase","settled"},{"writerNormalCommandV1","dev-hide"},
+   {"reason","exact-owned-CLI-root-and-subtree-exited"},{"attemptId","fixture"},{"childPid",25},{"childBirth","16"},
+   {"recordPath",W2U(hidHideCliWriterRecordPath())}}).dump()<<"\n";
+  prev.close();
+  std::ofstream latest(fspath::path(logDirectory)/"native-lifecycle.log",std::ios::binary);
+  latest<<accepted.dump()<<"\n";
+  if(shape=="old-returned"){accepted["configurationReturned"]=true;latest<<accepted.dump()<<"\n";}
+  if(shape!="no-end")latest<<row("input-host-exit-fence",{{"phase","raised"},{"trigger","end-session"}}).dump()<<"\n";
+  if(shape!="abnormal")latest<<row("session-clean-exit",{{"deviceReturnProven",false}}).dump()<<"\n";
+  if(shape=="dirty-tail")latest<<"{";
+  latest.close();
+  if(shape=="already-modern")emptySchema2();
+  if(shape=="wrong-port")legacyExternalPort=true;
+  if(shape=="inverse")legacyInverse=true;
+  if(shape=="unknown-ancestry" || shape=="late-leaf")ancestry=false;
+  if(shape=="foreign-root-hide")hidden.push_back(U2W(rootId));
+  if(shape=="target-present")absence=false;
+  if(shape=="held-writer" || shape=="retry-budget")writersQuiet=false;
+  if(shape=="visible-again")std::erase(hidden,U2W(game));
+  if(shape=="sleep-gap")onSnapshot=[](int){++powerGeneration;};
+  const auto initial=hidden;
+  const cold::Context boot{1,1,1,"disabled",0};g_inputReady=false;
+  auto result=legacy::adoptLocked(boot,true);
+  if(shape=="visible-again"){
+   hidden.push_back(U2W(game));
+   check(legacy::adoptLocked(boot,true)==legacy::Adoption::None && snapshotCalls==1,"232805 visible observation retires claim even after re-hide");
+   std::erase(hidden,U2W(game));
+  }
+  if(shape=="retry-budget"){
+   for(int i=0;i<100;++i)(void)legacy::adoptLocked(boot,true);
+   writersQuiet=true;
+   check(legacy::startup.tries==4 && legacy::adoptLocked(boot,true)==legacy::Adoption::None && !snapshotCalls,
+      "232805 no unbounded cold retry or steady reader");
+  }
+  if(shape=="late-leaf"){
+   check(result==legacy::Adoption::Retry && !cold::pending && !unhideCalls,"late-leaf-not-a-blocker");
+   ancestry=true;g_inputReady=true;legacy::beforeCurrentReturnLocked();
+   if(cold::pending)result=legacy::Adoption::Adopted;
+  }
+  if(shape=="end-session" || shape=="abnormal" || shape=="late-leaf" || shape=="retry-unhide" || shape=="lost-ack"){
+   check(result==legacy::Adoption::Adopted && cold::pending && !unhideCalls && disk().record &&
+     disk().record->nativeVisibility && nw::legacyAllyVisibility(*disk().record->nativeVisibility),"232805 durable before legacy unhide");
+   const auto run=[&]{return cold::returnColdLocked("boot-config-before-warmup",false,false,0,&boot);};
+   if(shape=="retry-unhide" || shape=="lost-ack"){
+    if(shape=="retry-unhide")failUnhideAt=1;
+    else onUnhide=[](int){failSnapshotAt=snapshotCalls+1;};
+    check(!run() && cold::pending && disk().record->nativeVisibility && unhideCalls==1,"232805 uncertain readback preserves duty");
+    legacy::startup={};clearPending();onUnhide={};
+    if(shape=="retry-unhide"){
+     legacyExternalPort=true;
+     check(!run() && unhideCalls==1 && disk().record->nativeVisibility,"232805 migrated duty never bypasses current port");
+     legacyExternalPort=false;
+    }
+   }
+   check(run() && !cold::pending && !disk().record->nativeVisibility && !startupRefreshOffers &&
+     unhideCalls==(shape=="retry-unhide"?2:1) && hidden==std::vector<std::wstring>{other},"232805 one exact game return without USB reset");
+   legacy::startup={};hidden.push_back(U2W(game));
+   check(legacy::adoptLocked(boot,true)==legacy::Adoption::None && hidden==initial && !cold::pending,"232805 cannot replay history after unrelated re-hide");
+  }else check(result!=legacy::Adoption::Adopted && !cold::pending && !unhideCalls && hidden==initial &&
+    (!disk().record || !disk().record->nativeVisibility),"232805 ambiguous history or live evidence never authorizes a write");
+  owner.session.reset();
+ }
+ std::cout<<"RESULT allyXCases="<<initialCases<<" checks="<<initialChecks<<" failed=0\n";
+ std::cout<<"RESULT legacyAllyCases="<<cases-initialCases<<" checks="<<checks-initialChecks<<" failed=0\n";return 0;
+}
+
 int main(int argc,char** argv){try{
  if(argc!=3)return 20;
+ if(std::string(argv[1])=="candidate-ally-x" || std::string(argv[1])=="candidate-xbox-ally-x"){
+  const fspath::path work=argv[2];if(!work.is_absolute()||work.wstring().size()>120||fspath::exists(work))return 21;
+  return allyXScope(work,std::string(argv[1])=="candidate-xbox-ally-x");
+ }
  if(std::string(argv[1])=="candidate-family-scope"||std::string(argv[1])=="baseline-family-scope"){
   const fspath::path work=argv[2];if(!work.is_absolute())return 21;
   return familyScope(work,std::string(argv[1])=="baseline-family-scope");

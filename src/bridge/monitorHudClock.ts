@@ -9,6 +9,7 @@ export interface HudClockDeps {
   setTimer(fn:()=>void,ms:number):unknown;clearTimer(id:unknown):void;
   pulse(snapshot:unknown,current:()=>boolean):void;failed(reason:string):void;
 }
+const HUD_RESPONSE_MS=5000;
 export function createHudClock(deps:HudClockDeps) {
   type Lease={nonce:string;enabled:boolean;failed:boolean;startDeadline:number;startTimer:unknown;confirmation:{controller:AbortController;publication:number}|null;
     ack:{deadline:number;timer:unknown;controller:AbortController}|null};
@@ -36,8 +37,8 @@ export function createHudClock(deps:HudClockDeps) {
   }
   function renew(own:Lease) {
     lastAckAt=deps.now();
-    const ack={deadline:lastAckAt+3000,timer:null as unknown,controller:new AbortController()};own.ack=ack;
-    ack.timer=deps.setTimer(()=>{if(own.ack===ack)fail(own,'原生 HUD 时钟续期回执超时。');},3000);
+    const ack={deadline:lastAckAt+HUD_RESPONSE_MS,timer:null as unknown,controller:new AbortController()};own.ack=ack;
+    ack.timer=deps.setTimer(()=>{if(own.ack===ack)fail(own,'原生 HUD 时钟续期回执超时。');},HUD_RESPONSE_MS);
     void deps.invoke<boolean>('monitor.hudPulse.ack',{nonce:own.nonce},ack.controller.signal).then(ok=>{
       if(!owns(own)||own.ack!==ack)return;
       // A reply can be dequeued before an overdue browser timeout callback.
@@ -54,7 +55,7 @@ export function createHudClock(deps:HudClockDeps) {
     if(current||!users||ended||powerScope===null||powerKey===null||deps.currentPowerKey()!==powerKey)return;
     const nonce=deps.nonce();if(!/^[a-zA-Z0-9-]{16,80}$/.test(nonce))throw Error('Invalid native HUD clock nonce');
     const publication=deps.publicationRevision();
-    const own:Lease={nonce,enabled:false,failed:false,startDeadline:retry?.deadline??deps.now()+3000,startTimer:null,confirmation:null,ack:null};
+    const own:Lease={nonce,enabled:false,failed:false,startDeadline:retry?.deadline??deps.now()+HUD_RESPONSE_MS,startTimer:null,confirmation:null,ack:null};
     current=own;lastAckAt=-Infinity;
     const remaining=own.startDeadline-deps.now();
     if(remaining<=0){fail(own,'原生 HUD 时钟启用超时。');return;}

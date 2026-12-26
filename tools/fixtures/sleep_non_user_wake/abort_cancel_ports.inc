@@ -19,6 +19,11 @@
 #include <fstream>
 #include "sleep_cancel_ready.h"
 #include "sleep_power_state.h"
+#ifdef YMCC_CANCEL_EXPORT_GATE
+#include "sleep_power_revocation.h"
+#include "recovery_power_boundary.h"
+static ymcc::sleeppower::RecoveryBoundaryMirror g_recoveryPowerBoundary;
+#endif
 #include "sleep_power_dispatch.h"
 #include "sleep_power_observation.h"
 #include "input_host_shared_power.h"
@@ -259,7 +264,11 @@ static void ipc_emit(const char* event,const json& value){
  if(std::string_view(event)=="fan.resume-ready")++fanResumeCalls;
 }
 [[maybe_unused]] static void deckySidebarResumeAfterIntent(unsigned long long){}
-static void publishSharedPowerLifecycle(const char* reason){if(std::string_view(reason)!="sleep-intent-canceled")return;++sharedReadyCalls;ymcc::sleeppower::SharedPowerV1 power;if(ymcc::sleeppower::capturePower(&readSharedSystemPower,power))sharedReadyGeneration=power.generation;}
+static void publishSharedPowerLifecycle(const char* reason){if(std::string_view(reason)!="sleep-intent-canceled")return;
+#ifdef YMCC_CANCEL_EXPORT_GATE
+    g_recoveryPowerBoundary.advancePublication(g_sharedPowerPublicationRevision);
+#endif
+    ++sharedReadyCalls;ymcc::sleeppower::SharedPowerV1 power;if(ymcc::sleeppower::capturePower(&readSharedSystemPower,power))sharedReadyGeneration=power.generation;}
 struct EventInput{int eventId,reason,targetState;ULONGLONG originalTime;bool continuing=false;};
 static thread_local EventInput incoming{506,0,0,400};
 static std::string fixtureKernelEventData(const EventInput& event){
@@ -332,7 +341,18 @@ static BOOL fakePostMessage(HWND window,UINT message,WPARAM argument,LPARAM orig
 #define PostMessageW fakePostMessage
 static std::mutex g_powerResumeReadyMx;
 struct FixtureKernelRevocationPort { void revoke() noexcept {} };
+#ifdef YMCC_CANCEL_EXPORT_GATE
+static ymcc::sleeppower::RevocationMirrors g_sharedPowerRevocations;
+#include "ordinary_export_gate.inc"
+static json fixtureExportWire(){
+    ymcc::sleeppower::SharedPowerV1 power;
+    if(!readSharedSystemPower(&power,sizeof(power)))throw std::runtime_error("export fixture missing snapshot");
+    return {{"powerScope",{power.generation,power.suspendSerial,power.observedNotificationSequence}},
+            {"powerPublicationRevision",power.publicationRevision}};
+}
+#else
 static FixtureKernelRevocationPort g_recoveryPowerBoundary,g_sharedPowerRevocations;
+#endif
 #include "ready_lifecycle.inc"
 static void sgBluetoothWake(bool) noexcept {}
 namespace sleepBatteryHistory {
@@ -984,6 +1004,30 @@ int main(int argc,char** argv){try{
     }
 
     const FixtureLeaseDirectories files(std::filesystem::current_path());
+    const bool unentered=selectedEvent.starts_with("unentered-");
+    json exportGate=nullptr;
+    if(unentered){
+#ifdef YMCC_CANCEL_EXPORT_GATE
+        g_powerLifecycle=PowerLifecycle::Suspended;
+        g_sharedPowerSuspendSerial=4;g_sharedPowerPublicationRevision=32;
+        // Prior PBT history stays present across the standalone 506.
+        for(unsigned i=0;i<9;++i){
+            const auto code=i%3==0?PBT_APMSUSPEND:i%3==1?PBT_APMRESUMEAUTOMATIC:PBT_APMRESUMESUSPEND;
+            const auto receipt=g_sleepPowerDispatch.window(code,100+i,100+i);
+            g_sleepPowerDispatch.complete(receipt,100+i);
+        }
+        if(g_sleepPowerDispatch.observedSequence()!=9||g_sleepPowerDispatch.pendingSuspend())
+            throw std::runtime_error("incomplete prior notification history");
+        if(ordinaryExportGate(fixtureExportWire()).value("reason","")!="power-transition")
+            throw std::runtime_error("suspended export was admitted");
+#endif
+        selectedEvent.erase(0,10);
+        g_sgTask.standaloneEntry=200;
+        g_sgTask.standaloneSequence=g_sleepPowerDispatch.observedSleepBoundarySequence();
+        g_sgTask.standaloneSerial=g_sharedPowerSuspendSerial.load();
+        g_sgOriginalPowerButtonWakeFileTime=0;g_sgLastPowerButtonWakeEventFileTime=0;
+        g_sgTask.retryKind=SgRetryKind::None;g_sgRetryInProgress=false;
+    }
     keepResumeFailure=selectedStage=="resume-delay";
     if(selectedEvent=="partial-running-confirmation")suspendCount=3;
     if(selectedEvent=="late506-before-cancel"){
@@ -1006,7 +1050,8 @@ int main(int argc,char** argv){try{
     if(raced){std::unique_lock lock(latchMutex);if(!latchCv.wait_for(lock,std::chrono::seconds(2),[]{return operationGate;}))throw std::runtime_error("operation holder not ready");}
     const bool queryCancel=selectedEvent=="late506-before-cancel"||selectedEvent.starts_with("steam-query-canceled")||
         (selectedStage=="gate-open-log"&&selectedEvent=="new-suspend");
-    sgAbortSleepIntent(queryCancel?"query-canceled":"inert-fixture-cancel",selectedEvent=="late506-before-cancel"?500:0);
+    if(unentered)sgAbortSleepIntent("s0-button-not-entered",200);
+    else sgAbortSleepIntent(queryCancel?"query-canceled":"inert-fixture-cancel",selectedEvent=="late506-before-cancel"?500:0);
     if(publisher.joinable())publisher.join();
     const auto phase=g_powerLifecycle.load();
     const bool superseding=selectedEvent=="journal-new506"||selectedEvent=="new506-user"||selectedEvent=="new506-nonuser"||selectedEvent=="partial-running-confirmation"||selectedEvent=="unknown-running-confirmation"||selectedEvent=="new-suspend"||selectedEvent=="new-query"||selectedEvent=="exit";
@@ -1015,6 +1060,33 @@ int main(int argc,char** argv){try{
     const bool mediaScopeMatches=mediaReadyNotice==json{{"generation",currentPowerGeneration()},{"source","sleep-intent-canceled"},
         {"readbackScope",{{"suspendSerial",g_sharedPowerSuspendSerial.load()},{"notificationSequence",g_sleepPowerDispatch.observedSequence()}}}};
     const bool normal=superseding||(resumeCalls==(keepResumeFailure?0U:1U)&&rearmCalls==1&&readyNotices==1&&mediaScopeMatches&&sharedReadyCalls==1&&sharedReadyGeneration==g_powerGeneration&&phase==PowerLifecycle::Ready&&fixtureNativePowerAdmitted());
+#ifdef YMCC_CANCEL_EXPORT_GATE
+    if(unentered){
+        const auto wire=fixtureExportWire();
+        const auto gateReply=ordinaryExportGate(wire);
+        exportGate={{"afterAbortWire",wire},{"afterAbortGate",gateReply},{"beforeAbortRejected",true}};
+        if(gateReply.value("admitted",false)==superseding)
+            throw std::runtime_error("ordinary export did not follow the cancellation boundary");
+        if(!superseding){
+            if(wire.at("powerPublicationRevision")!=33||wire.at("powerScope")!=json::array({11,4,9}))
+                throw std::runtime_error("cancel did not publish the original generation with a fresh revision");
+            auto stale=wire;stale["powerPublicationRevision"]=32ULL;
+            if(ordinaryExportGate(stale).value("reason","")!="power-transition")
+                throw std::runtime_error("pre-cancel export stamp survived");
+            const PowerPolicyWriteScope admitted(wire);
+            g_recoveryPowerBoundary.advancePublication(g_sharedPowerPublicationRevision);
+            if(admitted.publicationCurrent()||ordinaryExportGate(wire).value("reason","")!="power-transition"||
+               !ordinaryExportGate(fixtureExportWire()).value("admitted",false))
+                throw std::runtime_error("old export publication survived replacement or blocked fresh export");
+            const PowerPolicyWriteScope fresh(fixtureExportWire());
+            g_sharedPowerRevocations.revoke();
+            if(fresh.publicationCurrent())throw std::runtime_error("export ignored sticky revocation");
+            exportGate["oldRevisionRejected"]=true;
+            exportGate["replacementAdmitted"]=true;
+            exportGate["revocationObserved"]=true;
+        }
+    }
+#endif
     const bool steamCancelExpected=queryCancel&&!superseding;
     const bool steamCancelMatches=steamCancelCalls==(steamCancelExpected?1u:0u)&&steamCancelAtReady==steamCancelExpected;
     const bool journalOnly=selectedEvent.starts_with("journal-");
@@ -1024,7 +1096,7 @@ int main(int argc,char** argv){try{
         g_sgOriginalPowerButtonWakeFileTime.load()==300&&currentPowerGeneration()==11&&!g_sleepPowerDispatch.observedSequence());
     const bool delivered=(!raced||eventPublished)&&originalJournalBoundary;
     const bool leaseDirectoriesReturned=files.finish();
-    std::cout<<json({{"ntCallsWithBothLeases",ntCallsWithBothLeases},{"leaseDirectoriesReturned",leaseDirectoriesReturned},
+    std::cout<<json({{"exportGate",exportGate},{"ntCallsWithBothLeases",ntCallsWithBothLeases},{"leaseDirectoriesReturned",leaseDirectoriesReturned},
         {"steamCancelCalls",steamCancelCalls},{"steamCancelAtReady",steamCancelAtReady},{"steamCancelMatches",steamCancelMatches},
         {"mediaReadyNotice",mediaReadyNotice},{"mediaScopeMatches",mediaScopeMatches},
         {"settlementQueries",WakeGameResume::queryCalls},{"rawHardwareAllowed",hardwareWriteAllowed()},{"effectiveHardwareAllowed",fixtureNativePowerAdmitted()},{"ntCalls",ntCalls},{"focusCalls",focusCalls},{"markerRemovals",markerRemovals},{"suspendCount",suspendCount},{"operationHeldAtPublication",operationHeld},{"stage",selectedStage},{"event",selectedEvent},{"callbackPublished",delivered},{"journalEntry",journalEntry},{"originalJournalBoundary",originalJournalBoundary},{"resumeCalls",resumeCalls},{"rearmCalls",rearmCalls},{"readyNotices",readyNotices},{"gateOpenCalls",gateOpenCalls},{"phase",static_cast<int>(phase)},{"safe",safe},{"normal",normal},{"originalEntry",g_sgLatestSleepEntryFileTime.load()},{"originalWake",g_sgOriginalPowerButtonWakeFileTime.load()},{"taskGeneration",g_sgTask.generation},{"markerOwned",ownedTarget.markerOwned},{"pendingSuspend",g_sleepPowerDispatch.pendingSuspend()},{"physicalCalls",0}}).dump()<<'\n';

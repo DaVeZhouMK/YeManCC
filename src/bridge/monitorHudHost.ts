@@ -284,7 +284,7 @@ export function startMonitorHudHost() {
       if(supervisionOnly){if(restoreAttempts<restoreAttemptLimit())++restoreAttempts;lastAttemptKey='';scheduleRetry();}
     },
   });
-  const source=createHudSampleSource({cpuName:()=>cpuName,canReuseSnapshot:isOwnedMonitorDisplaySnapshot,subscribeGameLogo:subscribeMonitorGameLogo,subscribeSnapshot:subscribeMonitorHudSnapshot,subscribeTdp:subscribeMonitorTdpState,
+  const source=createHudSampleSource({displayGame:()=>isPolicyGameCurrent()?getPolicyGame():null,cpuName:()=>cpuName,canReuseSnapshot:isOwnedMonitorDisplaySnapshot,subscribeGameLogo:subscribeMonitorGameLogo,subscribeSnapshot:subscribeMonitorHudSnapshot,subscribeTdp:subscribeMonitorTdpState,
     readOnce:readMonitorSnapshot,acquire(need){
       const releaseClock=clock.acquire();let release:()=>void;
       try{release=acquireMonitorDemand('ymcc-product-hud',need);}catch(error){releaseClock();throw error;}

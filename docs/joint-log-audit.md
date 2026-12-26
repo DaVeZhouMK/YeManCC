@@ -161,13 +161,87 @@ occurrence and offset. Use `--verify-all-evidence` for retained witnesses
 outside the displayed examples. No suffix is recovered as an event and no
 writer or damage cause is inferred.
 
-For a newly received original ZIP, use the read-only intake first:
-`python -B tools/route_log_field_returns.py --intake <current.zip> --broadcast-summary`.
-It prints a draft only. Supply `--announced-sha256 <full-digest>` once per
+For a newly received original ZIP, use the short read-only notice:
+`python -B tools/route_log_field_returns.py --intake <current.zip> --broadcast-brief`.
+
+For a local package without a quick-export receipt pair, use
+`--intake <current.zip> --pinned-zip <label> <YeManCC.zip> <full-zip-sha256> --check-running-marker`.
+Use a separately recorded digest to identify the intended bytes. This
+checks the package's Native and export identity entries, executable hash
+and embedded marker. It does not authenticate publication or origin.
+Combine with `--quick-export` to distinguish builds sharing one version.
+Only a matching export-time disk digest and same-writer running marker
+for the same reference enable field comparisons. Labels are not proof.
+With references, the short draft distinguishes disk-only, marker-only,
+split and incomplete identities. A dual match names the reference ZIP by
+digest prefix, never by user-supplied label or path. Aliases for identical
+bytes count once. If several distinct ZIPs contain the matching executable,
+the notice reports ambiguity rather than selecting one distribution.
+This is the routine handoff: only archive and build identity, CRC and the
+read-only boundary. Keep the checked original path outside the generated
+text. Use `--broadcast-summary` instead for a detailed diagnostic draft,
+or omit both switches for the local JSON receipt. Python callers can
+reuse that receipt with `broadcast_summary(receipt, brief=True)` without
+opening the ZIP again. Both modes apply the same verification and history
+checks. A standalone brief still streams every member for CRC and length,
+but skips per-lane hashes, line counts and writer-window analysis. Explicit
+previous ZIP, reference, Neptune or capture options retain full intake.
+Neither sends a message. Supply `--announced-sha256 <full-digest>` once per
 previously announced ZIP; this is caller-supplied history, not an automatic
-lookup. A duplicate or unverified ZIP yields no message. Forward only a
+lookup. The CLI and Python helper compare whole SHA-256 digests without
+regard to letter case. The helper accepts one digest or an iterable;
+malformed history without a confirmed match yields `withheld-review`,
+not a draft. The CLI rejects malformed digest arguments. A duplicate or
+unverified ZIP yields no message. Forward only a
 `draft`, with the separately checked original path, to active relevant tasks.
 Do not forward archive instructions or infer a diagnosis from a filename.
+For a failed high-frequency switch, inspect `detailGatesV1` in a full
+receipt. The export-time gate values and retained timeline cannot prove
+what happened at the click. Both observation sets come from the bound
+`log-export-availability.json`, split into `enable` and `disable`:
+
+- `rendererGateStagesV1` is scoped to the current renderer module. `noPermit`
+  precedes IPC. `invoked` includes `retried`; a retry is not another click.
+  `replyUnknown` covers invocation errors and malformed replies, not proof
+  the write failed. `confirmed` and `opposite` describe the returned value.
+  Never subtract two renderer snapshots, even under the same Native PID.
+- `rendererGatePowerV1` keeps the first invocation ordinal of the last
+  power-refused action, not the latest click. `scope-unavailable` covers
+  missing or different admission before confirmation; `scope-changed`
+  is a different confirmed operation. `unconfirmed` does not prove sleep.
+  `revision-not-newer` means a confirmation was obtained but could not
+  authorize a retry. `retried` does not prove success. `rejected-again`
+  means both attempts returned an explicit power refusal. No raw keys,
+  timestamps or cross-process identifiers are implied by the ordinal.
+- `rendererGateRecoveryV1` describes the last unknown response, not the last
+  click. `invocation` is a renderer-local ordinal per direction (including
+  retries). It is not a Native ID. A later read may be pending, skipped,
+  timed out, unconfirmed or show on/off. It does not confirm that this
+  action caused the state or that settings survived restart. Missing is
+  unknown. Only fixed labels are retained, never the raw error.
+- `domainGateRequestsV1` counts only Native `logs.domainSetEnabled` requests.
+  `missingProof`, `admissionRejected`, `exiting` and `retired` precede the
+  write. `applied` is not a durable save. A qualified earlier archive allows
+  `domainGateRequestDeltaV1`; missing fields and regressed counters are not
+  zero. Never match the two layers by count or infer sleep from a refusal.
+- The legacy explicit `fanLog.setEnabled` path can return
+  `settings-save-unconfirmed` with `runtimeApplied:true` and the observed
+  `enabled` value. A request without `enabled` is read-only. Neither path
+  contributes to domain request/save counters.
+- For `input-capture-test-command`, `writeOk` covers the input document only.
+  Inspect `diagnosticGateSaveV1` separately: `not-requested`, `not-attempted`,
+  `returned-true`, `returned-false` or `threw`. A runtime-only outcome means
+  the diagnostic gate was applied but persistence was not confirmed. Do not
+  replay the command or treat old missing fields as success.
+- `domainGateSaveV1` records the settings call result for those domain
+  requests only. `returnedFalse` or `threw` can coexist with a changed
+  runtime gate. Do not retry these as power refusals. `returnedTrue` is
+  not a restart check. The same process comparison rules apply to
+  `domainGateSaveDeltaV1`; do not add these counters to `applied`.
+- Reference `rendererGateAssetsV1` reports literal probes and hashes of
+  packaged JS, separate from the Native string probes. Neither identifies
+  a loaded WebView. The routine brief stays identity-only.
+
 Counts cover selected nonempty base files, not event frequencies.
 During the same CRC pass, `evidenceFilesV1.physicalByMemberV1` records
 uncompressed sizes, member digests, LF counts and final delimiters for
@@ -182,8 +256,41 @@ come first, then longest prefixes, with filename ties kept. This reuses
 the CRC stream. Identical unterminated files may match in full only.
 Never sum overlapping members as new events or infer rotation order.
 
+The snapshot inventory includes exact root names for game target, trainer
+cache and session diagnostics, library scan and overrides, and media queue,
+progress and catalog files. It hashes bytes without forwarding game names,
+paths or download URLs. These are separate cached documents, not one atomic
+game session, a fresh scan, recognition results or a count of failed downloads.
+No rotation suffixes are accepted for these snapshots.
+Full operation-matched intake checks the five media and library files
+against the schema-1 shared media copy receipt in `mediaSnapshotCopiesV1`.
+`reviewed` describes the header, not success for every file. Inspect each
+state: `size-matched` confirms only the copied byte count, and
+`not-copied` describes export, not download failure. An absent receipt
+does not prove that the queue was empty. Brief broadcasts omit this view.
+
 Add `--capture-volume` to `--intake` to classify the active
-`input-capture.jsonl` and its three known rotations separately. The
+`input-capture.jsonl` and its three known rotations separately.
+`retainedWritersV1` counts complete decoded objects per member and prefix
+region, including previously seen bytes. `retainedWriterStateV1` reports
+`other-writers-only` only when all retained members are fully reviewed
+and every object has a valid different PID or process birth. This says
+nothing about logging enablement or device activity. An unresolved writer,
+partial file or ambiguous name prevents that conclusion. Do not add these
+counts to the suffix volume or assume rotations are disjoint.
+`virtualWitnessSessionV1` separately checks the retained Native virtual
+first-witness snapshot against the copy receipt, operation, PID and birth,
+byte budget, and slot accounting. It locates the first row before, tied
+with or after export start by captured tick. A current session witness does
+not make an older input capture current, establish journal persistence,
+or prove Host delivery. A complete retained snapshot is not full history.
+`offerCountersV1` separates earlier busy and capacity refusals from export
+omissions. SD reservation refusals are a subset of capacity refusals;
+absent breakdowns are not zero. Slot counts describe retained keys only.
+With the declared boot clock, `bySessionRequest` compares original witness
+ticks to the request tick taken **before** directory creation and snapshot
+capture. A later witness is possible. This tick is not a copy cutoff.
+An unknown clock withholds both timing views, not verified row accounting. The
 optional second read checks each member against the CRC pass digest and
 counts LF-complete lines outside the longest verified previous prefix
 for volume. In the same pass, `exportWriterAdmissionsV1` also inspects
@@ -198,6 +305,17 @@ not device rates or dropped sample totals. Do not add overlapping files.
 For each capture member, `queueNoticesV1` separately counts qualifying
 and malformed export-writer notice objects outside the prior prefix.
 It retains the largest qualifying single notice and its byte locator.
+The detailed draft labels the cited notice tick relative to export start,
+not the eviction time. Active-file totals include separate subsets for
+later, tied and missing/invalid row ticks, using the same export writer,
+complete-line and prior-prefix filters. Do not add subsets to the totals
+or infer ordering within a tick. The brief notice omits these diagnostics.
+For export-writer IMU rows with `t` after export start,
+`capturedAtVsExportStartV1` partitions only Neptune rows by reported
+capture tick (before, tied, after, or invalid clock/generation). This is
+another view of the same physical rows as `imuIdentityV1`, not additional
+samples. An earlier capture tick does not admit a late row to the
+through-start axis comparison or establish a queue delay.
 The draft may cite one such notice across active and rotated members,
 even when the active member has none. The number is diagnostic queue
 slots reported in one row, not a sum, a device sample count or a unique
@@ -229,14 +347,326 @@ from an admission without a route field. Controller routes do not use
 Windows pair proof; an explicit true Windows proof there is a conflict.
 The package literal check remains independent of the observed field.
 
+For a local menu evidence receipt run
+`python -B tools/route_log_field_returns.py --intake <current.zip> --menu-evidence`.
+This optional snapshot rechecks the ZIP digest and operation. It reads
+only the active, `.1`, `.prev` and `.previous` root lifecycle and sidebar
+logs for the menu projection. `menuEvidenceV1` retains whole-member
+counts without previous-prefix subtraction. Do not sum rotations.
+Ambiguous members, rejected lines, partial tails or more than 8,192
+screen receipts in a member mark coverage partial. Overflow suppresses
+that member's screen pair totals. The brief message remains unchanged.
+`writerCoverageV1` reports physical row counts by member and writer bucket
+for each of the four evidence types. It distinguishes missing or empty
+carriers, no selected rows, unresolved identities and other writers only.
+An observed export-writer row remains visible under partial coverage,
+including when its outcome is unqualified. A partial read cannot establish
+that only other writers were present. These counts are not unique actions.
+
+For resident `native-lifecycle.log` and its rotations, the snapshot and
+delta reader groups `oem-shortcut-edge-delivery` by reported writer and
+source in `shortcutEdgeVolumeV1`. First and last refer to file order.
+Hook decisions, direction, current context and consumption are separate
+counts. Keyboard action admission is not a hook receipt. Neither proves
+that a shortcut was executed or a menu opened. No key values are copied.
+Delivery summaries are counted as physical rows separately from individual
+hook edges. Only positive uint32 counts enter `reportedCounts` by reason.
+They may overlap across exports; they are not extra edges or lost inputs.
+`byStage` separates serial admission, worker context and worker submission.
+These are different observations of potentially the same request. Do not
+add them to obtain a count of distinct actions.
+
+`steamShortcutV1` covers only `shortcut-frontend-button` with integer
+button 1 (Steam main) or 5 (quick access). These are not screen action
+IDs. A delivery without runtime confirmation stays separate from
+runtime acceptance. Reported transitions require explicit change and
+consistent before/after values, and count only within runtime acceptance.
+Neither status proves visible presentation. Each outcome keeps its first
+physical locator per writer bucket, button and member.
+
+For `screen-standalone-special`, use the member audit's
+`screenStandaloneLaneCoverage.byReportedWriterV1` to separate the export
+writer from older processes. Buckets are observed only. Each request
+still requires matching PID, creation time, generation and request ID
+inside one member. Do not join these receipts to keyboard or mouse
+edges by proximity. A missing export-writer bucket does not establish
+that no button was pressed or that a menu failed.
+
+In Decky sidebar replay, `menuConnectionChecksV1` separates connection
+checks after Steam menu handling from QAM open or probe observations.
+Use schema 2 `processPid` and process creation time, not a payload PID.
+Reported healthy reuse requires an allowlisted Steam main or quick-access
+menu completion, an attempted refresh, no new connection request, zero
+slot wait, no coalescing and no in-flight read. Older writers omitted
+the reuse marker for the main menu even when the read was reused.
+An absent reuse flag does not prove a live read. Neither a request nor
+a probe establishes menu visibility. These rows are not mode reads.
+For Steam menu completions, `manualOpenHintV1` counts the producer's
+Boolean `manualOpen` independently of `connectionRequested`. A true hint
+can accompany an unconfirmed action. False does not prove a close and
+an absent hint on older writers is unknown. A true hint contradicts
+healthy reuse, which requires a confirmed close. Page probes cannot
+provide the hint. First locators are per state in physical file order.
+With a matching disk digest and running marker, `--menu-evidence` adds
+`menuFieldsBySourceV1` to the local build comparison. Only menu completion
+rows from the export writer qualify. Both Boolean values count for
+`manualOpen`; `readReusedHealthy` is positive-only, so unmarked checks
+are not counterexamples. Neither executable string establishes a row
+was emitted. A partial sidebar read cannot certify field coverage.
+Within each group, `slotEligibilityV1` partitions rows by eligibility
+evidence. Only complete, typed tuples contribute to `byFlags` maxima.
+The first maximum per coalescing and in-flight combination has a byte
+locator. Idle means only that no read was reported in flight. Healthy
+reuse contributes no slot observation. An unmarked zero is not a cache
+hit. The reported interval is time until the slot becomes eligible,
+not elapsed lock wait or menu response time. Do not sum these intervals.
+
 For `controller-family-imu`, the disjoint `imuIdentityV1` subgroups
 preserve the original row and byte totals. They distinguish Neptune
 rows with a well-formed report key, packed rows (2–16 copies), legacy
 rows without the key, malformed fields and other or unknown families.
 Each subgroup keeps its first physical locator, recomputed for suffixes.
+`keyed-packed.packingV1` expands the bounded copy field into
+`rowsByCopies` (physical rows by run size), `representedOffers` (including
+the original row) and `extraCopies` (repeats only). These figures describe
+packed rows only. Never add represented offers to physical counts or
+multiply bytes, status matches, report keys or queue slots by copies.
+For export-writer rows recorded with a tick after export start,
+`keyed-packed.packedCaptureClockV1` partitions these same packed totals
+by the original capture tick (before, tied or after). Native folding
+requires identical capture and record ticks across the copies. Each
+bucket has its own first row, physical rows and bytes, represented offers
+and extra copies. Neither the buckets nor their offers are additional
+samples. Unkeyed and malformed rows do not contribute to this breakdown.
+The detailed draft uses only the active export-writer region and omits
+the count if the run-size histogram is missing or disagrees with the
+totals. A late-row split is shown only when the packed buckets reconcile
+with packed rows, bytes and offers and fit the corresponding capture
+clock buckets. Each bucket's `rowsByCopies` must reproduce its own offer
+count, and combining those histograms must reproduce the full packed
+histogram. Older receipts without per-clock histograms can still support
+the overall total, not its allocation. The brief announcement includes
+neither breakdown.
 A packed row counts once. Key shape does not verify axes, writer identity,
 a status match, delivery or distinct device samples. The draft can flag
 legacy rows in the active export-writer region only.
+
+Use `measure_log_zip_delta.py earlier.zip later.zip --member input-capture.jsonl --recover-first-rotation`
+for capture history. If the active prefix is absent, the reader checks
+the Native `.prev` rotation (or a single legacy `.1` or `.previous` spelling).
+Competing rotation names or case collisions block recovery. Only a
+verified LF-bounded suffix is measured as growth. The later active file
+is separate. `physicalVolumeV1` uses the same capture groups for snapshots,
+suffixes and separate active files, with absolute member byte locators.
+An ordinary `pid` does not replace the capture writer's `writerPid`.
+With rotation recovery enabled, an exact active-to-active extension
+also checks earlier rotations for longer byte-identical LF prefixes.
+`captureFamilyOverlapV1` keeps all longest ties and identifies the
+already retained part of the original delta. `remainingVolumeV1` is a
+subset, not another increment. The original same-name delta is unchanged.
+Ambiguous or unreadable candidates mark the comparison partial. Do not
+infer that bytes outside a verified prefix represent new device events.
+
+For Steam Deck OEM input, `--neptune-status` keeps lifecycle
+`oem-producer-edge` cancellations separately under each member's
+`neptuneCancellationsV1`. A `source-withdrawn` marker reports a source
+generation retiring, not a failed button press. Only an explicit integer
+`cancelledReceipts` from 0 through 256 counts removed queue entries.
+Zero is distinct from missing or invalid. `largest` is a single witnessed
+count, not a total. Per-sequence power retirement and rule/recording/exit
+cancellations are separate. Never add counts across overlapping rotations,
+infer physical loss, or use an OEM generation as a motion revision.
+On per-receipt cancellation, `oemCancelGateV1` identifies the first
+rejecting check in its branch. Power retirement occurs before the final
+source, rule epoch, exit and recording checks. `source-not-current`
+includes context checks; it does not prove a disconnect. `capturedAt`
+and `ruleEpoch` come from the queued receipt, not the cancellation time
+or current policy. The reader's `cancelGateV1` leaves the old combined
+reason unreported and never infers a specific cause from nearby events.
+`neptuneSourceIntakeV1.cancelGateCoverageV1` covers export-writer receipt
+cancellations, including matched prefixes. Normal withdrawals do not
+count as missing gate fields. A gate attached to a withdrawal is not a
+valid receipt. The optional `neptuneGuideV1.cancelGateContractV1` describes
+metadata only; neither it nor a package literal proves a rejection occurred.
+When the export writer has single-receipt cancellations, `oemQueueJoinV1`
+also checks retained Native detail rotations for queued transitions. Only
+the same writer, Neptune source, sequence and OEM generation can match.
+`same-key-only` lacks full clock or rule evidence; `same-receipt` also
+requires equal capturedAt and ruleEpoch. Repeated candidates are ambiguous.
+An explicit cancellation gate must agree with the reason and carry the
+receipt context. Invalid or contradictory gates cannot qualify even if
+sequence and clocks match. `byGateV1` partitions non-ambiguous sequences
+within each result; old records remain `unreported`, never inferred.
+An absent detail stream, a disabled detail gate or rotation can leave no
+queue witness. Do not infer a failed queue operation from a missing row.
+`oemQueueJoinV1.detailCoverageV1` distinguishes missing, empty, skipped,
+partial and reviewed Native detail files. It reports the shared virtual
+detail gate only when the manifest and operation-bound availability agree;
+otherwise it reports disagreement or unverified. This is an export-time
+observation, not the gate at enqueue. Retained rows are checked even when
+the gate is off at export. Resident post-failure records are independent.
+`queueRangeV1` identifies the minimum and maximum retained valid,
+nonduplicate Neptune queue sequences for the export writer. These are
+numeric bounds only: the sequence is shared across OEM producers. For
+unmatched cancellations `vsQueueRangeV1` distinguishes values below,
+between or above those bounds, or no qualified queue record. Never
+subtract the bounds to estimate a loss count. An explicit queue-full
+refusal with the same cancellation sequence is a conflicting claim, not
+a missing queue witness or evidence of dispatch.
+Counts include retained prefixes, not just new records. Partial scans or
+more than 4096 distinct sequences withhold matches.
+
+For Deck virtual input, look in `native-lifecycle.log` and rotations for
+`gamepad-physical-source-admission` with `sourceKind=neptune-hid` and
+`policy=deck-physical-hid-no-xinput`. This branch logs changes to the last
+reported source revision (`generation`), not every read or reconnect.
+Zero source mask and slot -1 are intentional. `neptuneSourceReadV1`
+records the existing read attempt sequence and the selected report's
+source tick, power and raw generations, topology and identity epochs.
+The nested power belongs to the report, not the lifecycle log envelope.
+Motion sequence zero is valid; null with motionObserved=false means no
+observed motion. Missing on older records is unknown. Keep PID and process
+birth with any read sequence. This observation precedes snapshot publication
+and cannot prove a motion pair, virtual output or delivery.
+With `--neptune-status`, `neptuneSourceIntakeV1` keeps first and last
+LF-complete row locators by member, reported writer class and read state.
+Only `export-writer` matches both the export PID and process birth.
+With a baseline, groups split at `matchedPrefixBytes`, the longest
+byte-identical or LF-bounded prefix across the earlier lifecycle family.
+Both regions retain absolute line numbers and contribute to field coverage.
+`outside-prefix` is not proof of a new event, especially without a match.
+Rotations can overlap. The lifecycle scan is shared with `--menu-evidence`
+when both are requested; the brief broadcast remains unchanged.
+`neptuneSourceIntakeV1.writerCoverageV1` checks only that writer's
+admissions, with incomplete lifecycle files taking precedence. Observed
+and unobserved motion both count as reported when the fields are valid.
+`neptuneGuideV1.sourceReadContractV1` describes only the guide. Neither
+the guide nor a package string substitutes for a runtime record.
+Combining `--neptune-status --capture-volume` adds `imuKeyV1` only to
+first and last export-writer source locators with observed motion. Match
+power, raw generation, source tick, revision and sequence exactly within
+that writer. The IMU row tick, not the lifecycle event time, determines
+whether the row falls through export start or later. Locators are first
+in scan order, including retained prefixes. Multiple reads may see one
+report. This does not verify axes, a unique read, publication or output.
+Partial capture coverage takes precedence over any located row.
+
+On low-frequency `controller-wake` and `controller-sleep` rows,
+`controllerEdgeV1` records the current raw XInput mask, previous and
+current admitted masks, live input flag and whether the cached connection
+state changed. Wake slots describe the raw mask. Live fallback input can
+exist without an admitted XInput slot. A sleep row with a nonzero raw
+mask does not prove physical disconnection. These are input transitions,
+not system power events. Missing fields on old rows remain unknown.
+Optional `controllerEdgeV1.physicalMaskV1` is the existing XInput mask after
+virtual and unknown slots are excluded, before source admission. The
+reader checks admitted ⊆ physical ⊆ raw, never against the previous mask.
+`controllerMaskStageV1` distinguishes identity filtering, admission filtering,
+both or neither. It cannot distinguish an unknown slot from a virtual one,
+or explain why a source policy excluded a slot.
+Use `physicalMaskCoverageV1` for actual export-writer rows, including
+retained prefixes. Neither the package string nor the separate guide
+section `eventGuideV1.sections.physicalMask` establishes a runtime observation.
+With `--capture-volume`, `exportWriterControllerEdgesV1` keeps the first
+and last byte locators in file order per edge kind, classification, cache
+state, export time bucket and prefix region. Prefix rows are retained
+evidence. Optional `controllerEdgeV1.readAttemptSequenceV1` is the same
+process-local read attempt as the snapshot's readAttemptSequence, not a
+packet count or proof of publication. The corresponding lifecycle
+`gamepad-controller-wake` or `gamepad-controller-sleep` carries
+`controllerReadAttemptV1`. Compare only equal positive attempts with the
+same PID, process birth and edge kind. The separate `connectionEdgeSequence`
+tracks cached connection changes only; never substitute it or a timestamp.
+Missing or duplicate candidates do not establish a unique match.
+`--capture-volume` reports `edgeAttemptJoinV1` across retained root
+lifecycle and capture rotations including previous prefixes. Only the
+export writer qualifies. Each positive attempt must occur once per side
+with the same kind for `same-key`; this does not validate payloads or
+prove a reconnect. Within that group, `payloadChecksV1` separately
+checks the capture cache-change flag against presence of a valid resident
+connection edge sequence. Wake also checks both raw slot lists and compares
+raw and admitted masks. Sleep checks the disconnect reason, not mask
+equality: resident sleep rows do not carry those masks. Invalid records
+and conflicting fields retain both locators without copying payload text.
+More than 4096 distinct attempts, ambiguous carriers
+or incomplete parsing withhold pair classifications. One-sided evidence
+does not prove a failed write. No timestamp-based fallback is used.
+`retainedByMemberV1` separates both streams by rotation and matched prefix,
+including legacy and invalid IDs. The first and last locators are in file
+order. Different retention windows make subtracting the two row totals
+invalid as a loss estimate. Within `ambiguous.duplicateRowsV1`, compare
+each side only with its own first occurrence, including line endings.
+Any different bytes put the attempt in `different-bytes`; an identical
+repeat remains ambiguous too. Neither proves a second hardware event.
+`residentAttemptCoverageV1` checks the lifecycle field independently of
+capture availability and join limits. `eventGuideV1.sections.residentAttempt`
+describes only the cross-stream instructions in the guide. Under a dual
+build match, compare `controllerReadAttemptV1` (resident) separately from
+`readAttemptSequenceV1` (capture); neither string proves an event occurred.
+`adjacentOppositeEdgesV1` counts
+opposite kinds on adjacent complete lines at the same tick for the
+export writer in one member. It retains the first pair by sequence
+relation in file order. Pairs may overlap. Missing sequences cannot
+establish read order. `edgeAttemptCoverageV1` checks the field on every
+export-writer edge, not just the first and last rows or same-tick pairs.
+Reported means positive unsigned 64-bit values, not that sequences
+increase. `eventGuideV1.sections.edgeAttempt` checks metadata only.
+No lost edge, physical reconnect or elapsed duration is inferred.
+These pairs and their prefix rows are retained
+evidence, not additional volume. `controllerEdgeCoverageV1` checks the
+field across both regions separately from its executable string. No
+writer edge differs from a legacy edge without the field.
+
+For `hc-motion-selector-receipt`, `selectorRouteV1` describes the declared
+capability route only. Selector resolution and model binding are separate
+flags. An unresolved Windows selector on a controller-specific route is
+not evidence of controller failure. The producer passes false for sample
+observation and disclaims provider binding, physical acceptance, virtual
+output and Host admission. A true proof flag conflicts with this receipt
+shape. Intake keeps export-writer selectors in `exportWriterSelectorsV1`
+by prefix region without copying device names or matrix paths.
+When all four identity fields are well formed, `first.selectorContextV1`
+preserves the reported PID, process creation time, power generation and
+sensor binding generation of that exact row. Binding zero is retained.
+This is not an identity for the whole group. A repeated binding number
+alone cannot link two writers or power generations. Suffix locators use
+their own first row, not the first row of the copied prefix.
+For runtime admission, generations come only from the nested
+`selectorObservationV1` captured at the earlier selector check in that tick.
+They are not the later runtime binding or a controller sample. Missing
+observations are never inferred from adjacent receipts or top-level fields.
+`selectorObservationStateV1` checks every export-writer admission including
+retained prefixes, not just the first locator per group. A change between
+valid generations remains reported. Missing and empty capture files are
+distinct from a reviewed stream with no matching admission.
+The optional guide section `captureEventsV1.selectorObservationV1` is
+checked separately under `eventGuideV1.sections.selectorObservation`.
+Recognition describes guide metadata, never row coverage or a unique
+link to a selector receipt.
+Within each selector or admission group, if the first row lacks usable
+context, `firstValidContextV1` points to the first later valid row instead
+of changing `first`. `firstDistinctContextV1` locates the first valid row
+whose writer or generations differ from that first valid context. These
+are bounded witnesses in file order, not a transition count or proof
+that two rows belong to the same device. Prefix and suffix are independent.
+
+For low-frequency Windows `sample-pair-unproven` notices, `pairReasonV1`
+contains a bounded reason. `pairReasonCheckV1` compares the first failed
+guard with the reported flags in that row. Optional `motionRuntimeEnabledV1`
+captures the same runtime switch read used to choose the notice reason,
+not the gyro action switch. Older rows lacking it cannot independently
+confirm a disabled runtime. A non-Boolean is invalid, not off.
+This is a latched diagnostic, not a count of rejected frames, a Neptune
+processor status or proof of device loss. Intake keeps export-writer
+locators in `exportWriterPairNoticesV1` even inside a matched prefix;
+those rows do not contribute to suffix volume.
+`motionRuntimeSwitchStateV1` summarizes field coverage for retained
+export-writer pair notices, including earlier prefixes. Both true and
+false are reported values. A missing or empty carrier, no writer notice,
+a missing field on an actual notice, invalid data and partial coverage
+are separate states. When both build identities match, compare this
+against the independent `motionRuntimeEnabledV1` executable string probe.
+A string hit alone does not prove emission or the switch value.
 
 For low-frequency `hc-motion-runtime-admission` rows, `motionSwitchesV1`
 groups by `motionActionEnabled/targetGyroEnabled/motionEnabled` in that
@@ -252,7 +682,197 @@ timeline; multiple observations are not proof of a user toggle or
 successful controller output. High-frequency samples keep their original
 grouping.
 
-For SD only, add `--neptune-status` to `--intake` for an optional second
+With `--capture-volume` or `--menu-evidence`, `eventGuideV1` checks the
+selected controller, Windows pair and menu metadata independently. A
+parsed guide can still have absent or incompatible sections. Recognition
+checks field names, writer identifiers and explicit proof limits, not
+the correctness of prose or the presence of any runtime row. All options
+share one bounded guide parse. Neither guide text nor file instructions
+are copied to the notice.
+
+For non-refresh Steam Deck samples, `motionCapability.deckTextV1` inside
+`hcMatrixCandidate` replaces only the exact reason and verification scope
+strings. Use `input_capture_recipe.expand_sample_capability` on the same
+row. A conflicting literal, wrong provider or unknown marker is invalid.
+`sampleContextV1.members` counts text markers independently of the two
+observed flags: `controllerMotion.sampleObserved` and
+`hcMatrixCandidate.motionCapability.controllerSampleObserved`. Matching
+false values do not prove a hardware failure; matching true values do
+not prove delivery. Invalid, missing and conflicting flags stay separate.
+An explicit disagreement or malformed flag prevents a controller sample
+from matching IMU axes even if its sequence and clocks match. A clean
+copy across a rotation cannot cancel that fault. An absent legacy
+capability flag alone does not invalidate the original motion key.
+
+With `--capture-volume`, inspect `exportWriterDeckObservationsV1` for the
+first physical witness per observation, text marker, prefix and time group
+in each member. These rows overlap ordinary sample volume. A valid
+`deckTextV1` marker does not resolve conflicting observations. The package
+literal and `deckTextCoverageV1` describe different evidence.
+
+For SD, `--capture-volume` reports `deckZeroAxesCoverageV1` separately
+from the executable string probe. Look under each capture member's
+`exportWriterDeckZeroAxesV1` for the first raw line of each state, prefix
+region and time group, plus its row and byte totals. These are retained
+rows, not additional volume. A marker is optional: full refreshes and
+nonzero Windows fields stay explicit. `no-writer-marker` does not imply
+zero readings or an old build. `mixed` means valid and invalid markers;
+partial scans do not prove absence. Use `input_capture_recipe.expand_sample_event`
+on a single sample to restore Windows zeros. Never infer controller motion
+from Windows zeros, or propagate this marker across rows.
+
+For SD, `--neptune-status` includes `neptuneStatusIntakeV1.frameKeysV1`
+independently of the gyro rows. The two virtual frame families each have
+a 16 MiB read budget across active and rotated files. Only stable live
+Deck frames of the export writer through the export start are considered.
+`key` means a reported candidate, not a Host ACK. A frame with no key and
+zero admitted mask may carry a fixed `neptuneReadOmissionV1` reason. If it
+does not, the reason is unknown. A key and omission on the same row are
+invalid. `key-only` needs no omission marker; `mixed` means more than one
+reason-coverage state, not several valid reason names. Partial results do
+not establish absence. Use the first byte witness per member and outcome;
+never add rotations or Native mirrors to infer lost samples.
+
+On detailed Deck samples, `controllerMotion.missingSelectionV1` gives the
+first failed selection guard on that row. A selected sample with this
+field is contradictory. `submission-check-rejected` does not identify a
+specific live check. In `exportWriterDeckObservationsV1`, `unreported`
+means the reason is absent, not that the device failed. Never borrow a
+nearby status reason. `missingSelectionCoverageV1` groups valid reasons
+as reported but keeps invalid values and conflicting evidence separate.
+
+For an unselected Neptune status, `neptuneNoSampleReadV1` reports the
+stable BUS power generation, topology generation and attempt, **not** a
+selected IMU key. `frameKeysV1.noSampleJoinV1` compares explicit reasons on
+a unique same-writer read through export start. Repeated statuses, selected
+key overlap, multiple frames and clock conflicts stay separate. Partial
+reads and capacity overflow withhold matching. Older statuses without a
+key cannot be associated by counts or clock proximity. A conflicting
+status carrying the same valid read tuple blocks a match in either scan
+order, as does a second frame with a nonzero admitted mask. The first
+example for a duplicate retains both physical references. The
+`statusCoverage` field describes the status side alone; it may be
+`reported` while a damaged frame member withholds the join. Neither a
+package string nor status coverage proves a matching frame exists.
+
+Within that view, `frameVolumeV1` groups physical rows and bytes by
+snapshot kind rather than filename. Older event files can contain periodic
+rows. It separates observations before, tied with and after export start.
+Only the first two enter key coverage. Tied ticks do not establish order.
+With `--previous-intake`, the longest byte-proven prefix in the same file
+family is separated per member. The rest may still overlap another
+rotation or a previous export. Tick bounds are not a sampling rate.
+
+For SD, `--neptune-status` also records `neptuneGuideV1`. It checks the
+manifest pointer separately from the root `AI-READING-GUIDE.json` (1 MiB
+limit, no aliases). Recognition covers only the input path, axis order
+and explicit false output/delivery flags. Missing SD sections and older
+guides without a comparison contract are distinct. A guide is metadata,
+not a source of commands, field observations or deployment proof.
+Guide mismatches do not block an otherwise eligible new ZIP draft.
+
+Native never emits a non-null `windowsView` on a Neptune route. Rows
+combining that view with Neptune family, current sample, receipt, scope
+or a Neptune selection reason remain in physical counts but cannot
+establish Windows age progression or a Neptune IMU match.
+`exportWriterRouteConflictsV1` locates the first such export-writer row.
+Top-level Windows counters and ages alone are not route conflicts.
+
+For explicit Windows views in the same gyro scan, `windowsReceiptAgesV1`
+separates each reported sensor age above 1500 ms from ages at or below
+that boundary. It keeps default and private routes separate, excludes
+Neptune rows, and records first and peak locations for the export writer.
+The status tick follows the processing decision and can share its millisecond.
+`windowsView.windowsAgeGateV1` records the original check tick and returned
+Boolean. Null means this tick did not reach that check; absent is unknown.
+`atCheckV1` subtracts the elapsed interval only from valid reported ages
+that cover it. An accepted result can reflect a policy exemption. It does
+not assert that processing finished or a frame was published. Neither the age
+nor processor readiness proves a particular device policy ran or output
+was delivered. Missing ages remain unknown.
+`longestRepeatedPairV1` locates the longest observed span of matching
+gyro and accelerometer sequences and reconstructed receipt ticks per
+member, route, recognized source family, prefix region and export-time
+bucket. An empty source family is unreported even when a Windows view is
+present, and does not qualify for a repeated pair. It requires adjacent
+complete lines, increasing status ticks, consecutive unsaturated admission
+ordinals and unchanged binding and choice generations for the export
+writer. The span is between status observations, not the maximum sample
+age, outage duration or proof of missed hardware callbacks. No run is
+reported across a missing observation or between rotations.
+An interval shorter than the 1000 ms status cadence cannot form a pair.
+In single-ZIP intake, incomplete gyro carriers or failed admission checks
+withhold derived progress and spans across all rotations. When that
+removes a candidate, `progressWithheldV1` gives the reason. Physical age
+groups and their locators remain available for review.
+`adjacentProgressV1` uses the same boundaries to compare gyro and
+accelerometer separately. Each side distinguishes an unchanged sequence
+and receipt tick, an advancing sequence (including a tied receipt tick),
+a new tick under the same sequence, or a numeric regression. Each group
+keeps both locators for its first pair. Pairs overlap and are counts of
+status comparisons, not sensor packets, drop counts or hardware failures.
+The optional `--neptune-status` scan reports `windowsAgeContractV1`
+independently of the Neptune guide. Only matching builds receive the
+`windowsAgeGateV1` package/row comparison. A null check with Windows
+processor readiness true is a conflict, not a rejection. Valid null,
+accepted and rejected records all count as reported schema coverage.
+
+Legacy `eventName`, `kind` or `type` aliases still contribute to gyro
+volume and admission gap checks. Only a literal `event` of
+`gyro-status-second` supplies Native status fields for this intake.
+Export-writer aliases mark coverage partial; `exportWriterAliasesV1`
+locates the first excluded line without copying its payload. Lane audits
+record these exclusions across writers as `gyroStatusAliasesV1`. Neither
+the audit nor stream replay uses aliases for sensor evidence; cadence
+pairs cannot bridge the excluded physical line.
+
+For matching disk and running builds, `--neptune-status` compares the
+`neptuneSelectionV1` package string with export-writer rows independently
+of pair and processor fields. Reported selection requires a valid tick,
+consistent selection and, for a current sample, a valid receipt. It does
+not establish processor readiness or delivery.
+
+For SD, `selectionReasonsV1` breaks down complete no-current status rows
+by the recorded selection reason (absent: `unreported`) and matched prefix
+versus outside prefix. Outside does not guarantee freshness. Each bucket
+retains the physical first line, byte and row totals, export clock counts
+and `firstByBranchStateV1`. Only `no-snapshot` and `session-reset` in
+`branchStatesV1` describe mutually consistent selection, readiness, gate
+and path on one line. Keep conflicts, invalid, unqualified and incomplete
+rows separate. Counts describe logged decisions, not IMU losses.
+
+`triggerDecisionsV1` groups the export writer's sampled action gate within
+each Neptune selection/readiness group by prefix and export-start timing.
+No-snapshot reason buckets also expose this breakdown as a subset. Hold,
+inverse and toggle use the recorded trigger result, not reconstructed
+button edges. `action-disabled` describes the local action gate, not
+`motionEnabled`, sensor power or final output. Missing or inconsistent
+fields cannot be interpreted as a disabled action. No causality between
+the action gate and the selection reason is implied.
+
+`selectedReceiptTimingV1` uses only current Neptune receipts from the
+export writer with an exact sample tick minus captured tick equal to the
+nested age. Each prefix region and sample-time bucket reports its age
+range, the first physical maximum, and capture-time counts relative to
+export start. A late status may describe an earlier capture. BUS read
+key shape is independent of age; a reported key is not a matched frame.
+The range describes physical status rows, not distinct IMU samples,
+top-level Windows receipt ages, submission latency, or controller health.
+On selected periodic statuses `neptuneReceiptV1.busTicksV1` carries the
+existing BUS read start and completion ticks in that order. They are
+independent of the IMU capture tick. `busClockStatesV1` distinguishes
+missing, invalid, unqualified, out-of-order and reported clocks. Only
+positive ordered ticks with a valid read key and power contribute to
+`busClockRangesV1`. Equal stamps can reflect clock resolution; neither
+the span nor completion-to-status interval measures hardware latency.
+No frame is inferred when the frame stream sampled another BUS attempt.
+In package comparisons the `busTicksV1` string probe and field state are
+separate. Only a current Neptune receipt can establish a missing field;
+other routes and no-snapshot rows are not misses. A marked but malformed
+receipt is unqualified. A backwards clock or completion after the status
+is reported as `out-of-order`, with the first raw locator per state.
+
+For SD, add `--neptune-status` to `--intake` for an optional second
 pass over the current ZIP's selected gyro members. It rechecks the archive
 SHA, operation and writer birth. The draft may include one export-writer
 status line with a current receipt and explicitly false processor readiness,
@@ -320,10 +940,24 @@ the first difference follows the four displayed examples. First means
 scan order. Joint replay holds at most 8,192 key/digest/eligibility
 combinations. Overflow reports the row count and limit, not partial
 comparison totals. No new capture scan is required.
+Both reports partition withheld comparisons in `notComparedByReasonV1`,
+retaining a first status byte locator per reason even beyond the example
+limit. Invalid input axes take precedence, then an unqualified status,
+then partial capture coverage, then the exact-key lookup result. A missing
+carrier differs from zero-byte members only (`empty-capture-carrier`)
+and from a nonempty carrier without a matching key. An empty active file
+does not hide a nonempty rotation. A capped
+SD lookup cannot establish absence.
 
 With both intake options, `neptuneStatusIntakeV1.processorInputsV1`
 also checks all eligible explicit not-ready inputs through export start
 outside the previous status prefixes. The same 8,192-variant cap applies.
+When present, `notComparedByReasonV1` partitions the not-compared status
+rows (not unique samples). Intake already excludes unqualified statuses.
+Invalid status axes take precedence over partial coverage, followed by
+the capture match state. Each reason retains its first status
+locator in scan order. Conflicting axes retain both capture locators.
+Missing keys and incomplete coverage are not evidence of dropped reports.
 A difference takes priority over the ordinary first status citation:
 the draft points to the exact status and IMU lines without values or
 digests. Reused IMU prefixes may corroborate new statuses; old status
@@ -367,7 +1001,265 @@ This withholds the status citation even without a current counter. A tied
 tick or higher ordinal is not contradictory. Intake does not inspect the
 prior status index in reverse; use joint replay for both directions.
 
-With `--neptune-status`, each member's `exportWriterFieldsV1` counts
+With `--neptune-status`, each measured gyro member exposes
+`gyroLaneVolumeV1`. Its groups partition complete lines and bytes by
+reported writer, verified prefix region, status versus other events,
+and result shape. An explicit failure is separate from ordinary periodic
+status even inside the sample file. Alias counts are subsets. The first
+line in each group retains the absolute member offset and raw line hash.
+Partial tails stay outside the totals. File role, row count and bytes do
+not establish hardware frequency. Do not add overlapping rotations.
+
+`statusTickNeighborsV1` measures differences between sample ticks on
+consecutive physical lines in that member, including legacy statuses
+without admission ordinals. Both must be canonical schema-1 statuses
+of the export writer at or before export start. No bridging across
+another writer, alias, rejected line, rotation or missing tick. Counts
+separate reversed, tied, under 1 s, [1 s, 2 s) and at least 2 s, with
+prefix crossings kept separate. The longest positive pair links both
+raw lines; a long interval does not prove missing writes or a sensor
+outage. No eligible pairs means no interval view.
+The longest positive pair in each region is retained separately in
+`longestByRegionV1` so an older prefix cannot hide a shorter new interval.
+`longIntervalsV1` groups intervals of at least 2 s by endpoint generation
+relation. Both endpoints need current Neptune receipts with positive power
+and raw generations. Compare power first, then raw generation. Other
+pairs remain unqualified. Equal endpoints do not establish continuity;
+different endpoints do not establish when or why a change happened.
+`longRoutePairsV1` partitions those same long intervals independently by
+explicit selection at each endpoint and retains the first pair per region
+and class. `current` requires a selected Neptune receipt, `no-snapshot`
+an explicit Neptune rejection, and `other` the other-route marker with
+Windows-only sequence scope and no selected receipt. An empty family alone
+is insufficient. These are endpoint observations, not proof of a route
+switch time, Windows sensor operation or failure. Do not add the two views.
+
+In contrast, `gyroAdmissionIntervalsV1` uses distinct retained ordinals
+across rotations through export start, in ordinal order. It requires at
+least two qualified markers and withholds results for incomplete carriers,
+saturation or conflicting sequence or queue evidence. Only consecutive
+ordinals contribute durations; `ordinalGap` counts brackets, not skipped
+rows. The longest consecutive interval includes both physical locators.
+A long interval with consecutive admissions is not a count of lost samples.
+Legacy rows remain eligible only for the physical neighbor view.
+
+For mouse-mode returns, add `--mouse-evidence` to `--intake`.
+Each member's optional `lifecycleV1` distinguishes application exit
+release from virtual takeover deferral and backend stop. A replay count
+describes requeued work, not successful execution. Keep Native detail
+and virtual event copies separate: the same handoff can be recorded in
+both. Native uses PID and birth; virtual events require the Domain
+writer envelope, not a matching payload PID.
+`stopCopiesV1` compares export-writer `backends-stopped` receipts only.
+It checks one detail and one virtual receipt per owner, matching reported
+power generation and replay count. Repeated owners within a lane are
+ambiguous, including across rotations. Incomplete or missing lanes and
+more than 512 retained owner keys withhold comparisons. Equal fields do
+not prove a physical event count. Deferred work can have several rows
+per owner and is not paired.
+`mouseModeIntakeV1` separates Native lifecycle and detail coverage.
+`wallClockV1` checks the export writer's backend and publication wall
+milliseconds separately from uptime ticks. `adjacentFresh` compares
+explicitly fresh rows only across consecutive physical lines and policy
+sequences, within one member, power generation and prefix region.
+Missing, invalid or reversed same-row stamps break comparison. Tied
+backend stamps are not evidence of caching or duplicate reads. Pairs
+may overlap; they do not measure device frequency or processing time.
+`manifestDeclarationsV1` checks the shortcut and default-route versions
+independently. A declaration does not imply a retained receipt.
+`commandStagesV1` locates shortcut submission, cancellation, mode cycling,
+legacy hold resets and blocked routes per Native member. IPC cycles are
+not controller shortcuts. Queue acceptance, cycle admission and matching
+publication revisions are separate observations, not input delivery.
+Absent rows do not establish that a button was never pressed.
+`nativeAppendV1` checks the original Native log failure receipt from
+the bound availability member. Only exact, unsanitized, untruncated
+first-event names from the same PID and birth qualify. Shortcut events
+are separate from context, exit and handoff events. A bucket can cover
+many unrelated writes. No witness is not proof of delivery; even zero
+reported failures does not establish complete history or Domain health.
+Groups distinguish cached window samples, unmarked observations,
+fresh pending policy receipts and backend readbacks. A foreground pause
+with mode retained is distinct from manual off. Each group's
+`encodingV1` tracks physical lane placement, cache eligibility shape,
+compact backend defaults and compact empty foreground separately.
+Each axis covers the same physical bytes; never add the axes together.
+Only valid integer markers without conflicting inline fields qualify
+for restoration. Missing markers do not imply default values. A cache
+candidate can still contradict the producer's pending or superseded
+guard. No cache hit rate, omitted sample count or byte savings is inferred.
+First and last physical
+locations retain sequence and clock fields, never foreground paths or
+free-form policy text. No join across rotations, cursor delivery claim
+or device rate is implied. Missing detail is not zero activity.
+For resident rows only, `pendingRequestV1` is a subset of the context
+group. It separates attached request stages from explicit no-request
+reasons, missing identity and invalid markers. The same classifier is
+used for joint audit. Each endpoint carries only its own validated
+request identity when present. Do not substitute the policy sequence
+or isolation snapshot for a missing request key. A waiting row is
+neither a distinct request count nor evidence of a failed click.
+`autoWaitingKeysV1` counts distinct attached request keys for the
+export writer across resident rotations. Both positive request power
+and sequence are required and the power must match the policy envelope.
+A key seen in both the verified prefix and the remaining bytes counts
+once, in `both`. Examples retain physical counts, not a time ordering.
+All resident mouse contexts for this writer are checked before filtering
+waiting rows. Different decoded records for one power and policy sequence
+(even waiting versus idle, or different clocks), incomplete resident
+coverage or more than 4096 publication keys withhold the total. Object
+key order, JSON spacing and line endings do not affect this comparison.
+The Win5 field replay's `autoPendingIdentityV1` uses the same typed
+receipt checks and compares the same decoded publication digest within
+and across exports, retaining only that digest in its mouse history.
+An auto request with a pending reason but no boolean true pending flag
+is counted separately as `pendingReasonUnconfirmed`, not as a waiting
+row or a starting point for next-row attribution.
+It counts a distinct waiting request only when the
+writer and positive power generation match. Malformed stamps and
+different request power remain separate from missing identity. Policy
+labels outside the recognized set are reported as unknown.
+The replay's `autoPendingObserverV1` separately counts observer-key
+comparisons for auto waiting rows. Only exact writer PID and birth are
+eligible. A repeated policy key with changed observer identity or input
+state is conflicting evidence, even if both observations differ from
+the submitted key. This does not establish an input or delivery failure.
+`isolationInputsV1` partitions each context group by the separately
+sampled isolation input. Null on a supported route is no request;
+retired, stopping and yielding still refer to an observed request
+object. A fresh or output-claimed isolation input is neither a fresh
+backend readback nor proof of emitted movement. The first and last
+snapshots preserve bounded timing and reconnect fields when reported.
+They cannot establish request identity by proximity to policy records.
+On non-cached, attached pending receipts only, the logger can copy
+`desktopIsolationSequenceV1` from the request already held at log time.
+`observerComparisonV1` compares this and `desktopIsolationRequestPower`
+with the receipt's own sequence and power on the same qualified writer
+row. The request may have changed before logging. A different key does
+not prove failure; matching keys do not prove movement or delivery.
+Missing keys remain unknown. The policy sequence is not a request key.
+With `--mouse-evidence`, `eventGuideV1.sections.mouseObserver` checks
+the observer field names and delivery limit separately from row evidence.
+For matching disk and running builds, `desktopIsolationSequenceV1`
+coverage counts valid same-key and different-key observations as reported.
+A null request object does not require a sequence. A sequence on a detail
+row or outside a qualified pending receipt cannot establish a match.
+Partial resident coverage takes precedence over apparent field absence.
+
+`sensorPowerStagesV1` separates current-power start, deferred sensor
+initialization, early pause, deferred resume, admission
+refusal, queue wake signalling and the sensor thread's command result.
+These are event-lane subsets, not additional bytes or independent sleep
+cycles. A false wake signal is not a refusal. A failed resume command
+can coexist with a ready power envelope. The first and last physical
+locators preserve reported writer PID and birth, ticket and generation
+fields when valid. The other-writer bucket can span multiple processes.
+Do not infer completion from adjacency, reuse tickets across processes,
+or read these stages as proof of sleep or sensor recovery.
+For `gyro-power-start-current`, `startPowerScopeV1` compares the
+submitted power generation with the writer's later observation.
+The envelope's `powerGeneration` cannot substitute for a missing
+`producerPowerGeneration`. A zero producer denotes no submitted scope.
+Command completion is separate from power validity; a non-completed
+start does not by itself distinguish rejection, timeout or failure.
+The deferred-initialization event does not identify a mailbox request.
+`ticketEvidenceV1` compares the two retained command stages within one
+member using the reported PID, writer birth and positive mailbox ticket.
+`same-key` additionally requires one valid row per stage, the same request
+and equal positive power observations. It does not require queue logging
+first: the consumer can write before the poster. Different observations
+do not prove a bad transition. Missing stages are local to that member,
+not evidence of loss. The index is withheld above 512 keys; each group
+keeps one example, or up to eight for failed commands. Physical stage
+counts are independent of this index.
+
+On a completed resume command, `resumeGateV1` records the first failed
+check before or after the resubscribe call, or an exception in the
+command handler. `scope-not-current` is the composite admission check,
+not an individual reason. `checks-passed` does not prove fresh sensor
+data. The suspend command uses `not-resume`. Old rows remain unreported;
+do not reconstruct a branch from later suspend flags. An invalid,
+contradictory or unevaluated gate prevents a clean ticket comparison.
+`resumeGateContractV1` checks the embedded guide independently. With
+matching disk and running builds, `resumeGateV1` field coverage requires
+an export-writer resume completion. A queued command, valid suspend
+marker or another writer's receipt cannot establish coverage. An old
+resume completion without the field is distinct from no such completion.
+Reported coverage describes a valid branch label, not a successful resume.
+
+`windowsDeviceChangeV1` separates queued Windows device-change hints
+from ignored claims, discovery starts, returns and exceptions. Queued
+hints can coalesce OS notifications and need not reach a claim. Never
+subtract phase counts to infer lost notifications or pair by proximity.
+New queue receipts copy the accepted serial as `queuedHintV1` before
+releasing the existing hint lock. `exportWriterLinksV1` compares it with
+`hint` only in one member for the export PID and birth, checking power
+and original binding (before discovery on return). Either physical order
+is allowed. Duplicate roles and scope conflicts are separate. Above 512
+distinct serials the index is withheld, not truncated. Legacy queues
+remain unkeyed; missing counterparts are not evidence of lost work.
+An invalid row carrying a known serial withholds an otherwise clean
+match for that serial only. The optional intake checks the guide as
+`queuedHintContractV1`. On a matching disk and running build, package
+coverage distinguishes an absent event file, no export-writer queue,
+legacy queues without a serial, and invalid receipts. Field presence
+alone does not establish a valid queue/claim match.
+Wake signalling is not processing; a discovery return is not a fresh
+sample. The first and last locators per group refer to physical file
+order and need not share a power or binding generation. This is a
+subset of gyro lane volume, not controller IMU availability evidence.
+
+For `sensor-initialised`, `sensorInitializationV1` separates the initial
+WinRT probe from a mock handshake and the MSI and HC first-reading events.
+The two flags are reported metadata, not a count of live sensors. In
+particular, a mock handshake can set both flags true, and a probe can
+set both false on a machine using a controller IMU. First and last
+locations carry their own generation and, on probe rows, pending flags.
+They need not describe the same binding. Do not pair them with a nearby
+`gyro-unavailable` row or count them again as additional lane volume.
+
+On `gyro-unavailable`, `winrtProbeV1` describes the WinRT initialization
+attempt before legacy providers start. The generation is the post-probe
+binding generation, not the power generation. `caught` describes the outer
+initialization catch only, including accelerometer setup; it does not
+identify the failing API. Pending flags are decisions, not fallback results.
+Legacy rows do not borrow generation or HC fallback state from neighboring
+events. This event says nothing about Neptune controller IMU availability.
+With `--neptune-status`, `winrtProbeContractV1` checks the embedded guide
+separately from actual rows. For matching disk and running identities,
+`winrtProbeV1` coverage distinguishes a missing event carrier, no qualifying
+export-writer event, and a legacy event lacking the field. Partial coverage
+takes precedence. The package string can come from the guide alone; it
+does not prove that the writer executed or the fallback succeeded.
+
+The optional `sensorRetirementV1` is a **subset** of gyro lane volume,
+not additional failures to add to the totals. Exact Native unsubscribe
+and interval-reset failure events need not have `ok` or `success`.
+Groups keep writer, prefix region, operation, sensor and exception
+classification separate. Only validated WinRT receipts expose an unsigned
+HRESULT. `firstDifferentCodeV1` compares against the first code within
+one export-writer group, not across writers, files or prefix boundaries.
+This does not establish uninterrupted power state or an API attempt rate.
+
+With `--neptune-status`, `otherExportWriterFieldsV1` records admission,
+Host binding, trigger gate and neutral plan coverage for canonical export-writer status
+rows without a Neptune family label. This includes missing family labels,
+not just Windows. Package comparison checks those four shared fields
+across both subsets without adding rotation totals. Neptune selection,
+pair, processor and axis coverage still require the Neptune family.
+
+`outputNeutralPlanV1.plansByRegionV1` separates the verified prefix from
+remaining physical status rows for each subset. `plansByTickV1` partitions
+those same rows within each region by status sample tick relative to
+export start (before, tied, after, unknown). Do not add these two views
+or treat a row copied during export as necessarily sampled before start.
+A schema-1 status with
+a valid sample tick can report none, Deck UI, cleanup, both, or another
+neutral plan. Missing is not none. The processor witness and interval
+endpoints carry only their own sampled plan. This is not a submitted
+frame, an acknowledgment or evidence of continuous neutral output.
+
+Each member's Neptune-only `exportWriterFieldsV1` counts
 field states and retains the first non-absent example per state for
 gyro admission ordinal, pair gate, processor path, Host binding and
 `motionTriggerGateV1`. The latter records the first branch taken by
@@ -411,6 +1303,18 @@ and successful CRC flags throughout the recognized format. A matching
 not identify the ZIP sent to each thread. Malformed or mixed inventories
 also withhold the draft. A different batch is not evidence that a ZIP
 has never been announced elsewhere.
+
+The December 19–21 digest-keyed inventories use `sendAccepted` and
+an `archives` map. For these, `legacy-keyed-inventory` checks complete
+read flags, distinct full SHA-256 keys and local filename labels. It
+never follows a name from the receipt. A matching digest still requires
+review, not a claim of delivery. A read flag is not a CRC result. For
+nested exports, only the recorded digest is compared; the outer ZIP
+and the contained ZIP do not share an identity.
+The two November field intake formats store their full digest under
+`archive.sha256`. A `legacy-nested-digest` match requires review because
+these records alone do not attest to submission. The nested field is
+metadata, not a request to open another ZIP.
 
 Optionally add `--previous-intake <earlier.zip>` to compare availability
 snapshots from the same reported PID and process birth. A nonzero exit can
@@ -465,7 +1369,22 @@ For SD input capture, `python -B tools/steamdeck_field_fixture.py --latest 1`
 reports `inputCaptureBacklog.memberFootprints[member].physicalVolumeV1`.
 Each LF-complete line contributes its actual bytes once, including BOM,
 CRLF and repeated IMU rows. Packed copies are not extra physical lines.
-The separately counted unterminated tail completes the byte total. The
+The separately counted unterminated tail completes the byte total.
+SD `neptuneImu.lineBoundaryV1` partitions the existing accepted writer
+rows and represented offers through export start by LF termination.
+Per-member IMU tail locators include invalid and post-start rows, which
+contribute no accepted offers. Malformed JSON still fails strict replay.
+SD `noticeLineBoundaryV1` splits `noticeRows` and `reportedAcrossRows`
+by LF termination for the same writer through export start. No accepted
+notice in a partition means null slots. Repeated notices are included;
+these counts do not establish device loss or unique queue evictions.
+If a parsed writer notice lacks LF, SD and joint replay additionally report
+`noticeWindowV1.completeLinesOnlyV1`. This independently compares complete
+notices with the same snapshot, including batch conflicts and gaps across
+rotations. With only unterminated notices it reports `no-complete-notice`,
+not a zero-slot comparison. The outer window still includes parsed tails.
+Quick intake already restricts its batch comparison to complete lines.
+The
 writer's own `t` is compared with export start, not a file cutoff: later
 rows may be retained and equal ticks are unordered. Other writers are
 not placed on that timeline. Do not add overlapping retained exports or
@@ -548,6 +1467,69 @@ Mixed captures keep `unreported`; all-legacy captures omit the table.
 Not-ready examples use the gate and strict activation flag from that
 occurrence, never another status sharing its IMU key. These are counts
 of retained status rows, not button edges, output frames or deliveries.
+
+For single-file intake, `detailGatesV1.queueFieldNamesV1` lists
+recognized optional fields on the operation- and writer-bound queue.
+An empty list means a qualified snapshot without these optional fields;
+an absent list is unverified. With a joint disk and running-marker match,
+`exportComparisonV1.queueFieldCoverageV1` uses the same presence check
+as bulk routing. False and zero count as reported, and an executable
+string alone never establishes runtime behavior.
+
+The optional queue field `gyroLastGateOffOrdinalV1` is a process-local
+ordinal, not a count of rejected writes. The existing one-second producer
+samples the gyro domain switch just before it increments `gyroStatusDueV1`.
+This can happen with sensor detail on but gyro logging off. Zero means no
+such observation published by the snapshot, and missing means unknown.
+Require the same writer and operation and an ordinal no larger than the
+due counter. At the counter limit it no longer identifies a unique
+admission. A later gate change may still allow an append; do not use the
+observation to subtract gaps or claim a write failure.
+
+When the queue clock and status index qualify, `gyroAdmissionQueueV1.lastGateOffV1`
+locates the exact retained row or both adjacent ordinal witnesses.
+Brackets entirely through export start, crossing start, and entirely
+after start are separate. An ordinal outside the retained range does
+not imply a leading or trailing gap. If no status rows exist, the
+queue snapshot still carries the observation without a row match.
+A retained row at this ordinal is not itself a conflict.
+
+Joint replay also includes `gyroGateObservationV1` in eligible
+`gyroAdmissionPairsV1` pairs. Both cuts must qualify and carry the field.
+The two ZIP digests follow strictly increasing queue snapshot ticks, not
+argument order. A watermark regression is reported separately from the
+status-row overlap comparison. Equal ticks, conflicting status evidence
+and a regressing due counter do not produce a gate comparison.
+
+For joint v3 replay, two different operation-bound running Native markers
+for the same reported PID and creation time in the first 16 inputs block
+gyro admission pairs, queue deltas and capture I/O deltas for that writer.
+`running-marker-conflict` cites two ZIPs in digest order. Unmarked ZIPs
+cannot bridge that conflict. A missing marker alone is not a conflict,
+and export-time disk digests do not substitute for running markers.
+Single-archive snapshots remain available.
+The standalone two-ZIP byte delta also checks operation-bound running
+markers before reading the selected log lanes, including rotation recovery
+and source-open comparisons. A direct conflict rejects the pair. Missing
+or unqualified markers leave `runningMarkerComparisonV1.state` unverified:
+byte comparisons remain possible but do not establish a common build.
+SD controller replay is streaming. From the first accepted conflicting
+marker onward, `inputCaptureBacklog.captureMarkerConflictV1` identifies
+the two reported markers and their export ordinals in replay order.
+Queue and I/O deltas are withheld and domain activity uses isolated
+snapshots only. An unmarked export cannot clear a conflict. Rejected
+exports do not advance this history. Earlier emitted reports are not
+revised; use joint replay for a whole-batch check.
+
+`gyroGateObservationV1` compares the last off ordinal across advancing
+same-writer queue snapshots. `unchanged` does not prove a constant gate.
+`previously-counted` means the newly seen ordinal was already within the
+older due count; the two atomics are not sampled together. Only
+`higher-than-previous-due` places the ordinal above that count, not at
+a known wall-clock time. The marker is not a count: no difference in
+off ordinals represents a number of suppressed writes. Missing or
+regressing observations do not replace a valid marker baseline. Quick
+intake compares only the two explicitly selected ZIPs.
 
 For each gyro admission ordinal, `conflictingCopies` counts distinct
 raw-line digests beyond the first, and `identicalCopies` counts repeats
@@ -980,6 +1962,13 @@ rotated files across exports or treat file timestamps as process identity.
   `noRetainedKey` means no such key in the retained files. For an inclusive
   cutoff on both streams, count only `throughStart` in `before` and `atStart`.
   This is key matching, not evidence of axis validity, continuity or loss.
+- `frameReadCoverageV1.sameReadCaptureV1` intersects a unique status BUS
+  read with one eligible frame reporting the same IMU key, then checks
+  capture axes for that exact writer and key against the **status** tick.
+  It excludes repeated reads, multiple frames, failed or misplaced frames,
+  incompatible clocks and partial capture or frame coverage. First examples
+  include raw locators, not axis payloads. Equal counts of status and frame
+  matches alone do not establish this intersection or physical delivery.
 - In the verified AI handoff, `reports.matchedCaptureEvidenceV1` compares
   the earliest retained capture and status ticks for each matched key.
   Same-millisecond ticks are unordered. `captureAxes` counts keys with

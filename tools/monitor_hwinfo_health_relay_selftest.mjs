@@ -3,8 +3,9 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
-import {createFixtureCaseScratch,displayOwnerDirectory,fixtureScratchParent} from './boot_modes_fixture/harness.mjs';
+import {withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
+import {trackChild} from './fixtures/monitor_native_publication.mjs';
+import {displayOwnerDirectory,fixtureScratchParent} from './boot_modes_fixture/harness.mjs';
 import {monitorWorkspaceMsvc} from './fixtures/monitor_workspace_msvc.mjs';
 
 const root = process.cwd();
@@ -18,9 +19,11 @@ if(parent && process.env.YMCC_SIM_MANAGED_RUN){
   const run = fixtureScratchParent();
   assert(!path.relative(run,parent)||parent.toLowerCase().startsWith(run.toLowerCase()+path.sep),'FIXTURE_STORAGE_OUTPUT_ESCAPE');
 }
-const scratch = parent ? null : createFixtureCaseScratch();
-const out = scratch?.root ?? fs.mkdtempSync(path.join(parent,'ymcc-hw-health-'));
-try {
+const child=trackChild();
+if(parent) runRelay(fs.mkdtempSync(path.join(parent,'ymcc-hw-health-')));
+else await withHwinfoFixtureOutput(null,'health-relay',runRelay,{retainScratch:child.pending});
+
+function runRelay(out) {
 const source = fs.readFileSync(path.join(root, 'native/main.cpp'), 'utf8').replaceAll('\r\n', '\n');
 function section(first, next) {
   const start = source.indexOf(first);
@@ -344,7 +347,7 @@ fs.writeFileSync(path.join(out, 'run.cmd'), [
   '.\\relay.exe',
   'exit /b %errorlevel%',
 ].join('\r\n'), {flag:'wx'});
-const result = spawnSync('cmd.exe', ['/d', '/c', 'run.cmd'], { cwd: out, env, windowsHide: true, encoding: 'utf8', timeout: 45000 });
+const result = child.run('cmd.exe', ['/d', '/c', 'run.cmd'], { cwd: out, env, windowsHide: true, encoding: 'utf8', timeout: 45000 });
 const log = (result.stdout ?? '') + (result.stderr ?? '');
 fs.writeFileSync(path.join(out, 'RESULT.log'), log, {flag:'wx'});
 console.log(`${out}\n${log}`);
@@ -360,6 +363,4 @@ if (mutation) {
     'FAIL late takeover suppresses a delete already waiting for the lock',
   ]);
 } else assert.equal(result.status, 0);
-} finally {
-  scratch?.remove();
 }

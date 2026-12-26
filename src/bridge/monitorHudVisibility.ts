@@ -9,15 +9,16 @@ function record(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
-// Older saves may mirror only timing and/or the drag lock. Keep these
+// Older saves may mirror only timing, language and/or the drag lock. Keep these
 // explicit controls without treating them as a replacement appearance.
 export function restoredHudMirror(raw: unknown): Record<string, unknown> | undefined {
   const prefs = record(raw), mirror = record(prefs.ymcc);
-  if (mirror.visibility === undefined && typeof mirror.dragLocked !== 'boolean') return;
-  if (Object.keys(mirror).some(key => key !== 'visibility' && key !== 'dragLocked')) return;
+  if (mirror.visibility === undefined && mirror.language === undefined && typeof mirror.dragLocked !== 'boolean') return;
+  if (Object.keys(mirror).some(key => key !== 'visibility' && key !== 'language' && key !== 'dragLocked')) return;
   const bank = record(prefs.ymccTemplates)[prefs.ymccTemplate === 'A' ? 'A' : 'B'];
   if (bank && typeof bank === 'object' && !Array.isArray(bank))
     return { ...bank, ...(mirror.visibility === undefined ? {} : { visibility: mirror.visibility }),
+      ...(typeof mirror.language === 'string' ? { language: mirror.language } : {}),
       ...(typeof mirror.dragLocked === 'boolean' ? { dragLocked: mirror.dragLocked } : {}) };
 }
 

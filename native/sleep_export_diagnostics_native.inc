@@ -49,15 +49,24 @@ static json sgSleepExportSelectAnomaly(std::uint64_t exportFileTime) {
     return selectFile(fspath::path(SG_FACT_LOG+L".previous"),true);
 }
 static SgWindowsSleepExport sgExportWindowsSleepEvidence(const std::wstring& dataDir,const std::string& exportId={},
-        unsigned long long generation=currentPowerGeneration(),const std::atomic<bool>* exportCanceled=nullptr) {
+        unsigned long long generation=currentPowerGeneration(),const std::atomic<bool>* exportCanceled=nullptr,
+        const std::function<bool()>& publicationCurrent={}) {
     SgWindowsSleepExport result;
     // logs.exportAll owns the existing export mutex for this whole call.
     static ymcc::sleepexport::DeadlineCooldown recentDeadline;
-    const auto contextBlocker=[generation,exportCanceled]() -> const char* {
+    // A query may span a same-generation revocation. Never acquire a later
+    // Ready publication for the original export, even after a transient miss.
+    const auto checkContext=[generation,exportCanceled,&publicationCurrent]() -> const char* {
         if(exportCanceled&&exportCanceled->load(std::memory_order_acquire))return "export-preparation-abandoned";
         if(g_exitRequested.load(std::memory_order_acquire))return "native-exit-requested";
         if(g_powerLifecycle.load(std::memory_order_acquire)!=PowerLifecycle::Ready)return "power-not-ready";
-        return currentPowerGeneration()!=generation?"power-generation-changed":nullptr;
+        if(currentPowerGeneration()!=generation)return "power-generation-changed";
+        return publicationCurrent&&!publicationCurrent()?"power-not-ready":nullptr;
+    };
+    const char* retired=nullptr;
+    const auto contextBlocker=[&]() -> const char* {
+        if(!retired)retired=checkContext();
+        return retired;
     };
     const auto current=[&]{return contextBlocker()==nullptr;};
     fspath::path reportPath,receiptPath;
@@ -66,6 +75,11 @@ static SgWindowsSleepExport sgExportWindowsSleepEvidence(const std::wstring& dat
     ymcc::sleepexport::CaptureFinalization commandFinalization;
     ymcc::sleepexport::CaptureLoopTiming captureLoopTiming;
     bool commandTimedOut=false;
+    // Same bounded, read-only powercfg transport as the ROG override query.
+    // A separate console host can remain alive until the report deadline.
+    const bool detachedReport=g_machineIdentity.resolved&&(ymccIsRogFamily()||
+        (g_machineIdentity.family==YmccFamily::Gpd&&
+         g_machineIdentity.deviceClass=="HandheldCompanion.Devices.GPDWin5"));
     unsigned historyDays=ymcc::sleepexport::defaultHistoryDays;
     std::optional<std::uint64_t> preparationMs,captureCallMs,reportFileReadMs,queryDispatchTick;
     const auto runQuery=[&](std::uint32_t timeout)->ymcc::sleepexport::QueryResult {
@@ -95,7 +109,7 @@ static SgWindowsSleepExport sgExportWindowsSleepEvidence(const std::wstring& dat
             const auto cmd=quote_windows_arg(exe)+L" /systempowerreport /xml /duration "+std::to_wstring(historyDays)+
                 L" /output "+quote_windows_arg(reportPath.wstring());
             const auto commandStarted=GetTickCount64();
-            const auto run=runCapture(cmd,timeout,[&]{return !current();},nullptr,nullptr,nullptr,&captureLoopTiming);
+            const auto run=runCapture(cmd,timeout,[&]{return !current();},nullptr,nullptr,nullptr,&captureLoopTiming,0,detachedReport);
             captureCallMs=GetTickCount64()-commandStarted;
             preparationMs=commandStarted-started;
             q.ran=run.ran;q.exitCode=run.exitCode;q.completion=run.completion;q.win32Error=run.win32Error;
@@ -153,6 +167,9 @@ static SgWindowsSleepExport sgExportWindowsSleepEvidence(const std::wstring& dat
                     {"cooldownReferenceTickMs",std::to_string(cooldownReferenceTick)},
                     {"queryDispatchTickMs",nullptr}};
         }catch(...){/* Preserve the original diagnostic receipt. */}
+        if(result.receipt.contains("query"))try {
+            result.receipt["queryLaunchMode"]=detachedReport?"detached-process":"no-window";
+        }catch(...){/* Never invalidate an otherwise usable report. */}
         if(receiptBlocker)try {
             const auto reason=result.receipt.value("reason","");
             if(reason=="export-context-not-current"||reason=="export-context-changed")

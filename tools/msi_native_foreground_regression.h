@@ -398,6 +398,28 @@ static std::pair<unsigned,unsigned> msiNativeForegroundRegression(bool mutationP
     reset();sourceCount=0;enter();
     for(unsigned attempt=0;attempt<8;++attempt){retryTick+=10000;msiNativeForegroundMaintenance();msiNativeForegroundHandleWork();}
     check("missing source retry stops within original time and attempt budget",g_msiNativeForegroundRetry.attempts<=5 && !g_msiNativeForegroundRetry.due && discoveries<=4 && writes.empty() && cycles.empty());
+    for(unsigned transition=0;transition<4;++transition){
+        reset();sourceCount=0;enter();
+        for(const auto due:{2000ULL,4000ULL,8000ULL,16000ULL}){
+            retryTick=due;msiNativeForegroundMaintenance();msiNativeForegroundHandleWork();
+        }
+        check("fifth source retry is reachable inside original 30s",g_msiNativeForegroundRetry.attempts==4 &&
+            g_msiNativeForegroundRetry.due==24000 && writes.empty() && cycles.empty());
+        const auto before=discoveries;
+        sourceCount=1;retryTick=transition==1?31000:24000;
+        if(transition==2)++g_msiNativeForegroundEdge;
+        if(transition==3)++g_powerGeneration;
+        msiNativeForegroundMaintenance();
+        if(!transition){
+            msiNativeForegroundHandleWork();
+            check("late source on fifth retry heals once without toggling",g_msiNativeForegroundRetry.attempts==5 &&
+                !g_msiNativeForegroundRetry.due && g_msiNativeForegroundLease.active && !hidden.empty() &&
+                cycles==std::vector<bool>{false});
+            leave();
+        }else check("deadline, new UI and power edges cannot spend the old retry",
+            discoveries==before && g_msiNativeForegroundRetry.attempts==4 && !g_msiNativeForegroundRetry.due &&
+            writes.empty() && cycles.empty());
+    }
     reset();g_msiNativeForegroundTestIo.durableHide=[&](const auto&,const auto&,const auto&){return false;};enter();
     check("failed durable native claim denies every hide cloak and refresh",writes.empty() && cycles.empty() && cloakWrites==0);
     g_msiNativeForegroundTestIo.durableHide={};
@@ -4067,6 +4089,37 @@ static std::pair<unsigned,unsigned> msiNativeForegroundRegression(bool mutationP
             cycles==std::vector<bool>({false,true}) && fieldCycleVerified==std::vector<bool>({true,true}) &&
             std::none_of(writes.begin(),writes.end(),[&](const auto& write){return write.first==fieldForeign || write.first==U2W(familyHid);}));
 
+        if(fieldProduct==0x1b4c){
+            namespace repair=ymcc::rogSourceReturn;
+            const auto priorClass=g_machineIdentity.deviceClass;
+            const auto originalOffer=repair::offer;
+            const auto priorToken=repair::offeredEpoch.load(),priorPower=repair::offeredPower.load(),priorCold=repair::coldIssued.load();
+            const auto originalDiscovery=g_msiNativeForegroundTestIo.sourceDiscovery;
+            for(const std::string shape:{"new-power","no-cloak","unreadable","changed-choice","retired-ui"}){
+                configureFieldRog();g_machineIdentity.deviceClass="HandheldCompanion.Devices.XboxROGAllyX";
+                repair::offeredEpoch=0;
+                hidden={fieldForeign,U2W(familyHid)};
+                g_msiNativeForegroundTestIo.sourceDiscovery=[&](auto& items){
+                    auto pad=familySource();
+                    pad.sourcePath=R"(\\?\hid#vid_0b05&pid_1b4c&mi_05&ig_00#8&2be06c40&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030})";
+                    items.push_back(pad);return true;
+                };
+                g_msiNativeForegroundTestIo.snapshot=[&](auto& out){
+                    const bool result=fieldSnapshot(out);
+                    ui=false;++g_msiNativeForegroundEdge;
+                    if(shape=="new-power")++g_powerGeneration;
+                    if(shape=="no-cloak")out.cloaking=false;
+                    if(shape=="changed-choice")g_realStickTest.virtualTargetEnabled=true;
+                    return result && shape!="unreadable";
+                };
+                enter();
+                fieldCheck(("224233 dismissed UI retains only same-power read-only chance: "+shape).c_str(),
+                    bool(repair::visibleOffer())==(shape=="retired-ui") && reads==1 && !cloakWrites && writes.empty() &&
+                    cycles.empty() && !g_msiNativeForegroundLease.active && !g_msiNativeForegroundWatchGameSources);
+            }
+            g_machineIdentity.deviceClass=priorClass;g_msiNativeForegroundTestIo.sourceDiscovery=originalDiscovery;
+            repair::offer=originalOffer;repair::offeredEpoch=priorToken;repair::offeredPower=priorPower;repair::coldIssued=priorCold;
+        }
         configureFieldRog();familyLatePresent=true;sourceCount=2;enter();
         fieldCheck("field ROG two physical roots cannot be merged by equal VID PID",
             writes.empty() && hidden.empty() && !g_msiNativeForegroundLease.active && g_msiNativeForegroundSourceRetryNeeded &&

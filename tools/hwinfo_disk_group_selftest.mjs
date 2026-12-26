@@ -108,13 +108,13 @@ try {
   Assert ($script:writes -eq 3) 'Recovery did not restore the pending value before attempting the new write'
  }
  Test-Case 'a healthy start bypasses image hashing and sensor configuration' { $script:Mode='start';$state.Healthy=$true;Assert ((Invoke-HWiNFORecoveryEntry) -eq 0) 'Healthy start failed';Assert ($script:imageChecks -eq 0 -and $script:reads -eq 0 -and $script:writes -eq 0) 'Healthy start performs upstream work' }
- Test-Case 'actual full recovery configures groups only after stop and preserves required FPS' { Assert ((Invoke-HWiNFORecoveryEntry) -eq 0) 'Recovery failed';Assert ($script:writes -eq 65 -and $state.LaunchCount -eq 1) 'Group policy not integrated';$values=@{};foreach($e in (Get-HWiNFOIniEntries (Read-HWiNFOIni $dstPath))){$values[$e.Section+'/'+$e.Key]=$e.Value};Assert ($values['Settings/PresentMon'] -eq '1' -and $values['Settings/NvClockMeasuring'] -eq '0') 'Required source configuration lost' }
+ Test-Case 'actual full recovery configures groups only after stop and preserves hardware-only policy' { Assert ((Invoke-HWiNFORecoveryEntry) -eq 0) 'Recovery failed';Assert ($script:writes -eq 65 -and $state.LaunchCount -eq 1) 'Group policy not integrated';$values=@{};foreach($e in (Get-HWiNFOIniEntries (Read-HWiNFOIni $dstPath))){$values[$e.Section+'/'+$e.Key]=$e.Value};Assert ($values['Settings/PresentMon'] -eq '0' -and $values['Settings/NvClockMeasuring'] -eq '0') 'Required source configuration lost' }
  Test-Case 'optional sensor failure returns 16 after required producer and FPS recovery' {
   $script:readFailure=3
   Assert ((Invoke-HWiNFORecoveryEntry) -eq 16) 'Unconfirmed budget did not return 16'
   Assert ($state.LaunchCount -eq 1 -and $script:writes -eq 0) 'Required producer missing or sensor state changed'
   $fps=@(Get-HWiNFOIniEntries (Read-HWiNFOIni $dstPath) | Where-Object {$_.Section -ieq 'Settings' -and $_.Key -ieq 'PresentMon'})
-  Assert ($fps.Count -eq 1 -and $fps[0].Value -eq '1') 'Required FPS setting missing'
+  Assert ($fps.Count -eq 1 -and $fps[0].Value -eq '0') 'Hardware-only policy setting missing'
  }
  Test-Case 'producer race in the budget still triggers the existing duplicate-launch refusal' { $script:spawnAtWrite=1;Assert ((Invoke-HWiNFORecoveryEntry) -eq 4) 'Race not detected';Assert ($state.LaunchCount -eq 0) 'Duplicate process launched' }
  foreach($group in @('F0000100_0','F0000101_32','F0000101_-1','F0000101_00','F0000101_1\Temp1','F0000FF0_0','F0000400_0','f0000101_0','..','C:\Windows','F0000101_0;bad','F0000301_0','F0000300_0','F0000302_32','F0000302_-1','F0000302_00','F0000302_1\Temp1','F00F5000_1','F00F5000_31','F00F5000_00','F00F5000_-1','F00F5000_0\Child','f00f5000_0','F00F5001_0')) { Test-Case ('actual registry adapters reject non-approved identity '+$group) { $ok=$false;try{& $script:actualReadState $group}catch{$ok=$true};Assert $ok 'Read accepted invalid identity';$ok=$false;try{& $script:actualWriteState $group ([pscustomobject]@{Exists=$true;Value=0})}catch{$ok=$true};Assert $ok 'Write accepted invalid identity' } }

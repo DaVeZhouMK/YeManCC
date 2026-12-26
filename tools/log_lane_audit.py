@@ -29,7 +29,7 @@ if __name__ == '__main__':  # The bundled isolated Python omits the script direc
 
 from fixtures.sleep_residency.output_scope import publish_new_text, windows_reserved
 import tick_reason_codec
-from ai_log_reader import backend_cost_routes_projection, NEPTUNE_CAPTURE_FILES, capture_rotation_evidence, virtual_repeat_kind
+from ai_log_reader import backend_cost_routes_projection, NEPTUNE_CAPTURE_FILES, NEPTUNE_NO_SNAPSHOT_REASONS, gyro_route_conflict, capture_rotation_evidence, virtual_repeat_kind
 from ai_log_reader import iter_log_members, canonical_name, ZIP_READ_ERRORS, evidence_json_loads, COST_ARCHIVE, json_rejection_evidence, evidence_error_type, checked_zip_member_bytes
 from ai_log_reader import (fan_dispatch_begin_copies_projection, fan_remote_settlement_resource_projection,
                            frontend_trace_message_projection)
@@ -16819,6 +16819,8 @@ def input_capture_queue_evidence(availability, selection, current_pid, export_wr
                   ('rowsTakenByDrains', counter), ('evictionsTakenByDrains', counter),
                   ('drainCounterLimit',lambda v: uint(v) and v == limit),
                   ('drainCounterSaturated', lambda v: type(v) is bool))
+        if 'gyroLastGateOffOrdinalV1' in value:
+            specs += (('gyroLastGateOffOrdinalV1',counter),)
         if 'gyroStatusDueV1' in value:
             specs += (('gyroStatusDueV1',counter),)
             result['readingRules'].append('gyroStatusDueV1 counts process cadence admissions before append, '
@@ -20316,7 +20318,7 @@ def mouse_mode_cycle_projection(row):
                 revisionEvidence=revision_evidence, cycleTiming=timing, **optional)
 
 
-def mouse_pending_request_evidence(data, rows, writer, name, occurrence, archive_sha, *, observe=None):
+def mouse_pending_request_projection(row, bucket):
     field = 'desktopMousePendingRequestV1'
     detached_field = 'desktopMouseNoRequestStageV1'
     # Older builds report a combined admission change; don't infer a specific failed guard.
@@ -20325,6 +20327,41 @@ def mouse_pending_request_evidence(data, rows, writer, name, occurrence, archive
                        'request-context-changed', 'power-context-changed', 'policy-context-changed',
                        'request-replaced', 'source-binding-changed')
     stages = ('submitted', 'waiting', 'topology-proof')
+    if row.get('event') != 'mouse-mode-context':
+        return None
+    pending = row.get('reason') == 'desktop_exclusive_input_pending' and row.get('desktopInputPending') is True
+    if not pending and field not in row and detached_field not in row:
+        return None
+    stamp = row.get(field)
+    witness = {}
+    if field not in row and detached_field not in row:
+        state = 'request-identity-unreported'
+    elif (not pending or 'cachedWindowSample' in row or row.get('provider') != 'ymcc' or
+            row.get('backend') != 'ymcc' or row.get('ok') is not True or row.get('on') is not False or
+            row.get('stateKnown') is not False):
+        state = 'invalid-request-identity'
+    elif detached_field in row:
+        stage = row[detached_field]
+        if field in row or stage not in detached_stages:
+            state = 'invalid-request-identity'
+        else:
+            state = 'no-request-attached'
+            witness['noRequestStage'] = stage
+    elif (not isinstance(stamp, dict) or
+            stamp.keys() != {'requestSequence', 'requestPowerGeneration', 'stage'} or
+            not all(_control_uint(stamp[key]) and stamp[key] > 0
+                    for key in ('requestSequence', 'requestPowerGeneration')) or stamp['stage'] not in stages):
+        state = 'invalid-request-identity'
+    elif bucket == 'writer-unresolved':
+        state = 'request-writer-unresolved'
+    else:
+        state = stamp['stage']
+        witness.update(stamp)
+        witness.update(pid=row['pid'], writerProcessCreation100ns=row['writerProcessCreation100ns'])
+    return state, witness
+
+
+def mouse_pending_request_evidence(data, rows, writer, name, occurrence, archive_sha, *, observe=None):
     counts = collections.defaultdict(collections.Counter)
     detached_counts = collections.defaultdict(collections.Counter)
     examples = collections.defaultdict(lambda: collections.deque(maxlen=2))
@@ -20332,55 +20369,30 @@ def mouse_pending_request_evidence(data, rows, writer, name, occurrence, archive
     group_limit = 64
     ungrouped_export_writer_rows = 0
     for line, row in rows:
-        if row.get('event') != 'mouse-mode-context':
-            continue
-        pending = row.get('reason') == 'desktop_exclusive_input_pending' and row.get('desktopInputPending') is True
-        if not pending and field not in row and detached_field not in row:
-            continue
         bucket = _native_low_writer_bucket(row, writer)
-        stamp = row.get(field)
-        witness = {'line': line, 'writerRelation': bucket}
-        if field not in row and detached_field not in row:
-            state = 'request-identity-unreported'
-        elif (not pending or 'cachedWindowSample' in row or row.get('provider') != 'ymcc' or
-                row.get('backend') != 'ymcc' or row.get('ok') is not True or row.get('on') is not False or
-                row.get('stateKnown') is not False):
-            state = 'invalid-request-identity'
-        elif detached_field in row:
-            stage = row[detached_field]
-            if field in row or stage not in detached_stages:
-                state = 'invalid-request-identity'
+        projected = mouse_pending_request_projection(row, bucket)
+        if projected is None:
+            continue
+        state, stamp = projected
+        witness = dict(stamp, line=line, writerRelation=bucket)
+        if state == 'no-request-attached':
+            detached_counts[bucket][stamp['noRequestStage']] += 1
+        if bucket == 'export-writer' and 'requestSequence' in stamp:
+            key = (row['pid'], row['writerProcessCreation100ns'],
+                   stamp['requestPowerGeneration'], stamp['requestSequence'])
+            if observe is not None:
+                observe(key, state, line, row)
+            group = groups.get(key)
+            if group is None and len(groups) < group_limit:
+                group = dict(pid=key[0], writerProcessCreation100ns=key[1],
+                             requestPowerGeneration=key[2], requestSequence=key[3],
+                             rowsByStage={}, firstLine=line, lastLine=line)
+                groups[key] = group
+            if group is None:
+                ungrouped_export_writer_rows += 1
             else:
-                state = 'no-request-attached'
-                detached_counts[bucket][stage] += 1
-                witness['noRequestStage'] = stage
-        elif (not isinstance(stamp, dict) or
-                stamp.keys() != {'requestSequence', 'requestPowerGeneration', 'stage'} or
-                not all(_control_uint(stamp[key]) and stamp[key] > 0
-                        for key in ('requestSequence', 'requestPowerGeneration')) or stamp['stage'] not in stages):
-            state = 'invalid-request-identity'
-        elif bucket == 'writer-unresolved':
-            state = 'request-writer-unresolved'
-        else:
-            state = stamp['stage']
-            witness.update(stamp)
-            witness.update(pid=row['pid'], writerProcessCreation100ns=row['writerProcessCreation100ns'])
-            if bucket == 'export-writer':
-                key = (row['pid'], row['writerProcessCreation100ns'],
-                       stamp['requestPowerGeneration'], stamp['requestSequence'])
-                if observe is not None:
-                    observe(key, state, line, row)
-                group = groups.get(key)
-                if group is None and len(groups) < group_limit:
-                    group = dict(pid=key[0], writerProcessCreation100ns=key[1],
-                                 requestPowerGeneration=key[2], requestSequence=key[3],
-                                 rowsByStage={}, firstLine=line, lastLine=line)
-                    groups[key] = group
-                if group is None:
-                    ungrouped_export_writer_rows += 1
-                else:
-                    group['rowsByStage'][state] = group['rowsByStage'].get(state, 0) + 1
-                    group['lastLine'] = line
+                group['rowsByStage'][state] = group['rowsByStage'].get(state, 0) + 1
+                group['lastLine'] = line
         counts[bucket][state] += 1
         examples[bucket, state, witness.get('noRequestStage')].append(dict(witness, state=state))
     if not counts:
@@ -20645,6 +20657,12 @@ def link_mouse_cycle_sample_timing(files, submission_coverage=None):
             example.update(comparisons_by_attempt[attempt])
 
 
+def mouse_exit_release_outcome(row):
+    ok = row.get('ok')
+    return ('reported-ok' if ok is True else 'reported-not-ok' if ok is False else
+            'ok-invalid' if 'ok' in row else 'ok-not-reported')
+
+
 def mouse_mode_exit_release_evidence(data, rows, writer):
     groups = {}
     view = memoryview(data)
@@ -20652,9 +20670,7 @@ def mouse_mode_exit_release_evidence(data, rows, writer):
         if row.get('event') != 'mouse-mode-exit-release':
             continue
         bucket = _native_low_writer_bucket(row, writer)
-        ok = row.get('ok')
-        outcome = ('reported-ok' if ok is True else 'reported-not-ok' if ok is False else
-                   'ok-invalid' if 'ok' in row else 'ok-not-reported')
+        outcome = mouse_exit_release_outcome(row)
         outcomes = groups.setdefault(bucket, {})
         if outcome not in outcomes:
             outcomes[outcome] = dict(rows=0, firstRow=dict(line=line, byteOffset=start, byteLength=end-start,
@@ -20833,6 +20849,15 @@ def mouse_shortcut_manifest_capability(fields, selection, key='mouseShortcutLife
 def mouse_shortcut_append_failure_context(failure, writer):
     events = ('mouse-mode-shortcut-submit', 'mouse-mode-shortcut-cancel',
               'mouse-mode-cycle-result', MOUSE_LEGACY_HOLD_RESET_EVENT, MOUSE_LEGACY_ROUTE_BLOCKED_EVENT)
+    return _mouse_append_failure_context(failure, writer, events)
+
+
+def mouse_context_append_failure_context(failure, writer):
+    return _mouse_append_failure_context(failure, writer, (
+        'mouse-mode-context','mouse-mode-exit-release','desktop-mouse-virtual-handoff'))
+
+
+def _mouse_append_failure_context(failure, writer, events):
     matches = []
     identity = (failure['writerPid'], failure['writerProcessCreation100ns'])
     if (failure['state'] != 'reported' or failure['sourceRowsNotInspected'] != 0):
@@ -20988,6 +21013,22 @@ def mouse_shortcut_cancel_projection(row):
         return attempt, tick, reason
 
 
+def mouse_shortcut_receipt_state(event,row,projection):
+    if projection is None:
+        return 'invalid-required-fields'
+    if event != 'mouse-mode-cycle-result':
+        return 'valid-required-fields'
+    if projection['cycleTiming']['state'] == 'invalid':
+        return 'invalid-cycle-timing'
+    if projection['source'] != 'controller-shortcut-handler':
+        return 'non-shortcut-source'
+    if 'shortcutAttempt' in projection:
+        return 'shortcut-attempt-key-usable'
+    if 'shortcutAttempt' in row:
+        return 'shortcut-attempt-key-unusable'
+    return 'shortcut-attempt-key-not-reported'
+
+
 def mouse_shortcut_receipt_row_coverage(data, events, writer):
     coverage = {}
     raw = memoryview(data)
@@ -20999,21 +21040,7 @@ def mouse_shortcut_receipt_row_coverage(data, events, writer):
             if row.get('event') != event:
                 continue
             bucket = _native_low_writer_bucket(row, writer)
-            projection = project(row)
-            if projection is None:
-                state = 'invalid-required-fields'
-            elif event != cycle_event:
-                state = 'valid-required-fields'
-            elif projection['cycleTiming']['state'] == 'invalid':
-                state = 'invalid-cycle-timing'
-            elif projection['source'] != 'controller-shortcut-handler':
-                state = 'non-shortcut-source'
-            elif 'shortcutAttempt' in projection:
-                state = 'shortcut-attempt-key-usable'
-            elif 'shortcutAttempt' in row:
-                state = 'shortcut-attempt-key-unusable'
-            else:
-                state = 'shortcut-attempt-key-not-reported'
+            state = mouse_shortcut_receipt_state(event,row,project(row))
             states = coverage.setdefault(event, {}).setdefault(bucket, {})
             if state not in states:
                 states[state] = dict(rows=0, bytes=0, firstRow=dict(line=line, byteOffset=start,
@@ -24440,6 +24467,13 @@ def neptune_capture_evidence(rows, export_writer, links=None, name=None, *, data
         return {'byWriter': buckets, 'scope': 'one member; capture keys use writer, power, raw generation and capture ms; report keys also require revision and sequence; hardware report count unknown'}
 
 
+def canonical_gyro_samples(samples):
+    """Keep original line numbers: adjacent-pair checks must not bridge an alias."""
+    if isinstance(samples,(list,tuple)) and all(r.get('event')=='gyro-status-second' for _,r in samples):
+        return samples
+    return [(line,row) for line,row in samples if row.get('event')=='gyro-status-second']
+
+
 def gyro_neptune_evidence(samples, export_writer, links=None, name=None, *, observe_selection=None, data=None):
     groups = {}
     spans = (_native_low_row_spans(data,samples) if data is not None else
@@ -24461,8 +24495,7 @@ def gyro_neptune_evidence(samples, export_writer, links=None, name=None, *, obse
             if label != 'other-route' or current is not False:
                 label = 'invalid'
         elif current is False:
-            if label not in ('frame-unavailable','frame-ineligible','context-unstable','revision-unavailable',
-                             'provider-mismatch','motion-unobserved','submission-check-rejected'):
+            if label not in NEPTUNE_NO_SNAPSHOT_REASONS:
                 label = 'invalid'
         elif current is not True or label != 'current':
             label = 'invalid'
@@ -24470,7 +24503,9 @@ def gyro_neptune_evidence(samples, export_writer, links=None, name=None, *, obse
         # Legacy rows may omit the scope. An explicit conflict cannot identify a selected report.
         expected_scope = ('windows-counters-only;neptuneReceiptV1-for-selected-sample'
                           if deck else 'windows-counters-only')
-        if 'sequenceScopeV1' in row and row['sequenceScopeV1'] != expected_scope:
+        if gyro_route_conflict(row):
+            state = 'route-conflict'
+        elif 'sequenceScopeV1' in row and row['sequenceScopeV1'] != expected_scope:
             state = 'invalid-sequence-scope'
         elif label == 'invalid':
             state = 'invalid-selection'
@@ -24526,6 +24561,9 @@ def gyro_sample_cadence_evidence(samples):
     max_groups = 16
     for line, row in samples:
         prior, previous = previous, None
+        if gyro_route_conflict(row):
+            states['route-conflict'] += 1
+            continue
         tick = gyro_sample_tick(row)
         if tick is None:
             states['invalid-tick' if 'sampleTickMs' in row else 'missing-tick'] += 1
@@ -24581,6 +24619,9 @@ def gyro_receipt_age_evidence(samples):
 
     for line, row in samples:
         prior, previous = previous, None
+        if gyro_route_conflict(row):
+            skipped['route-conflict'] += 1
+            continue
         if row.get('sourceFamily') == 'neptune-hid' or row.get('neptuneReceiptV1') is not None:
             skipped['controller-route'] += 1
             continue
@@ -31891,14 +31932,21 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
                 entry['gyroSampleLaneEvidence'] = lane_evidence
                 if gyro_member_counts[name] == 1 and not member_metadata['containerOnly']:
                     gyro_lane_members[name] = (base, lane_evidence, coverage)
-                if gyro_samples:
+                # Admission gaps and legacy lane volume include aliases. Sensor
+                # evidence, by contrast, requires the Native event discriminator.
+                canonical_samples = canonical_gyro_samples(gyro_samples)
+                if len(canonical_samples) != len(gyro_samples):
+                    entry['gyroStatusAliasesV1'] = dict(
+                        rows=len(gyro_samples)-len(canonical_samples),
+                        firstLine=next(i for i,r in gyro_samples if r.get('event')!='gyro-status-second'))
+                if canonical_samples:
                     if neptune_root_stream(name) and not member_metadata['containerOnly']:
                         entry['gyroNeptuneEvidenceV1'] = gyro_neptune_evidence(
-                            gyro_samples, motion_writer, neptune_links, name)
+                            canonical_samples, motion_writer, neptune_links, name)
                         if neptune_links.names[name.casefold()] > 1:
                             entry['gyroNeptuneEvidenceV1']['ambiguousMemberV1'] = True
-                    entry['gyroReceiptAgeEvidence'] = gyro_receipt_age_evidence(gyro_samples)
-                    cadence = gyro_sample_cadence_evidence(gyro_samples)
+                    entry['gyroReceiptAgeEvidence'] = gyro_receipt_age_evidence(canonical_samples)
+                    cadence = gyro_sample_cadence_evidence(canonical_samples)
                     if cadence is not None:
                         entry['gyroSampleCadenceEvidence'] = cadence
             entry['events'] = [{'event': event, **row_stats(items, current_pid, name),
@@ -32101,18 +32149,31 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
                 screen_event = 'screen-standalone-special'
                 screen_states, misplaced_screen = collections.Counter(), []
                 screen_receipts = []
+                screen_by_writer = {}
                 for line, row in events.get(screen_event, ()):
                     state = screen_standalone_lane_state(row)
                     if state is None:
                         continue
                     screen_states[state] += 1
+                    bucket = _native_low_writer_bucket(row, export_writer)
+                    if bucket not in screen_by_writer:
+                        screen_by_writer[bucket] = (collections.Counter(), [])
+                    states_for_writer, receipts_for_writer = screen_by_writer[bucket]
+                    states_for_writer[state] += 1
                     if state != 'unverified-receipt':
                         screen_receipts.append((line, row, state))
+                        receipts_for_writer.append(screen_receipts[-1])
                         if root_native_detail:
                             misplaced_screen.append((line, row))
                 if screen_states:
+                    coverage = screen_standalone_request_coverage(screen_receipts)
+                    # A writer bucket is not a join key. Keep the exact PID,
+                    # birth, generation and request checks within each bucket.
+                    by_writer = {bucket: dict(states=dict(states),requestCoverage=(
+                        coverage if len(screen_by_writer)==1 else screen_standalone_request_coverage(receipts)))
+                        for bucket,(states,receipts) in screen_by_writer.items()}
                     entry['screenStandaloneLaneCoverage'] = {'states': dict(screen_states),
-                        'requestCoverage': screen_standalone_request_coverage(screen_receipts),
+                        'requestCoverage': coverage, 'byReportedWriterV1': by_writer,
                         'scope': 'one root Native member occurrence; operation receipts, not delivery or unique actions'}
                 if misplaced_screen:
                     key = (screen_event, 'screen-standalone-receipt-in-native-detail')

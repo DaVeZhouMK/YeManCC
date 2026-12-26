@@ -14,6 +14,8 @@ const sources=[];
 function read(rel){const p=path.join(repo,rel),b=fs.readFileSync(p);sources.push({path:p,sha256:hash(b)});return b.toString('utf8');}
 const main=read('native/main.cpp'),virtual=read('native/virtual_controller_ui_output_runtime.h');
 const harness=read('tools/fixtures/gyro_steam_handoff/harness.cpp');
+read('native/windows_motion_processing.h');read('native/windows_motion_submission.h');
+const processWindows=extract(main,'inputCaptureWindowsProcessingProcess');
 read('native/input_shortcut_toggle.h');read('native/input_startup_policy.h');read('tools/gyro_steam_handoff_selftest.mjs');
 const receipt={status:'RUNNING',startedAt:new Date().toISOString(),scope:'Verbatim native owner selection, mapping reset, trigger, contribution, blend and frame assembly; source/Host/physical freshness supplied as memory facts; not a full Native build or device qualification',sources,runs:[],deviceIo:false,startedYmcc:false};
 function save(){fs.writeFileSync(path.join(out,'RESULT.json'),JSON.stringify(receipt,null,2)+'\n');}save();
@@ -33,9 +35,9 @@ const triggerWire=section(main,'                {"motionTriggered", motionTrigge
 const types=['RealStickTestConfig','MotionSensorFrame','MotionContribution','MergedVirtualPadFrame'].map(n=>extract(main,n,'struct'));
 const funcs=['ascii_lower','trim_ascii','inputCaptureSteamControlsMotion','inputCaptureMotionTriggerPressed','inputCaptureMotionTriggered','inputHostClampShort','inputCaptureHcSteering','inputCaptureHcSteeringAxisResolvesYaw','inputCaptureApplyCustomSensitivity','inputCaptureProcessMotionContribution','inputHostApplyAxisModifiers','inputHostNormalizeAxis'].map(n=>extract(main,n));
 const blends=['FocusStickBlend','FocusFrameContent'].map(n=>extract(virtual,n,'struct')).concat(['focusIsolationBlendStick','focusIsolationAssembleFrame'].map(n=>extract(virtual,n)));
-let cpp=harness.replace('// PRODUCTION_OWNER_WIRE',ownerWire).replace('// PRODUCTION_TRIGGER_CALL',triggerCall).replace('// PRODUCTION_TRIGGER_WIRE',triggerWire).replace('// PRODUCTION_CONFIG',types.map(x=>x.code).join('\n')).replace('// PRODUCTION_FUNCTIONS',funcs.map(x=>x.code).join('\n')).replace('// PRODUCTION_BLEND',blends.map(x=>x.code).join('\n')).replace('// PRODUCTION_READ_STRING',readString).replace('// PRODUCTION_ACTION',action).replace('// PRODUCTION_RESET',reset).replace('// PRODUCTION_IMU_ADMISSION',imu).replace('// PRODUCTION_ACK',ack).replace('// PRODUCTION_IMU_FIELDS',fields);
+let cpp=harness.replace('// PRODUCTION_WINDOWS_PROCESS',processWindows.code).replace('// PRODUCTION_OWNER_WIRE',ownerWire).replace('// PRODUCTION_TRIGGER_CALL',triggerCall).replace('// PRODUCTION_TRIGGER_WIRE',triggerWire).replace('// PRODUCTION_CONFIG',types.map(x=>x.code).join('\n')).replace('// PRODUCTION_FUNCTIONS',funcs.map(x=>x.code).join('\n')).replace('// PRODUCTION_BLEND',blends.map(x=>x.code).join('\n')).replace('// PRODUCTION_READ_STRING',readString).replace('// PRODUCTION_ACTION',action).replace('// PRODUCTION_RESET',reset).replace('// PRODUCTION_IMU_ADMISSION',imu).replace('// PRODUCTION_ACK',ack).replace('// PRODUCTION_IMU_FIELDS',fields);
 assert(!cpp.includes('// PRODUCTION_'));
-receipt.extracted=types.concat(funcs,blends).map(({code,...x})=>x);save();
+receipt.extracted=types.concat(funcs,blends,processWindows).map(({code,...x})=>x);save();
 const envCmd=path.join(out,'compiler-env.cmd');fs.writeFileSync(envCmd,'@call "C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat" >nul\r\n@set\r\n');
 const setup=spawnSync(process.env.ComSpec||'cmd.exe',['/d','/c',envCmd],{encoding:'utf8',windowsHide:true,timeout:30000});assert.equal(setup.status,0,setup.stderr);
 const env={...process.env};for(const row of setup.stdout.split(/\r?\n/)){const i=row.indexOf('=');if(i>0){const key=row.slice(0,i),actual=Object.keys(env).find(k=>k.toLowerCase()===key.toLowerCase())||key;env[actual]=row.slice(i+1);}}
@@ -47,6 +49,7 @@ function execute(name,text,expectedFailure=''){
 function once(s,a,b){assert.equal(s.split(a).length,2,'mutation must be unique');return s.replace(a,b);}
 try{
  execute('current',cpp);
+ execute('expired-imu',once(cpp,'const bool accepted=ymcc::sensors::processing::acceptsMotionPair(', 'const bool accepted=true || ymcc::sensors::processing::acceptsMotionPair('),'RC73XA old WinRT values cannot advance motion');
  execute('legacy-local-trigger',once(cpp,'if (g_realStickTest.steamControlled) {','if (false) {'),'Steam bypasses all local trigger modes');
  execute('wrong-trigger-log',once(cpp,'*gate = "steam-controlled";','*gate = "hold";'),'Steam trigger receipt');
  execute('wrong-admission-owner',once(cpp,'g_realStickTest.steamControlled ? "steam" : "ymcc"','"ymcc"'),'Steam admission owner');

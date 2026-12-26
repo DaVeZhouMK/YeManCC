@@ -145,26 +145,62 @@ export function resolveHwinfoOutput(explicit) {
 }
 
 export function fixtureBrowserExecutable(override) {
+    let roots = ['monitor-historical-browser-20261213-intake/browsers','WakePasswordPw-20261207']
+        .map(folder=>path.join(workspace,'Temp',folder,'chromium_headless_shell-1194/chrome-win'));
     if (override) {
         if (!path.isAbsolute(override)) throw Error('Expected absolute browser path');
         displayOwnerDirectory(path.dirname(override));
-        return resolveHwinfoInput(override);
+        const requested = resolveHwinfoInput(override);
+        const known = roots.find(base=>path.relative(base,path.dirname(requested))==='');
+        if (!known) return requested; // Other workspace browsers have their own version.
+        if (path.basename(requested).toLowerCase()!=='headless_shell.exe')
+            throw Error('Expected pinned Chromium 1194 executable');
+        roots = [known]; // Explicit selection must never silently switch to the other copy.
     }
-    const files = ['headless_shell.exe','icudtl.dat','headless_command_resources.pak','headless_lib_data.pak',
-        'headless_lib_strings.pak','v8_context_snapshot.bin','libEGL.dll','libGLESv2.dll',
-        'vk_swiftshader.dll','vk_swiftshader_icd.json','vulkan-1.dll',
-        'resources/inspector_overlay/inspector_overlay_resources.grd','resources/inspector_overlay/main.js'];
+    // Match the recovery check's local Chromium 1194 baseline. Ignore mutable debug.log.
+    const files = [
+        ['headless_command_resources.pak',2923,'30492fa7b28eb3a646b91a00d060741c58052900ec783fbd178660a39c3b77a2'],
+        ['headless_lib_data.pak',745878,'602f801db3b57f890a50ab1cf736699b6a8e52ad335c69ca25cdc3ef3070c269'],
+        ['headless_lib_strings.pak',3796557,'2edcc6e5565f8cd2e65accac9e15ad5368c8f1c5329b2726f0708963afa720fe'],
+        ['headless_shell.exe',181659136,'ed19d88b4486c39c0265b0c07cbf1d6835d06069e600bede1adb09db0df46c8e'],
+        ['icudtl.dat',10467680,'5070de99fbd8a48378543511fb7a072f85bf36f94b4f4e1d420d54be1435d6f1'],
+        ['libEGL.dll',503296,'2e23d408855c6fcc645b33dccc632bc480aef7bbaaaef56c6f55d6150d71c663'],
+        ['libGLESv2.dll',7996416,'244a76b36d621bd9ab5c92845714bf130e32b4701637b9ab54dcdc111d204c6d'],
+        ['v8_context_snapshot.bin',712401,'b2597ec3602a9ce48e00dad39d046757a79c63064afcbfac8bf35427f985ac4d'],
+        ['vk_swiftshader_icd.json',106,'32d83ff113fef532a9f97e0d2831f8656628ab1c99e9060f0332b1532839afd9'],
+        ['vk_swiftshader.dll',5403648,'8287a96d447fc1554ee023cd4b46452dfe54d71ee9f5a1ca55325fc765e6e4b1'],
+        ['vulkan-1.dll',923648,'894c53b7e71b1d3e34a702ed40aafc5a753f979371f6c5dac7782d1a5ec5fb90'],
+        ['resources/inspector_overlay/inspector_overlay_resources.grd',496,'5bbd199200f04f0d8d5866ca4faf215cdd49376b8698ac18183ae50046b79f30'],
+        ['resources/inspector_overlay/main.js',77307,'9a50e923362fc9aa3bcdbb23a1a7a18655af33f44dafc85ec81be53b6101f5f4'],
+    ];
+    const buffer = Buffer.allocUnsafe(256*1024);
     const errors = [];
-    for (const folder of ['monitor-historical-browser-20261213-intake/browsers','WakePasswordPw-20261207']) {
-        const base = path.join(workspace,'Temp',folder,'chromium_headless_shell-1194/chrome-win');
+    for (const base of roots) {
         try {
             checkDirectory(base);
             checkDirectory(path.join(base,'resources/inspector_overlay'));
-            for (const leaf of files) {
+            for (const [leaf,size,digest] of files) {
                 const file = path.join(base,leaf);
-                if (!checkEntry(file,false).size) throw Error('Empty browser file: '+file);
+                checkEntry(file,false); const before=fs.lstatSync(file,{bigint:true});
+                const matches = st => st.size===BigInt(size) && st.ino===before.ino && st.birthtimeNs===before.birthtimeNs &&
+                    st.mtimeNs===before.mtimeNs && st.ctimeNs===before.ctimeNs && st.nlink===1n;
+                if (!matches(before)) throw Error('Browser file size mismatch: '+file);
+                const hash = crypto.createHash('sha256');
+                const fd = fs.openSync(file,'r');
+                try {
+                    if (!matches(fs.fstatSync(fd,{bigint:true}))) throw Error('Browser file replaced: '+file);
+                    for (let left=size; left>0;) {
+                        const n=fs.readSync(fd,buffer,0,Math.min(buffer.length,left),null);
+                        if (!n) throw Error('Truncated browser file: '+file);
+                        hash.update(buffer.subarray(0,n));
+                        left-=n;
+                    }
+                    if (!matches(fs.fstatSync(fd,{bigint:true}))) throw Error('Browser file changed: '+file);
+                } finally { fs.closeSync(fd); }
+                if (!matches(fs.lstatSync(file,{bigint:true})) || hash.digest('hex')!==digest)
+                    throw Error('Browser baseline mismatch: '+file);
             }
-            return path.join(base,files[0]);
+            return path.join(base,'headless_shell.exe');
         } catch (error) { errors.push(error); }
     }
     throw new AggregateError(errors,'No complete local fixture browser');
@@ -461,7 +497,7 @@ export function compileFixtureText(transform,text,loader,jsx){
 const compactMonitorNative=new Set(['top-string','top-payload','detail-backpressure','parse-reuse-after','parse-reuse-before','amd-csv-after','amd-csv-before','amd-d3d-used','text-routing-bounds','gpu-active-copy','gpu-active-slots','fold-length','fold-search','sensor-classification','gpu-family-routing','cpu-unit-gates']);
 
 // Keep profile admission and fixed scratch ownership on the same list.
-const monitorNativeSlots=new Set([...compactMonitorNative,...['voltage','gpu','memory','gpu-memory-evidence','game-lifetime','hud-continuity-native','fps1-bound','fps1-proof','fps-publisher','battery-publisher','session-cleanup','detail-bounds','process-exclusions','snapshot-envelope','sleep-api']]);
+const monitorNativeSlots=new Set([...compactMonitorNative,...['voltage','gpu','memory','gpu-memory-evidence','game-lifetime','hud-continuity-native','fps1-bound','fps1-proof','fps-publisher','battery-publisher','session-cleanup','detail-bounds','process-exclusions','snapshot-envelope','sleep-api','health-relay','detail-routing','control-feed','underlay-reader']]);
 
 export function retireMonitorScratch(scratch,measure){
     return withFinalCheck(()=>measure(scratch.root),()=>scratch.remove());
@@ -484,7 +520,7 @@ export function withHwinfoFixtureOutput(explicit, prefix, run, { logCleanup = co
     const owner = standaloneScope.getStore();
     const scratch = (limits,writer) => runFixture(null,prefix,run,logCleanup,limits,writer,retainScratch);
     const profile=monitorNativeSlots.has(prefix.toLowerCase())?'monitor-native':
-        prefix==='cold-return'?'native-scratch':prefix;
+        ['cold-return','settings-monitor','native-scratch'].includes(prefix.toLowerCase())?'native-scratch':prefix;
     return owner?.active ? scratch(owner.limits) : reserveStandaloneWriter(scratch,profile);
 }
 
@@ -584,7 +620,7 @@ function runFixture(explicit,prefix,run,logCleanup,limits,writer,retainScratch) 
         const stem=`hwinfo-${prefix}-`;
         // A stopped publisher may still have a compiler or consumer using
         // its files. Under the writer lock, refuse another slot of that kind.
-        const fixed=monitorNativeSlots.has(prefix.toLowerCase())||prefix==='cold-return';
+        const fixed=monitorNativeSlots.has(prefix.toLowerCase())||['cold-return','settings-monitor','native-scratch'].includes(prefix.toLowerCase());
         if (retainScratch||fixed) {
             const prior=fs.readdirSync(tempRoot).find(name=>name.toLowerCase().startsWith(stem.toLowerCase()) &&
                 /^[a-z0-9]{6}$/i.test(name.slice(stem.length)));

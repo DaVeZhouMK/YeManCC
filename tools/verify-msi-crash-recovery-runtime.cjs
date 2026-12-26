@@ -110,6 +110,12 @@ fs.writeFileSync(path.join(out, 'runtime-snapshot.h'), runtimeBytes);
 fs.writeFileSync(path.join(out, 'msi_crash_recovery_journal.h'), journalBytes);
 fs.copyFileSync(path.join(repo, 'deps/json/json.hpp'), path.join(out, 'json.hpp'));
 fs.copyFileSync(path.join(repo, 'native/virtual_output_status.h'), path.join(out, 'virtual_output_status.h'));
+// Keep the production Sony signature/diagnostic filter inside the real HID
+// resolver. Its PnP traversal is outside this MSI-only fixture and must fail closed.
+const sonyHeader=fs.readFileSync(path.join(repo,'native/sony_dual_input.h'),'utf8');
+const sonyStart=sonyHeader.indexOf('namespace ymcc::sonydual {'),sonyEnd=sonyHeader.indexOf('// PnP proof only',sonyStart);
+if(sonyStart<0 || sonyEnd<=sonyStart || !sonyHeader.slice(sonyStart,sonyEnd).includes('inline bool supported('))throw Error('Sony probe declarations absent');
+fs.writeFileSync(path.join(out,'sony_probe.inc'),sonyHeader.slice(sonyStart,sonyEnd)+'}\n');
 const archiveAt = args.indexOf('--archive');
 const archiveFiles = {}, archiveBindings = [];
 let archiveBoardKey = '';
@@ -230,6 +236,17 @@ ULONGLONG GetTickCount64(){return 1000;}
 bool legionMotionCollectionAdmitted(USHORT,USHORT,USHORT,USHORT){return false;}
 // MSI-only resolver fixtures never claim a physical Deck or an independent
 // SD endpoint census/pre-target lease. Only the normal return path is modeled.
+#include "sony_probe.inc"
+using DEVINST=DWORD;
+constexpr unsigned MAX_DEVICE_ID_LEN=200;
+namespace ymcc::sonydual {
+Link resolve(DEVINST,unsigned,unsigned,Probe*){throw std::logic_error("unexpected Sony identity traversal");}
+}
+CONFIGRET CM_Get_Parent(DEVINST*,DEVINST,unsigned){throw std::logic_error("unexpected Bluetooth parent");}
+CONFIGRET CM_Get_Device_IDW(DEVINST,wchar_t*,unsigned,unsigned){throw std::logic_error("unexpected Bluetooth identity");}
+namespace ymcc::rogSourceReturn {
+template<class... Args>void observeReturn(Args&&...){ /* MSI has no ROG visibility notice */ }
+}
 namespace ymcc::neptune_source {
 bool collection(unsigned,unsigned,unsigned,unsigned){return false;}
 bool chassis(){return false;}
@@ -242,7 +259,7 @@ void inputHostTargetReturnPruneCompletedPhysicalsLocked(){throw std::logic_error
 template<class... Args>bool inputHostTargetReturnAfterPhysicalRestoreLocked(Args&&...){return true;}
 enum class PowerLifecycle { Ready, Suspended };
 struct HidHideVisibilitySnapshot { bool valid = true, cloaking = true; std::vector<std::wstring> hidden, applications; };
-struct HidHidePhysicalIdentity { bool resolved = false; unsigned vendorId = 0x0db0, productId = 0x1902; std::string baseContainerDeviceInstanceId, deviceInstanceId, sourcePath, baseContainerDevicePath, physicalIdentity; USHORT usagePage=0,usage=0; };
+struct HidHidePhysicalIdentity { bool resolved = false; unsigned vendorId = 0x0db0, productId = 0x1902; std::string baseContainerDeviceInstanceId, deviceInstanceId, sourcePath, baseContainerDevicePath, physicalIdentity; USHORT usagePage=0,usage=0; ymcc::sonydual::Link dualLink=ymcc::sonydual::Link::none; };
 struct HidHideMsiMainSourceRecord { bool valid = true; unsigned generation = 3, vendorId = 0x0db0, productId = 0x1902; std::string usbInstance, interfacePath; };
 struct MsiClawHidDiag { std::string interfacePath; };
 struct MsiClawCommandOutcome { struct { bool ok=false; } write; };
@@ -1253,6 +1270,7 @@ const ownedObserver = {
 const binding = {scope: 'actual extracted crash runtime functions; real journal codec; fake storage/process/driver/source and owned-observer boundaries',
   ownedObserver,
   runtime: {path: runtimePath, sha256: sha(runtimeBytes)}, journal: {path: journalPath, sha256: sha(journalBytes)},
+  sonyProbe:{path:'native/sony_dual_input.h',sha256:sha(sonyHeader),scope:'real signature filter; no PnP or ROG notice'},
   sourceWindow:{path:path.join(repo,'native/virtual_output_status.h'),sha256:sha(fs.readFileSync(path.join(out,'virtual_output_status.h')))},
   restoreSemantics:restoreBinding,
   interfaceResolver:{path:mainPath,functions:resolverFunctions.map(({body,...rest})=>rest),mockScope:"fake SetupAPI/HID/parent-chain leaves; actual resolver and actual instance-ID function; no Win32 linkage",boundarySnapshot:boundaryBytes?{path:boundarySnapshotPath,sha256:sha(boundaryBytes),resolverFunctionsMatch:resolverBoundaryMatches}:null},

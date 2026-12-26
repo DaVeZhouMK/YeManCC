@@ -1,6 +1,8 @@
 """Read-only archive audit; event age is observation, not sensor invalidity."""
 from pathlib import Path
 import hashlib,json,math,sys,zipfile
+sys.path.insert(0,str(Path(__file__).resolve().parents[2]))
+from input_capture_recipe import expand_sample_event
 workspace=Path(sys.argv[1]);out=Path(sys.argv[2]);out.mkdir(parents=True,exist_ok=True)
 float_max=3.4028234663852886e38;results=[]
 for archive in sorted((workspace/'日志').rglob('*.zip')):
@@ -19,7 +21,7 @@ for archive in sorted((workspace/'日志').rglob('*.zip')):
     values=[raw[k] for k in keys];valid=all(isinstance(v,(int,float)) and not isinstance(v,bool) and math.isfinite(v) and abs(v)<=float_max for v in values)
     if valid:stats['numericRawSamples']+=1;stats['zeroGyroTriples']+=all(v==0 for v in values[:3])
     else:stats['rawRejectedByNumericContract']+=1
-   t=row.get('t');event=row.get('event',{});g=event.get('gyro',{});a=event.get('accel',{});gt=g.get('receiptTick');at=a.get('receiptTick')
+   t=row.get('t');event=expand_sample_event(row) or {};g=event.get('gyro',{});a=event.get('accel',{});gt=g.get('receiptTick');at=a.get('receiptTick')
    stats['numericRejectionCountFieldsPresent']+=('rejectedNumericSamples' in g and 'rejectedNumericSamples' in a)
    if not all(isinstance(v,(int,float)) and v>0 for v in [t,gt,at]):continue
    ga=t-gt;aa=t-at;stats['receiptPairSamples']+=1;stats['negativeAgePairs']+=(ga<0 or aa<0)

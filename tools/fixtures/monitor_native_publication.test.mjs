@@ -7,7 +7,7 @@ import test from 'node:test';
 import {bootFixtureChildEnvironment,createFixtureCaseScratch,displayOwnerDirectory} from '../boot_modes_fixture/harness.mjs';
 import {runPublicationParser} from './monitor_native_publication.mjs';
 import {readSettingsResult,replaySettings} from './monitor_settings_replay.mjs';
-import {compileFixtureText,monitorMemoryTemp,monitorReportJson,resolveHwinfoOutput,withBootFixtureOutput,withFreshFixtureOutput,withHwinfoFixtureOutput} from './hwinfo_fixture_output.mjs';
+import {fixtureBrowserExecutable,compileFixtureText,monitorMemoryTemp,monitorReportJson,resolveHwinfoOutput,withBootFixtureOutput,withFreshFixtureOutput,withHwinfoFixtureOutput} from './hwinfo_fixture_output.mjs';
 import {openHudReplay} from './monitor_hud_replay.mjs';
 import {replayHudArtifact} from './monitor_hud_artifact.mjs';
 import {replayLayout} from './monitor_layout_replay.mjs';
@@ -15,6 +15,99 @@ import {createHash} from 'node:crypto';
 import {withHudModule} from './monitor_hud_module.mjs';
 import {pinBaselineBuild,pinMonitorBuild,motionCompiler} from './baseline_build_storage.mjs';
 import {verifyBootProjection} from './log_snapshot_boot.mjs';
+
+test('fixed recovery archive readers reject ambiguous and oversized inputs in memory',async ()=>{
+  const {archivePowerShell,archiveEnvironment}=await import('./fixture_failure_budget.mjs');
+  const script=String.raw`using namespace System.IO.Compression
+$ErrorActionPreference='Stop'
+$zipBuffer=[byte[]]::new(65536)
+$buffer=[byte[]]::new(1MB)
+foreach($file in 'Mainline/YeManCC-source/YeManCC/tools/fixtures/open_recovery_zip.ps1','模拟夹具-唯一保留/更新恢复包.ps1'){
+  & {
+    # Load only reader definitions, never the package update entry point.
+    $ast=[Management.Automation.Language.Parser]::ParseFile((Resolve-Path $file).Path,[ref]$null,[ref]$null)
+    $defs=$ast.EndBlock.Statements | Where-Object {
+      $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and
+      $_.Name -in 'Test-RecoveryMembers','Read-RecoveryEnvelope','Get-ZipMemberDigest'
+    }
+    . ([scriptblock]::Create("using namespace System.IO.Compression"+[Environment]::NewLine+
+      "using namespace System.Security.Cryptography"+[Environment]::NewLine+($defs.Extent.Text -join [Environment]::NewLine)))
+    $cases=@{
+      'legacy'=''
+      'a/b,A\B'='Ambiguous recovery archive'
+      'old,YMCC-solid-v1-extra'='Ambiguous recovery archive'
+      'YMCC-solid-broken'='Invalid solid envelope'
+      'large,overflow'='Recovery expansion limit'
+      ("YMCC-solid-v1-"+('0'*64)+'-'+('1'*64)+'.zip.br')='Solid payload changed'
+    }
+    foreach($key in $cases.Keys){
+      $m=[IO.MemoryStream]::new()
+      $z=[ZipArchive]::new($m,'Create',$true)
+      foreach($name in $key.Split(',')){
+        $level=if($name -eq 'large'){[CompressionLevel]::Fastest}else{[CompressionLevel]::NoCompression}
+        $w=$z.CreateEntry($name,$level).Open()
+        if($name -eq 'large'){1..96 | ForEach-Object {$w.Write($buffer)}}else{$w.WriteByte(42)}
+        $w.Dispose()
+      }
+      $z.Dispose();$m.Position=0
+      $errorText=''
+      try {
+        $view=Read-RecoveryEnvelope ([ZipArchive]::new($m,'Read'))
+        try {if($view.GetEntry('legacy').Open().ReadByte() -ne 42){throw 'legacy data lost'}}
+        finally {$view.Dispose()}
+      } catch {$errorText=$_.Exception.Message}
+      if($errorText -cne $cases[$key] -or $m.CanRead){throw "$file / $key : $errorText or leaked stream"}
+    }
+    'PASS'
+  }
+}`;
+  const result=spawnSync(archivePowerShell,['-NoProfile','-NonInteractive','-Command',script],{
+    cwd:path.resolve(import.meta.dirname,'../../../../..'),env:archiveEnvironment(monitorMemoryTemp()),
+    encoding:'utf8',windowsHide:true,timeout:30000
+  });
+  assert.equal(result.status,0,result.error?.message||result.stderr);
+  assert.deepEqual(result.stdout.trim().split(/\s+/),['PASS','PASS']);
+});
+
+test('fixed recovery archive supplies monitor and OneX inputs without historical folders',async t=>{
+  const {readMonitorRecoveryInput}=await import('./monitor_recovery_input.mjs');
+  const {deriveOracle}=await import('./hc_onex_x2_protocol/oracle.mjs');
+  const workspace=path.resolve(import.meta.dirname,'../../../../..');
+  for(const [name,size] of [['global',908],['limit',7519],['low',66408]])
+    assert.equal(readMonitorRecoveryInput(name).length,size);
+  const fixtures=path.join(import.meta.dirname,'hc_onex_x2_protocol');
+  const original=process.env.YMCC_SIM_RECOVERY_ONLY;
+  t.after(()=>{
+    if(original===undefined)delete process.env.YMCC_SIM_RECOVERY_ONLY;
+    else process.env.YMCC_SIM_RECOVERY_ONLY=original;
+  });
+  delete process.env.YMCC_SIM_RECOVERY_ONLY;
+  const {inputOrigin:normal,...expected}=deriveOracle(workspace,fixtures);
+  process.env.YMCC_SIM_RECOVERY_ONLY='1';
+  const {inputOrigin:archive,...actual}=deriveOracle(workspace,fixtures);
+  assert.equal(archive.kind,'recovery');
+  assert.equal(new Set(archive.archiveMembers).size,6);
+  assert.deepEqual(actual,expected);
+  t.diagnostic('reference origin: '+normal.kind+'; compared with recovery-only');
+});
+
+test('explicit Chromium 1194 uses pinned resources without switching browsers',t=>{
+ const base=path.join('G:/YeManCC-Work/Temp/monitor-historical-browser-20261213-intake/browsers/chromium_headless_shell-1194/chrome-win');
+ const exe=path.join(base,'headless_shell.exe');
+ if(!fs.existsSync(exe))return t.skip('local 1194 primary not installed');
+ assert.equal(fixtureBrowserExecutable(exe),exe);
+ assert.throws(()=>fixtureBrowserExecutable(path.join(base,'icudtl.dat')),/Expected pinned/);
+ const read=fs.readSync;
+ let changed=false;
+ t.mock.method(fs,'readSync',(fd,buf,offset,length,pos)=>{
+  const n=read(fd,buf,offset,length,pos);
+  if(n&&!changed){buf[offset]^=1;changed=true;}
+  return n;
+ });
+ assert.throws(()=>fixtureBrowserExecutable(exe.toUpperCase()),e=>
+  e instanceof AggregateError&&e.errors.length===1&&/baseline mismatch/.test(e.errors[0].message));
+ assert.equal(changed,true);
+});
 
 test('GPU memory slot retains unconfirmed generator and blocks retries',async t=>{
  const {syncBuiltinESMExports}=await import('node:module');
@@ -747,6 +840,20 @@ test('mouse fixture retires only the unchanged pair after a successful run',asyn
   });
 });
 
+test('shared native scratch refuses prior fixed and legacy slots before exclusive creation',t=>{
+  preserve(t,'YMCC_SIM_MANAGED_RUN');
+  const root=path.join(storage,'Temp'),slot=path.join(root,'hwinfo-native-scratch-single');
+  const read=fs.readdirSync;
+  const run=fn=>withHwinfoFixtureOutput(null,'native-scratch',fn);
+  for(const name of ['hwinfo-native-scratch-KQ282a','hwinfo-native-scratch-single']){
+    const stub=t.mock.method(fs,'readdirSync',(p,...args)=>p===root&&!args.length?[name]:read(p,...args));
+    try{assert.throws(()=>run(()=>assert.fail()),/FIXTURE_STORAGE_PENDING_SCRATCH/);}
+    finally{stub.mock.restore();}
+  }
+  run(dir=>assert.equal(path.resolve(dir),slot));
+  assert(!fs.existsSync(slot));
+});
+
 test('calibration scratch bounds startup failure, changed owner and output overflow',async t=>{
   preserve(t,'YMCC_SIM_MANAGED_RUN');
   const {withCalibrationRun,reclaimOwnedFixtureScratch}=await import('./hc_reviewed_calibration/toolchain.mjs');
@@ -776,13 +883,14 @@ test('calibration scratch bounds startup failure, changed owner and output overf
   }finally{simulated.mock.restore();}
   await assert.rejects(run(out=>{
     dir=out;
-    assert.equal(path.dirname(out),path.join(storage,'Temp'));
+    assert.equal(out,path.join(storage,'Temp','lc-single'));
     for(const key of vars)assert.equal(process.env[key],key.startsWith('NUGET_')?path.join(dir,key):dir);
     throw Error('injected setup failure');
   }),/injected setup failure/);
   assert.deepEqual(vars.map(key=>process.env[key]),previous);
   await run(async out=>{
     await Promise.resolve();
+    assert.equal(out,dir);
     assert.equal(process.env.TEMP,out);
   });
   assert.deepEqual(vars.map(key=>process.env[key]),previous);

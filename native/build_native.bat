@@ -112,7 +112,9 @@ if not errorlevel 0 goto :fail
 cl /nologo /std:c++20 /utf-8 /EHsc /MT /O2 /bigobj /DNDEBUG /DUNICODE /D_UNICODE %NATIVE_SYMBOL_COMPILE% /c dsu_server.cpp /I"..\deps\webview2\build\native\include" /I"..\deps\json" /I"%CPPWINRT_INCLUDE%" /Fo"%OUTDIR%\dsu_server.obj"
 if errorlevel 1 goto :fail
 if not errorlevel 0 goto :fail
-cl /nologo /std:c++20 /utf-8 /EHsc /MT /O2 /bigobj /DNDEBUG /DUNICODE /D_UNICODE "%OUTDIR%\main.obj" "%OUTDIR%\dsu_server.obj" "%OUTDIR%\steam_original_recovery_engine.obj" "%OUTDIR%\app.res" /Fe"%OUTDIR%\YeManCC.exe" /link /SUBSYSTEM:WINDOWS /MACHINE:x64 %NATIVE_SYMBOL_LINK% %NATIVE_SYMBOL_PDB% "..\deps\webview2\build\native\x64\WebView2LoaderStatic.lib" "%WINDOWSAPPLIB%" user32.lib gdi32.lib shell32.lib shlwapi.lib ole32.lib oleaut32.lib uuid.lib dwmapi.lib winhttp.lib advapi32.lib shcore.lib version.lib psapi.lib PowrProf.lib ws2_32.lib bcrypt.lib
+call "%~dp0build_presentmon.bat" "%OUTDIR%"
+if not "%errorlevel%"=="0" goto :fail
+cl /nologo /std:c++20 /utf-8 /EHsc /MT /O2 /bigobj /DNDEBUG /DUNICODE /D_UNICODE "%OUTDIR%\main.obj" "%OUTDIR%\dsu_server.obj" "%OUTDIR%\steam_original_recovery_engine.obj" "%OUTDIR%\app.res" /Fe"%OUTDIR%\YeManCC.exe" "%OUTDIR%\presentmon\ymcc_presentmon.lib" /link /SUBSYSTEM:WINDOWS /MACHINE:x64 %NATIVE_SYMBOL_LINK% %NATIVE_SYMBOL_PDB% "..\deps\webview2\build\native\x64\WebView2LoaderStatic.lib" "%WINDOWSAPPLIB%" user32.lib gdi32.lib shell32.lib shlwapi.lib ole32.lib oleaut32.lib uuid.lib dwmapi.lib winhttp.lib advapi32.lib shcore.lib version.lib psapi.lib PowrProf.lib ws2_32.lib bcrypt.lib tdh.lib
 if errorlevel 1 goto :fail
 if not errorlevel 0 goto :fail
 

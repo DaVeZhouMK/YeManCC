@@ -487,9 +487,97 @@ function Test-TrainerLocalLaunchFile([string]$Path) {
     }catch{throw '本地修改器文件暂不可读取，未重复下载，请稍后重试'}
     return $false
 }
+# Never extract archive-controlled paths. The OS reader lists the package,
+# then streams one approved regular file into an exclusively created file.
+function Read-TrainerTarStream([string]$Archive,[string]$Member,[IO.Stream]$OutputStream,[long]$Limit,$Context) {
+    $tool=Join-Path ([Environment]::SystemDirectory) 'tar.exe'
+    if(-not [IO.File]::Exists($tool)){throw '系统缺少解包工具，请在 GCM 安装修改器后重试'}
+    $proc=[Diagnostics.Process]::new()
+    $started=$false
+    try {
+        $info=$proc.StartInfo
+        $info.FileName=$tool
+        $info.WorkingDirectory=[Environment]::SystemDirectory
+        $info.UseShellExecute=$false
+        $info.CreateNoWindow=$true
+        $info.RedirectStandardOutput=$true
+        $info.RedirectStandardInput=$true
+        $info.RedirectStandardError=$true
+        $info.EnvironmentVariables['LC_ALL']='C'
+        if($Archive.Contains('"') -or $Member.Contains('"')){throw '修改器压缩包路径无效'}
+        $info.Arguments=if($Member){'-xOf "'+$Archive+'" -- "'+$Member+'"'}else{'-tvf "'+$Archive+'"'}
+        Assert-TrainerActive $Context
+        $started=$proc.Start()
+        if(-not $started){throw '系统解包工具启动失败'}
+        $proc.StandardInput.Close()
+        $proc.BeginErrorReadLine()
+        $clock=[Diagnostics.Stopwatch]::StartNew()
+        $buffer=New-Object byte[] 65536
+        $stream=$proc.StandardOutput.BaseStream
+        do {
+            Assert-TrainerActive $Context
+            $read=$stream.ReadAsync($buffer,0,$buffer.Length)
+            while(-not $read.Wait(100)){
+                Assert-TrainerActive $Context
+                if($clock.ElapsedMilliseconds -gt 20000){throw '修改器解包超时'}
+            }
+            $count=$read.Result
+            if($clock.ElapsedMilliseconds -gt 20000){throw '修改器解包超时'}
+            if($OutputStream.Length+$count -gt $Limit){throw '修改器解包内容超过限制'}
+            $OutputStream.Write($buffer,0,$count)
+        }while($count)
+        if(-not $proc.WaitForExit(1500) -or $proc.ExitCode -ne 0){throw '修改器压缩包损坏、加密或系统不支持，请在 GCM 安装后重试'}
+        Assert-TrainerActive $Context
+    }finally{
+        if($started -and !$proc.HasExited){try{$proc.Kill();[void]$proc.WaitForExit(1500)}catch{}}
+        $proc.Dispose()
+    }
+}
+function Expand-TrainerPackage([string]$Archive,[string]$Destination,$Context) {
+    Assert-TrainerActive $Context
+    $inputFile=[IO.File]::OpenRead($Archive)
+    try{
+        $head=New-Object byte[] 8
+        $n=$inputFile.Read($head,0,8)
+        $magic=[BitConverter]::ToString($head,0,$n)
+        if($magic -match '^50-4B-03-04'){
+            Expand-TrainerZip $Archive $Destination $Context
+            return
+        }
+        if($magic -notmatch '^(52-61-72-21-1A-07-(00|01-00)|37-7A-BC-AF-27-1C)'){
+            throw '下载内容不是有效的修改器或压缩包，请检查网络或在 GCM 安装后重试'
+        }
+        $list=[IO.MemoryStream]::new()
+        try{
+            Read-TrainerTarStream $Archive '' $list 262144 $Context
+            $lines=@([Text.Encoding]::UTF8.GetString($list.ToArray()).TrimEnd([char[]]"`r`n") -split '\r?\n')
+        }finally{$list.Dispose()}
+        if($lines.Count -gt 1024){throw '修改器压缩包文件数量异常'}
+        $member='';$size=0L;$total=0L
+        foreach($line in $lines){
+            if($line -notmatch '^([-d])\S+\s+\d+\s+\S+\s+\S+\s+(\d{1,12})\s+\S+\s+\S+\s+\S+\s+(.+)$'){throw '压缩包目录含特殊条目，未安装'}
+            $kind=$Matches[1];$length=[long]$Matches[2];$name=$Matches[3]
+            $total+=$length
+            if($length -gt 134217728 -or $total -gt 268435456){throw '修改器解压大小超过限制'}
+            if($name -match '(^/|\\|:|(^|/)\.\.(/|$))'){throw '修改器压缩包包含不安全路径'}
+            if($kind -eq 'd' -or $name -notmatch '\.exe$'){continue}
+            if($member -or $length -lt 64 -or $name -notmatch '^[a-zA-Z0-9_][a-zA-Z0-9_ .()+/-]{0,234}\.exe$' -or
+                $name -notmatch 'trainer' -or $name -match 'unins|setup|install|updat|wemod'){throw '压缩包没有唯一可确认的独立修改器，请在 GCM 核对'}
+            $member=$name;$size=$length
+        }
+        if(!$member){throw '压缩包没有独立修改器程序'}
+        $outPath=Assert-TrainerChild (Join-Path $Destination 'Trainer.exe') $Destination
+        $file=[IO.File]::Open($outPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try{
+            Read-TrainerTarStream $Archive $member $file $size $Context
+            if($file.Length -ne $size){throw '修改器解包文件不完整'}
+        }finally{$file.Dispose()}
+    }finally{$inputFile.Dispose()}
+}
 function Expand-TrainerZip([string]$Archive, [string]$Destination, $Context) {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $zip = [IO.Compression.ZipFile]::OpenRead($Archive)
+    try { $zip = [IO.Compression.ZipFile]::OpenRead($Archive) }
+    catch [IO.InvalidDataException] { throw '修改器 ZIP 文件不完整或损坏，请重新下载' }
     try {
         if ($zip.Entries.Count -gt 1024) { throw '修改器压缩包文件数量异常' }
         $total = 0L
@@ -543,7 +631,7 @@ function Get-TrainerLocalResourceName([string]$DatabasePath, [string]$ResourceId
     return $name
 }
 
-function Find-LocalTrainer([string[]]$Roots, [string[]]$Aliases, [string]$DatabasePath = '') {
+function Find-LocalTrainer([string[]]$Roots, [string[]]$Aliases, [string]$DatabasePath = '', [string]$RequiredResourceId = '') {
     $keys = @($Aliases | ForEach-Object { Get-TrainerNameKey $_ })
     $matches = @()
     $resourceCatalog = @{}
@@ -564,6 +652,7 @@ function Find-LocalTrainer([string[]]$Roots, [string[]]$Aliases, [string]$Databa
                 continue
             }
             $resourceId=[string](Get-TrainerProperty $metadata 'gcm_url' '')
+            if($RequiredResourceId -and $resourceId -cne $RequiredResourceId){continue}
             if($DatabasePath -and $resourceId){
                 # GCM's stable resource ID survives a user's renamed display label.
                 # A known ID for another game must not fall back to the misleading label.
@@ -866,7 +955,13 @@ function Invoke-TrainerPrepare {
         $identityKey = Get-TrainerNameKey $aliases[0]
         if (-not $GameExecutablePath -and $identityKey -ne $key) { $cached = $index[$identityKey] }
         Send-TrainerProgress $context 'searching' '正在查找管理器中的修改器' | Out-Null
-        $local = Find-LocalTrainer @($libraryRoot) $aliases $database
+        $editorId=[string](Get-TrainerProperty $identity 'editorResourceId' '')
+        $local = Find-LocalTrainer @($libraryRoot) $aliases $database -RequiredResourceId $editorId
+        if($identity.method -eq 'ymcc-local-editor' -and (-not $editorId -or -not $local -or [IO.Path]::GetExtension($local.path) -ine '.exe')){
+            $result=Send-TrainerProgress $context 'unavailable' '请先在 GCM 安装 DoZerg 角色编辑器（仅离线存档），再点击重试' @{code='editor-not-installed';retryable=$false;identity=$identity;libraryRoot=$libraryRoot;retryAfter=[DateTimeOffset]::UtcNow.AddHours(24).ToUnixTimeMilliseconds()}
+            $index[$key]=$result;Write-TrainerJson $indexPath $index
+            return
+        }
         if (-not $local) {
             $legacy = Find-LocalTrainer @((Join-Path $CacheRoot 'installed')) $aliases $database
             if ($legacy -and $legacy.origin -eq 'ymcc_fling_official') {
@@ -892,7 +987,24 @@ function Invoke-TrainerPrepare {
                 $ctFallback=[bool]$candidate
             }
             if (-not $candidate) {
-                $result = Send-TrainerProgress $context 'unavailable' '暂未找到名称明确匹配的后台下载资源' @{ retryAfter = [DateTimeOffset]::UtcNow.AddHours(24).ToUnixTimeMilliseconds() }
+                # A manager-only resource is not a public download URL. Never
+                # follow third-party links or substitute a similarly named game.
+                $aliasKeys=@($aliases|ForEach-Object{Get-TrainerNameKey $_})
+                $managed=@(Get-GcmCatalogRows $database 'gcm_trainers.json'|Where-Object{
+                    (Get-TrainerNameKey $_.game_name) -in $aliasKeys -and
+                    (Get-TrainerProperty $_ 'origin' '') -eq 'other' -and
+                    (Get-TrainerProperty $_ 'gcm_url' '') -match '^GCM/GCM Trainers/[^\\/:]+\.(zip|rar|7z|exe)$'
+                })
+                $details=@{retryAfter=[DateTimeOffset]::UtcNow.AddHours(24).ToUnixTimeMilliseconds()}
+                $notice='暂未找到名称明确匹配的后台下载资源'
+                if($managed.Count -eq 1){
+                    $details.code='gcm-install-required'
+                    $label=[string]$managed[0].game_name
+                    $author=[string](Get-TrainerProperty $managed[0] 'author' '')
+                    if($author -match '^[\p{L}\p{N}_ .-]{1,40}$'){$label+=' · '+$author}
+                    $notice='请在 GCM 安装「'+$label+'」后重试，此资源不支持自动下载'
+                }
+                $result=Send-TrainerProgress $context 'unavailable' $notice $details
                 $index[$key] = $result; Write-TrainerJson $indexPath $index
                 return
             }
@@ -923,7 +1035,7 @@ function Invoke-TrainerPrepare {
                 if(-not (Test-TrainerCt $package)){throw '下载内容不是有效 CT 表格，未安装'}
                 [IO.File]::Move($package,(Join-Path $payload 'Trainer.ct'))
             }elseif (Test-TrainerPe $package) { [IO.File]::Move($package, (Join-Path $payload 'Trainer.exe')) }
-            else { Expand-TrainerZip $package $payload $context }
+            else { Expand-TrainerPackage $package $payload $context }
             $launch = Get-TrainerLaunchFile $payload
             if($ctFallback){if(-not $launch -or -not (Test-TrainerCt $launch)){throw 'CT 表格安装内容核验失败'}}
             elseif (-not $launch -or [IO.Path]::GetExtension($launch) -ne '.exe' -or -not (Test-TrainerPe $launch)) { throw '下载内容未包含唯一且有效的独立修改器程序' }
@@ -956,6 +1068,9 @@ function Invoke-TrainerPrepare {
             }
         }
         $ready = @{ identity = $identity; libraryRoot = $libraryRoot; storageVersion = 2; state = 'ready'; gameName = $GameName; trainerGameName = $local.gameName; gcmResourceId = [string](Get-TrainerProperty (Read-TrainerJson (Join-Path $local.folder 'gcm_info.json') 65536) 'gcm_url' ''); trainerPath = $local.path; trainerFolder = $local.folder; origin = $local.origin; sha256 = $hash; downloaded = $downloadedNew; downloadOutcome = $(if($downloadedNew){'downloaded'}else{'reused-local'}); bytesDownloaded = [long]$context.DownloadBytes; checkedAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
+        if($editorId -and ($ready.gcmResourceId -cne $editorId -or $confirmed.editorResourceId -cne $editorId)){
+            throw 'GCM 角色编辑器资源已变化，请重新核对'
+        }
         # GCM remains the source of truth: rebuild inventory from its metadata.
         $record.trainers = @{}
         # Only unrelated inventory rows share optional catalog IDs for this rebuild.

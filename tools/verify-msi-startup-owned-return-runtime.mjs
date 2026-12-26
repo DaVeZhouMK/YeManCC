@@ -56,7 +56,7 @@ const sources = [
   'native/msi_owned_return_recovery.h',
   'native/msi_owned_return_off_endpoint.h',
   'native/virtual_controller_stop_runtime.h',
-  'native/virtual_output_status.h',
+  'native/virtual_output_status.h', 'native/sony_dual_surface.h',
   'native/msi_crash_recovery_journal.h',
   'native/xinput_identity_refresh_policy.h',
   'native/touch_haptic_dispatch.h',
@@ -197,7 +197,7 @@ for (const definition of [
 const terminalStub=test.match(/^static MsiClawCommandOutcome msiClawSwitchMode\(BYTE mode\) \{[\s\S]*?^\}/m);
 assert(terminalStub,'Missing owned terminal command boundary');
 replaceOnce(terminalStub[0],'');
-replaceOnce('#include "json.hpp"', '#include "json.hpp"\n#include "../native/virtual_output_status.h"');
+replaceOnce('#include "json.hpp"', '#include "json.hpp"\n#include "../native/virtual_output_status.h"\n#include "../native/sony_dual_surface.h"');
 replaceOnce('static msiRecovery::Record g_msiCrashRecord;','');
 replaceOnce('static bool g_msiCrashStoreInvalid = false;','');
 replaceOnce('static std::mutex g_msiCrashMx, g_gamepadReadMx, g_inputCaptureGamepadSnapshotMx;','static std::mutex g_gamepadReadMx, g_inputCaptureGamepadSnapshotMx;\n'+crashGlobals);

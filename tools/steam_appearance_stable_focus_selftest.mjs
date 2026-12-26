@@ -304,6 +304,30 @@ try{
    await page.emulateMedia({contrast:'more'});
    assert.equal(await page.locator('#card').evaluate(el=>getComputedStyle(el,'::before').borderWidth),'3px');
    await page.emulateMedia({contrast:'no-preference'});
+   // Steam Home clips the scaled scrollport, even with overflow visible
+   // on every caption descendant. Exercise that real ancestor and the
+   // absolute media offset; the zero-width label alone cannot detect this.
+   const gridClass=legacy?'basicgamecarousel_BasicGameCarousel_3MdH5':'eOVDqb2TKgI-';
+   const innerClass=legacy?'gamepadhomerecentgames_RecentGamesInnerContainer_282X0':'_4Lb5ZR7PF1g-';
+   await page.setContent(`<!doctype html><body class="BasicUI"><section class="${innerClass}"><div id="grid" class="ReactVirtualized__Grid ${gridClass}"><div class="ReactVirtualized__Grid__innerScrollContainer"><div class="${media} gpfocuswithin"><div id="cover"></div><div class="${wrapper}"><div class="${label}">${message}</div></div></div></div></div></section></body>`);
+   await page.addStyleTag({content:`body{margin:0;font-size:16px}body.BasicUI>section{position:absolute;top:120px}.ReactVirtualized__Grid{position:relative;box-sizing:border-box;overflow:auto hidden;padding:12px 2.8vw 16px}.ReactVirtualized__Grid__innerScrollContainer{position:relative;width:4097px;height:310px}.${media}{left:460px;width:240px;height:310px}#cover{height:258px}.${wrapper}{display:flex;height:52px;padding-top:14px}.${label}{display:flex;flex-grow:1;overflow:hidden}.${caption}{display:flex;flex-direction:column;white-space:nowrap}`});
+   await page.addStyleTag({content:selectedCss(packRoot)});
+   for(const size of [.5,.6,.7,.8,.9,1])for(const font of [18,26]){
+     const bounds=await page.evaluate(({size,font,caption})=>{
+       const root=document.documentElement.style;
+       root.setProperty('--scale-value',String(size));
+       root.setProperty('--met-game-carousel-font-size',font+'px');
+       root.setProperty('--met-game-carousel-font-height',font===18?'-3.5em':'-4.5em');
+       const grid=document.getElementById('grid'),clip=grid.getBoundingClientRect();
+       const text=grid.querySelector('.'+caption),cover=document.getElementById('cover').getBoundingClientRect();
+       const originalTop=grid.parentElement.getBoundingClientRect().top-16+grid.offsetHeight*(1-size)/2+(12+2.8*16)*size;
+       return {clip:clip.top,caption:text.getBoundingClientRect().top,title:text.firstChild.getBoundingClientRect().top,
+         time:text.lastChild.getBoundingClientRect().bottom,cover:cover.top,originalTop,scroll:grid.scrollWidth>grid.clientWidth};
+     },{size,font,caption});
+     assert(bounds.caption>=bounds.clip&&bounds.title>=bounds.caption&&bounds.time<bounds.cover&&
+       Math.abs(bounds.cover-bounds.originalTop)<1&&bounds.scroll,JSON.stringify({legacy,size,font,bounds}));
+   }
+   cases.push('Home '+(legacy?'legacy':'current')+': full title and time inside clipped Steam scrollport without moving cards');
    cases.push('Home '+(legacy?'legacy':'current')+': borderless ice caption and cover, 46% base, three scales, library focus unchanged');
  }
  await page.setContent('<body></body>');

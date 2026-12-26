@@ -55,8 +55,30 @@ function runColdCases({output,execute,selection,directory,receipt,finish,stateRo
     const negative=execute('cold-false-pending-negative',path.join(directory,'Fixture.exe'),['baseline-hostlive',path.join(stateRoot,'s1')],directory,30000);
     assert.equal(negative.status,23,'Original false-pending counterexample must fail semantically');
     assert.deepEqual([...(negative.stdout??'').matchAll(/^FAIL (.+)$/gm)].map(match=>match[1].trim()),['empty-schema2-host-live-must-not-create-pending']);
+    // Separate from the fixed historical GPD set. Reuse the same inert
+    // binary, but never reuse a writer directory or its previous receipts.
+    const ally=execute('cold-ally-x',path.join(directory,'Fixture.exe'),['candidate-ally-x',path.join(stateRoot,'s2')],directory,30000);
+    assert.equal(ally.status,0,'RC72LA cold return: '+path.join(output,'cold-ally-x.log'));
+    const legacyCases=['end-session','abnormal','no-cli','old-returned','wrong-birth','no-issued','foreign-ledger',
+        'revision-changed','unrelated-leaf','already-modern','no-end','live-owner','dirty-tail','wrong-port','inverse',
+        'unknown-ancestry','foreign-root-hide','target-present','held-writer','late-leaf','retry-unhide','lost-ack','sleep-gap','visible-again','retry-budget'];
+    const allyNames=run=>{
+        assert.match(run.stdout,/RESULT legacyAllyCases=25 checks=41 failed=0/);
+        const names=[...run.stdout.matchAll(/^CASE (.+)$/gm)].map(match=>match[1].trim());
+        assert.deepEqual(names.slice(25),legacyCases);
+        return names.slice(0,25);
+    };
+    const allyCases=allyNames(ally);
+    assert.deepEqual(allyCases,['wrong-root','root-key','other-key','second-key','legacy','refresh','gpd-key',
+        'prehidden','reserved','issued','already-clear','live','writer-busy','fail-unhide','fail-readback',
+        'intent-changed','power-changed','wrong-board','gpd-board','sd-start','mismatch','wrong-history','record-locked','session-locked','boot-hold']);
+    assert.match(ally.stdout,/RESULT allyXCases=25 checks=102 failed=0/);
+    const xbox=execute('cold-xbox-ally-x',path.join(directory,'Fixture.exe'),['candidate-xbox-ally-x',path.join(stateRoot,'s3')],directory,30000);
+    assert.equal(xbox.status,0,'RC73XA cold return: '+path.join(output,'cold-xbox-ally-x.log'));
+    assert.deepEqual(allyNames(xbox),allyCases);
+    assert.match(xbox.stdout,/RESULT allyXCases=25 checks=102 failed=0/);
     const sourceCopyCleanup=finish();
-    const result={passed:true,cases,checks:Number(summary[2]),negative:{expectedExit:23,actualExit:negative.status,assertion:'empty-schema2-host-live-must-not-create-pending'},
+    const result={passed:true,cases,checks:Number(summary[2]),allyX:{cases:allyCases,checks:102},xboxAllyX:{cases:allyCases,checks:102},legacyAlly:{cases:legacyCases,checksPerBoard:41,boards:['RC72LA','RC73XA']},negative:{expectedExit:23,actualExit:negative.status,assertion:'empty-schema2-host-live-must-not-create-pending'},
         ...receipt,sourcePins:receipt.sourcePins.map(row=>({...row,path:path.relative(receipt.sourceSnapshot,row.path)})),sourceCopyCleanup};
     fs.writeFileSync(path.join(output,'cold-result.json'),JSON.stringify(result,null,2)+'\n',{flag:'wx'});
     return result;

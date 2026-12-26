@@ -106,9 +106,9 @@
     },
     {
       "path": "Art Hero/shared.css",
-      "sha256": "ad161ff05fb6c3c09cadb8c4c094bc91fbe54d043fa1e1ac0411576ccfcc7ebb",
-      "bytes": 7253,
-      "contentProperty": "--ymcc-content-79803f53b1b4c084"
+      "sha256": "c15a28c0ce765197c21066c690bdaecc7f253cf1a48d19facb34ec3890a7700e",
+      "bytes": 7816,
+      "contentProperty": "--ymcc-content-b76ce4fcef8dda2b"
     },
     {
       "path": "Art Hero/StandardBG.css",

@@ -520,6 +520,17 @@ export async function runInputReceiptCases({test,out,runtimeBundle}){
    };
    await send('100',2);assert.equal(result(q).modules.performance.state,'waiting');
    await send('200',1);assert.equal(result(q).modules.performance.state,'waiting');
+   // The active game can change before any replacement performance event arrives.
+   const game=q.state.policyGame;
+   for(const replacement of [null,{...game,processCreated:'201'},{...game,identityGeneration:3}]){
+    let reached=false;
+    q.hooks.inputReceiptCommit=()=>{reached=true;q.state.policyGame=replacement;};
+    try{
+     await send('200',2);
+     assert(reached,'old game must reach commit before handoff');
+     assert.equal(result(q).modules.performance.state,'waiting','retired game confirmed the global boot receipt');
+    }finally{delete q.hooks.inputReceiptCommit;q.state.policyGame=game;}
+   }
    for(const withContext of [true,false]){
     let releaseGlobal;
     const pauseGlobal=new Promise(resolve=>releaseGlobal=resolve);
@@ -577,9 +588,91 @@ export async function runInputReceiptCases({test,out,runtimeBundle}){
    await settle();
    assert.equal(result(q).modules.performance.state,'active','older revision cannot retire the new claim during its read');
    assert.deepEqual(committed,['successor-claim','third-claim']);
+   // Native already committed: do not undo disk or broadcast the retired receipt.
+   result(q).modules.performance.state='waiting';
+   let publications=0,afterCommit=0;
+   const published=()=>publications++;
+   window.addEventListener('boot-mode:changed',published);
+   q.hooks.scopedInputReceiptAfterCommit=()=>{afterCommit++;q.state.policyGame=null;};
+   try{
+    await send('200',2);
+    assert.equal(afterCommit,1);
+    assert.equal(result(q).modules.performance.state,'active');
+    assert.equal(publications,0,'a retired game must not publish a stale success');
+   }finally{window.removeEventListener('boot-mode:changed',published);}
   }finally{stop();}
  });
  await test('performance receipt survives a rejected old commit after public Ready',async()=>{
+  const {createPerformanceMemoryFixture}=await import('../fixtures/performance_memory_fixture.mjs');
+  for(const side of ['ac','dc'])for(const mode of ['manual','auto']){
+   const ports={},f=createPerformanceMemoryFixture({side,mode,ports}),proofs=[];
+   ports.afterTdpWrite=()=>{f.sourceMode.value=side==='ac'?'dc':'ac';f.sourceMode.value=side;};
+   const stop=f.schedule.onContinuousPerformanceApplied(signature=>proofs.push(signature));
+   try{
+    await assert.rejects(f.schedule.restorePerformanceScheduleIfConfigured(side,{withReceipt:true,restoreRemembered:true}),
+      err=>err instanceof f.schedule.SkipApplyError,side+' '+mode+' must retire the initial restore');
+    assert.equal(f.hardwareWrites.filter(r=>r.kind==='tdp').length,1);
+    assert.equal(proofs.length,0);
+    delete ports.afterTdpWrite;
+    const fresh=await f.schedule.restorePerformanceScheduleIfConfigured(side,{withReceipt:true,restoreRemembered:true});
+    assert.equal(fresh.applied,true);
+    assert.equal(proofs.length,1);
+   }finally{stop();}
+  }
+  for(const side of ['ac','dc'])for(const edge of ['same','before','during','unknown']){
+   const ports={beforeTdpWrite:()=>{throw Error('fixture: TDP readback mismatch')}};
+   const f=createPerformanceMemoryFixture({side,ports});
+   const proofs=[];
+   const stop=f.schedule.onContinuousPerformanceApplied(signature=>proofs.push(signature));
+   const change=()=>{
+    f.sourceMode.value=edge==='unknown'?null:side==='ac'?'dc':'ac';
+    f.sourceMode.value=side;
+   };
+   try{
+    const partial=await f.schedule.restorePerformanceScheduleIfConfigured(side,{withReceipt:true,restoreRemembered:true});
+    assert.equal(partial.application.cpu,'applied');
+    assert.equal(partial.application.tdp.ok,false);
+    assert.equal(proofs.length,0);
+    delete ports.beforeTdpWrite;
+    if(edge==='before')change();
+    if(edge==='during'||edge==='unknown')ports.afterTdpWrite=change;
+    const start=f.hardwareWrites.length;
+    const confirmed=await f.reconcileResidentTdp();
+    assert.equal(proofs.length,Number(edge==='same'),side+' '+edge+' mixed CPU and TDP from different power intervals');
+    assert.equal(confirmed,edge==='same'||edge==='before',side+' '+edge+' stale TDP ACK');
+    assert.deepEqual(f.hardwareWrites.slice(start).map(row=>row.kind),['tdp']);
+   }finally{stop();}
+  }
+  for(const side of ['ac','dc']){
+   const f=createPerformanceMemoryFixture({side});
+   const proofs=[];
+   const unwatch=f.schedule.onContinuousPerformanceApplied((signature,_context,permit)=>proofs.push({signature,permit}));
+   try{
+    await f.schedule.restorePerformanceScheduleIfConfigured(side,{withReceipt:true,restoreRemembered:true});
+    assert.equal(proofs.length,1,side+' missing original performance receipt');
+    const {signature,permit}=proofs[0];
+    assert.equal(JSON.parse(signature)[2],side);
+    assert.equal(permit.current(),true);
+    const writes=f.hardwareWrites.length;
+    const same=await f.schedule.restorePerformanceScheduleIfConfigured(side,{withReceipt:true,restoreRemembered:true});
+    assert.equal(same.reusedCompletedIntent,true,'same supply should reuse a completed intent');
+    assert.equal(proofs.length,1);
+    f.sourceMode.value=side==='ac'?'dc':'ac';
+    assert.equal(permit.current(),false,side+' receipt survived a source change');
+    f.sourceMode.value=side;
+    assert.equal(f.hardwareWrites.length,writes);
+    assert.equal(permit.current(),false,side+' old receipt revived after a round trip');
+    await f.schedule.restorePerformanceScheduleIfConfigured(side,{withReceipt:true,restoreRemembered:true});
+    assert.equal(proofs.length,2);
+    const fresh=proofs[1].permit;
+    f.sourceMode.value=side;
+    assert.equal(fresh.current(),true,'unchanged source retires a fresh receipt');
+    f.sourceMode.value=null;
+    assert.equal(fresh.current(),false);
+    f.sourceMode.value=side;
+    assert.equal(fresh.current(),false,'unknown interval revived an old receipt');
+   }finally{unwatch();}
+  }
   const a=await runtimeBundle(out),q=a.ports;q.state.performanceOwnership='none';
   const startup=await start(a,'global');
   assert.equal(startup.modules.performance.state,'waiting');

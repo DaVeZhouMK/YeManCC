@@ -1220,6 +1220,7 @@ const shortLabels:Partial<Record<HudMetricId,string>>={cpuCores:'核心负载图
  <div class="pair poll" :class="{offline:hwLink===false}"><label>监控刷新率<Dropdown :model-value="hwPeriodOverride || !hwSettings ? 'custom' : hwSettings.preset" :options="hwOptions" aria-label="监控刷新率" width="100%" :disabled="loading||busy||hwPending||!hwLink" :retry-current="retryHwPreset" :commit="chooseHwPreset"/></label>
  <label class="monitor-hw-saving">监控节能<button class="eco" type="button" aria-label="监控节能" data-key-feedback-own-cue :aria-pressed="hwSaving??undefined" :disabled="!hwLink||templateControlsDisabled||hwPending" @click="ecoClick"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 18C-1 6 14 8 20 3c1 13-5 19-15 15ZM3 21l11-10"/></svg>{{hwLink===false?'已关闭':hwPending?'读取中':hwSaving===null?'重新检测':hwSaving?'已开启':'已关闭'}}</button></label></div>
  <small v-if="hwFeedback||failed" role="alert">{{hwFeedback||status}}</small>
+ <small v-else-if="hwLink && hwMonitorInputDrift" role="status">HW 采集配置未确认。重新选择监控刷新率可应用纯硬件模式，期间会重启 HWiNFO。</small>
  <small v-else-if="hwSavingHint" role="status">{{hwSavingHint}}</small>
  <div v-if="hwLink&&hwSavingAvailable&&hwSaving===null&&!hwPending" class="pair monitor-hw-actions"><button v-for="v in [true,false]" class="action-btn" data-key-feedback-own-cue :disabled="templateControlsDisabled" @click="chooseHwSaving(v,captureKeyFeedbackAction($event,v?'ToggleOn':'ToggleOff')??(()=>{}))">{{v?'开启节能':'关闭节能'}}</button></div>
  <div class="pair cpu-alerts">

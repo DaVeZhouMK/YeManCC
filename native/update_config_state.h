@@ -15,6 +15,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 namespace ymcc::updateconfig {
 using Json=nlohmann::json;
 enum class Kind { missing,ready,damaged,unsupported,unavailable };
@@ -270,8 +271,10 @@ inline Json exportInstallTrace(const Image& image,const Json& journal) {
         }
         if (!reasons.empty()) out["deckyIssueKinds"]=std::move(reasons);
     }
+    if (out.contains("issues") && out["issues"].contains("stop-residents") && out["issues"]["stop-residents"]!=0)
+        label("residentStopKindV1",{"identity-unconfirmed","exit-timeout","unclassified"});
     if (row["outcome"]=="failed") {
-        if (!label("errorKind",{"step-failed","parent-exit-unconfirmed","startup-launch","startup-exited","handshake-timeout","handshake-check"})||
+        if (!label("errorKind",{"step-failed","parent-exit-unconfirmed","startup-launch","startup-exited","handshake-timeout","handshake-check","core-changed-during-startup"})||
             !row.contains("immutableRepairPending")||!row["immutableRepairPending"].is_boolean()) return status("damaged");
         out["immutableRepairPending"]=row["immutableRepairPending"];
         for (const auto* key:{"exitCode","hresult","win32Code"}) if (row.contains(key)) {
@@ -289,6 +292,31 @@ inline Json exportInstallTrace(const Image& image,const Json& journal) {
         journal["authorizedAt"]!=row["authorizedAt"]||
         !std::equal(a.begin(),a.end(),b.begin(),b.end(),[](unsigned char x,unsigned char y){return std::tolower(x)==std::tolower(y);}))
         return status("superseded");
+    // Diagnostic hints only after matching the protected transaction. Unknown
+    // or malformed optional fields never suppress a valid legacy receipt.
+    if (auto it=row.find("upgradeV1"); it!=row.end() && it->is_object()) {
+        const auto& hint=*it;
+        Json view=Json::object();
+        const auto stringAt=[&](const char* key,std::size_t limit)->std::string_view {
+            const auto value=hint.find(key);
+            if(value==hint.end() || !text(*value,limit))return {};
+            return value->get_ref<const std::string&>();
+        };
+        const auto from=stringAt("sourceVersion",32);
+        if(version(std::string(from)))view["sourceVersion"]=std::string(from);
+        const auto mark=stringAt("sourceBuild",12);
+        if(mark.size()==12 && mark.find_first_not_of("0123456789abcdef")==std::string_view::npos)
+            view["sourceBuild"]=std::string(mark);
+        const auto reader=stringAt("reader",8);
+        const auto reason=stringAt("reason",32);
+        if((reader=="tar" && reason=="tar") || (reader=="unicode" &&
+           (reason=="tool-unavailable" || reason=="list-deadline" || reason=="names-unavailable" ||
+            reason=="ambiguous-name" || reason=="type-deadline" || reason=="types-unavailable" || reason=="extract-fallback"))){
+            view["reader"]=std::string(reader);view["reason"]=std::string(reason);
+        }
+        if(hint.contains("archiveMs") && integer(hint["archiveMs"],120000))view["archiveMs"]=hint["archiveMs"];
+        if(!view.empty())out["upgradeV1"]=std::move(view);
+    }
     out["version"]=row["version"];
     out["updatedAt"]=row["updatedAt"];
     return out;

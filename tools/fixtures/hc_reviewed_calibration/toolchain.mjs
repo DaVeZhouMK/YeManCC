@@ -88,7 +88,13 @@ export async function withCalibrationRun(workspace,temporary,run,canRetire=()=>t
      const prior=fs.readdirSync(parent).find(name=>/^lc-[a-z0-9]{6}$/i.test(name));
      if(prior)throw Error('FIXTURE_STORAGE_PENDING_SCRATCH: '+path.join(parent,prior));
    }
-   const out=fs.mkdtempSync(path.join(parent,'lc-'));
+   // Six letters also trigger the legacy pending-scratch guard. Never adopt a prior slot.
+   const out=path.join(parent,'lc-single');
+   try {fs.mkdirSync(out);}
+   catch(cause){
+     if(cause.code==='EEXIST')throw Error('FIXTURE_STORAGE_PENDING_SCRATCH: '+out,{cause});
+     throw cause;
+   }
    const identity=fs.lstatSync(out,{bigint:true});
    let attempted=false;
    const retire=()=>{

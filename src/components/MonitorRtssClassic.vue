@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import MonitorBatteryPlug from './MonitorBatteryPlug.vue';
 import { computed } from 'vue';
+import MonitorWaveScroll from './MonitorWaveScroll.vue';
 import { instrumentCopy, type InstrumentLanguage } from '@/bridge/monitorHudInstruments';
 import { hudFontFamily, hudPercentValue, hudValue, type HudData, type HudMetricId } from '@/bridge/monitorHudModel';
 import { coreTileUsage } from '@/bridge/monitorCoreTiles';
 
-const props=defineProps<{language?:InstrumentLanguage;backdrop?:number;data:HudData; fpsValid:boolean; losslessFps:boolean; paths:readonly string[]; scale:number}>();
+const props=defineProps<{held?:{fps:string;low:string};language?:InstrumentLanguage;backdrop?:number;data:HudData; fpsValid:boolean; losslessFps:boolean; paths:readonly string[]; ticks?:string; scale:number}>();
 const lang=computed(()=>props.language??'en');
 const copy=computed(()=>instrumentCopy[lang.value]);
 const jp=computed(()=>lang.value==='ja');
@@ -43,7 +44,9 @@ const power=computed(()=>discrete.value
   : reading('cpuPower','W'));
 const extra=computed(()=>discrete.value?54:0);
 const showBattery=computed(()=>battery.value!==null||number('batteryPower')!==null||number('batteryTime')!==null);
-const width=computed(()=>(showBattery.value?1068:950)+extra.value);
+// Keep Low and FPS out of the plotting area.
+const plotExtra=104;
+const width=computed(()=>(showBattery.value?1068:950)+extra.value+plotExtra);
 const batteryColor=computed(()=>battery.value===null?'#aab4bf':battery.value<15?'#ff5b63':battery.value<30?'#f2c35a':'#57dc94');
 const plugged=computed(()=>props.data.batteryPlugged===true && battery.value!==null);
 const batteryLabel=computed(()=>{
@@ -62,18 +65,23 @@ const batteryLabel=computed(()=>{
     stroke="#111" stroke-width="2.2" stroke-linejoin="round" paint-order="stroke fill">
     <rect :width="width" height="36" fill="black" :fill-opacity="backdrop??(40/255)" stroke="none"/>
     <g fill="#aaa" font-size="23" stroke-width="1.2" opacity=".7">
-      <text v-for="x in [123,249,374,494,630,739,847]" :key="x" :x="x===123?x:x+extra" y="24" text-anchor="middle">|</text>
+      <text v-for="x in [123,249,374,494,630,739,847]" :key="x" :x="plotExtra+x+(x===123?0:extra)" y="24" text-anchor="middle">|</text>
     </g>
-    <g data-hud-metric="fps" :data-fps-state="fpsValid?'live':'unknown'">
-      <svg data-hud-metric="frametimeGraph" x="12" y="0" width="101" height="36" viewBox="0 0 240 40" preserveAspectRatio="none">
-        <polyline v-for="(path,i) in paths" :key="i" :points="path" stroke="white" stroke-opacity=".65" stroke-width="1" vector-effect="non-scaling-stroke" fill="none"/>
-      </svg>
-      <text x="12" y="21" fill="#bd4848" :font-size="jp?13:losslessFps?16:22" :textLength="losslessFps||jp?51:undefined" lengthAdjust="spacingAndGlyphs" v-text="losslessFps?copy.generated:copy.fps"/>
-      <text x="69" y="21" :font-size="Number(data.values.fps)>=100?20:23">{{ fpsValid?hudValue(data,'fps'):'—' }}</text>
-      <g opacity=".48" font-size="10" stroke-width="1" data-hud-metric="fps1">
-        <text x="16" y="33" v-text="classic.low"/><text x="75" y="33">{{ fpsValid?hudValue(data,'fps1'):'' }}</text>
+    <g data-hud-metric="fps" :data-fps-state="fpsValid?'live':held?'held':'unknown'">
+      <text x="12" y="17" fill="#e45a53" :font-size="jp?12:losslessFps?14:19" :textLength="losslessFps||jp?47:undefined" lengthAdjust="spacingAndGlyphs" v-text="losslessFps?copy.generated:copy.fps"/>
+      <text x="111" y="17" text-anchor="end" :font-size="Number(held?.fps??data.values.fps)>=100?17:19">{{ fpsValid?hudValue(data,'fps'):held?.fps??'—' }}</text>
+      <g font-size="13" stroke-width="1.3" data-hud-metric="fps1">
+        <text x="122" y="16" fill="#b0b4bc" v-text="classic.low"/><text x="216" y="16" text-anchor="end">{{ fpsValid?hudValue(data,'fps1'):held?.low??'—' }}</text>
       </g>
+      <svg data-hud-metric="frametimeGraph" x="12" y="19" width="204" height="16" viewBox="0 0 240 40" preserveAspectRatio="none" overflow="hidden">
+        <path v-if="!paths.length" d="M0 20H240" stroke="#f0f4fa" opacity=".35" stroke-dasharray="3 5" vector-effect="non-scaling-stroke"/>
+        <MonitorWaveScroll :data="data" :enabled="!held && !!paths.length">
+        <polyline v-for="(path,i) in paths" :key="i" :points="path" stroke="#f0f4fa" stroke-width="1" stroke-linejoin="round" vector-effect="non-scaling-stroke" fill="none"/>
+        <path v-if="ticks" :d="ticks" stroke="#ffb660" stroke-width="1" fill="none" vector-effect="non-scaling-stroke"/>
+        </MonitorWaveScroll>
+      </svg>
     </g>
+    <g :transform="`translate(${plotExtra} 0)`">
     <text x="130" y="24" fill="#bb6500" :font-size="jp?15:19" v-text="copy.tdpLimit"/>
     <text x="180" y="25" :font-size="discrete?(power.length>7?17:20):(power.length>3?19:23)" data-hud-metric="cpuPower">{{ power }}</text>
     <g :transform="`translate(${extra} 0)`">
@@ -118,6 +126,7 @@ const batteryLabel=computed(()=>{
         </g>
       </template>
       <text v-else x="899" y="24" font-size="17" text-anchor="middle">{{ hudValue(data,'clock') }}</text>
+    </g>
     </g>
   </svg>
 </template>

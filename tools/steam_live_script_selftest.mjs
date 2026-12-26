@@ -176,7 +176,9 @@ if (caseFilter === 'api-descriptors') {
     const inspect=branch.indexOf("if (request.operation === 'menu.inspect')");
     const call=branch.indexOf("returnMenuGameToRunning(receiver,menuTarget)");
     const button=branch.indexOf("const dispatched=heldRoute?Reflect.apply(button,w,[]):w[handler]()");
-    assert(branch.includes("const heldRoute=strictGame||strictMain;"));
+    assert(branch.includes("const homeEdge=request.homeOverlayEdge!==undefined;"));
+    assert(branch.includes("if(homeEdge&&(request.operation!=='menu.button'||request.menu!=='main'||!request.menuGame||route!==undefined))"));
+    assert(branch.includes("const heldRoute=strictGame||strictMain||homeEdge;"));
     assert(inspect>=0&&call>inspect&&button>call);
     assert(branch.slice(call-100,call).includes("request.operation==='menu.button'&&request.menu==='quick-access'"));
     assert.equal(source.split("returnMenuGameToRunning(receiver,menuTarget)").length,2);

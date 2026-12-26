@@ -11,12 +11,21 @@ from pathlib import Path
 import re
 from zipfile import ZipFile
 
-from ai_log_reader import (virtual_repeat_kind, VIRTUAL_FRAME_FILES, VIRTUAL_EVENT_FILES, dedicated_periodic_frame, frame_snapshot_kind, FAN_POWER_ENVELOPE_EVENTS, FAN_RUNTIME_ENVELOPE_DEFAULTS, MAX_MEMBERS, ZIP_READ_ERRORS,
+from ai_log_reader import (NEPTUNE_CAPTURE_FILES, NEPTUNE_NO_SNAPSHOT_REASONS, gyro_route_conflict, capture_volume_key, capture_volume_add, capture_physical_volume,
+                           mouse_backend_defaults_projection, mouse_empty_foreground_projection, mouse_isolation_snapshot, mouse_observer_identity,
+                           virtual_repeat_kind, VIRTUAL_FRAME_FILES, VIRTUAL_EVENT_FILES, dedicated_periodic_frame, frame_snapshot_kind, FAN_POWER_ENVELOPE_EVENTS, FAN_RUNTIME_ENVELOPE_DEFAULTS, MAX_MEMBERS, ZIP_READ_ERRORS,
                            _reader_manifest_export_operation, _reported_writer_bucket, canonical_name,
                            neptune_pair_gate, neptune_processor_path, neptune_status_shape, gyro_host_binding, motion_trigger_gate, motion_trigger_observation,
                            common_hid_read_encoding_state, evidence_json_loads, fan_runtime_envelope_projection,
                            export_operation_record, virtual_journal_writer_copies, virtual_step_producer_copies)
 from log_lane_audit import (COLD_RETURN_COPY_STAGES, FAN_WAKE_CURVE_RECEIPT, FAN_WAKE_CURVE_ROOT_MEMBER,
+                            SENSOR_RETIREMENT_EVENTS, native_sensor_retirement_record,
+                            gyro_power_observation_record, native_finite_outcome_record,
+                            mouse_mode_context_freshness, mouse_mode_context_projection, mouse_pending_request_projection,
+                            mouse_exit_release_outcome,
+                            mouse_shortcut_submit_projection, mouse_shortcut_cancel_projection,
+                            mouse_mode_cycle_projection, mouse_shortcut_receipt_state,
+                            mouse_legacy_hold_reset_projection, mouse_legacy_route_blocked_projection,
                             NATIVE_DETAIL_ROOT_MEMBER, NATIVE_LOW_ROOT_MEMBER,
                             SNAPSHOT_WRITER_BOUNDARIES,
                             ForegroundRefreshAttemptVolume, archive_attempt_context_record, buffered_native_sink_evidence,
@@ -86,7 +95,7 @@ FOREGROUND_EVENTS = frozenset(('native-foreground-isolation', 'msi-native-foregr
 GPD_MOUSE_RETURN_PHASES = frozenset(('config-cycle-accepted', 'config-returned', 'restore-refresh-unverified'))
 GPD_MOUSE_RETURN_BLOCKERS = frozenset(('return-inventory-incomplete', 'return-no-admitted-target',
                                      'return-no-admitted-xusb', 'return-target-limit-exceeded'))
-FIELD_NATIVE_EVENTS = FOREGROUND_EVENTS | frozenset(('domain-log-gate', 'input-host-cold-return',
+FIELD_NATIVE_EVENTS = FOREGROUND_EVENTS | frozenset(('domain-log-gate', 'input-host-cold-return','oem-shortcut-edge-delivery','shortcut-frontend-button',
     'input-host-switch-execution', 'input-host-switch-verification', 'input-host-command-result',
     'input-host-late-hide-decision', 'hidhide-cli-writer', 'hidhide.unplugged-unhide',
     'display-topology-request-result', 'rtss-stop-request-result'))
@@ -337,18 +346,24 @@ def field_inventory_schema_valid(document, scope):
             isinstance(document.get('files'),list) and len(document['files'])<=4096)
 
 
-def _field_inventory_document(archive, name, scope, operation):
+def _field_inventory_document(archive, name, scope, operation, *, native_out=None):
     entries = [i for i in archive.infolist() if i.filename.casefold() == name]
     if len(entries) != 1 or entries[0].orig_filename != name:
         return None, dict(state='missing' if not entries else 'ambiguous')
     if entries[0].is_dir() or not 0 < entries[0].file_size <= 8 * 1024**2:
         return None, dict(state='invalid-member-size')
     try:
-        data = archive.read(entries[0])
+        from ai_log_reader import checked_zip_member_bytes
+        data = checked_zip_member_bytes(entries[0],archive.read(entries[0]))
         document = evidence_json_loads(data)
     except (ValueError, UnicodeError, RecursionError, NotImplementedError, *ZIP_READ_ERRORS):
         return None, dict(state='unreadable')
     binding = dict(sha256=hashlib.sha256(data).hexdigest(), bytes=len(data))
+    # A valid operation-bound build claim does not require a full file
+    # inventory. Never extend that narrower qualification to open counters.
+    if native_out is not None and name=='log-export-availability.json' and operation:
+        from log_lane_audit import running_native_record
+        native_out.update(running_native_record(document,operation))
     if not field_inventory_schema_valid(document, scope):
         return None, dict(state='unqualified-schema', **binding)
     if name == 'log-export-availability.json':
@@ -543,10 +558,9 @@ def _attach_open_counter(copy, name, size, buffers, openings):
         copy['sourceOpenCounterV1'] = _source_open_counter(name,buffers,openings[name])
 
 
-def _pair_open_receipts(archive, operation, side, results):
+def _pair_open_receipts(archive, operation, side, results, availability):
     # Reuse the open, hash-checked ZIP. No second pass over high-frequency data.
-    discovery, source = _field_inventory_document(archive, 'log-export-availability.json',
-        'discovery-before-snapshot-not-packed-byte-proof', operation)
+    discovery, source = availability
     staged, staging = _field_inventory_document(archive, 'log-export-snapshot.json', 'actual-staged-files', operation)
     buffers = field_virtual_buffer_evidence(discovery, source, operation, include_gyro=True)
     copies,openings=_checked_openings(archive.infolist(),[m['member'] for m in results],
@@ -928,14 +942,17 @@ def verified_zip_stream(path):
 def _frame_name_conflict(archive, name):
     # A case alias is not a second independent Windows rotation. Never use
     # the canonical spelling to select one member from a conflicting pair.
-    return ((DECKY_SIDEBAR_ROOT.fullmatch(name) or name in VIRTUAL_FRAME_FILES + VIRTUAL_EVENT_FILES or
+    return ((DECKY_SIDEBAR_ROOT.fullmatch(name) or NATIVE_LOW_ROOT_MEMBER.fullmatch(name) or
+             NATIVE_DETAIL_ROOT_MEMBER.fullmatch(name) or
+             name in VIRTUAL_FRAME_FILES + VIRTUAL_EVENT_FILES + NEPTUNE_CAPTURE_FILES or
              canonical_name(name) in ('virtual-gamepad-samples.log', 'gyro-motion-samples.log', 'gyro-motion.log'))
             and any(i.filename.casefold() == name and i.orig_filename != name for i in archive.infolist()))
 
 
 def measure_snapshot(path, members, *, include_fan_runtime_rotations=False, include_field_inventory=False,
-                     neptune_prefix_bytes=None, gyro_admission_queue=None, previous_gyro_cut=None, processor_inputs=None,
-                     include_native_receipt_inventory=False, include_recovery_receipt_inventory=False,
+                     neptune_prefix_bytes=None, gyro_admission_queue=None, previous_gyro_cut=None, processor_inputs=None, edge_index=None, oem_index=None,
+                     include_native_receipt_inventory=False, include_recovery_receipt_inventory=False, mouse_stops=None,
+                     mouse_requests=None,
                      cost_capture_window=None, fan_receipt_window=None, virtual_local_window=None,
                      topology_local_window=None, rtss_local_window=None, tdp_local_window=None,
                      foreground_local_window=None, recovery_local_window=None):
@@ -999,7 +1016,8 @@ def measure_snapshot(path, members, *, include_fan_runtime_rotations=False, incl
                             (0<cut<len(data) and data[cut-1]!=10)):
                         raise ValueError('invalid Neptune prefix boundary')
                     view = _segment(data, 0, 0, digest, name, name, writer, snapshot_end=complete_end,
-                                    neptune_prefix=cut,gyro_admissions=admissions,processor_inputs=processor_inputs,
+                                    neptune_prefix=cut,gyro_admissions=admissions,processor_inputs=processor_inputs,edge_index=edge_index,oem_index=oem_index,mouse_stops=mouse_stops,
+                                    mouse_requests=mouse_requests,
                                     export_start=int(operation["startedTickMs"]) if operation else None,
                                     cost_capture_window=cost_capture_window, fan_receipt_window=fan_receipt_window,
                                     virtual_local_window=virtual_local_window, topology_local_window=topology_local_window,
@@ -1059,6 +1077,9 @@ def measure_snapshot(path, members, *, include_fan_runtime_rotations=False, incl
             from ai_log_reader import gyro_cross_queue_conflict
             if conflict:=gyro_cross_queue_conflict(previous_gyro_cut,digest,admissions.window.index):
                 result['gyroPreviousQueueConflictV1']=conflict
+        if (not boundary or boundary['state']=='compared') and 'gyroPreviousQueueConflictV1' not in result:
+            if intervals:=admissions.window.retained_intervals(summary,admissions.end):
+                result['gyroAdmissionIntervalsV1']=intervals
     if rotations is not None:
         result['fanRuntimeRotationSelectionV1'] = rotations
     if native_receipt_names is not None:
@@ -1101,21 +1122,82 @@ def measure(earlier, later, members, *, recover_first_rotation=False, compare_so
         if a_sha == b_sha or delta <= 0 or int(b_op['ordinal']) <= int(a_op['ordinal']):
             raise ValueError('exports are not distinct and in increasing operation order')
         if recover_first_rotation and any(re.search(r'\.[0-9]+$', name) or FAN_RUNTIME_ROTATION.fullmatch(name)
+                                          or (name in NEPTUNE_CAPTURE_FILES and name!='input-capture.jsonl')
                                           for name in members):
             raise ValueError('first rotation recovery requires active member names, not numbered volumes')
-        results = [_member(a, b, b_sha, name, writer, recover_first_rotation) for name in members]
+        inventories=[]
+        builds=[]
+        for archive,op in ((a,a_op),(b,b_op)):
+            build={}
+            inventory=_field_inventory_document(archive,'log-export-availability.json',
+                'discovery-before-snapshot-not-packed-byte-proof',op,native_out=build)
+            if compare_source_open:
+                inventories.append(inventory)
+            builds.append(build or dict(state=inventory[1]['state']))
+        old,new=(v.get('reportedCompiledMarker') for v in builds)
+        if old and new and old!=new:
+            raise ValueError('running-marker-conflict: reported export writer has different running markers')
+        comparison=dict(state='same-reported-marker' if old and new else 'unverified',
+                        earlier=builds[0],later=builds[1],wholeLoadedImageProven=False)
+        results = [_member(a,b,b_sha,name,writer,recover_first_rotation,
+                           int(b_op['startedTickMs']) if name in NEPTUNE_CAPTURE_FILES else None) for name in members]
         if compare_source_open:
-            left = _pair_open_receipts(a, a_op, 'earlier', results)
-            right = _pair_open_receipts(b, b_op, 'later', results)
+            left = _pair_open_receipts(a, a_op, 'earlier', results, inventories[0])
+            right = _pair_open_receipts(b, b_op, 'later', results, inventories[1])
             for row in results:
                 name = row['member']
                 row['sourceOpenComparisonV1'] = retained_open_comparison(row, [left.get(name), right.get(name)])
     return dict(schema=1, scope='retained byte deltas only; not a live write rate or proof of logging gate state',
                 earlier=dict(sha256=a_sha, reportedExport=a_op), later=dict(sha256=b_sha, reportedExport=b_op),
-                reportedExportStartDeltaMs=delta, members=results)
+                reportedExportStartDeltaMs=delta, runningMarkerComparisonV1=comparison, members=results)
 
 
-def _member(a, b, b_sha, name, writer, recover_first_rotation):
+def _capture_family_overlap(earlier,prior_size,current):
+    """Look for longer LF prefixes, never infer which rotation happened first."""
+    matches=[]
+    unavailable=[]
+    for name in NEPTUNE_CAPTURE_FILES:
+        if name=='input-capture.jsonl':
+            continue
+        entries=[i for i in earlier.infolist() if i.filename.casefold()==name]
+        if not entries:
+            continue
+        if len(entries)!=1 or entries[0].orig_filename!=name:
+            unavailable.append(name)
+            continue
+        entry=entries[0]
+        size=entry.file_size
+        if not prior_size<size<=len(current) or current[size-1]!=10:
+            continue
+        try:
+            with earlier.open(entry) as stream:
+                offset=0
+                while block:=stream.read(256*1024):
+                    if not current.startswith(block,offset):
+                        break
+                    offset+=len(block)
+                else:
+                    if offset==size:
+                        matches.append((size,name))
+                    else:
+                        unavailable.append(name)
+        except MEMBER_READ_ERRORS:
+            unavailable.append(name)
+    if not matches and not unavailable:
+        return None
+    view=dict(state='partial' if unavailable else 'matched',
+              scope='Subset of the same-name byte delta. Longest verified prior rotation prefix, not event novelty.')
+    if unavailable:
+        view['unverifiedMembers']=unavailable
+    if matches:
+        cut=max(n for n,_ in matches)
+        view.update(previousMembers=sorted(name for n,name in matches if n==cut),
+                    startByteOffset=cut,alreadyRetainedDeltaBytes=cut-prior_size,
+                    remainingBytes=len(current)-cut,remainingLines=current.count(b'\n',cut))
+    return view
+
+
+def _member(a, b, b_sha, name, writer, recover_first_rotation, export_start=None):
     result = dict(member=name)
     infos = [[item for item in z.infolist() if item.filename == name] for z in (a, b)]
     if any(len(items) > 1 for items in infos) or any(_frame_name_conflict(z,name) for z in (a,b)):
@@ -1138,7 +1220,7 @@ def _member(a, b, b_sha, name, writer, recover_first_rotation):
     if later_missing:
         x, = volumes
         result.update(earlierBytes=len(x), earlierSha256=hashlib.sha256(x).hexdigest())
-        return _first_rotation(a, b, b_sha, name, writer, x, None, result)
+        return _first_rotation(a, b, b_sha, name, writer, x, None, result,export_start)
     x, y = volumes
     result.update(earlierBytes=len(x), laterBytes=len(y), earlierSha256=hashlib.sha256(x).hexdigest(),
                   laterSha256=hashlib.sha256(y).hexdigest())
@@ -1154,12 +1236,14 @@ def _member(a, b, b_sha, name, writer, recover_first_rotation):
         if recover_first_rotation:
             if name == 'yeman-fan-host-runtime.log':
                 return _fan_numbered_rotation(a, b, b_sha, name, writer, x, y, result)
-            return _first_rotation(a, b, b_sha, name, writer, x, y, result)
+            return _first_rotation(a, b, b_sha, name, writer, x, y, result,export_start)
         return dict(result, state='not-an-established-prefix')
     if not x.endswith(b'\n') or not y.endswith(b'\n'):
         return dict(result, state='not-lf-bounded')
     result.update(_sample_prefix_overlap(x, name, name, writer))
-    return dict(result, state='exact-lf-prefix-delta', **_segment(y, len(x), x.count(b'\n'), b_sha, name, name, writer))
+    overlap=(_capture_family_overlap(a,len(x),y) if recover_first_rotation and name=='input-capture.jsonl' else None)
+    return dict(result, state='exact-lf-prefix-delta', **_segment(y,len(x),x.count(b'\n'),b_sha,name,name,
+                writer,export_start=export_start,capture_overlap=overlap))
 
 
 def _cost_compaction_suffix(earlier, later, digest, name, writer):
@@ -1244,12 +1328,12 @@ def _fan_numbered_rotation(a, b, digest, name, writer, earlier, active, result):
                 laterActive=_later_active_segment(active, name, writer, digest, overlap))
 
 
-def _later_active_segment(raw, name, writer, digest, overlaps):
+def _later_active_segment(raw, name, writer, digest, overlaps,export_start=None):
     if overlaps:
         return dict(state='active-member-overlap')
     if raw and not raw.endswith(b'\n'):
         return dict(state='active-member-not-lf-bounded')
-    active = _segment(raw, 0, 0, digest, name, name, writer)
+    active = _segment(raw, 0, 0, digest, name, name, writer,export_start=export_start)
     active.update(state='separate-later-active-member', retainedBytes=active.pop('deltaBytes'),
                   retainedLines=active.pop('deltaLines'))
     return active
@@ -1282,12 +1366,20 @@ def _sample_prefix_overlap(prefix, name, later_member, writer):
         scope='Exact earlier active prefix only. Other overlap and intervening writes unknown.'))
 
 
-def _first_rotation(a, b, b_sha, name, writer, x, y, result):
+def _first_rotation(a, b, b_sha, name, writer, x, y, result,export_start=None):
     rotated = name + '.1'
-    prior, current = ([i for i in z.infolist() if i.filename == rotated] for z in (a, b))
     unavailable = dict(result, state='missing-member' if y is None else 'not-an-established-prefix')
     if y is None:
         unavailable['laterActive'] = dict(state='active-member-missing')
+    if name=='input-capture.jsonl':
+        # Native uses .prev. Never choose between competing histories by
+        # whichever suffix happens to match the requested prefix.
+        candidates={i.filename.casefold() for z in (a,b) for i in z.infolist()
+                    if i.filename.casefold() in NEPTUNE_CAPTURE_FILES and i.filename.casefold()!=name}
+        if len(candidates)>1:
+            return dict(unavailable,rotationRecovery='ambiguous-member')
+        rotated=next(iter(candidates),name+'.prev')
+    prior, current = ([i for i in z.infolist() if i.filename == rotated] for z in (a, b))
     if len(prior) > 1 or len(current) > 1 or any(_frame_name_conflict(z,rotated) for z in (a,b)):
         return dict(unavailable, rotationRecovery='ambiguous-member')
     if not current:
@@ -1310,14 +1402,14 @@ def _first_rotation(a, b, b_sha, name, writer, x, y, result):
         if old_rotation and (old_rotation.startswith(x) or z.startswith(old_rotation)):
             return dict(unavailable, rotationRecovery='earlier-numbered-overlap-ambiguous')
     same_retained_content = bool(y and (y.startswith(z) or z.startswith(y) or (prior and y == old_rotation)))
-    active = (_later_active_segment(y, name, writer, b_sha, same_retained_content) if y is not None
+    active = (_later_active_segment(y, name, writer, b_sha, same_retained_content,export_start) if y is not None
               else unavailable['laterActive'])
     return dict(result, state='exact-prefix-in-first-rotation',
                 **_sample_prefix_overlap(x, name, rotated, writer),
-                rotationScope='Exact prior-active prefix in later .1; later active is reported separately, '
+                rotationScope=f'Exact prior-active prefix in later {rotated[len(name):]}; later active is reported separately, '
                               'not claimed new or contiguous. No combined delta or complete history claim.',
                 rotatedSuffix=dict(member=rotated, memberBytes=len(z), memberSha256=hashlib.sha256(z).hexdigest(),
-                                   startByteOffset=len(x), **_segment(z, len(x), x.count(b'\n'), b_sha, rotated, name, writer)),
+                                   startByteOffset=len(x), **_segment(z, len(x), x.count(b'\n'), b_sha, rotated, name, writer,export_start=export_start)),
                 laterActive=active)
 
 
@@ -1872,13 +1964,95 @@ def _observe_superseded(bins,row,bucket,current,b_sha,member,line,offset,raw):
                               nextReadMs=delay)
 
 
-def observe_decky_mode(mode_reads,row,writer,b_sha,member,line,offset,raw,*,export_start=None,superseded=None,retention=None):
+def _decky_menu_check(groups,row,bucket,current,sha,member,line,offset,raw):
+    scope=row.get('scope')
+    if scope not in ('steam-menu-completion','qam-open'):
+        return
+    allowed=('ymcc-quick-access','ymcc-steam-button') if scope=='steam-menu-completion' else ('open-or-legacy','probe-result')
+    source=row.get('source')
+    if not current or source not in allowed:
+        source='unqualified'
+    key=bucket,scope,source
+    if key not in groups:
+        groups[key]=dict(rows=0,bytes=0,outcomes=Counter(),first=dict(archiveSha256=sha,member=member,
+            archiveEntryOccurrence=0,line=line,byteOffset=offset,byteLength=len(raw),
+            rawLineSha256=hashlib.sha256(raw).hexdigest()))
+    group=groups[key]
+    group['rows']+=1
+    group['bytes']+=len(raw)
+    requested=row.get('connectionRequested')
+    attempted=row.get('attempted')
+    # Native can set the opening hint even when the runtime has not
+    # confirmed the menu. Healthy read reuse is a confirmed-close path.
+    hint=row.get('manualOpen')
+    if scope=='steam-menu-completion' or 'manualOpen' in row:
+        hints=group.setdefault('manualOpenHintV1',dict(states=Counter(),firstByState={}))
+        if 'manualOpen' not in row:
+            label='unreported'
+        elif scope!='steam-menu-completion' or source=='unqualified' or type(hint) is not bool:
+            label='invalid'
+        elif attempted is not True or (hint and row.get('readReusedHealthy') is True):
+            label='conflict'
+        else:
+            label='reported-true' if hint else 'reported-false'
+        hints['states'][label]+=1
+        if label not in hints['firstByState']:
+            hints['firstByState'][label]=dict(archiveSha256=sha,member=member,archiveEntryOccurrence=0,
+                line=line,byteOffset=offset,byteLength=len(raw),rawLineSha256=hashlib.sha256(raw).hexdigest())
+    if source=='unqualified' or type(attempted) is not bool or type(requested) is not bool:
+        outcome='unqualified'
+    elif not attempted:
+        outcome=('not-attempted' if scope=='qam-open' and not requested and 'readReusedHealthy' not in row
+                 else 'conflicting-attempt')
+    elif 'readReusedHealthy' in row:
+        wait=row.get('readSlotWaitMs')
+        # The observer returns {0, false, false, true} for this path.
+        outcome=('reported-healthy-reuse' if scope=='steam-menu-completion' and
+                 ('manualOpen' not in row or hint is False) and
+                 row['readReusedHealthy'] is True and not requested and type(wait) is int and wait==0
+                 and row.get('readCoalesced') is False and row.get('readInFlight') is False
+                 else 'conflicting-reuse')
+    else:
+        outcome='requested' if requested else 'not-requested'
+    group['outcomes'][outcome]+=1
+    # The observer reports window_.timeout(now), not elapsed time. Its
+    # healthy-reuse path supplies a sentinel zero with both flags false.
+    slots=group.setdefault('slotEligibilityV1',dict(states=Counter(),byFlags={}))
+    wait=row.get('readSlotWaitMs')
+    joined=row.get('readCoalesced')
+    active=row.get('readInFlight')
+    fields=('readSlotWaitMs','readCoalesced','readInFlight')
+    if outcome=='reported-healthy-reuse':
+        state='healthy-reuse'
+    elif outcome=='not-attempted' and any(k in row for k in fields):
+        state='conflicting-attempt'
+    elif outcome not in ('requested','not-requested'):
+        state=outcome
+    elif not any(k in row for k in fields):
+        state='unreported'
+    elif type(wait) is not int or not 0<=wait<=60000 or type(joined) is not bool or type(active) is not bool:
+        state='invalid'
+    else:
+        state='reported'
+        flags=('coalesced' if joined else 'not-coalesced')+('-in-flight' if active else '-idle')
+        sample=slots['byFlags'].setdefault(flags,dict(rows=0))
+        sample['rows']+=1
+        if wait>sample.get('maxMs',-1):
+            sample.update(maxMs=wait,maximum=dict(archiveSha256=sha,member=member,
+                archiveEntryOccurrence=0,line=line,byteOffset=offset,byteLength=len(raw),
+                rawLineSha256=hashlib.sha256(raw).hexdigest()))
+    slots['states'][state]+=1
+
+
+def observe_decky_mode(mode_reads,row,writer,b_sha,member,line,offset,raw,*,export_start=None,superseded=None,retention=None,menu_checks=None):
     # Native overwrites processPid on emission. pid, writerPid
     # and steamPid can all describe a payload subject instead.
     schema=row.get('diagnosticSchema')
     current=type(schema) is int and schema==2
     writer_bucket=(_reported_writer_bucket(row.get('processPid'),row.get('writerProcessCreation100ns'),writer)
                    if current else 'writer-unresolved')
+    if menu_checks is not None and row.get('event')=='connection-check':
+        _decky_menu_check(menu_checks,row,writer_bucket,current,b_sha,member,line,offset,raw)
     if retention is not None and 'loaderRetentionV1' in row:
         status=row['loaderRetentionV1']
         stage=row.get('bootstrapStage')
@@ -1931,7 +2105,7 @@ def observe_decky_mode(mode_reads,row,writer,b_sha,member,line,offset,raw,*,expo
     return writer_bucket
 
 
-def decky_mode_volume(mode_reads,superseded=None,retention=None):
+def decky_mode_volume(mode_reads,superseded=None,retention=None,menu_checks=None):
     result=dict(groups=[dict(reportedWriter=k[0],modeReadPath=k[1],**v)
         for k,v in sorted(mode_reads.items())],
         scope='Retained steam-mode-read records only. Zero elapsed is not a cache hit. Live path is not '
@@ -1940,6 +2114,13 @@ def decky_mode_volume(mode_reads,superseded=None,retention=None):
               'are not read outcomes. Extra slices extend one wait, not retries. Missing is unknown; '
               '60000 ms is capped. Maxima are per result within each group. Not all calls are '
               'logged; no rate, CPU, session or recovery inference.')
+    if menu_checks:
+        result['menuConnectionChecksV1']=dict(groups=[dict(reportedWriter=k[0],checkScope=k[1],source=k[2],**v)
+            for k,v in sorted(menu_checks.items())],
+            scope='Menu-related connection checks, not mode reads, button dispatches or menu visibility. '
+                  'manualOpen is an opening hint, not proof of recovery or a user-visible result. '
+                  'Slot milliseconds describe eligibility, not elapsed wait or latency. Idle means no read '
+                  'reported in flight. No request join by timestamp. Missing reuse flag is not proof of a fresh read.')
     if retention:
         result['loaderRetentionV1']=dict(groups=[dict(reportedWriter=k[0],stage=k[1],status=k[2],**v)
             for k,v in sorted(retention.items())],
@@ -1953,11 +2134,1078 @@ def decky_mode_volume(mode_reads,superseded=None,retention=None):
     return result
 
 
+_SHORTCUT_SUMMARIES=('post-or-fifo-full-original-input-retained','post-failed-live-sampling-retained',
+                     'message-receipt-capacity-refused-live-sampling-retained')
+_SHORTCUT_REFUSALS=('queued-power-generation-retired','queued-power-scope-retired',
+    'queued-configuration-revision-retired','queued-wmi-authority-replaced-keyboard-fallback',
+    'queued-source-or-rule-cancel','queued-controller-owner-or-return','queued-radial-owner-or-return',
+    'current-rule-source-not-primary','unknown-or-retired-message-receipt','power-range-retired',
+    'source-rule-recording-or-exit-cancel','keyboard-release-failed')
+
+
+def _steam_shortcut(groups,row,bucket,sha,member,line,offset,raw):
+    # FrontendButton and screen StandaloneAction have different numeric IDs.
+    button=row.get('button')
+    if type(button) is not int or button not in (1,5):
+        return
+    quick=button==5
+    key=bucket,'quick-access' if quick else 'main'
+    group=groups.setdefault(key,dict(rows=0,bytes=0,outcomes=Counter(),firstByOutcome={},
+                                     reportedTransition=Counter()))
+    group['rows']+=1
+    group['bytes']+=len(raw)
+    reason=row.get('reason')
+    pending='steam-qam-delivered-unconfirmed' if quick else 'steam-main-delivered-unconfirmed'
+    outcome='unqualified'
+    if 'phase' not in row and row.get('persistent') is False:
+        if row.get('signal')=='steam-native-button':
+            if row.get('ok') is True and row.get('keyDelivered') is True:
+                if reason=='steam-native-button-sent' and row.get('runtimeAccepted') is True:
+                    outcome='reported-runtime-accepted'
+                elif reason==pending and ('runtimeAccepted' not in row or row['runtimeAccepted'] is False):
+                    outcome='delivered-unconfirmed'
+            elif row.get('ok') is False:
+                if reason=='steam-menu-result-uncertain' and row.get('mutated') is True:
+                    outcome='result-uncertain'
+                elif reason=='steam-menu-unavailable' and row.get('mutated',False) is False:
+                    outcome='unavailable'
+        elif (row.get('ok') is False and reason in ('input-power-gate','action-queue-unavailable')
+              and not any(k in row for k in ('signal','keyDelivered','runtimeAccepted','menuStateChanged','mutated'))):
+            outcome=reason
+    group['outcomes'][outcome]+=1
+    if outcome not in group['firstByOutcome']:
+        group['firstByOutcome'][outcome]=dict(archiveSha256=sha,member=member,archiveEntryOccurrence=0,
+            line=line,byteOffset=offset,byteLength=len(raw),rawLineSha256=hashlib.sha256(raw).hexdigest())
+    if outcome=='reported-runtime-accepted':
+        before,after=row.get('menuBefore'),row.get('menuAfter')
+        target=2 if quick else 1
+        transition='unqualified'
+        if (row.get('menuStateChanged') is True and type(before) is int and type(after) is int
+                and before in (0,1,2) and after in (0,1,2) and before!=after):
+            if after==target:
+                transition='to-target'
+            elif before==target and after==0:
+                transition='from-target-to-closed'
+        group['reportedTransition'][transition]+=1
+
+
+class _WindowsReceiptRun:
+    """Bounded file-order witnesses, not a claim of uninterrupted hardware state."""
+    def __init__(self):
+        self.previous=None
+        self.longest={}
+        self.progress={}
+
+    @staticmethod
+    def _step(previous,current,previous_tick,current_tick):
+        if current<previous or current_tick<previous_tick:
+            return 'regression'
+        if current==previous:
+            return 'repeated' if current_tick==previous_tick else 'same-sequence-new-tick'
+        return 'advanced' if current_tick>previous_tick else 'advanced-tied-tick'
+
+    def observe(self,row,view,member,line,offset,raw,tick,region,relation,family):
+        ordinal=row.get('gyroStatusAdmissionV1')
+        fields=(view.get('bindingGeneration'),view.get('choiceGeneration'),row.get('gyroSeq'),row.get('accelSeq'))
+        if (type(ordinal) is not int or not 0<ordinal<2**53-1 or
+                type(row.get('writerEnvelopeSchema')) is not int or row['writerEnvelopeSchema']!=1 or
+                any(type(v) is not int or not 0<v<1<<64 for v in fields)):
+            return
+        receipts=(tick-row['gyroReceiptAgeMs'],tick-row['accelReceiptAgeMs'])
+        key=(region,relation,view['route'],family,fields,receipts)
+        ref=dict(member=member,line=line,byteOffset=offset,byteLength=len(raw),sampleTickMs=tick,
+                 admission=ordinal,rawLineSha256=hashlib.sha256(raw).hexdigest())
+        first=ref
+        if self.previous:
+            prior,last,start=self.previous
+            adjacent=(line==last['line']+1 and ordinal==last['admission']+1 and tick-last['sampleTickMs']>=1000
+                      and key[:4]==prior[:4] and fields[:2]==prior[4][:2])
+            if adjacent:
+                old,old_ticks=prior[4:]
+                steps=tuple(self._step(old[i+2],fields[i+2],old_ticks[i],receipts[i]) for i in (0,1))
+                group_key=key[:4]+steps
+                if group_key not in self.progress:
+                    self.progress[group_key]=dict(region=region,tickVsExportStart=relation,
+                        route=view['route'],sourceFamily=family,gyro=steps[0],accel=steps[1],pairs=0,
+                        first=dict(bindingGeneration=fields[0],choiceGeneration=fields[1],
+                            previous=dict(last,gyroSeq=old[2],accelSeq=old[3],
+                                          gyroReceiptTick=old_ticks[0],accelReceiptTick=old_ticks[1]),
+                            current=dict(ref,gyroSeq=fields[2],accelSeq=fields[3],
+                                         gyroReceiptTick=receipts[0],accelReceiptTick=receipts[1])))
+                self.progress[group_key]['pairs']+=1
+            if adjacent and key==prior:
+                first=start
+                span=tick-first['sampleTickMs']
+                bucket=key[:4]
+                if span>self.longest.get(bucket,{}).get('spanMs',0):
+                    self.longest[bucket]=dict(region=region,tickVsExportStart=relation,route=view['route'],sourceFamily=family,
+                        bindingGeneration=fields[0],choiceGeneration=fields[1],gyroSeq=fields[2],accelSeq=fields[3],
+                        gyroReceiptTick=receipts[0],accelReceiptTick=receipts[1],first=first,last=ref,
+                        rows=line-first['line']+1,spanMs=span)
+        self.previous=key,ref,first
+
+
+_GYRO_POWER_PHASES={
+    'gyro-power-start-current':'start','gyro-power-start-deferred':'start-deferred',
+    'gyro-power-command-queued':'queue','gyro-power-command-completed':'completion',
+    'gyro-power-command-rejected':'refusal','gyro-power-early-pause-completed':'early-pause',
+    'gyro-power-resume-deferred':'deferred'}
+
+
+_MOUSE_COMMANDS={
+    'mouse-mode-shortcut-submit':mouse_shortcut_submit_projection,
+    'mouse-mode-shortcut-cancel':mouse_shortcut_cancel_projection,
+    'mouse-mode-cycle-result':mouse_mode_cycle_projection,
+    'mouse-mode-legacy-hold-reset':mouse_legacy_hold_reset_projection,
+    'mouse-mode-legacy-route-blocked':mouse_legacy_route_blocked_projection}
+
+
+def _mouse_command_volume(groups,row,writer,digest,member,line,offset,raw,cut):
+    event=row['event']
+    value=_MOUSE_COMMANDS[event](row)
+    ref=dict(archiveSha256=digest,member=member,archiveEntryOccurrence=0,line=line,
+             byteOffset=offset,byteLength=len(raw),rawLineSha256=hashlib.sha256(raw).hexdigest())
+    outcome='unqualified'
+    if event=='mouse-mode-legacy-hold-reset':
+        outcome,state,times=value
+        if times:
+            ref.update(times)
+    elif event=='mouse-mode-legacy-route-blocked':
+        state='valid-required-fields' if value else 'invalid-required-fields'
+        if value:
+            outcome=value['reason']
+            ref['observedTickMs']=value['observedTickMs']
+    else:
+        state=mouse_shortcut_receipt_state(event,row,value)
+        if value is not None:
+            if event=='mouse-mode-shortcut-submit':
+                attempt,tick,accepted,route=value
+                outcome='queue-accepted' if accepted else 'queue-refused'
+                ref.update(shortcutAttempt=attempt,submitTickMs=tick,route=route)
+            elif event=='mouse-mode-shortcut-cancel':
+                attempt,tick,outcome=value
+                ref.update(shortcutAttempt=attempt,cancelTickMs=tick)
+            else:
+                outcome='cycle-admitted' if value['admitted'] else 'cycle-not-admitted'
+                for k in ('source','modeBefore','requestedMode','returnedMode','returnedSequence','ok','pending','superseded'):
+                    if k in value:
+                        ref[k]=value[k]
+                if state=='shortcut-attempt-key-usable':
+                    ref['shortcutAttempt']=value['shortcutAttempt']
+                if value['revisionEvidence']:
+                    ref['revisionEvidence']=value['revisionEvidence']
+    key=writer,'matched-prefix' if offset<cut else 'outside-prefix',event,state,outcome
+    cell=groups.setdefault(key,dict(rows=0,bytes=0,first=ref))
+    cell['rows']+=1
+    cell['bytes']+=len(raw)
+    if cell['rows']>1:
+        cell['last']=ref
+
+
+def _mouse_lifecycle_volume(groups,row,writer,digest,member,line,offset,raw,cut,mouse_stops):
+    event=row['event']
+    region='matched-prefix' if offset<cut else 'outside-prefix'
+    ref=dict(archiveSha256=digest,member=member,archiveEntryOccurrence=0,line=line,
+             byteOffset=offset,byteLength=len(raw),rawLineSha256=hashlib.sha256(raw).hexdigest())
+    if event=='mouse-mode-exit-release':
+        outcome=mouse_exit_release_outcome(row)
+    else:
+        action,owner,replayed=row.get('action'),row.get('owner'),row.get('replayed')
+        # VirtualTakeover::View::owner retains Owned and clears Stopped.
+        if (type(owner) is not int or not 0<owner<1<<64 or owner&3!=1
+                or row.get('busBlocking') is not False):
+            outcome='unqualified-handoff'
+        elif action=='virtual-work-deferred' and 'replayed' not in row:
+            outcome='virtual-work-deferred'
+            ref['owner']=owner
+        elif action=='backends-stopped' and type(replayed) is int and 0<=replayed<1<<64:
+            outcome='stopped-work-requeued' if replayed else 'stopped-no-requeue'
+            ref.update(owner=owner,replayed=replayed)
+        else:
+            outcome='unqualified-handoff'
+        if (mouse_stops is not None and writer=='export-writer' and action=='backends-stopped'
+                and (NATIVE_DETAIL_ROOT_MEMBER.fullmatch(member) or member.startswith('virtual-gamepad.log'))):
+            mouse_stops.observe(row,ref,region,outcome)
+    cell=groups.setdefault((writer,region,event,outcome),dict(rows=0,bytes=0,first=ref))
+    cell['rows']+=1
+    cell['bytes']+=len(raw)
+    if cell['rows']>1:
+        cell['last']=ref
+
+
+def _mouse_encoding_volume(cell,row,freshness,member,ref):
+    # The sink's cache routing predicate is weaker than the producer's
+    # eligibility check. Report both without rewriting the physical lane.
+    defaults=mouse_backend_defaults_projection(row)
+    empty=mouse_empty_foreground_projection(row)
+    marked='cachedWindowSample' in row
+    if not marked:
+        cache='unmarked'
+    elif freshness!='reported-cached-window-sample':
+        cache='invalid-marker-or-context'
+    elif (defaults or empty or ('pending' in row and row['pending'] is not False)
+          or ('superseded' in row and row['superseded'] is not False)):
+        cache='producer-conflict'
+    elif 'pending' not in row:
+        cache='pending-unreported'
+    else:
+        cache='eligible-shape'
+    detail=bool(NATIVE_DETAIL_ROOT_MEMBER.fullmatch(member))
+    lane=('cached-in-resident' if not detail and freshness=='reported-cached-window-sample' else
+          'fresh-in-detail' if detail and freshness=='reported-fresh-readback' else
+          'cache-in-detail' if detail and freshness=='reported-cached-window-sample' else
+          'fresh-in-resident' if not detail and freshness=='reported-fresh-readback' else 'undetermined')
+    encoding=cell.setdefault('encodingV1',dict(laneObservation=lane))
+    for axis,state in (('cacheShape',cache),('backendDefaults',defaults['state'] if defaults else 'unmarked'),
+                       ('emptyForeground',empty['state'] if empty else 'unmarked')):
+        group=encoding.setdefault(axis,{}).setdefault(state,dict(rows=0,bytes=0,first=ref))
+        group['rows']+=1
+        group['bytes']+=ref['byteLength']
+
+
+def _mouse_wall_observation(clock,row,region,freshness,ref):
+    # Both values come from system_clock. Ties can occur on fresh rows;
+    # neither stamp shares a clock with the isolation or export ticks.
+    backend,observed=ref.get('backendObservedAt'),ref.get('observedAt')
+    state=('invalid' if any(k in row and k not in ref for k in ('backendObservedAt','observedAt'))
+           else 'missing' if backend is None or observed is None else
+           'tied' if backend==observed else 'backend-earlier' if backend<observed else 'backend-later')
+    group=clock['rows'].setdefault((region,freshness,state),dict(rows=0,first=ref))
+    group['rows']+=1
+    prior=clock.pop('previous',None)
+    power=row.get('powerGeneration')
+    if (freshness!='reported-fresh-readback' or state in ('invalid','missing','backend-later')
+            or 'sequence' not in ref or type(power) is not int or not 0<power<1<<64):
+        return
+    clock['previous']=(region,power,ref)
+    if not prior or prior[:2]!=(region,power):
+        return
+    before=prior[2]
+    if before['line']+1!=ref['line'] or before['sequence']+1!=ref['sequence']:
+        return
+    relation=('tied' if backend==before['backendObservedAt'] else
+              'advanced' if backend>before['backendObservedAt'] else 'regressed')
+    pair=clock['pairs'].setdefault((region,relation),dict(pairs=0,
+        first=dict(powerGeneration=power,previous=before,current=ref)))
+    pair['pairs']+=1
+
+
+def _mouse_context_volume(groups,clock,row,writer,digest,member,line,offset,raw,cut,requests):
+    freshness=mouse_mode_context_freshness(row)
+    sample=mouse_mode_context_projection(row,freshness)
+    # Never propagate free-form foreground, policy or provider strings.
+    region='matched-prefix' if offset<cut else 'outside-prefix'
+    key=writer,region,freshness,sample['readback'],sample['disposition']
+    cell=groups.setdefault(key,dict(rows=0,bytes=0))
+    cell['rows']+=1
+    cell['bytes']+=len(raw)
+    ref=dict(archiveSha256=digest,member=member,archiveEntryOccurrence=0,line=line,
+             byteOffset=offset,byteLength=len(raw),rawLineSha256=hashlib.sha256(raw).hexdigest())
+    for field in ('sequence','observedAt','backendObservedAt','requestedOn','reportedOn'):
+        if sample[field] is not None:
+            ref[field]=sample[field]
+    _mouse_encoding_volume(cell,row,freshness,member,ref)
+    if writer=='export-writer':
+        _mouse_wall_observation(clock,row,region,freshness,ref)
+    isolation=mouse_isolation_snapshot(row)
+    obs=cell.setdefault('isolationInputsV1',{}).setdefault(isolation,dict(rows=0,bytes=0))
+    obs['rows']+=1
+    obs['bytes']+=len(raw)
+    snapshot=dict(ref)
+    if isolation in ('yielding','stopping','retired','waiting','fresh','output-claimed'):
+        for name in ('RequestPower','RequestStartedTick','RefreshTick','RootReturnedTick','ResumeTick','ReconnectFlags'):
+            value=row.get('desktopIsolation'+name)
+            if type(value) is int and 0<=value<1<<(32 if name=='ReconnectFlags' else 64):
+                snapshot[name]=value
+        for name in ('VisibilityStarted','ExternalLoan','StartupRetrySpent'):
+            value=row.get('desktopIsolation'+name)
+            if type(value) is bool:
+                snapshot[name]=value
+    obs.setdefault('first',snapshot)
+    if obs['rows']>1:
+        obs['last']=snapshot
+    # Only ordinary lifecycle rows carry request evidence. Do not borrow
+    # the separately sampled isolation request or a nearby readback.
+    relation='not-applicable'
+    if NATIVE_LOW_ROOT_MEMBER.fullmatch(member):
+        pending=mouse_pending_request_projection(row,writer)
+        if pending is None and requests is not None and writer=='export-writer':
+            requests.observe(row,ref,region,'not-pending')
+        if pending is not None:
+            state,stamp=pending
+            detail=cell.setdefault('pendingRequestV1',{}).setdefault(state,{})
+            reason=stamp.get('noRequestStage','not-applicable')
+            bucket=detail.setdefault(reason,dict(rows=0,bytes=0))
+            bucket['rows']+=1
+            bucket['bytes']+=len(raw)
+            witness=dict(ref,**stamp)
+            relation=mouse_observer_identity(row,stamp,isolation)
+            if relation!='not-applicable':
+                comparison=bucket.setdefault('observerComparisonV1',{}).setdefault(relation,dict(rows=0))
+                comparison['rows']+=1
+                witness.update(observerRelation=relation,isolationInput=isolation)
+                if relation in ('same-key','different-power','different-sequence'):
+                    witness.update(observerSequence=row['desktopIsolationSequenceV1'],
+                                   observerPower=row['desktopIsolationRequestPower'])
+                comparison.setdefault('first',witness)
+            if requests is not None and writer=='export-writer':
+                requests.observe(row,witness,region,state)
+            bucket.setdefault('first',witness)
+            if bucket['rows']>1:
+                bucket['last']=witness
+    if relation=='not-applicable' and 'desktopIsolationSequenceV1' in row:
+        relation='unexpected-field'
+    if relation!='not-applicable':
+        coverage=cell.setdefault('observerCoverageV1',{})
+        if relation not in coverage:
+            coverage[relation]=dict(rows=0,first=ref)
+        coverage[relation]['rows']+=1
+    cell.setdefault('first',ref)
+    if cell['rows']>1:
+        cell['last']=ref
+
+
+def _sensor_resume_gate(row,phase,state,request,outcome):
+    if 'resumeGateV1' not in row:
+        return 'unreported' if phase=='completion' else 'not-applicable'
+    if phase!='completion':
+        return 'conflict'
+    value=row['resumeGateV1']
+    if value not in ('scope-not-current','owner-changed','stop-requested','retry-superseded',
+                     'public-power-retired','repair-power-retired','owner-changed-after-call',
+                     'suspended-after-call','standard-exception','unknown-exception',
+                     'checks-passed','not-resume','not-evaluated'):
+        return 'invalid'
+    if state!='reported-consumer-stage' or value=='not-evaluated':
+        return 'unqualified'
+    if request=='suspend':
+        return value if value=='not-resume' else 'conflict'
+    if value=='not-resume' or (value=='checks-passed')!=(outcome=='command-succeeded'):
+        return 'conflict'
+    return value
+
+
+def _gyro_ticket_evidence(tickets):
+    if tickets.get('overflow'):
+        return dict(state='index-limit',limit=512)
+    groups={}
+    for record in tickets.get('index',{}).values():
+        q,c=record.get('queue'),record.get('completion')
+        writer=(q or c)['reportedWriter']
+        if 'duplicate' in record:
+            relation='duplicate-stage'
+        elif any(r['state']!='reported-consumer-stage' for r in (q,c) if r):
+            relation='invalid-stage'
+        elif any(r['resumeGateV1'] in ('conflict','invalid','unqualified') for r in (q,c) if r):
+            relation='unverified-resume-gate'
+        elif not q or not c:
+            relation='queue-only' if q else 'completion-only'
+        elif q['request']!=c['request']:
+            relation='request-conflict'
+        elif 'powerGeneration' not in q or 'powerGeneration' not in c:
+            relation='power-unverified'
+        elif q['powerGeneration']!=c['powerGeneration']:
+            relation='different-power-observations'
+        else:
+            relation='same-key'
+        key=(writer,relation,q['request'] if q else 'unknown',q['outcome'] if q else 'unknown',
+             c['outcome'] if c else 'unknown')
+        group=groups.setdefault(key,dict(keys=0,examples=[]))
+        group['keys']+=1
+        if len(group['examples'])<(8 if key[-1]=='command-failed' else 1):
+            group['examples'].append(record)
+    return dict(state='reviewed' if groups else 'no-keyed-stages',
+                unkeyedRows=tickets.get('unkeyed',0),
+                groups=[dict(reportedWriter=w,relation=r,queuedRequest=kind,wake=signal,completion=result,**g)
+                        for (w,r,kind,signal,result),g in sorted(groups.items())])
+
+
+def _gyro_power_stage(groups,tickets,phase,row,writer,region,digest,member,line,offset,raw):
+    # Physical observations only. The STA can log before the poster and
+    # separate writer lifetimes reuse ticket numbers.
+    request='unknown'
+    outcome='unknown'
+    power_scope='not-applicable'
+    if phase=='start':
+        request='start'
+        detail=native_finite_outcome_record(row)
+        state,fields=detail['state'],detail['reported']
+        power_scope='unqualified'
+        if state=='reported-fields':
+            # Native replaces powerGeneration with the envelope observation.
+            # Only producerPowerGeneration identifies the submitted scope.
+            producer=fields.get('producerPowerGeneration')
+            observed=fields.get('observedPowerGeneration')
+            if observed is not None and observed!=fields['powerGeneration']:
+                power_scope='envelope-conflict'
+            elif producer==0 and (fields['publicPowerCurrent'] or fields['notificationSequence'] or fields['suspendSerial']):
+                power_scope='producer-conflict'
+            elif producer is None or observed is None:
+                power_scope='unreported'
+            elif not producer:
+                power_scope='no-submitted-scope'
+            else:
+                power_scope='same-generation' if producer==observed else 'different-generation'
+            outcome='start-completed' if fields['commandCompleted'] else 'start-not-completed'
+            state='reported-consumer-stage'
+    elif phase=='start-deferred':
+        fields={}
+        reason=row.get('reason')
+        if reason=='previous-reader-resources-not-retired':
+            state='reported-consumer-stage'
+            outcome=reason
+        else:
+            state='unqualified-deferral'
+    elif phase=='refusal':
+        reason=row.get('reason')
+        if row.get('request') in ('suspend','resume'):
+            request=row['request']
+        valid=(request!='unknown' and row.get('phase')=='admission'
+               and row.get('submissionAccepted') is False and row.get('commandCompleted') is False
+               and reason in ('sta-owner-or-wake-unavailable','resume-scope-not-current',
+                              'mailbox-admission-refused','unspecified'))
+        state='reported-consumer-stage' if valid else 'unqualified-refusal'
+        if valid:
+            outcome=reason
+        fields={}
+    else:
+        detail=gyro_power_observation_record(row)
+        state,fields=detail['state'],detail['reported']
+        if phase in ('queue','completion'):
+            request={3:'suspend',4:'resume'}.get(fields.get('request'),'unknown')
+            if state=='reported-consumer-stage' and (request=='unknown' or not fields['ticket']):
+                state='invalid-fields'
+        if state=='reported-consumer-stage':
+            if phase=='queue':
+                outcome='wake-signalled' if fields['wakeSignalled'] else 'wake-not-signalled'
+            elif phase=='completion':
+                outcome='command-succeeded' if fields['commandSucceeded'] else 'command-failed'
+            elif phase=='early-pause':
+                outcome='subscriptions-stopped' if fields['subscriptionsStopped'] else 'subscriptions-not-stopped'
+            else:
+                outcome='resume-deferred'
+    gate=_sensor_resume_gate(row,phase,state,request,outcome)
+    key=writer,region,phase,state,request,outcome,power_scope,gate,fields.get('publicPowerCurrent'),fields.get('suspendRequested')
+    cell=groups.setdefault(key,dict(rows=0,bytes=0))
+    cell['rows']+=1
+    cell['bytes']+=len(raw)
+    ref=dict(archiveSha256=digest,member=member,archiveEntryOccurrence=0,line=line,
+             byteOffset=offset,byteLength=len(raw),rawLineSha256=hashlib.sha256(raw).hexdigest())
+    if writer!='writer-unresolved' and domain_writer_envelope_record(row)['reportedWriterTupleComplete']:
+        ref.update(writerPid=row['writerPid'],writerProcessCreation100ns=row['writerProcessCreation100ns'])
+    if state=='reported-consumer-stage':
+        for k in ('ticket','generation','subscriptionsStopped','powerAllowsSensors','suspendRequested','sessionDisplayState',
+                  'publicPowerCurrent','producerPowerGeneration','observedPowerGeneration','notificationSequence','suspendSerial'):
+            if k in fields:
+                ref[k]=fields[k]
+    if type(row.get('powerGeneration')) is int and 0<row['powerGeneration']<1<<64:
+        ref['powerGeneration']=row['powerGeneration']
+    if row.get('powerLifecycle') in ('ready','suspending','suspended','resuming'):
+        ref['powerLifecycle']=row['powerLifecycle']
+    if phase in ('queue','completion') and not tickets.get('overflow'):
+        ticket=row.get('ticket')
+        if 'writerPid' not in ref or type(ticket) is not int or not 0<ticket<1<<64:
+            tickets['unkeyed']=tickets.get('unkeyed',0)+1
+        else:
+            index=tickets.setdefault('index',{})
+            identity=ref['writerPid'],ref['writerProcessCreation100ns'],ticket
+            if identity not in index and len(index)>=512:
+                tickets['overflow']=True
+                index.clear()
+            else:
+                record=index.setdefault(identity,{})
+                role='duplicate' if phase in record else phase
+                record.setdefault(role,dict(ref,reportedWriter=writer,region=region,phase=phase,resumeGateV1=gate,
+                                            request=request,state=state,outcome=outcome))
+    cell.setdefault('first',ref)
+    if cell['rows']>1:
+        cell['last']=ref
+
+
+_DEVICE_HINT_IGNORES=(
+    'model-not-admitted-for-windows-source-rediscovery','capture-binding-not-current',
+    'existing-wake-recovery-active','explicit-source-owner-active','existing-source-preserved',
+    'previous-source-owner-active','hint-power-retired','previous-source-not-retired',
+    'scope-or-owner-changed-before-discovery','scope-or-owner-changed-before-start')
+
+
+def _windows_device_hint(groups,links,row,writer,region,digest,member,line,offset,raw):
+    # Hint::note merges notifications. A returned discovery is not readiness.
+    def positive(v):
+        return type(v) is int and 0<v<1<<64
+    phase=row.get('phase')
+    reason='none'
+    signal='unknown'
+    state='reported'
+    if phase not in ('hint-queued','ignored','discover-missing','discovery-returned','discovery-exception'):
+        phase='unknown'
+        state='invalid'
+    elif phase=='hint-queued':
+        if row.get('completed') is not False or type(row.get('wakeSignalled')) is not bool:
+            state='invalid'
+        else:
+            signal='yes' if row['wakeSignalled'] else 'no'
+    elif row.get('hardwareReady') is not False:
+        state='invalid'
+    elif phase=='ignored':
+        if row.get('reason') in _DEVICE_HINT_IGNORES:
+            reason=row['reason']
+        else:
+            state='invalid'
+    elif phase=='discovery-returned':
+        if (not positive(row.get('bindingGenerationBefore')) or
+                any(type(row.get(k)) is not bool for k in ('winrtGyroObject','winrtAccelObject','providerRunning'))):
+            state='invalid'
+    if phase not in ('unknown','discovery-exception'):
+        binding=row.get('bindingGeneration')
+        cleared=phase=='discovery-returned' and type(binding) is int and binding==0
+        if (not positive(row.get('powerGeneration')) or not (positive(binding) or cleared)
+                or (phase!='hint-queued' and not positive(row.get('hint')))):
+            state='invalid'
+    if any(k in row and row[k] is not False for k in ('hardwareReady','completed')):
+        state='invalid'
+    serial_state='not-applicable'
+    if phase=='hint-queued':
+        serial_state='reported' if 'queuedHintV1' in row else 'legacy'
+        if 'hint' in row:
+            state='invalid'
+    if 'queuedHintV1' in row and (phase!='hint-queued' or not positive(row['queuedHintV1'])):
+        serial_state=state='invalid'
+    key=writer,region,phase,state,reason,signal,serial_state
+    cell=groups.setdefault(key,dict(rows=0,bytes=0))
+    cell['rows']+=1
+    cell['bytes']+=len(raw)
+    ref=dict(archiveSha256=digest,member=member,archiveEntryOccurrence=0,line=line,
+             byteOffset=offset,byteLength=len(raw),rawLineSha256=hashlib.sha256(raw).hexdigest())
+    if state=='reported' and phase!='discovery-exception':
+        ref.update(powerGeneration=row['powerGeneration'],bindingGeneration=row['bindingGeneration'])
+        if phase!='hint-queued':
+            ref['hint']=row['hint']
+        elif serial_state=='reported':
+            ref['queuedHintV1']=row['queuedHintV1']
+        if phase=='discovery-returned':
+            for k in ('bindingGenerationBefore','winrtGyroObject','winrtAccelObject','providerRunning'):
+                ref[k]=row[k]
+    if writer=='export-writer' and not links.get('overflow'):
+        # Even an invalid row may contradict a retained queue or terminal
+        # for the same serial. Never discard it to manufacture a clean pair.
+        serials={row[k] for k in ('queuedHintV1','hint') if positive(row.get(k))}
+        index=links.setdefault('index',{})
+        for serial in sorted(serials):
+            if serial not in index and len(index)>=512:
+                links['overflow']=True
+                index.clear()
+                break
+            record=index.setdefault(serial,{})
+            if state!='reported' or phase=='discovery-exception':
+                record.setdefault('invalid',dict(ref,region=region,phase=phase))
+                continue
+            role='queue' if phase=='hint-queued' else 'start' if phase=='discover-missing' else 'end'
+            if role in record:
+                record['duplicate']=True
+            else:
+                record[role]=dict(ref,region=region,phase=phase)
+    cell.setdefault('first',ref)
+    if cell['rows']>1:
+        cell['last']=ref
+
+
+def _hint_links(links):
+    if links.get('overflow'):
+        return dict(state='index-limit',limit=512)
+    counts=Counter()
+    examples={}
+    for record in links.get('index',{}).values():
+        q,start,end=(record.get(k) for k in ('queue','start','end'))
+        scopes={(r['powerGeneration'],r.get('bindingGenerationBefore',r['bindingGeneration']))
+                for r in (q,start,end) if r}
+        if 'invalid' in record:
+            state='invalid-keyed-row'
+        elif record.get('duplicate'):
+            state='duplicate-role'
+        elif len(scopes)>1:
+            state='scope-conflict'
+        elif not q:
+            state='no-keyed-queue-in-member'
+        elif end:
+            state=end['phase']
+        else:
+            state='start-only' if start else 'queue-only'
+        counts[state]+=1
+        examples.setdefault(state,record)
+    return dict(state='reviewed' if counts else 'no-keyed-rows',counts=counts,firstByState=examples)
+
+
+def _sensor_initialization(groups,row,writer,region,digest,member,line,offset,raw):
+    # One Native event name covers a probe, a mock handshake, and two
+    # first-reading paths. The probe is not itself a sensor sample.
+    evidence=row.get('initializationEvidence')
+    generation=row.get('generation')
+    gyro,accel,mock=(row.get(k) for k in ('gyro','accel','mockHandshake'))
+    family,other=row.get('sensorFamily'),row.get('accelSensorFamily')
+    valid_generation=type(generation) is int and 0<generation<1<<64
+    phase='invalid'
+    if 'initializationEvidence' not in row:
+        phase='legacy'
+    elif valid_generation and all(type(v) is bool for v in (gyro,accel,mock)):
+        if evidence=='winrt-probe-complete-before-legacy-start':
+            if mock:
+                phase='mock-handshake' if gyro and accel and family=='mock' and other=='' else 'conflict'
+            elif family==('winrt' if gyro else '') and other==('winrt' if accel else ''):
+                phase='winrt-probe'
+            else:
+                phase='conflict'
+        elif evidence in ('first-real-timestamped-reading','first-real-timestamped-sdk-reading'):
+            if (mock or not (gyro or accel) or
+                    (not gyro and family!='') or (not accel and other!='') or
+                    (gyro and family not in ('sensorapi','winrt')) or
+                    (accel and other not in ('sensorapi','winrt')) or
+                    not ((gyro and family=='sensorapi') or (accel and other=='sensorapi'))):
+                phase='conflict'
+            elif evidence=='first-real-timestamped-reading':
+                phase='msi-first-reading' if 'sourceRoute' not in row else 'conflict'
+            elif (row.get('sourceRoute')=='hc-windows-sensorapi' and
+                  row.get('completePairObserved') is (gyro and accel)):
+                phase='hc-first-reading'
+            else:
+                phase='conflict'
+    def flag(v):
+        return 'yes' if v is True else 'no' if v is False else 'unknown'
+    key=(writer,region,phase,flag(gyro),flag(accel))
+    cell=groups.setdefault(key,dict(rows=0,bytes=0))
+    cell['rows']+=1
+    cell['bytes']+=len(raw)
+    ref=dict(archiveSha256=digest,member=member,archiveEntryOccurrence=0,line=line,
+             byteOffset=offset,byteLength=len(raw),rawLineSha256=hashlib.sha256(raw).hexdigest())
+    if valid_generation:
+        ref['generation']=generation
+    if phase in ('winrt-probe','mock-handshake'):
+        ref['msiPending']=flag(row.get('sensorApiFallbackPending'))
+        ref['hcPending']=flag(row.get('hcWindowsSensorApiFallbackPending'))
+    cell.setdefault('first',ref)
+    if cell['rows']>1:
+        cell['last']=ref
+
+
+def _winrt_probe(groups,row,writer,region,digest,member,line,offset,raw):
+    # No pairing with adjacent sensor-initialised or controller status rows.
+    probe=row.get('winrtProbeV1')
+    pending=row.get('sensorApiFallbackPending')
+    state='invalid'
+    caught='unreported'
+    accel=hc=None
+    generation=None
+    if row.get('family')=='winrt' and row.get('reason')=='no-default-gyrometer':
+        if 'winrtProbeV1' not in row:
+            state='legacy'
+        elif (isinstance(probe,dict) and type(probe.get('generation')) is int and
+              0<probe['generation']<1<<64 and type(probe.get('accelPresent')) is bool and
+              type(probe.get('hcFallbackPending')) is bool and type(pending) is bool and
+              probe.get('caught') in ('none','winrt-hresult','unknown-exception')):
+            state='reported'
+            generation=probe['generation']
+            caught=probe['caught']
+            accel=probe['accelPresent']
+            hc=probe['hcFallbackPending']
+    def flag(v):
+        return 'yes' if v is True else 'no' if v is False else 'unknown'
+    key=writer,region,state,caught,flag(accel),flag(pending),flag(hc)
+    if key not in groups:
+        ref=dict(archiveSha256=digest,member=member,archiveEntryOccurrence=0,line=line,
+                 byteOffset=offset,byteLength=len(raw),rawLineSha256=hashlib.sha256(raw).hexdigest())
+        if generation is not None:
+            ref['generation']=generation
+        groups[key]=dict(rows=0,bytes=0,first=ref)
+    groups[key]['rows']+=1
+    groups[key]['bytes']+=len(raw)
+
+
+def _gyro_retirement(groups,operation,row,writer,region,digest,member,line,offset,raw):
+    # These named exception events need not carry ok/success. They are
+    # already included in lane bytes; never add them to the total again.
+    detail=native_sensor_retirement_record(row)
+    sensor=detail['sensor'] or 'unclassified'
+    kind=detail['reportedKind'] or 'unclassified'
+    key=(writer,region,operation,sensor,detail['state'],kind)
+    cell=groups.setdefault(key,dict(rows=0,bytes=0))
+    cell['rows']+=1
+    cell['bytes']+=len(raw)
+    code=detail['reported'].get('code') if kind=='winrt-hresult' else None
+    if cell['rows']==1:
+        field='first'
+    elif (code is not None and writer=='export-writer' and sensor!='unclassified'
+          and code!=cell['first']['hresult'] and 'firstDifferentCodeV1' not in cell):
+        field='firstDifferentCodeV1'
+    else:
+        return
+    ref=dict(archiveSha256=digest,member=member,archiveEntryOccurrence=0,line=line,
+             byteOffset=offset,byteLength=len(raw),rawLineSha256=hashlib.sha256(raw).hexdigest())
+    if code is not None:
+        ref['hresult']=code
+    cell[field]=ref
+
+
+def _gyro_field_coverage(fields,values,row,digest,member,line,offset,raw):
+    witness=None
+    for field,value in values:
+        state=('absent' if field not in row else value if value in
+               ('invalid','conflict','unqualified','saturated') else 'reported')
+        cell=fields.setdefault(field,dict(counts=Counter()))
+        cell['counts'][state]+=1
+        if state!='absent' and state not in cell.setdefault('firstByState',{}):
+            if witness is None:
+                witness=dict(archiveSha256=digest,member=member,archiveEntryOccurrence=0,line=line,
+                    byteOffset=offset,byteLength=len(raw),rawLineSha256=hashlib.sha256(raw).hexdigest())
+            cell['firstByState'][state]=witness
+
+
+def _windows_receipt_ages(groups,row,member,line,offset,raw,cut,end,runs):
+    view=row.get('windowsView')
+    if (not isinstance(view,dict) or type(view.get('schema')) is not int or view['schema']!=1
+            or view.get('route') not in ('default','private') or row.get('sourceFamily')=='neptune-hid'):
+        return
+    tick=row.get('sampleTickMs')
+    valid=type(tick) is int and 0<tick<1<<64
+    relation=('unknown' if not valid or end is None else 'before' if tick<end else 'after' if tick>end else 'tied')
+    def age(name):
+        if name not in row or row[name] is None:
+            return 'unknown'
+        value=row[name]
+        if not valid or type(value) is not int or not 0<=value<tick:
+            return 'invalid'
+        return 'over' if value>1500 else 'within'
+    gyro,accel=age('gyroReceiptAgeMs'),age('accelReceiptAgeMs')
+    ready='ready' if row.get('processorReady') is True else 'not-ready' if row.get('processorReady') is False else 'unknown'
+    gate=view.get('windowsAgeGateV1')
+    checked=gate.get('checkedAt') if isinstance(gate,dict) else None
+    at_check={}
+    if 'windowsAgeGateV1' not in view:
+        decision='unreported'
+    elif gate is None:
+        decision='not-checked-conflict' if ready=='ready' else 'not-checked'
+    elif (not valid or type(checked) is not int or not 0<=checked<=tick or
+          type(gate.get('accepted')) is not bool):
+        decision='invalid'
+    else:
+        decision='accepted' if gate['accepted'] else 'rejected'
+        for field,state in [('gyroReceiptAgeMs',gyro),('accelReceiptAgeMs',accel)]:
+            if state in ('within','over') and row[field]>=tick-checked:
+                at_check[field]=row[field]-(tick-checked)
+        if not gate['accepted'] and (ready=='ready' or view['route']=='private' or
+                (len(at_check)==2 and max(at_check.values())<=1500)):
+            decision='conflict'
+    check_age=('over' if any(v>1500 for v in at_check.values()) else
+               'within' if len(at_check)==2 else 'unknown')
+    region='prefix' if offset<cut else 'outside-prefix'
+    family=row.get('sourceFamily')
+    if family not in ('winrt','sensorapi'):
+        family='unreported' if family in (None,'') else 'other'
+    if family in ('winrt','sensorapi') and gyro in ('within','over') and accel in ('within','over'):
+        runs.observe(row,view,member,line,offset,raw,tick,region,relation,family)
+    key=(view['route'],gyro,accel,ready,relation,region,decision,check_age,family)
+    cell=groups.setdefault(key,dict(rows=0,bytes=0))
+    cell['rows']+=1
+    cell['bytes']+=len(raw)
+    ages=[row[k] for k,state in [('gyroReceiptAgeMs',gyro),('accelReceiptAgeMs',accel)] if state in ('within','over')]
+    peak=max(ages,default=-1)
+    if cell['rows']==1 or peak>cell.get('maxReportedAgeMs',-1):
+        ref=dict(member=member,line=line,byteOffset=offset,byteLength=len(raw),rawLineSha256=hashlib.sha256(raw).hexdigest())
+        if valid:
+            ref['sampleTickMs']=tick
+        if gyro in ('within','over'):
+            ref['gyroReceiptAgeMs']=row['gyroReceiptAgeMs']
+        if accel in ('within','over'):
+            ref['accelReceiptAgeMs']=row['accelReceiptAgeMs']
+        if decision in ('accepted','rejected','conflict'):
+            ref['atCheckV1']=dict(checkedAt=checked,accepted=gate['accepted'],**at_check)
+        cell.setdefault('first',ref)
+        if ages:
+            cell.update(maxReportedAgeMs=peak,peak=ref)
+
+
+def deck_cancel_gate(row,state):
+    receipt=state in ('power-range-retired','source-rule-recording-or-exit-cancel')
+    if 'oemCancelGateV1' not in row:
+        return 'unreported' if receipt else 'not-applicable'
+    value=row['oemCancelGateV1']
+    if value not in ('power-range-retired','source-not-current','rule-epoch-changed','exit-requested','recording-active'):
+        return 'invalid'
+    if not receipt or (value=='power-range-retired')!=(state=='power-range-retired'):
+        return 'conflict'
+    generation,epoch,tick=row.get('sourceGeneration'),row.get('ruleEpoch'),row.get('capturedAt')
+    if (type(generation) is not int or not 0<generation<1<<64 or type(epoch) is not int or not 0<=epoch<1<<32
+            or type(tick) is not int or not 0<=tick<1<<64):
+        return 'invalid-context'
+    return value
+
+
+def _deck_cancellation(groups,row,bucket,digest,member,line,offset,raw,prefix):
+    if row.get('source')!='neptune-hid' or row.get('status')!='cancelled':
+        return
+    def positive(v):
+        return type(v) is int and 0<v<1<<64
+    reason=row.get('reason')
+    count=row.get('cancelledReceipts')
+    generation=row.get('sourceGeneration')
+    sequence=row.get('sequence')
+    if reason=='source-withdrawn':
+        # oemProducerCancel compacts the 256-slot FIFO. The marker is
+        # emitted even when no matching queued receipt was removed.
+        if not positive(generation) or 'sequence' in row:
+            state='invalid-withdrawal'
+        elif 'cancelledReceipts' not in row:
+            state='withdrawal-count-unknown'
+        elif type(count) is not int or not 0<=count<=256:
+            state='invalid-withdrawal'
+        else:
+            state='withdrawal-positive' if count else 'withdrawal-zero'
+    elif reason in ('power-range-retired','source-rule-recording-or-exit-cancel'):
+        state=reason if (positive(sequence) and 'cancelledReceipts' not in row and
+            (positive(generation) or (reason=='power-range-retired' and 'sourceGeneration' not in row))) else 'invalid-receipt'
+    else:
+        state='other-cancellation'
+    gate=deck_cancel_gate(row,state)
+    region='prefix' if offset<prefix else 'outside-prefix'
+    cell=groups.setdefault((bucket,state,region,gate),dict(rows=0,bytes=0))
+    cell['rows']+=1
+    cell['bytes']+=len(raw)
+    ref=dict(archiveSha256=digest,member=member,archiveEntryOccurrence=0,line=line,byteOffset=offset,
+             byteLength=len(raw),rawLineSha256=hashlib.sha256(raw).hexdigest())
+    if bucket!='writer-unresolved':
+        ref.update(pid=row['pid'],writerProcessCreation100ns=row['writerProcessCreation100ns'])
+    if positive(generation):
+        ref['sourceGeneration']=generation
+    if state in ('power-range-retired','source-rule-recording-or-exit-cancel'):
+        ref['sequence']=sequence
+        if gate not in ('invalid','conflict','invalid-context','unreported'):
+            ref.update(ruleEpoch=row['ruleEpoch'],capturedAt=row['capturedAt'])
+    if state in ('withdrawal-zero','withdrawal-positive'):
+        ref['cancelledReceipts']=count
+        if count>cell.get('largest',{}).get('cancelledReceipts',-1):
+            cell['largest']=ref
+    cell.setdefault('first',ref)
+    cell['last']=ref
+
+
+def _deck_source_read(groups,row,bucket,digest,member,line,offset,raw,prefix):
+    if row.get('sourceKind')!='neptune-hid':
+        return
+    def uint(v,bits=64,minimum=0):
+        return type(v) is int and minimum<=v<1<<bits
+    read=row.get('neptuneSourceReadV1')
+    sequence=read.get('motionSequence') if isinstance(read,dict) else None
+    if (row.get('policy')!='deck-physical-hid-no-xinput' or not uint(row.get('generation'),minimum=1)
+            or type(row.get('sourceMask')) is not int or row['sourceMask']!=0
+            or type(row.get('sourceSlot')) is not int or row['sourceSlot']!=-1):
+        state='invalid-envelope'
+    elif 'neptuneSourceReadV1' not in row:
+        state='legacy'
+    elif (not isinstance(read,dict) or not all(uint(read.get(k),minimum=1) for k in
+            ('readSequence','sourceTick','powerGeneration')) or not uint(read.get('rawGeneration'))
+            or not all(uint(read.get(k),32) for k in ('topology','identity'))
+            or type(read.get('motionObserved')) is not bool or 'motionSequence' not in read
+            or (not uint(sequence,32) if read['motionObserved'] else sequence is not None)):
+        state='invalid-read'
+    else:
+        state='motion-observed' if read['motionObserved'] else 'no-motion-observed'
+    ref=dict(archiveSha256=digest,member=member,archiveEntryOccurrence=0,line=line,byteOffset=offset,
+             byteLength=len(raw),rawLineSha256=hashlib.sha256(raw).hexdigest())
+    if state!='invalid-envelope':
+        ref['revision']=row['generation']
+    if state in ('motion-observed','no-motion-observed'):
+        ref['read']={k:read[k] for k in ('readSequence','sourceTick','powerGeneration','rawGeneration',
+                                        'topology','identity','motionObserved','motionSequence')}
+    if bucket!='writer-unresolved':
+        ref.update(pid=row['pid'],writerProcessCreation100ns=row['writerProcessCreation100ns'])
+    region='prefix' if offset<prefix else 'outside-prefix'
+    group=groups.setdefault((bucket,state,region),dict(rows=0,bytes=0,first=ref))
+    group['rows']+=1
+    group['bytes']+=len(raw)
+    group['last']=ref
+
+
+def _shortcut_edge(groups,row,writer_bucket,digest,member,line,offset,raw):
+    # The FIFO summary also uses explicit-keyboard-function. Classify
+    # the message shape before counting any individual hook decisions.
+    source=row.get('source')
+    reason=row.get('reason')
+    if row.get('scope')=='keyboard-action-admission':
+        source='keyboard-action-admission' if type(row.get('schema')) is int and row['schema']==2 else 'other'
+    elif reason in _SHORTCUT_SUMMARIES:
+        source='delivery-summary'
+    elif reason in _SHORTCUT_REFUSALS:
+        source='delivery-refusal'
+    elif 'reason' in row or 'count' in row:
+        source='other'
+    elif source not in ('recorded-keyboard-chord','recorded-mouse-edge','explicit-keyboard-function'):
+        source='other'
+    group=groups.setdefault((writer_bucket,source),dict(rows=0,bytes=0))
+    group['rows']+=1
+    group['bytes']+=len(raw)
+    ref=dict(archiveSha256=digest,member=member,archiveEntryOccurrence=0,line=line,byteOffset=offset,
+             byteLength=len(raw),rawLineSha256=hashlib.sha256(raw).hexdigest())
+    group.setdefault('first',ref)
+    group['last']=ref
+    def flag(key,yes='true',no='false'):
+        value=row.get(key)
+        return yes if value is True else no if value is False else 'unknown'
+    if source=='delivery-summary':
+        count=row.get('count')
+        if type(count) is int and 0<count<2**32:
+            group.setdefault('reportedCounts',Counter())[reason]+=count
+        else:
+            group['invalidCountRows']=group.get('invalidCountRows',0)+1
+    elif source=='delivery-refusal':
+        group.setdefault('reasons',Counter())[reason]+=1
+    elif source=='keyboard-action-admission':
+        stage=row.get('stage')
+        if stage not in ('serial-queue-submit','keyboard-worker-context','keyboard-worker-submit'):
+            stage='unknown'
+        accepted=flag('accepted')
+        group.setdefault('accepted',Counter())[accepted]+=1
+        group.setdefault('byStage',{}).setdefault(stage,Counter())[accepted]+=1
+    elif source!='other':
+        for key in ('current','consumed'):
+            group.setdefault(key,Counter())[flag(key)]+=1
+        group.setdefault('direction',Counter())[flag('keyUp','up','down')]+=1
+        decision=row.get('hookDecision')
+        if row.get('hookDecisionKnown') is not True or decision not in ('forwarded','prefix-buffered','suppressed'):
+            decision='unknown'
+        group.setdefault('hookDecision',Counter())[decision]+=1
+
+
+def _selected_receipt_timing(group,row,region,position,end,digest,member,line,offset,raw):
+    """Only after neptune_status_shape validated the same-row age equation."""
+    from ai_log_reader import selected_frame_read,selected_bus_clock
+    receipt=row['neptuneReceiptV1']
+    age,captured=receipt['ageMs'],receipt['capturedTickMs']
+    relation=('unknown' if end is None else 'before' if captured<end else 'after' if captured>end else 'tied')
+    read=selected_frame_read(receipt)
+    periods=group.setdefault('selectedReceiptTimingV1',{}).setdefault(region,{})
+    if position not in periods:
+        periods[position]=dict(rows=0,minAgeMs=age,maxAgeMs=age,captureVsExportStart=Counter(),frameReadStates=Counter())
+    cell=periods[position]
+    cell['rows']+=1
+    cell['captureVsExportStart'][relation]+=1
+    cell['frameReadStates'][read['state']]+=1
+    clock=selected_bus_clock(receipt,row['sampleTickMs'])
+    cell.setdefault('busClockStatesV1',Counter())[clock['state']]+=1
+    if clock['state']=='reported':
+        cell.setdefault('busCaptureRelationV1',Counter())[clock['captureRelationV1']]+=1
+        for field in ('readSpanMs','completionToStatusMs'):
+            value=clock[field]
+            bounds=cell.setdefault('busClockRangesV1',{}).setdefault(field,dict(min=value,max=value))
+            bounds['min']=min(bounds['min'],value)
+            bounds['max']=max(bounds['max'],value)
+    cell['minAgeMs']=min(age,cell['minAgeMs'])
+    if age>cell['maxAgeMs'] or 'maxAgeWitness' not in cell:
+        cell['maxAgeMs']=age
+        cell['maxAgeWitness']=dict(archiveSha256=digest,member=member,archiveEntryOccurrence=0,
+            line=line,byteOffset=offset,byteLength=len(raw),rawLineSha256=hashlib.sha256(raw).hexdigest(),
+            sampleTickMs=row['sampleTickMs'],capturedTickMs=captured,frameReadV1=read,busClockV1=clock,
+            powerGeneration=receipt['powerGeneration'],rawGeneration=receipt['rawGeneration'],
+            revision=receipt['revision'],sequence=receipt['sequence'])
+    return clock['state']
+
+
+def _gyro_neutral_plan(row):
+    from ai_log_reader import output_neutral_plan
+    value=output_neutral_plan(row)
+    if value=='unsupported':
+        return 'invalid'
+    if value=='unreported':
+        return value
+    tick=row.get('sampleTickMs')
+    if (type(row.get('writerEnvelopeSchema')) is not int or row['writerEnvelopeSchema']!=1
+            or type(tick) is not int or not 0<=tick<1<<64):
+        return 'unqualified'
+    return value
+
+
+def _gyro_interval_route(row,shape):
+    # An empty family alone does not identify the non-Deck branch.
+    selection=row.get('neptuneSelectionV1')
+    if shape=='outside-neptune':
+        if (isinstance(row.get('sourceFamily'),str) and selection=='other-route'
+                and row.get('sequenceScopeV1')=='windows-counters-only'
+                and row.get('neptuneSampleCurrent') is False and 'neptuneReceiptV1' in row
+                and row['neptuneReceiptV1'] is None and all(row.get(k,'other-route')=='other-route'
+                    for k in ('neptunePairGateV1','neptuneProcessorPathV1'))):
+            return 'other'
+        return 'unqualified'
+    if (row.get('sequenceScopeV1')!='windows-counters-only;neptuneReceiptV1-for-selected-sample'
+            or any(v in ('invalid','unqualified','conflict') for v in (neptune_pair_gate(row),neptune_processor_path(row)))):
+        return 'unqualified'
+    if shape=='current-with-receipt' and selection=='current':
+        return 'current'
+    if (shape=='no-current-sample' and selection in NEPTUNE_NO_SNAPSHOT_REASONS
+            and 'neptuneReceiptV1' in row and row.get('processorReady',False) is False):
+        return 'no-snapshot'
+    return 'unqualified'
+
+
+def _gyro_tick_endpoint(row):
+    shape=neptune_status_shape(row) if row.get('sourceFamily')=='neptune-hid' else 'outside-neptune'
+    result=dict(neptuneShape=shape,selectionRoute=_gyro_interval_route(row,shape),neutralPlan=_gyro_neutral_plan(row))
+    for key in ('motionEnabled','processorReady'):
+        if type(row.get(key)) is bool:
+            result[key]=row[key]
+    if shape=='current-with-receipt':
+        receipt=row['neptuneReceiptV1']
+        if receipt['powerGeneration'] and receipt['rawGeneration']:
+            result.update(powerGeneration=receipt['powerGeneration'],rawGeneration=receipt['rawGeneration'])
+    return result
+
+
+def _gyro_tick_neighbor(view,previous,row,line,offset,raw,cut,end):
+    tick=row.get('sampleTickMs')
+    schema=row.get('writerEnvelopeSchema')
+    if (type(schema) is not int or schema!=1 or type(tick) is not int
+            or end is None or not 0<=tick<=end or tick>=1<<64):
+        return None
+    current=(line,offset,tick,raw,row)
+    if previous is None or previous[0]+1!=line:
+        return current
+    region='matched-prefix' if offset<cut else 'cross-prefix' if previous[1]<cut else 'outside-prefix'
+    delta=tick-previous[2]
+    bucket=('reversed' if delta<0 else 'tied' if not delta else 'under1s' if delta<1000 else
+            '1toUnder2s' if delta<2000 else 'atLeast2s')
+    view.setdefault('counts',{}).setdefault(region,Counter())[bucket]+=1
+    longest=delta>view.get('longestByRegionV1',{}).get(region,{}).get('deltaMs',0)
+    if longest or delta>=2000:
+        left,right=_gyro_tick_endpoint(previous[4]),_gyro_tick_endpoint(row)
+        relation=('unqualified' if 'powerGeneration' not in left or 'powerGeneration' not in right else
+                  'power-changed' if left['powerGeneration']!=right['powerGeneration'] else
+                  'raw-changed' if left['rawGeneration']!=right['rawGeneration'] else 'same-generations')
+        group=None
+        if delta>=2000:
+            view.setdefault('longIntervalsV1',{}).setdefault(region,Counter())[relation]+=1
+            routes=left['selectionRoute'],right['selectionRoute']
+            label='unqualified' if 'unqualified' in routes else '-to-'.join(routes)
+            group=view.setdefault('longRoutePairsV1',{}).setdefault(region,{}).setdefault(label,dict(pairs=0))
+            group['pairs']+=1
+        if longest or (group is not None and 'first' not in group):
+            def ref(item,context):
+                number,pos,stamp,data,_=item
+                return dict(line=number,byteOffset=pos,sampleTickMs=stamp,byteLength=len(data),
+                            rawLineSha256=hashlib.sha256(data).hexdigest(),**context)
+            pair=dict(region=region,deltaMs=delta,generationRelation=relation,
+                      before=ref(previous,left),after=ref(current,right))
+            if group is not None:
+                group.setdefault('first',pair)
+            if longest:
+                view.setdefault('longestByRegionV1',{})[region]=pair
+                if delta>view.get('longestPositive',{}).get('deltaMs',0):
+                    view['longestPositive']=pair
+    return current
+
+
 def _segment(data, start, preceding_lines, b_sha, member, name, writer, *, snapshot_end=None, export_start=None,
-             neptune_prefix=0, gyro_admissions=None, processor_inputs=None,
+             neptune_prefix=0, gyro_admissions=None, processor_inputs=None, edge_index=None, oem_index=None, mouse_stops=None,
+             mouse_requests=None,
              cost_capture_window=None, fan_receipt_window=None, virtual_local_window=None,
              topology_local_window=None, rtss_local_window=None, tdp_local_window=None,
-             foreground_local_window=None, recovery_local_window=None):
+             foreground_local_window=None, recovery_local_window=None,capture_overlap=None):
     counts, sizes, examples = Counter(), Counter(), {}
     writer_rows = Counter()
     fan_state_groups = {}
@@ -1986,6 +3234,12 @@ def _segment(data, start, preceding_lines, b_sha, member, name, writer, *, snaps
     parse_rows = Counter()
     virtual_identity_states = Counter()
     native_low = bool(NATIVE_LOW_ROOT_MEMBER.fullmatch(member))
+    shortcut_edges={}
+    deck_source_reads={}
+    deck_cancellations={}
+    steam_shortcuts={}
+    screen_groups={}
+    screen_rows=0
     native = native_low or bool(NATIVE_DETAIL_ROOT_MEMBER.fullmatch(member))
     steam_sleep_counts = Counter() if snapshot_end is not None and member in STEAM_SLEEP_FACT_MEMBERS else None
     tdp_resume_groups = {} if snapshot_end is not None and member in TDP_RESUME_MEMBERS else None
@@ -2001,6 +3255,10 @@ def _segment(data, start, preceding_lines, b_sha, member, name, writer, *, snaps
     foreground_attempts = ForegroundRefreshAttemptVolume() if native else None
     foreground_window_groups = {} if native and foreground_local_window is not None else None
     mouse_return_groups = {}
+    mouse_contexts = {}
+    mouse_clock = dict(rows={},pairs={})
+    mouse_lifecycle = {}
+    mouse_commands = {}
     if snapshot_end is not None:
         name = canonical_name(name)
     canonical = canonical_name(name)
@@ -2016,17 +3274,34 @@ def _segment(data, start, preceding_lines, b_sha, member, name, writer, *, snaps
     fan_window_instances_omitted = 0
     host_exit = canonical == 'input-host-fatal.log'
     detailed_volume = snapshot_end is not None or host_cost or host_exit or native
+    physical_capture={} if member in NEPTUNE_CAPTURE_FILES else None
+    capture_cut=(capture_overlap or {}).get('startByteOffset')
+    remaining_capture={}
     virtual_samples = canonical == 'virtual-gamepad-samples.log'
     virtual_frames = canonical == 'virtual-gamepad-frames.log'
     virtual = virtual_samples or virtual_frames or canonical == 'virtual-gamepad.log'
     gyro = canonical in ('gyro-motion.log', 'gyro-motion-samples.log')
     decky = DECKY_SIDEBAR_ROOT.fullmatch(member) is not None
     mode_reads = {}
+    menu_checks = {}
     superseded = {}
     retention = {}
     gyro_groups = {}
+    gyro_tick_neighbors = {}
+    previous_gyro_tick = None
+    gyro_retirement = {}
+    winrt_probes = {}
+    sensor_init = {}
+    device_hints = {}
+    gyro_power = {}
+    power_tickets = {}
+    hint_links = {}
     neptune_groups = {}
+    windows_ages={}
+    route_conflicts={}
+    windows_runs=_WindowsReceiptRun() if gyro else None
     neptune_fields = {}
+    other_status_fields = {}
     cli_groups = {}
     virtual_window_groups = {} if virtual and virtual_local_window is not None else None
     virtual_window_lanes = {} if virtual_window_groups is not None else None
@@ -2049,7 +3324,7 @@ def _segment(data, start, preceding_lines, b_sha, member, name, writer, *, snaps
             break
         try:
             encoding = ('utf-8-sig' if offset == 0 and
-                        (decky or gyro or fan_host or host_exit or host_cost or steam_sleep_counts is not None or
+                        (native_low or physical_capture is not None or decky or gyro or fan_host or host_exit or host_cost or steam_sleep_counts is not None or
                          tdp_resume_groups is not None or
                          FAN_WAKE_CURVE_ROOT_MEMBER.fullmatch(member))
                         else 'utf-8')
@@ -2088,6 +3363,12 @@ def _segment(data, start, preceding_lines, b_sha, member, name, writer, *, snaps
                             byteOffset=offset, byteLength=len(raw), rawLineSha256=hashlib.sha256(raw).hexdigest())))
         if isinstance(row, dict):
             event = row.get('event', row.get('eventName'))
+            if physical_capture is not None:
+                owner=_reported_writer_bucket(row.get('writerPid'),row.get('writerProcessCreation100ns'),writer)
+                volume_key=capture_volume_key(row,owner,export_start)
+                capture_volume_add(physical_capture,volume_key,member,line,offset,raw,row=row)
+                if capture_cut is not None and offset>=capture_cut:
+                    capture_volume_add(remaining_capture,volume_key,member,line,offset,raw,row=row)
             if tdp_resume_groups is not None and row.get('source') == 'resume':
                 receipt = _tdp_resume_receipt(row, writer)
                 key = (receipt['event'], receipt['lifecycleStep'], receipt['pidState'])
@@ -2127,17 +3408,55 @@ def _segment(data, start, preceding_lines, b_sha, member, name, writer, *, snaps
                                        if settlement['state'] == 'reported' else settlement['state'])
                 else:
                     host_exit_stage = record['reported'].get('reason')
-            if name == 'fan-api.log':
+            if physical_capture is not None:
+                writer_bucket=owner
+            elif name == 'fan-api.log':
                 schema = row.get('writerEnvelopeSchema')
                 writer_bucket = (_reported_writer_bucket(row.get('writerPid'), row.get('writerProcessCreation100ns'), writer)
                                  if type(schema) is int and schema == 1 else 'writer-unresolved')
             elif decky:
                 writer_bucket=observe_decky_mode(mode_reads,row,writer,b_sha,member,line,offset,raw,
-                                                  export_start=export_start,superseded=superseded,retention=retention)
+                                                  export_start=export_start,superseded=superseded,retention=retention,menu_checks=menu_checks)
             elif host_exit:
                 writer_bucket = 'writer-unresolved'
             elif native:
                 writer_bucket = _reported_writer_bucket(row.get('pid'), row.get('writerProcessCreation100ns'), writer)
+                if row.get('event')=='mouse-mode-context':
+                    _mouse_context_volume(mouse_contexts,mouse_clock,row,writer_bucket,b_sha,member,line,offset,raw,neptune_prefix,mouse_requests)
+                elif isinstance(row.get('event'),str) and row['event'] in _MOUSE_COMMANDS:
+                    _mouse_command_volume(mouse_commands,row,writer_bucket,b_sha,member,line,offset,raw,neptune_prefix)
+                if native_low and row.get('event')=='oem-shortcut-edge-delivery':
+                    _shortcut_edge(shortcut_edges,row,writer_bucket,b_sha,member,line,offset,raw)
+                if native_low and row.get('event')=='gamepad-physical-source-admission':
+                    _deck_source_read(deck_source_reads,row,writer_bucket,b_sha,member,line,offset,raw,neptune_prefix)
+                if native_low and row.get('event')=='oem-producer-edge':
+                    _deck_cancellation(deck_cancellations,row,writer_bucket,b_sha,member,line,offset,raw,neptune_prefix)
+                if (oem_index is not None and writer_bucket=='export-writer' and
+                        row.get('event')=='oem-producer-edge' and row.get('source')=='neptune-hid'):
+                    oem_index.observe(row,member,line,offset,raw,neptune_prefix)
+                if (edge_index is not None and native_low and writer_bucket=='export-writer' and
+                        row.get('event') in ('gamepad-controller-wake','gamepad-controller-sleep')):
+                    edge_index.observe('resident',row.get('controllerReadAttemptV1'),row['event'][8:],
+                        member,line,offset,raw,neptune_prefix,'controllerReadAttemptV1' in row,row)
+                if native_low and row.get('event')=='shortcut-frontend-button':
+                    _steam_shortcut(steam_shortcuts,row,writer_bucket,b_sha,member,line,offset,raw)
+                if native_low and row.get('event')=='screen-standalone-special':
+                    from log_lane_audit import screen_standalone_lane_state
+                    screen_rows+=1
+                    if screen_rows<=8192:
+                        state=screen_standalone_lane_state(row)
+                        counters,records=screen_groups.setdefault(writer_bucket,(Counter(),[]))
+                        counters[state]+=1
+                        if state!='unverified-receipt':
+                            # Keep only bounded fields used by the existing pair checker.
+                            fields=('pid','writerProcessCreation100ns','generation','requestId','action',
+                                    'phase','queueAccepted','status','liveStage','liveReason')
+                            compact={k:row[k] if type(row[k]) in (int,bool) or
+                                     (isinstance(row[k],str) and len(row[k])<=128) else None
+                                     for k in fields if k in row}
+                            records.append((line,compact,state))
+                    elif screen_rows==8193:
+                        screen_groups.clear()
             elif virtual or gyro:
                 # A business PID is not an envelope, even if it matches the export.
                 envelope = domain_writer_envelope_record(row)
@@ -2165,6 +3484,9 @@ def _segment(data, start, preceding_lines, b_sha, member, name, writer, *, snaps
             if virtual:
                 virtual_identity_states['row-uninterpreted'] += 1
         writer_rows[writer_bucket] += 1
+        if ((native or canonical=='virtual-gamepad.log') and
+                event in ('mouse-mode-exit-release','desktop-mouse-virtual-handoff') and row.get('event')==event):
+            _mouse_lifecycle_volume(mouse_lifecycle,row,writer_bucket,b_sha,member,line,offset,raw,neptune_prefix,mouse_stops)
         if capture_groups is not None and event == 'host-cost-window':
             identity = msi_cost_deferred_window_identity(row)
             t = row.get('t')
@@ -2221,10 +3543,91 @@ def _segment(data, start, preceding_lines, b_sha, member, name, writer, *, snaps
                     byteOffset=offset, byteLength=len(raw), rawLineSha256=hashlib.sha256(raw).hexdigest()))
             gyro_groups[key]['rows'] += 1
             gyro_groups[key]['bytes'] += len(raw)
+            if label in _GYRO_POWER_PHASES and row.get('event')==label:
+                _gyro_power_stage(gyro_power,power_tickets,_GYRO_POWER_PHASES[label],row,writer_bucket,
+                                  'matched-prefix' if offset<neptune_prefix else 'outside-prefix',
+                                  b_sha,member,line,offset,raw)
+            if label=='windows-sensor-device-change' and row.get('event')==label:
+                _windows_device_hint(device_hints,hint_links,row,writer_bucket,'matched-prefix' if offset<neptune_prefix
+                                     else 'outside-prefix',b_sha,member,line,offset,raw)
+            if label=='sensor-initialised' and row.get('event')==label:
+                _sensor_initialization(sensor_init,row,writer_bucket,'matched-prefix' if offset<neptune_prefix
+                                       else 'outside-prefix',b_sha,member,line,offset,raw)
+            if label=='gyro-unavailable' and row.get('event')==label:
+                _winrt_probe(winrt_probes,row,writer_bucket,'matched-prefix' if offset<neptune_prefix
+                             else 'outside-prefix',b_sha,member,line,offset,raw)
+            if label in SENSOR_RETIREMENT_EVENTS and row.get('event')==label:
+                _gyro_retirement(gyro_retirement,SENSOR_RETIREMENT_EVENTS[label],row,writer_bucket,
+                    'matched-prefix' if offset<neptune_prefix else 'outside-prefix',b_sha,member,line,offset,raw)
+            if neptune_prefix and offset>=neptune_prefix:
+                # Keep the whole-member groups stable. A same-kind suffix
+                # needs its own locator, not the first row of the old prefix.
+                group=gyro_groups[key]
+                if 'outsidePrefixV1' not in group:
+                    ref=group['example']
+                    if ref['byteOffset']!=offset:
+                        ref=dict(archiveSha256=b_sha,member=member,archiveEntryOccurrence=0,line=line,
+                                 byteOffset=offset,byteLength=len(raw),rawLineSha256=hashlib.sha256(raw).hexdigest())
+                    group['outsidePrefixV1']=dict(rows=0,bytes=0,example=ref)
+                suffix=group['outsidePrefixV1']
+                suffix['rows']+=1
+                suffix['bytes']+=len(raw)
+                if status and row.get('event')!='gyro-status-second':
+                    suffix['aliasRows']=suffix.get('aliasRows',0)+1
+                    suffix['aliasBytes']=suffix.get('aliasBytes',0)+len(raw)
             if status:
                 if gyro_admissions is not None:
                     gyro_admissions.observe_row(member,line,offset,row,raw)
-                gyro_groups[key].setdefault('hostBindingV1',Counter())[gyro_host_binding(row)]+=1
+                # Legacy aliases count towards physical volume and admission
+                # gaps, never as evidence from the canonical Native producer.
+                if row.get('event')!='gyro-status-second':
+                    if 'aliasStatusV1' not in gyro_groups[key]:
+                        gyro_groups[key]['aliasStatusV1']=dict(rows=0,bytes=0,first=dict(
+                            archiveSha256=b_sha,member=member,archiveEntryOccurrence=0,line=line,
+                            byteOffset=offset,byteLength=len(raw),rawLineSha256=hashlib.sha256(raw).hexdigest()))
+                    alias=gyro_groups[key]['aliasStatusV1']
+                    alias['rows']+=1
+                    alias['bytes']+=len(raw)
+                    status=False
+            if status:
+                binding=gyro_host_binding(row)
+                gyro_groups[key].setdefault('hostBindingV1',Counter())[binding]+=1
+                position='unknown'
+                if writer_bucket=='export-writer':
+                    previous_gyro_tick=_gyro_tick_neighbor(gyro_tick_neighbors,previous_gyro_tick,row,
+                        line,offset,raw,neptune_prefix,export_start)
+                    # These Native status fields are emitted before route-specific
+                    # fields. Preserve the Neptune subset, including on mixed files.
+                    ordinal=row.get('gyroStatusAdmissionV1')
+                    stamp=row.get('sampleTickMs')
+                    if export_start is not None and type(stamp) is int and 0<=stamp<1<<64:
+                        position='before' if stamp<export_start else 'after' if stamp>export_start else 'tied'
+                    admission=('invalid' if type(ordinal) is not int or not 1<=ordinal<1<<53 or
+                               type(stamp) is not int or not 0<=stamp<1<<64 else
+                               'saturated' if ordinal==(1<<53)-1 else 'reported')
+                    fields=neptune_fields if row.get('sourceFamily')=='neptune-hid' else other_status_fields
+                    neutral_plan=_gyro_neutral_plan(row)
+                    trigger_gate=motion_trigger_gate(row)
+                    if trigger_gate not in ('invalid','unreported') and (type(stamp) is not int or not 0<=stamp<1<<64):
+                        trigger_gate='unqualified'
+                    _gyro_field_coverage(fields,(('gyroStatusAdmissionV1',admission),
+                        ('outputNeutralPlanV1',neutral_plan),
+                        ('gyroHostBindingV1',binding),('motionTriggerGateV1',trigger_gate)),
+                        row,b_sha,member,line,offset,raw)
+                    region='matched-prefix' if offset<neptune_prefix else 'outside-prefix'
+                    plans=fields['outputNeutralPlanV1'].setdefault('plansByRegionV1',{})
+                    plans.setdefault(region,Counter())[neutral_plan]+=1
+                    timed=fields['outputNeutralPlanV1'].setdefault('plansByTickV1',{}).setdefault(region,{})
+                    timed.setdefault(position,Counter())[neutral_plan]+=1
+                    if gyro_route_conflict(row):
+                        if not route_conflicts:
+                            route_conflicts=dict(rows=0,bytes=0,first=dict(archiveSha256=b_sha,member=member,
+                                archiveEntryOccurrence=0,line=line,byteOffset=offset,byteLength=len(raw),
+                                rawLineSha256=hashlib.sha256(raw).hexdigest()))
+                        route_conflicts['rows']+=1
+                        route_conflicts['bytes']+=len(raw)
+                    else:
+                        _windows_receipt_ages(windows_ages,row,member,line,offset,raw,neptune_prefix,export_start,windows_runs)
             if status and row.get('sourceFamily')=='neptune-hid':
                 shape=neptune_status_shape(row)
                 ready=row.get('processorReady')
@@ -2237,6 +3640,9 @@ def _segment(data, start, preceding_lines, b_sha, member, name, writer, *, snaps
                 if shape in ('current-with-receipt','no-current-sample'):
                     gate=neptune_pair_gate(row)
                     path=neptune_processor_path(row)
+                if (processor_inputs is not None and writer_bucket=='export-writer'
+                        and position in ('before','tied')):
+                    processor_inputs.no_sample.status(row,shape,gate,path,member,line,offset,raw)
                 # Preserve physical firsts even when the producer's own
                 # branch decisions contradict readiness on that exact row.
                 eligible=(gyro_admissions is not None and writer_bucket=='export-writer'
@@ -2245,19 +3651,79 @@ def _segment(data, start, preceding_lines, b_sha, member, name, writer, *, snaps
                       and gate in ('unreported','no-processor-result')
                       and path not in ('invalid','unqualified','conflict'))
                 cite=eligible and 'processorWitnessV1' not in group
-                if (eligible and processor_inputs is not None and row['sampleTickMs']<=export_start
+                if (eligible and processor_inputs is not None and processor_inputs.collect_axes
+                        and row['sampleTickMs']<=export_start
                         and 'notReadyAxesV1' in row['neptuneReceiptV1']):
                     processor_inputs.add(row['neptuneReceiptV1'],member,line,offset,raw)
                 outside=neptune_prefix and offset>=neptune_prefix and 'firstOutsidePrefixV1' not in group
-                if not group['rows'] or outside or cite:
+                # Only qualified no-snapshot rows have a bounded reason domain.
+                # Keep overlap separate from clock position, including unknown clocks.
+                reason_bucket=None
+                if shape=='no-current-sample':
+                    reason=row.get('neptuneSelectionV1','unreported')
+                    region='matchedPrefix' if offset<neptune_prefix else 'outsidePrefix'
+                    reasons=group.setdefault('selectionReasonsV1',{}).setdefault(reason,{})
+                    if region not in reasons:
+                        reasons[region]=dict(rows=0,bytes=0,tickVsExportStart=Counter(),
+                                             branchStatesV1=Counter(),firstByBranchStateV1={})
+                    reason_bucket=reasons[region]
+                tick=row.get('sampleTickMs')
+                if writer_bucket=='export-writer':
+                    # The Native action gate is not motionEnabled, nor an output ACK.
+                    # Use the sampled decision, never reconstruct toggle state.
+                    decision=trigger_gate
+                    if decision in ('inverse','hold','toggle'):
+                        decision+='-on' if row['motionTriggered'] else '-off'
+                    area='matched-prefix' if offset<neptune_prefix else 'outside-prefix'
+                    bus_state=None
+                    if shape=='current-with-receipt':
+                        bus_state=_selected_receipt_timing(group,row,area,position,export_start,b_sha,member,line,offset,raw)
+                    elif isinstance(row.get('neptuneReceiptV1'),dict) and 'busTicksV1' in row['neptuneReceiptV1']:
+                        bus_state='unqualified'
+                    if bus_state is not None:
+                        coverage=neptune_fields.setdefault('busTicksV1',dict(counts=Counter(),firstByState={}))
+                        state='absent' if bus_state=='unreported' else bus_state
+                        coverage['counts'][state]+=1
+                        if state!='absent' and state not in coverage['firstByState']:
+                            coverage['firstByState'][state]=dict(archiveSha256=b_sha,member=member,
+                                archiveEntryOccurrence=0,line=line,byteOffset=offset,byteLength=len(raw),
+                                rawLineSha256=hashlib.sha256(raw).hexdigest())
+                    decisions=group.setdefault('triggerDecisionsV1',{}).setdefault(area,{})
+                    decisions.setdefault(position,Counter())[decision]+=1
+                    if reason_bucket is not None:
+                        reason_bucket.setdefault('triggerDecisionsV1',{}).setdefault(position,Counter())[decision]+=1
+                first_reason=False
+                if reason_bucket is not None:
+                    # A physical label can coexist with contradictory decisions.
+                    # Do not borrow a valid path from another row of the group.
+                    if ready is True or gate=='conflict':
+                        branch='conflict'
+                    elif 'invalid' in (gate,path):
+                        branch='invalid'
+                    elif 'unqualified' in (gate,path):
+                        branch='unqualified'
+                    elif gate=='unreported' and row.get('neptuneProcessorPathV1') in ('no-snapshot','session-reset'):
+                        branch='incomplete'
+                    elif path=='conflict':
+                        branch='conflict'
+                    elif gate=='no-snapshot' and path in ('no-snapshot','session-reset'):
+                        branch=path
+                    else:
+                        branch='incomplete'
+                    reason_bucket['branchStatesV1'][branch]+=1
+                    first_reason=branch not in reason_bucket['firstByBranchStateV1']
+                    reason_bucket['rows']+=1
+                    reason_bucket['bytes']+=len(raw)
+                    reason_bucket['tickVsExportStart'][position]+=1
+                if not group['rows'] or outside or cite or first_reason:
                     ref=dict(archiveSha256=b_sha,member=member,archiveEntryOccurrence=0,line=line,
                              byteOffset=offset,byteLength=len(raw),rawLineSha256=hashlib.sha256(raw).hexdigest())
-                    tick=row.get('sampleTickMs')
-                    if (writer_bucket=='export-writer' and export_start is not None
-                            and type(tick) is int and 0<=tick<1<<64):
+                    if position!='unknown':
                         ref['sampleTickMs']=tick
-                        ref['tickVsExportStart']=('before' if tick<export_start else
-                                                  'after' if tick>export_start else 'tied')
+                        ref['tickVsExportStart']=position
+                    if first_reason:
+                        reason_bucket.setdefault('first',ref)
+                        reason_bucket['firstByBranchStateV1'][branch]=ref
                     if not group['rows']:
                         group['first']=ref
                     if outside:
@@ -2274,8 +3740,8 @@ def _segment(data, start, preceding_lines, b_sha, member, name, writer, *, snaps
                         # from a missing flag or an OS exit from hostAlive.
                         context={k:('on' if row.get(k) is True else 'off' if row.get(k) is False else 'unknown')
                                  for k in ('motionEnabled','motionTriggered','hostAlive')}
-                        group['processorContextV1']=dict(context,hostBinding=gyro_host_binding(row),
-                                                         triggerGate=motion_trigger_gate(row),
+                        group['processorContextV1']=dict(context,hostBinding=gyro_host_binding(row),neutralPlan=neutral_plan,
+                                                         triggerGate=trigger_gate,
                                                          triggerObservation=motion_trigger_observation(row),
                                                          pairGate=gate,processorPath=path)
                 group['rows']+=1
@@ -2283,11 +3749,6 @@ def _segment(data, start, preceding_lines, b_sha, member, name, writer, *, snaps
                 group['pairGates'][gate]+=1
                 group['processorPaths'][path]+=1
                 if writer_bucket=='export-writer':
-                    ordinal=row.get('gyroStatusAdmissionV1')
-                    stamp=row.get('sampleTickMs')
-                    admission=('invalid' if type(ordinal) is not int or not 1<=ordinal<1<<53 or
-                               type(stamp) is not int or not 0<=stamp<1<<64 else
-                               'saturated' if ordinal==(1<<53)-1 else 'reported')
                     # The nested axes are conditional, unlike ordinary
                     # status fields. Ready/no-snapshot rows are not misses.
                     receipt=row.get('neptuneReceiptV1')
@@ -2310,19 +3771,21 @@ def _segment(data, start, preceding_lines, b_sha, member, name, writer, *, snaps
                             coverage['firstByState'][axis_state]=dict(archiveSha256=b_sha,member=member,
                                 archiveEntryOccurrence=0,line=line,byteOffset=offset,byteLength=len(raw),
                                 rawLineSha256=hashlib.sha256(raw).hexdigest())
-                    witness=None
-                    for field,value in (('motionTriggerGateV1',motion_trigger_gate(row)),
-                                        ('neptunePairGateV1',gate),('neptuneProcessorPathV1',path),
-                                        ('gyroHostBindingV1',gyro_host_binding(row)),('gyroStatusAdmissionV1',admission)):
-                        state=('absent' if field not in row else value if value in
-                               ('invalid','conflict','unqualified','saturated') else 'reported')
-                        cell=neptune_fields.setdefault(field,dict(counts=Counter()))
-                        cell['counts'][state]+=1
-                        if state!='absent' and state not in cell.setdefault('firstByState',{}):
-                            if witness is None:
-                                witness=dict(archiveSha256=b_sha,member=member,archiveEntryOccurrence=0,line=line,
-                                    byteOffset=offset,byteLength=len(raw),rawLineSha256=hashlib.sha256(raw).hexdigest())
-                            cell['firstByState'][state]=witness
+                    # Label coverage is independent of pair/processor coverage.
+                    # A recognized label alone cannot validate a missing receipt.
+                    label=row.get('neptuneSelectionV1')
+                    if label!='current' and label not in NEPTUNE_NO_SNAPSHOT_REASONS:
+                        selection='invalid'
+                    elif shape in ('invalid-selection','route-conflict'):
+                        selection='conflict'
+                    elif (shape not in ('no-current-sample','current-with-receipt') or
+                            type(stamp) is not int or not 0<=stamp<1<<64):
+                        selection='unqualified'
+                    else:
+                        selection='reported'
+                    _gyro_field_coverage(neptune_fields,(('neptuneSelectionV1',selection),
+                        ('neptunePairGateV1',gate),('neptuneProcessorPathV1',path)),
+                        row,b_sha,member,line,offset,raw)
         wrong_sample_lane = False
         if virtual:
             frame = (not virtual_samples and isinstance(row,dict) and
@@ -2776,7 +4239,7 @@ def _segment(data, start, preceding_lines, b_sha, member, name, writer, *, snaps
             scope='Virtual file rows only. Do not add Native copies. A settled read does not establish '
                   'usable output, request success, physical return or a state transition.')
     if decky:
-        result['deckyModeReadVolumeV1']=decky_mode_volume(mode_reads,superseded,retention)
+        result['deckyModeReadVolumeV1']=decky_mode_volume(mode_reads,superseded,retention,menu_checks)
     if gyro:
         result['gyroFrequencyV1'] = dict(
             fileRole='periodic-status' if canonical == 'gyro-motion-samples.log' else 'events-or-legacy-mixed',
@@ -2785,13 +4248,72 @@ def _segment(data, start, preceding_lines, b_sha, member, name, writer, *, snaps
                     for (kind, status, family, bucket), entry in sorted(gyro_groups.items())],
             scope='Complete physical lines of this segment only. Status shape is not a device sample rate; '
                   'other events need not be low frequency. No cross-volume deduplication.')
+        if gyro_tick_neighbors:
+            result['gyroFrequencyV1']['statusTickNeighborsV1']=dict(**gyro_tick_neighbors,
+                scope='Adjacent physical status lines of the export writer through start, within one member. '
+                      'Not admission adjacency, sensor frequency or a loss duration.')
+        if gyro_power:
+            result['gyroFrequencyV1']['sensorPowerStagesV1']=dict(
+                groups=[dict(reportedWriter=w,region=r,phase=p,state=s,request=q,outcome=o,
+                             startPowerScopeV1=scope,resumeGateV1=gate,publicPowerCurrent=current,suspendRequested=suspend,**cell)
+                        for (w,r,p,s,q,o,scope,gate,current,suspend),cell in sorted(gyro_power.items(),
+                            key=lambda item:item[0][:8]+tuple(str(v) for v in item[0][8:]))],
+                ticketEvidenceV1=_gyro_ticket_evidence(power_tickets),
+                scope='Subset of lane volume. Same-member reported ticket keys only. Wake signalling is not command completion; '
+                      'consumer outcomes are not physical sleep, sensor freshness or game delivery.')
+        if device_hints:
+            result['gyroFrequencyV1']['windowsDeviceChangeV1']=dict(
+                groups=[dict(reportedWriter=w,region=r,phase=p,state=s,reason=reason,wakeSignalled=signal,
+                             queuedSerialState=serial,**cell)
+                        for (w,r,p,s,reason,signal,serial),cell in sorted(device_hints.items())],
+                exportWriterLinksV1=_hint_links(hint_links),
+                scope='Subset of lane volume, not OS event counts. Same-member reported keys only. No lost hint '
+                      'count, hardware readiness, recovery or controller IMU state inferred.')
+        if sensor_init:
+            result['gyroFrequencyV1']['sensorInitializationV1']=dict(
+                groups=[dict(reportedWriter=w,region=r,phase=p,gyroFlag=g,accelFlag=a,**cell)
+                        for (w,r,p,g,a),cell in sorted(sensor_init.items())],
+                scope='Subset of lane volume. Flags on the same row only. First/last in file order, '
+                      'not a generation span. Neither a WinRT probe nor mock flags prove samples, '
+                      'controller IMU loss, or delivery.')
+        if winrt_probes:
+            result['gyroFrequencyV1']['winrtProbeV1']=dict(
+                groups=[dict(reportedWriter=w,region=r,state=s,caught=c,accelPresent=a,
+                             sensorApiFallbackPending=p,hcFallbackPending=h,**cell)
+                        for (w,r,s,c,a,p,h),cell in sorted(winrt_probes.items())],
+                scope='Subset of lane volume. WinRT gyro unavailable before fallback startup. '
+                      'Not proof of controller IMU availability, fallback outcome or hardware failure.')
+        if gyro_retirement:
+            result['gyroFrequencyV1']['sensorRetirementV1']=dict(
+                groups=[dict(reportedWriter=w,region=r,operation=o,sensor=s,receiptState=state,
+                             exceptionKind=k,**cell)
+                        for (w,r,o,s,state,k),cell in sorted(gyro_retirement.items())],
+                scope='Subset of lane volume. Reported exceptions only; no API call rate, power generation '
+                      'continuity, resource return, sensor failure or recovery inferred.')
+        if other_status_fields:
+            result['gyroFrequencyV1']['otherExportWriterFieldsV1']=other_status_fields
+        if route_conflicts:
+            result['gyroFrequencyV1']['exportWriterRouteConflictsV1']=route_conflicts
+        if windows_ages:
+            result['gyroFrequencyV1']['windowsReceiptAgesV1']=dict(thresholdMs=1500,
+                groups=[dict(route=route,gyro=gyro_age,accel=accel_age,processor=ready,tickVsExportStart=relation,
+                             region=region,ageGateV1=decision,ageAtCheckV1=check_age,sourceFamily=family,**cell)
+                        for (route,gyro_age,accel_age,ready,relation,region,decision,check_age,family),cell in sorted(windows_ages.items())],
+                scope='Export-writer Windows status ages at sampleTickMs, not earlier processing time, policy applicability or delivery.')
+            if windows_runs.longest:
+                result['gyroFrequencyV1']['windowsReceiptAgesV1']['longestRepeatedPairV1']=[
+                    windows_runs.longest[k] for k in sorted(windows_runs.longest)]
+            if windows_runs.progress:
+                result['gyroFrequencyV1']['windowsReceiptAgesV1']['adjacentProgressV1']=[
+                    windows_runs.progress[k] for k in sorted(windows_runs.progress)]
         if neptune_groups:
             result['gyroFrequencyV1']['neptuneStatusV1']=dict(
                 exportWriterFieldsV1=neptune_fields,
                 groups=[dict(reportedWriter=w,selectionState=s,processorReadiness=r,**g)
                         for (w,s,r),g in sorted(neptune_groups.items())],
                 scope='Subset of complete gyro status lines. Receipt shape is not a retained IMU match. '
-                      'No-snapshot rows are not selected processor failures. No submission or delivery inferred.')
+                      'No-snapshot reasons describe status rows, not sensor loss or processor failures. '
+                      'Outside prefix does not prove freshness. No submission or delivery inferred.')
     if virtual:
         result['virtualGamepadFrequencyV1'] = [dict(kind=kind, reportedWriter=bucket, **entry)
                                                for (kind, bucket), entry in sorted(frequency.items())]
@@ -2873,6 +4395,47 @@ def _segment(data, start, preceding_lines, b_sha, member, name, writer, *, snaps
             scope='Selected member segment only. No cross-member totals, call joins, elapsed-time or recovery inference.',
             groups=[dict(event=event, outcome=outcome, operation=operation or None, **entry)
                     for (event, outcome, operation), entry in sorted(fan_timeout_groups.items())])
+    if screen_rows>8192:
+        result['screenIndexLimitV1']=dict(rows=screen_rows,limit=8192)
+    elif screen_groups:
+        from log_lane_audit import screen_standalone_request_coverage
+        result['screenByWriterV1']={bucket:dict(states=states,**screen_standalone_request_coverage(records))
+            for bucket,(states,records) in screen_groups.items()}
+    if deck_cancellations:
+        result['neptuneCancellationsV1']=[dict(reportedWriter=bucket,cancellationState=state,region=region,
+                                             cancelGateV1=gate,**cell)
+            for (bucket,state,region,gate),cell in sorted(deck_cancellations.items())]
+    if deck_source_reads:
+        result['neptuneSourceReadsV1']=[dict(reportedWriter=bucket,readState=state,region=region,**cell)
+            for (bucket,state,region),cell in sorted(deck_source_reads.items())]
+    if steam_shortcuts:
+        result['steamShortcutV1']=dict(menuVisibilityProven=False,
+            groups=[dict(reportedWriter=bucket,button=button,**v)
+                    for (bucket,button),v in sorted(steam_shortcuts.items())],
+            scope='Steam shortcut receipts only. Transitions are a subset of runtime-accepted rows. '
+                  'No join to hook, screen or sidebar records. Not physical input or visible UI proof.')
+    if mouse_commands:
+        result['mouseCommandVolumeV1']=[dict(reportedWriter=w,region=r,event=e,state=s,outcome=o,**cell)
+            for (w,r,e,s,o),cell in sorted(mouse_commands.items())]
+    if mouse_lifecycle:
+        result['mouseLifecycleVolumeV1']=[dict(reportedWriter=w,region=r,event=e,outcome=o,**cell)
+            for (w,r,e,o),cell in sorted(mouse_lifecycle.items())]
+    if mouse_clock['rows']:
+        result['mouseWallClockV1']=dict(
+            groups=[dict(region=r,freshness=f,wallOrder=s,**v) for (r,f,s),v in sorted(mouse_clock['rows'].items())],
+            adjacentFresh=[dict(region=r,backendStamp=s,**v) for (r,s),v in sorted(mouse_clock['pairs'].items())],
+            scope='Export writer wall milliseconds only. Adjacent pairs can overlap. Equal stamps are not cache, IO count or duration proof.')
+    if mouse_contexts:
+        result['mouseContextVolumeV1']=[dict(reportedWriter=w,region=r,freshness=f,readback=b,
+                                             disposition=d,**cell)
+            for (w,r,f,b,d),cell in sorted(mouse_contexts.items())]
+    if shortcut_edges:
+        result['shortcutEdgeVolumeV1']=dict(actionExecutionProven=False,
+            groups=[dict(reportedWriter=bucket,source=source,**v)
+                    for (bucket,source),v in sorted(shortcut_edges.items())],
+            scope='Physical lifecycle receipts in this segment. Summary counts are reported totals per reason, '
+                  'not additional rows. Independent counters and admission stages, not paired gestures. '
+                  'Hook consumption or worker acceptance does not prove device origin, action or menu visibility.')
     if native_low or (snapshot_end is not None and native):
         result['coldReturnRequestVolumeV1'] = dict(
             rowsWithoutQualifiedRequest=request_unqualified, rowsBeyondGroupLimit=request_omitted,
@@ -2885,6 +4448,13 @@ def _segment(data, start, preceding_lines, b_sha, member, name, writer, *, snaps
                 rowsBeyondGroupLimit=identity_omitted,
                 groups=[dict(pid=pid, creation100ns=birth, observation=label, **entry)
                         for (pid, birth, label), entry in sorted(identity_groups.items())])
+    if physical_capture is not None:
+        tail=0 if snapshot_end is None else len(data)-snapshot_end
+        result['physicalVolumeV1']=capture_physical_volume(physical_capture,len(data)-start,tail)
+        if capture_overlap:
+            result['captureFamilyOverlapV1']=capture_overlap
+            if capture_cut is not None:
+                capture_overlap['remainingVolumeV1']=capture_physical_volume(remaining_capture,len(data)-capture_cut,tail)
     if detailed_volume:
         result['rowsByParseState'] = dict(parse_rows)
         volume_key = ('selectedNativeReceipts' if native and snapshot_end is None else 'eventWriterVolumeV1')
@@ -2917,7 +4487,7 @@ def main():
     parser.add_argument('--compare-source-open', action='store_true',
                         help='compare active domain suffix rows with same-writer locked source-open counts')
     parser.add_argument('--recover-first-rotation', action='store_true',
-                        help='when the active prefix is missing, check the later .1 and report active bytes separately')
+                        help='check the first rotation (.prev for input capture, normally .1 otherwise); report active bytes separately')
     args = parser.parse_args()
     if args.snapshot and args.compare_source_open:
         parser.error('--compare-source-open requires two ZIPs')

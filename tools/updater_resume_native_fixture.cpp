@@ -173,7 +173,11 @@ static BOOL fakeWinHttpReadData(HINTERNET, LPVOID output, DWORD wanted, LPDWORD 
     return TRUE;
 }
 static ULONGLONG fakeGetTickCount64() { return ++fixtureTick; }
-static void fakeSleep(DWORD ms) { fixtureTick += ms; }
+static std::function<void()> onFixtureSleep;
+static void fakeSleep(DWORD ms) {
+    fixtureTick += ms;
+    if(onFixtureSleep) { auto callback=std::move(onFixtureSleep);onFixtureSleep=nullptr;callback(); }
+}
 #ifdef YMCC_MANIFEST_LOOPBACK
 static INTERNET_PORT fixtureLoopbackPort=0;
 static std::atomic<unsigned> fixtureRealHeaderWaits=0,fixtureRealBodyWaits=0,fixtureRealCloses=0,fixtureRealFinalCallbacks=0;
@@ -354,6 +358,8 @@ static auto countUpdateStateFileRead(const std::wstring& path,std::size_t maximu
     return result;
 }
 //__PRODUCTION_CONFIG_WRITER__
+static thread_local json fixturePriorFailures;
+static void appendNativeLifecycleLog(const char* event,const json& fields);
 //__PRODUCTION_CONFIG_READERS__
 
 #define sgWriteFileAtomicFlags fixtureDownloadAtomicFlags
@@ -394,6 +400,8 @@ static thread_local json fixtureRejections,fixtureInstallRefusals;
 static thread_local json fixtureTransferEnd;
 static thread_local json fixtureTransferRows; // opt-in per caller thread; not the production file writer
 static void appendNativeLifecycleLog(const char* event,const json& fields){
+    if(std::string_view(event)=="update-prior-install-observed"&&fixturePriorFailures.is_array())
+        fixturePriorFailures.push_back(fields);
     if(std::string_view(event)=="update-install-rejected"&&fixtureInstallRefusals.is_array())
         fixtureInstallRefusals.push_back(fields);
     if(std::string_view(event)=="update-download-rejected"&&fixtureRejections.is_array())
@@ -756,8 +764,14 @@ static int updaterConfigStorm(const std::string& selected = {}) {
         reset("storm-protected-failure",{});
         fixtureRecoveryJournal={{"schema",1},{"owner","YMCC.FullInstall"},{"operationId","protected-op"},{"phase","repair-required"},{"version","0.0.99"},{"sha256",std::string(64,'a')},{"exePath",ymcc::updaterecovery::utf8(fixtureExe)},{"powerControl",ymcc::updaterecovery::utf8(POWER_CONTROL_DIR)}};
         const json failure={{"phase","failed"},{"stage","install"},{"operationId","protected-op"},{"version","0.0.99"},{"sha256",std::string(64,'A')},{"error","startup did not finish"}};
+        fixturePriorFailures=json::array();
+        g_updateProgress=failure;g_updateProgress["operationId"]="different-op";
+        check(fixtureActualStateRead().at("error")==""&&fixturePriorFailures.empty(),"unrelated failure cannot consume diagnostic slot");
         g_updateProgress=failure;
         const auto value=fixtureActualStateRead();
+        check(fixtureActualStateRead()==value&&fixturePriorFailures.size()==1&&
+              fixturePriorFailures.at(0)==json{{"targetVersionV1","0.0.99"},{"errorKindV1","other"},{"repairPendingV1",false}},
+              "one sanitized prior failure observation without changing repair or exporting caller text");
         check(value.at("repairAuthorized")==true&&value.at("phase")=="interrupted"&&value.at("error")==failure.at("error"),"same transaction lost its failure detail");
         for(const auto& [key,other]:std::initializer_list<std::pair<const char*,std::string>>{{"operationId","other-op"},{"version","0.0.98"},{"sha256",std::string(64,'b')},{"stage","download"}}){
             g_updateProgress=failure;g_updateProgress[key]=other;
@@ -1365,6 +1379,57 @@ static int updaterManifestSerialization(){
         check(rejects("UPDATE_MANIFEST_UNAVAILABLE")&&requestCount==2&&!g_officialUpdateOffer.load()&&
               fixtureClosedHandles==6,"connection error does not trigger a third attempt after TLS or rate rejection");
     }
+    auto gateway=full("");gateway.status=502;
+    for(const bool bg:{false,true}){
+        for(const DWORD code:{500u,502u,503u,504u}){
+            auto second=full("");second.status=code;
+            reset("manifest-double-gateway-"+std::to_string(code)+(bg?"-bg":"-manual"),{gateway,second,full(fresh.dump())});
+            const auto begin=fixtureTick.load();
+            const auto result=runManifest(bg?automatic:official);
+            const auto duration=fixtureTick.load()-begin;
+            check(result==fresh&&requestCount==3&&requestHosts[0]==requestHosts[2]&&requestHosts[0]!=requestHosts[1]&&
+                  lastAccessType==WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY&&fixtureClosedHandles==9&&
+                  duration>=(bg?700u:250u)&&duration<=(bg?1500u:700u)&&fixtureLastManifest.at("attempt")==3,
+                  "two temporary HTTP failures: one paced, alternate-mode third GET");
+        }
+    }
+    reset("manifest-three-gateway",{gateway,gateway,gateway,full(fresh.dump())});
+    check(rejects("UPDATE_MANIFEST_UNAVAILABLE")&&requestCount==3&&!g_officialUpdateOffer.load()&&fixtureClosedHandles==9,
+          "no fourth request or invented offer after three gateway failures");
+    reset("manifest-gateway-cancel",{gateway,gateway,full(fresh.dump())});
+    onFixtureSleep=[]{g_poolCancel=true;};
+    check(rejects("Update manifest check cancelled")&&requestCount==2&&!g_officialUpdateOffer.load(),
+          "cancellation retires a paced manifest retry before it sends");
+    reset("manifest-gateway-power",{gateway,gateway,full(fresh.dump())});
+    onFixtureSleep=[]{fixturePowerRevocations.revoke();};
+    check(rejects("Update manifest check retired by power transition")&&requestCount==2&&!g_officialUpdateOffer.load(),
+          "power retirement during gateway backoff blocks the final GET");
+    reset("manifest-gateway-clear",{gateway,gateway,full(fresh.dump())});
+    onFixtureSleep=[]{++g_updateManifestEpoch;};
+    check(rejects("Update manifest retired by cache cleanup")&&requestCount==2&&!g_officialUpdateOffer.load(),
+          "cache cleanup while waiting prevents stale retry publication");
+    reset("manifest-gateway-game",{gateway,gateway,full(fresh.dump())});
+    onFixtureSleep=[]{g_updateGameDetected=true;};
+    bool heldForGame=false;
+    try { runManifest(automatic); } catch(const std::exception& e){heldForGame=std::string_view(e.what())=="UPDATE_BACKGROUND_PAUSED:game";}
+    check(heldForGame&&requestCount==2&&!g_officialUpdateOffer.load(),
+          "new game observation stops the background retry before sending");
+    reset("manifest-gateway-manual-game",{gateway,gateway,full(fresh.dump())});
+    onFixtureSleep=[]{g_updateGameDetected=true;};
+    check(runManifest(official)==fresh&&requestCount==3,"a game cannot veto a manual manifest retry");
+    reset("manifest-gateway-expire",{gateway,gateway,full(fresh.dump())});
+    onFixtureSleep=[]{fixtureTick+=41000;};
+    check(rejects("UPDATE_MANIFEST_UNAVAILABLE")&&requestCount==2&&!g_officialUpdateOffer.load(),
+          "paced retry never resets the single queue and transfer deadline");
+    auto terminal=gateway;terminal.status=501;
+    for(const auto& stop:{tls,throttle,terminal,full("not json")}){
+        reset("manifest-gateway-then-terminal",{gateway,stop,full(fresh.dump())});
+        check(rejects("UPDATE_MANIFEST_UNAVAILABLE")&&requestCount==2&&!g_officialUpdateOffer.load(),
+              "gateway followed by a terminal response does not expand retry scope");
+    }
+    reset("manifest-gateway-bad-third",{gateway,gateway,full("{}")});
+    check(rejects("UPDATE_MANIFEST_INVALID")&&requestCount==3&&!g_officialUpdateOffer.load(),
+          "a successful transport still needs a trusted version and digest");
     reset("manifest-both-down",{offline,offline,full(fresh.dump())});
     check(rejects("UPDATE_MANIFEST_UNAVAILABLE")&&requestCount==2&&!g_officialUpdateOffer.load()&&
           fixtureClosedHandles==6&&!fixtureCallbackContext,"both routes failed without granting authority");
