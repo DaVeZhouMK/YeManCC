@@ -1,9 +1,13 @@
 {
-  "version": "0.0.56",
-  "notes": "改进旧版升级包兼容性，增强更新线路故障恢复和安装诊断。优化性能监控、手柄输入和游戏识别。",
-  "sha256": "",
-  "publishedAt": "",
-  "package": "Packages/YeManCC.zip",
-  "releaseMode": "fast",
-  "fixtureValidation": "NOT_RUN"
+    "version":  "0.0.56",
+    "notes":  "改进旧版升级包兼容性，增强更新线路故障恢复和安装诊断。优化性能监控、手柄输入和游戏识别。",
+    "sha256":  "7AF7BFB2A6DD836A2B415FA9EDE59BF36A4D3378B0BE99EC9BC182FFD37EA006",
+    "packageBytes":  118597042,
+    "publishedAt":  "2026-12-26",
+    "buildId":  "8cc955810a01da9271b5859243ec3b6fa146d27ea6355b39db9b2b3b28133123",
+    "nativeSha256":  "b368aece7fba19c5dfdd4433af3c5df614d16fae4f730b2b7cc117e9c6caf4f2",
+    "pluginSha256":  "91ec11c096634d5c4e072f97fba7c7830438ab0726b4b62b0a832b9971561bb2",
+    "package":  "Packages/YeManCC.zip",
+    "releaseMode":  "fast",
+    "fixtureValidation":  "NOT_RUN"
 }
