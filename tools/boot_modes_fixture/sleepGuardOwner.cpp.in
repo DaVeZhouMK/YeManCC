@@ -37,6 +37,9 @@ struct PowerPolicyWriteScope {
 static bool failSave=false,failMirror=false;
 static std::function<void()> mirrorDuringWrite;
 static bool mirrorMutationDeferred=false;static unsigned mirrorWrites=0;static std::string mirrorContent;
+static std::atomic<bool> g_sgDefocusGame{false};
+static constexpr UINT kSleepFocusCancel = WM_APP + 839;
+static constexpr HWND g_hwnd = nullptr;
 static std::atomic<ULONGLONG> g_sgDeckS3Preference{0};
 static bool g_guardEnabled=true,g_sgPauseResume=true,g_sgRetryEntryFailure=true,g_sgRetrySleepTimeout=true,g_sgResleepEnabled=true;
 static std::string g_sgMode="custom";
@@ -126,7 +129,7 @@ static void ipc_on(const std::string& name,std::function<json(const json&)> call
 static void need(bool value,const std::string& message){if(!value)throw std::runtime_error(message);}
 static json patch(bool enable){return {{"mode",enable?"custom":"off"},{"pauseGameOnSleep",enable},{"retryOnEntryFailure",enable},{"retryOnSleepTimeout",enable},{"retryOnNonUserWake",enable}};}
 static void reset(const json& defaults,const json& wire,bool enable){
- fixtureFileTime=500;g_sgResleepEnabledAfter=0;g_sgObservedNonUserWakeFileTime=400;
+ g_sgDefocusGame=false; fixtureFileTime=500;g_sgResleepEnabledAfter=0;g_sgObservedNonUserWakeFileTime=400;
  g_sgNonUserWakeObserved=g_sgTask.unexpectedWakeConsumed=true;
  document=defaults;document["input"]=wire.at("expectedBootContext").at("input");document["extensions"]=wire.at("expectedBootContext").at("extensions");
  g_guardEnabled=g_sgPauseResume=g_sgRetryEntryFailure=g_sgRetrySleepTimeout=g_sgResleepEnabled=!enable;g_sgMode=enable?"off":"custom";document["sleep"].update(patch(!enable));
@@ -167,6 +170,13 @@ int main(int argc,char** argv){
   if(!before&&!mutexOnly&&!mirrorOnly&&!mirrorNegative){
    reset(defaults,wire["modes"][0],true);
    {
+    auto focus=patch(false);
+    focus["mode"]="custom";focus["sleepBluetooth"]="keep";focus["defocusGameOnSleep"]=true;
+    need(invoke(focus)==true&&g_sgDefocusGame&&!g_sgPauseResume&&g_guardEnabled&&mirrorContent=="1","Focus-only guard");
+    need(invoke({{"pauseGameOnSleep",true}})==true&&document["sleep"]["defocusGameOnSleep"]==true&&g_sgPauseResume,"Both enabled");
+    need(invoke({{"defocusGameOnSleep",false}})==true&&!g_sgDefocusGame&&g_sgPauseResume,"Pause only");
+    need(invoke({{"pauseGameOnSleep",false}})==true&&!g_guardEnabled&&mirrorContent=="0","Both off");
+    reset(defaults,wire["modes"][0],true);
     auto shelf=wire["interactive"];shelf["mode"]="custom";shelf["deckS3Shelf"]=true;
     const auto start=g_sgDeckS3Preference.load();
     need(!(start&1),"S3 shelf must be off initially");

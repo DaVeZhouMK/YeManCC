@@ -4297,6 +4297,7 @@ export interface SleepGuardStatus {
   mode: SleepGuardMode;         // 总开关模式：关闭 / 自选
   suspended: number;            // 当前被冻结任务数
   sleepBluetooth: 'temporary' | 'off' | 'keep';
+  defocusGameOnSleep: boolean;
   pauseGameOnSleep: boolean;    // 睡眠事务中暂停游戏，按唤醒分类后恢复
   retryOnEntryFailure: boolean; // 明确入睡失败时启动原有重试事务，保留原重试上限，唤醒优先
   retryOnSleepTimeout: boolean; // 电源键 Sleep 意图满240秒仍在运行时启动原有重试事务，默认开启
@@ -4322,6 +4323,7 @@ export async function sleepGuardGet(requireExplicitOptions = false): Promise<Sle
     mode: r.mode === 'custom' ? 'custom' : 'off',
     suspended: Number(r.suspended) || 0,
     sleepBluetooth: r.sleepBluetooth === 'keep' || r.sleepBluetooth === 'off' ? r.sleepBluetooth : 'temporary',
+    defocusGameOnSleep: r.defocusGameOnSleep === true,
     pauseGameOnSleep: r.pauseGameOnSleep ?? r.pauseResume !== false,
     retryOnEntryFailure: r.retryOnEntryFailure !== false,
     retryOnSleepTimeout: r.retryOnSleepTimeout !== false,

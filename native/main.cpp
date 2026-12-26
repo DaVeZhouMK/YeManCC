@@ -2268,6 +2268,8 @@ static const char* sleepBluetoothName() {
     }
 }
 static void sgBluetoothWake(bool interactive) noexcept;
+static std::atomic<bool> g_sgDefocusGame{false};
+static constexpr UINT kSleepFocusCancel = WM_APP + 839;
 static bool g_sgPauseResume   = true;  // 睡眠时暂停游戏 + 唤醒时自动恢复（两者绑定，只一个开关）
 static bool g_sgResleepEnabled = false; // 供电变动等非人工唤醒后重睡，默认关闭
 static bool g_sgRetryEntryFailure = true; // 明确失败后请求 Windows sleep；保留累计重试上限
@@ -12321,6 +12323,7 @@ static void sgLoadConfig() {
         try {
             json j = json::parse(c);
             g_sleepBluetooth=sleepBluetoothFrom(j);
+            g_sgDefocusGame = j.contains("defocusGameOnSleep") && j["defocusGameOnSleep"] == true;
             g_sgPauseResume = j.contains("pauseGameOnSleep")
                 ? j.value("pauseGameOnSleep", true)
                 : j.value("pauseResume", true);
@@ -12347,7 +12350,7 @@ static bool sgGuardPolicyEnabled(const std::string& mode,bool pause,bool entry,b
 }
 static bool sgConfigWantsGuard() {
     if (g_aiFanMockSession.isolated) return false;
-    return (g_sgMode!="off"&&(g_sgDeckS3Preference.load()&1))||sgGuardPolicyEnabled(g_sgMode,g_sgPauseResume,g_sgRetryEntryFailure,g_sgRetrySleepTimeout,g_sgResleepEnabled,g_sleepBluetooth.load());
+    return (g_sgMode!="off"&&(g_sgDefocusGame.load()||(g_sgDeckS3Preference.load()&1)))||sgGuardPolicyEnabled(g_sgMode,g_sgPauseResume,g_sgRetryEntryFailure,g_sgRetrySleepTimeout,g_sgResleepEnabled,g_sleepBluetooth.load());
 }
 
 static bool sgSyncEnableMirror(const json* bootContext=nullptr) {
@@ -12363,7 +12366,7 @@ static bool sgSyncEnableMirror(const json* bootContext=nullptr) {
         throw std::runtime_error("BOOT_SLEEP_GUARD_SNAPSHOT_INVALID");
     for(const auto* key:{"pauseGameOnSleep","retryOnEntryFailure","retryOnSleepTimeout","retryOnNonUserWake"})
         if(!sleep->contains(key)||!(*sleep)[key].is_boolean())throw std::runtime_error("BOOT_SLEEP_GUARD_SNAPSHOT_INVALID");
-    const bool enabled=!g_aiFanMockSession.isolated&&(((*sleep)["mode"]!="off"&&sleep->value("deckS3Shelf",false))||
+    const bool enabled=!g_aiFanMockSession.isolated&&(((*sleep)["mode"]!="off"&&(sleep->value("defocusGameOnSleep",false)||sleep->value("deckS3Shelf",false)))||
         sgGuardPolicyEnabled((*sleep)["mode"].get<std::string>(),
         (*sleep)["pauseGameOnSleep"].get<bool>(),(*sleep)["retryOnEntryFailure"].get<bool>(),
         (*sleep)["retryOnSleepTimeout"].get<bool>(),(*sleep)["retryOnNonUserWake"].get<bool>(),sleepBluetoothFrom(*sleep)));
@@ -12407,7 +12410,7 @@ static void sgSaveConfig(bool rememberOrdinary = false, const json& preferenceIn
         currentSleep.value("sleepPowerPlanOptimizationEnabled", true);
     json j = {
         {"mode", g_sgMode},
-        {"pauseGameOnSleep", g_sgPauseResume}, {"sleepBluetooth", sleepBluetoothName()},
+        {"pauseGameOnSleep", g_sgPauseResume}, {"defocusGameOnSleep", g_sgDefocusGame.load()}, {"sleepBluetooth", sleepBluetoothName()},
         {"retryOnEntryFailure", g_sgRetryEntryFailure},
         {"retryOnSleepTimeout", g_sgRetrySleepTimeout},
         {"retryOnNonUserWake", g_sgResleepEnabled},
@@ -12424,7 +12427,7 @@ static void sgSaveConfig(bool rememberOrdinary = false, const json& preferenceIn
     // not carried forward by the merge-based settings writer.
     const bool saved=ymSettingsWriteSection("sleep", j, [&](json& section, json& all) {
         if(bootContext&&(g_exitRequested.load(std::memory_order_acquire)||!ymSettingsBootWriteMatches(all,bootContext,*bootContext,false,true)))return false;
-        // An editor of the five guard fields must keep concurrent changes to
+        // An editor of the guard fields must keep concurrent changes to
         // the other sleep owners; read these leaves under the commit lock.
         if(stagedGuard&&all.contains("sleep")&&all["sleep"].is_object())
             for(const auto* key:{"factMonitorEnabled","sleepPowerPlanOptimizationEnabled","staticWakeAutoScanEnabled","wakePasswordEnabled","autoWakeRecovery"})
@@ -12442,6 +12445,9 @@ static void sgSaveConfig(bool rememberOrdinary = false, const json& preferenceIn
         const auto publish=[&]{
             g_sleepBluetooth=sleepBluetoothFrom(j);
             g_sgMode=j.at("mode").get<std::string>();g_sgPauseResume=j.at("pauseGameOnSleep").get<bool>();
+            const bool wasEnabled = g_sgDefocusGame.exchange(j.at("defocusGameOnSleep").get<bool>());
+            if (wasEnabled && (!g_sgDefocusGame.load() || g_sgMode=="off") && g_hwnd)
+                PostMessageW(g_hwnd, kSleepFocusCancel, 0, 0);
             g_sgRetryEntryFailure=j.at("retryOnEntryFailure").get<bool>();g_sgRetrySleepTimeout=j.at("retryOnSleepTimeout").get<bool>();
             if(j.at("deckS3Shelf").get<bool>()!=bool(g_sgDeckS3Preference.load()&1))
                 g_sgDeckS3Preference.fetch_add(1);
@@ -102758,7 +102764,7 @@ static void reg_shell_app() {
             {"enabled", g_guardEnabled},
             {"mode", g_sgMode},
             {"suspended", suspended},
-            {"pauseGameOnSleep", g_sgPauseResume}, {"sleepBluetooth", sleepBluetoothName()},
+            {"pauseGameOnSleep", g_sgPauseResume}, {"defocusGameOnSleep", g_sgDefocusGame.load()}, {"sleepBluetooth", sleepBluetoothName()},
             {"retryOnEntryFailure", g_sgRetryEntryFailure},
         {"retryOnSleepTimeout", g_sgRetrySleepTimeout},
             {"retryOnNonUserWake", g_sgResleepEnabled},
@@ -102954,7 +102960,7 @@ static void reg_shell_app() {
         }
         if (a.contains("pauseGameOnSleep")) staged["pauseGameOnSleep"]=a.at("pauseGameOnSleep").get<bool>();
         else if (a.contains("pauseResume")) staged["pauseGameOnSleep"]=a.at("pauseResume").get<bool>();
-        for(const auto* key:{"retryOnEntryFailure","retryOnSleepTimeout","retryOnNonUserWake"})
+        for(const auto* key:{"defocusGameOnSleep","retryOnEntryFailure","retryOnSleepTimeout","retryOnNonUserWake"})
             if(a.contains(key))staged[key]=a.at(key).get<bool>();
         if(a.contains("deckS3Shelf")){
             if(!permit||!a["deckS3Shelf"].is_boolean())throw std::runtime_error("INVALID_DECK_S3_PREFERENCE");
@@ -115264,6 +115270,10 @@ static void sgButtonDisplayTick() {
         try { sgRecordFact("button-display-skipped",{{"intent100ns",intent},{"retryActive",sgSleepRetryActive()}}); }catch(...){}
     }
 }
+namespace sleepGameFocus {
+static ULONGLONG beforeResleep(ULONGLONG intent, ULONGLONG exitAt);
+static void cancelResleep(ULONGLONG ticket);
+}
 static void sgDispatchSameModeRetry() {
     SgInternalSleepRequestState priorWakeCycle{};
     ULONGLONG priorWakeEntry=0,priorWakeExit=0,priorWakeOrigin=0;
@@ -115571,6 +115581,7 @@ static void sgDispatchSameModeRetry() {
     };
     // An unexpected wake can be reclassified as a display-only exit during
     // preflight. Keep its current phase until the checked system call commits.
+    ULONGLONG focusTicket = 0;
     std::function<void()> commitUnexpectedWakeRetry;
     std::function<void()> restoreUnexpectedWakePreparation;
     struct UnexpectedWakePreparation {
@@ -115586,6 +115597,9 @@ static void sgDispatchSameModeRetry() {
             previousPreparation = {g_sgSleepTriggerTick,g_sgSleepTriggerEpoch,g_sgModernWakeClassified,
                 g_sgModernWakeClassifiedTick,g_sgModernStandbyActive,g_sgModernStandbyGeneration};
             beginRequest();
+            // UI thread, after wake classification and the sender's initial vetoes.
+            // The sender rechecks power, manual wake and source after this callback.
+            focusTicket = sleepGameFocus::beforeResleep(retryHumanIntent, priorWakeExit);
         };
         restoreUnexpectedWakePreparation = [&] {
             g_sgSleepTriggerTick = previousPreparation.triggerTick;
@@ -115636,6 +115650,7 @@ static void sgDispatchSameModeRetry() {
         &preparationObservation,retryGeneration,retryNotificationAtDispatch,retryHumanIntent,
         priorWakeCycleCurrent,commitUnexpectedWakeRetry,restoreUnexpectedWakePreparation);
     const auto& windowsCall=request.apiCalls[static_cast<unsigned>(retryRoute)];
+    if (focusTicket && !windowsCall.accepted) sleepGameFocus::cancelResleep(focusTicket);
     const auto supersededCall=[&] {
         // Even an unissued preflight can return after a newer Windows call.
         return (windowsCall.called ? windowsCall.callSerial : serialBeforePreflight)!=
@@ -129474,7 +129489,205 @@ static void publishMainWindowSize(WPARAM kind, LPARAM size) {
         ipc_emit("window.resized", {{"w", (int)LOWORD(size)}, {"h", (int)HIWORD(size)}});
 }
 
+// The foreground handoff is UI-thread owned. It neither authorizes a sleep
+// nor requires a pause lease. Only act on a live, already selected game.
+namespace sleepGameFocus {
+constexpr UINT_PTR timer = 0xA220;
+constexpr wchar_t tag[] = L"YeManCC.SleepFocus";
+struct Handoff {
+    HWND receiver{}, game{};
+    DWORD pid{};
+    ULONGLONG created{}, identity{}, started{}, wake{}, resume{}, at{};
+    ULONGLONG resleepIntent{}, exitAt{}, ticket{};
+    LASTINPUTINFO input{sizeof(LASTINPUTINFO)};
+    bool verify = true, fallback = false;
+};
+static Handoff active;
+static ULONGLONG lastRelight = 0, nextTicket = 0;
+
+static DWORD owner(HWND hwnd) {
+    DWORD pid = 0;
+    if (hwnd) GetWindowThreadProcessId(hwnd, &pid);
+    return pid;
+}
+static bool ours() {
+    return active.receiver && GetPropW(active.receiver, tag) == reinterpret_cast<HANDLE>(&active);
+}
+static void report(const char* source, const char* result, DWORD gamePid, ULONGLONG start) noexcept {
+    try {
+        const auto fg = GetForegroundWindow();
+        sgRecordFact("sleep-game-focus", {{"source", source}, {"result", result}, {"gamePid", gamePid},
+            {"foregroundPid", owner(fg)}, {"receiverForeground", fg && fg == active.receiver},
+            {"elapsedMs", GetTickCount64()-start}, {"pauseEnabled", g_sgPauseResume},
+            {"alreadyPaused", g_sgGameActuallySuspended.load()}});
+    } catch (...) {}
+}
+static void finish(const char* source, ULONGLONG at = 0) {
+    if (!active.receiver || (at && at < active.at)) return;
+    KillTimer(g_hwnd, timer);
+    const auto saved = active;
+    const bool destroy = ours();
+    active = {};
+    if (destroy) DestroyWindow(saved.receiver);
+    report(source, "closed", saved.pid, saved.started);
+}
+static bool enabled() {
+    return g_sgDefocusGame.load() && g_guardEnabled && !g_exitRequested.load() &&
+        !g_aiFanMockSession.isolated;
+}
+static bool resleepCurrent(ULONGLONG intent, ULONGLONG exitAt) {
+    return intent && exitAt > intent && g_sgResleepEnabled && sgSleepRetryActive() &&
+        g_sgTask.retryKind == SgRetryKind::UnexpectedWake &&
+        g_sgLastPowerButtonSleepIntentFileTime.load() == intent &&
+        g_sgLastKernel507EventFileTime.load() == exitAt &&
+        !sgUserWakeCancelsSleepIntent(intent, g_sgLastPowerButtonWakeEventFileTime.load());
+}
+static bool current(const Handoff& item) {
+    const auto selected = g_gameValveObservation.load();
+    ULONGLONG created = 0;
+    // A paused game can regain the foreground during a charger wake. Only
+    // activate our own window, without messaging or resuming the game.
+    return enabled() && (item.resleepIntent || !g_sgGameActuallySuspended.load()) &&
+        selected && item.pid && item.created &&
+        selected->identityGeneration == item.identity && selected->game.pid == item.pid &&
+        selected->game.processCreated == item.created && selected->qualificationObservedAt &&
+        selected->discoveryState == NativeGameDiscoveryState::Complete &&
+        selected->rulesEpoch == g_gameRulesEpoch.load() && item.pid != GetCurrentProcessId() &&
+        owner(item.game) == item.pid && IsWindowVisible(item.game) && !IsIconic(item.game) &&
+        !(GetWindowLongPtrW(item.game, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) &&
+        focusQueryProcessIdentity(item.pid, nullptr, &created) && item.created == created &&
+        item.at > lastRelight && item.wake < item.at &&
+        item.wake == g_sgOriginalPowerButtonWakeFileTime.load() &&
+        item.resume == g_sleepPowerDispatch.latestResumeBoundary().sequence &&
+        (!item.resleepIntent || resleepCurrent(item.resleepIntent, item.exitAt)) &&
+        GetForegroundWindow() == item.game;
+}
+static void begin(const char* source, ULONGLONG at, ULONGLONG intent = 0,
+                  ULONGLONG exitAt = 0, ULONGLONG ticket = 0) {
+    if (!enabled()) return;
+    if (active.receiver && ours()) {
+        report(source, "already-requested", active.pid, active.started);
+        return;
+    }
+    Handoff item;
+    item.started = GetTickCount64();
+    item.at = at;
+    item.resleepIntent = intent;
+    item.exitAt = exitAt;
+    item.ticket = ticket;
+    item.game = GetForegroundWindow();
+    const auto selected = g_gameValveObservation.load();
+    item.wake = g_sgOriginalPowerButtonWakeFileTime.load();
+    const auto resume = g_sleepPowerDispatch.latestResumeBoundary();
+    item.resume = resume.sequence;
+    const auto now = sgNowFileTime();
+    if (!at || at > now || now-at > 20000000ULL || at <= lastRelight ||
+        (resume && (!resume.fileTime100ns || resume.fileTime100ns >= at)))
+        return report(source, "late-event", 0, item.started);
+    if (!selected || !selected->game.pid)
+        return report(source, "no-selected-game", 0, item.started);
+    item.pid = selected->game.pid;
+    item.created = selected->game.processCreated;
+    item.identity = selected->identityGeneration;
+    if (owner(item.game) != item.pid)
+        return report(source, "not-foreground", item.pid, item.started);
+    if (!current(item)) return report(source, "ineligible", item.pid, item.started);
+    // Use a normal visible tool window on the game's monitor. A zero-alpha
+    // layered popup may never cause a fullscreen presentation transition.
+    RECT r{};
+    if (!GetWindowRect(item.game, &r)) return report(source, "no-bounds", item.pid, item.started);
+    item.receiver = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"STATIC", L"YeManCC",
+        WS_POPUP | SS_CENTER | SS_CENTERIMAGE, r.left + (r.right-r.left-128)/2,
+        r.top + (r.bottom-r.top-36)/2, 128, 36, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!item.receiver || !SetPropW(item.receiver, tag, reinterpret_cast<HANDLE>(&active))) {
+        if (item.receiver) DestroyWindow(item.receiver);
+        return report(source, "receiver-unavailable", item.pid, item.started);
+    }
+    if (active.receiver && ours()) { DestroyWindow(item.receiver); return; }
+    if (!GetLastInputInfo(&item.input)) item.input.cbSize = 0;
+    active = item;
+    if (!SetTimer(g_hwnd, timer, 150, nullptr) || !current(item))
+        return finish("handoff-canceled");
+    ShowWindow(item.receiver, SW_SHOWNOACTIVATE);
+    if (!ours() || active.receiver != item.receiver) return;
+    if (!current(item)) return finish("foreground-changed");
+    // If Windows immediately refuses, use a targeted window switch before
+    // the independent pause worker can freeze the game's message pump.
+    const bool accepted = SetForegroundWindow(item.receiver) != FALSE;
+    if ((!accepted || (intent && GetForegroundWindow() == item.game)) &&
+        ours() && active.receiver == item.receiver && current(item)) {
+        active.fallback = true;
+        SwitchToThisWindow(item.receiver, FALSE);
+    }
+    if (GetForegroundWindow() == item.receiver && ours()) SetFocus(item.receiver);
+    report(source, GetForegroundWindow() == item.receiver ? "acquired" : "pending", item.pid, item.started);
+}
+static ULONGLONG beforeResleep(ULONGLONG intent, ULONGLONG exitAt) {
+    if (!enabled() || !resleepCurrent(intent, exitAt)) return 0;
+    // A charger wake may not relight the panel. A surviving receiver is
+    // useful only if it still owns foreground. Never assume that it does.
+    if (active.receiver && ours()) {
+        if (GetForegroundWindow() == active.receiver) {
+            report("before-resleep", "held", active.pid, active.started);
+            return 0;
+        }
+        finish("resleep-stale-receiver");
+    }
+    if (!resleepCurrent(intent, exitAt)) return 0;
+    const auto ticket = ++nextTicket;
+    begin("before-resleep", sgNowFileTime(), intent, exitAt, ticket);
+    return active.ticket == ticket ? ticket : 0;
+}
+static void cancelResleep(ULONGLONG ticket) {
+    // A late Windows return must not dismiss a newer handoff.
+    if (ticket && ticket == active.ticket) finish("resleep-not-accepted");
+}
+static void tick() {
+    if (!active.receiver) return;
+    if (!enabled() || !ours()) return finish("retired");
+    const auto item = active;
+    const auto elapsed = GetTickCount64()-item.started;
+    if (elapsed < 120) return; // Old queued WM_TIMER from the previous sleep.
+    KillTimer(g_hwnd, timer);
+    if (!item.verify) return finish("no-display-off");
+    active.verify = false;
+    LASTINPUTINFO input{sizeof(input)};
+    // At most one targeted fallback, only if the original game is still
+    // foreground. Never synthesize keys or share a game's input queue.
+    const bool retry = !item.fallback && elapsed < 600 && item.input.cbSize && GetLastInputInfo(&input) &&
+        input.dwTime == item.input.dwTime && current(item);
+    if (retry) SwitchToThisWindow(item.receiver, FALSE);
+    if (!ours() || item.receiver != active.receiver) return;
+    const bool held = GetForegroundWindow() == item.receiver;
+    report(retry ? "retry" : "verify", held ? "held" : "not-held", item.pid, item.started);
+    if (!held) return finish("activation-failed");
+    // Don't poll while dark. A canceled intent with no display edge must
+    // release the tool window even when Windows sends no resume broadcast.
+    const int session = g_idleSessionDisplayState.load();
+    if ((session < 0 ? g_idleLegacyMonitorState.load() : session) != 0 &&
+        !SetTimer(g_hwnd, timer, 5000, nullptr)) finish("timer-failed");
+}
+static void display(int before, DWORD state, const char* source) {
+    if (state == 1 && before != 1) {
+        if (before >= 0) lastRelight = sgNowFileTime();
+        finish("display-on");
+    } else if (state == 0 && before > 0) {
+        if (active.receiver && !active.verify) KillTimer(g_hwnd, timer);
+        begin(source, sgNowFileTime());
+    }
+}
+} // namespace sleepGameFocus
+
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (h == g_hwnd && m == kSleepFocusCancel) {
+        if (!sleepGameFocus::enabled()) sleepGameFocus::finish("disabled");
+        return 0;
+    }
+    if (h == g_hwnd && m == WM_TIMER && w == sleepGameFocus::timer) {
+        sleepGameFocus::tick();
+        return 0;
+    }
+    if (h == g_hwnd && m == WM_DESTROY) sleepGameFocus::finish("shutdown");
     if (m >= 0xC000 && w == 0 && l == 0 && h == g_hwnd) {
         static const UINT requested = RegisterWindowMessageW(L"YeManCC.Maintenance.RequestExit.v1");
         if (m == requested) { PostMessageW(h, WM_APP_EXIT, 0, 0); return 0; }
@@ -131550,6 +131763,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         // The late-pairing paths above own their existing observation; a fresh
         // transaction cannot reuse a 506 already superseded by a wake receipt.
         if(sgIgnoreSupersededModernStandbyIntent(eventFileTime,"before-original-intent"))return 0;
+        sleepGameFocus::begin("power-button-506", eventFileTime);
         sgClearInternalSleepRequest("new-user-506");
         g_sgLastPowerButtonSleepIntentFileTime.store(
             eventFileTime, std::memory_order_release);
@@ -131873,6 +132087,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             g_sgAutomaticSleepBudget.confirmedOriginalUserWake(originalWakeForReceipt);
             // 507 Reason=1 is a confirmed user wake. Consume the prior
             // physical-button marker so later USB4 activity cannot re-sleep it.
+            sleepGameFocus::finish("power-button-wake", originalWakeForReceipt);
             sgClearInternalSleepRequest("kernel-power-507-reason-1");
             if (!deliverButtonWake("before-intent-retirement")) return 0;
             sgClearUnexpectedWake("kernel-power-507-reason-1",true,eventFileTime,admittedButtonIntent);
@@ -132279,6 +132494,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND ||
             w == PBT_APMRESUMECRITICAL)) recordPowerBroadcast();
         if(resumeReturnSuperseded("before-resume-switch"))return TRUE;
+        if (w == PBT_APMRESUMESUSPEND || w == PBT_APMRESUMECRITICAL)
+            sleepGameFocus::finish("interactive-resume", powerReceipt.fileTime100ns);
         if (w == PBT_POWERSETTINGCHANGE && l) {
             auto* pbs = reinterpret_cast<POWERBROADCAST_SETTING*>(l);
             static const GUID mediaSaver={0xe00958c0,0xc213,0x4ace,{0xac,0x77,0xfe,0xcc,0xed,0x2e,0xee,0xa5}};
@@ -132288,6 +132505,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 const auto before=g_idleSessionDisplayState.load(std::memory_order_acquire);
                 // The same foreground can survive a display-only wake. Let
                 // the next safe movement observe cursor visibility on Win5.
+                sleepGameFocus::display(before, state, "session-display-off");
                 desktopMouseNoteDisplayRelit(before,state);
                 sgObserveSleepSessionDisplay(before,state);
                 inputCaptureSessionDisplayPowerChanged(state);
@@ -132335,6 +132553,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 // Session display is authoritative when available. Repeated or
                 // contradictory legacy notifications cannot reset confirmation.
                 if (g_idleSessionDisplayState.load(std::memory_order_acquire)<0){
+                    sleepGameFocus::display(previous, on, "monitor-off");
                     if(on==1)desktopMouseNoteDisplayRelit(previous,on);
                     sgObserveEntryFailureDisplay(on?1:0,"legacy-monitor");
                     if(on&&previous!=1)sgProbeMissingKernelWake(0,true);
@@ -132409,6 +132628,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                     g_inputReady.store(false, std::memory_order_release);
                     gamepadResetNativeState(true);
                 }
+                if (g_sgSleepIntentArmed)
+                    sleepGameFocus::begin(w == PBT_APMQUERYSUSPEND ? "query" : "suspend", powerReceipt.fileTime100ns);
                 sgMarkSleepTrigger(&powerReceipt);
                 // A query may be cancelled.  Do not release or close the Fan
                 // Host at this stage; only the confirmed suspend boundary
@@ -132586,6 +132807,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
                 }
 
+                if (g_sgSleepIntentArmed)
+                    sleepGameFocus::begin(w == PBT_APMQUERYSUSPEND ? "query" : "suspend", powerReceipt.fileTime100ns);
                 sgMarkSleepTrigger(&powerReceipt);
                 sgSleepTimeoutStageReentry(generation,powerReceipt);
 
@@ -132618,6 +132841,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (!sgSleepRetryActive()) {
                 // Ingress may have recorded a successor before its window delivery.
                 if (!queryFailureCurrent()) return TRUE;
+                sleepGameFocus::finish("query-failed", rejectedAt);
                 sgSleepTimeoutStop("query-suspend-failed");
                 if(queryFailureCurrent())sleepBatteryHistory::outcome("rejected",powerReceipt.fileTime100ns);
                 // The timeout's terminal journal can allow new ingress.
