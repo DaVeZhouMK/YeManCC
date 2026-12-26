@@ -26,6 +26,7 @@ selection.add_argument('--archived-wake-order-only', action='store_true', help='
 selection.add_argument('--button-wake-receipt-only', action='store_true', help='Verify exact 507 receipt timing versus cancellation-only callback evidence')
 selection.add_argument('--observed-wake-cancellation-only', action='store_true', help='Replay queued retry cancellation and late original 506 with valid evidence')
 selection.add_argument('--wake-age-boundary-only', action='store_true', help='Run original-time 120-second edge cases with genuine original 506')
+selection.add_argument('--charger-resleep-focus-only', action='store_true', help='Check the focus handoff on a charger wake, cancellation and refusal')
 selection.add_argument('--device-wake-evidence-only', action='store_true', help='Test device notifications with and without existing resume evidence')
 selection.add_argument('--classic-capability-only', action='store_true', help='Run only known classic and unknown capability recovery controls')
 selection.add_argument('--suspend-admission-only', action='store_true', help='Compile once and execute only the extracted suspend-admission scenarios')
@@ -566,6 +567,21 @@ preamble = r'''
 #include "fan_physical_wake.h"
 #include <new>
 using json = nlohmann::json;
+// Display-only requests have no physical output in this power replay.
+static bool sgButtonDisplaySend(ULONGLONG, bool) { return false; }
+static void sgButtonDisplayArm(ULONGLONG) {}
+// No foreground windows in this power replay. The UI handoff runs in sleep_game_focus_selftest.py.
+namespace sleepGameFocus {
+static unsigned resleepCalls=0, resleepCanceled=0;
+static ULONGLONG beforeResleep(ULONGLONG intent, ULONGLONG exitAt) {
+ assert(intent&&exitAt>intent);
+ return ++resleepCalls;
+}
+static void cancelResleep(ULONGLONG ticket) { assert(ticket==resleepCalls);++resleepCanceled; }
+static void begin(const char*, ULONGLONG) {}
+static void finish(const char*, ULONGLONG) {}
+static void display(int, DWORD, const char*) {}
+}
 #define GetTickCount64 fakeGetTickCount64
 #define SetTimer fakeSetTimer
 #define KillTimer fakeKillTimer
@@ -1862,8 +1878,27 @@ void verifyButtonWakeReceipt(){
  pass("original 506 preceding original 507 survives a later collection-time sleep intent");
 }
 
+void verifyChargerResleepFocus(){
+ for(bool paused:{false,true})for(int scenario=0;scenario<7;++scenario){
+  g_sleepPowerDispatch.~Dispatch();new (&g_sleepPowerDispatch) ymcc::sleeppower::Dispatch();
+  reset(paused);g_sgResleepEnabled=scenario!=1;sleepIntent();genuineButtonIntent();
+  const auto calls=sleepGameFocus::resleepCalls,canceled=sleepGameFocus::resleepCanceled;
+  at(10000+(scenario==2?119999:130000));sgNoteExternalDeviceAcDcChange();
+  if(scenario!=3)deliverOriginalExit(28);
+  assert(sleepGameFocus::resleepCalls==calls);
+  if(scenario==4&&timerDue){at(nowTick+1000);powerButton();}
+  if(scenario==5)requestVetoed=true;
+  if(scenario==6)requestAccepted=false;
+  if(timerDue)dispatch();
+  const unsigned expected=scenario==0||scenario==6;
+  assert(requestCount==expected&&sleepGameFocus::resleepCalls==calls+expected);
+  assert(sleepGameFocus::resleepCanceled==canceled+unsigned(scenario==6));
+ }
+ pass("charger wake moves focus only at the accepted preflight boundary and cleans up rejected sends");
+}
 int main(int argc,char** argv){
  std::cout<<std::unitbuf;
+ if(argc==2&&strcmp(argv[1],"--charger-resleep-focus-only")==0){verifyChargerResleepFocus();return 0;}
  if(argc==2&&strcmp(argv[1],"--button-wake-receipt-only")==0){verifyButtonWakeReceipt();return 0;}
  if(argc==2&&strcmp(argv[1],"--retry-budget-only")==0){verifyObservedRetryBudget();return 0;}
  if(argc==2&&strcmp(argv[1],"--retry-entry-authority-only")==0){verifyEntryFailureRetryAuthority();return 0;}
@@ -2358,6 +2393,8 @@ elif args.wake_age_boundary_only:
     cmd_text = cmd_text[:cmd_text.index(f'"{exe}" --s3')] + f'"{exe}" --wake-age-boundary-only\r\n'
 elif args.retry_budget_only:
     cmd_text = cmd_text[:cmd_text.index(f'"{exe}" --s3')] + f'"{exe}" --retry-budget-only\r\n'
+elif args.charger_resleep_focus_only:
+    cmd_text = cmd_text[:cmd_text.index(f'"{exe}" --s3')] + f'"{exe}" --charger-resleep-focus-only\r\n'
 elif args.device_wake_evidence_only:
     cmd_text = cmd_text[:cmd_text.index(f'"{exe}" --s3')] + f'"{exe}" --device-wake-evidence-only\r\n'
 elif args.broadcast_consumer_only:
