@@ -1909,6 +1909,28 @@ static json fixtureRunWakeAdmissionCases(){
   check(matches==1,"missing-preparation-rejection-fact");
   check(SleepSteamRecovery::captured.generation==0&&jobs.empty(),"failure-started-work-without-a-captured-target");
  });
+ for(bool lateBaseline:{false,true})test(lateBaseline?"early-pause-late-baseline":"early-pause-original-game",[&]{
+  reset();running=true;inputContextAvailable=true;modernStandby=true;SleepRecoveryAuto::set({{"enabled",true}});
+  const auto boundary=sgNowFileTime();generation=8;g_powerLifecycle=PowerLifecycle::Suspending;
+  owner={selected.pid,selected.processCreated,true};
+  sleepRecoveryAutoPrepareSuspend(boundary,7,PowerLifecycle::Ready);
+  sleepRecoveryAutoCommitPreparedSuspend(8,boundary);
+  sleepRecoveryAutoCaptureSuspend(8,boundary);
+  const auto original=SleepSteamRecovery::capturedFor(8);
+  check(original.game.pid==selected.pid&&original.game.created==selected.processCreated&&
+        original.powerBoundaryFileTime==boundary,"lost-paused-game-at-suspend");
+  if(lateBaseline)g_powerLifecycle=PowerLifecycle::Suspended;
+  while(!jobs.empty())job();
+  tick=598000;g_powerLifecycle=PowerLifecycle::Ready;
+  sleepRecoveryAutoInteractiveResume(8,7,tick-170);
+  sleepRecoveryAutoRecordKernelWake(8,507,1,-1,sgNowFileTime());
+  sleepRecoveryAutoPowerReady(8);
+  ++tick;sleepRecoveryAutoTick();check(jobs.size()==1,"missing-wake-inspection");job();
+  check(SleepRecoveryAuto::state.phase=="game-wait"&&!inputCalls&&!scopeCalls,"input-before-game-release");
+  owner={};tick=SleepRecoveryAuto::state.due;sleepRecoveryAutoTick();
+  check(jobs.size()==1,"missing-post-release-inspection");job();
+  check(inputCalls==1&&!scopeCalls,"original-input-not-restored");
+ });
  test("capture-preparation-reports-rejected-origin-and-correlates-direct-confirmation",[&]{
   reset();running=true;SleepRecoveryAuto::set({{"enabled",true}});
   const auto boundary=sgNowFileTime();generation=8;g_powerLifecycle=PowerLifecycle::Resuming;

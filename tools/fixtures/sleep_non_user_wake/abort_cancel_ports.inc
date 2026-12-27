@@ -1,6 +1,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <winevt.h>
+#include "sleep_notification_evidence.h"
 #include <atomic>
 #include <condition_variable>
 #include <iostream>
@@ -426,6 +427,9 @@ static std::atomic<ymcc::sleeprequest::Mode> g_sgAutomaticSleepTarget{ymcc::slee
 static ULONGLONG g_sgIgnoredEarlyWakeFileTime=0;
 static bool sgModernStandbyRepairSupported(){return true;}
 static bool sgInternalSleepRequestMatches506(int,ULONGLONG){return false;}
+static void sgQueueWork(SgWork,ULONGLONG,ULONGLONG,const SgWorkItem*,const ymcc::sleeppower::Dispatch::Receipt*,bool,SgWorkItem*){throw std::runtime_error("unselected early pause");}
+#include "sgBeginSleepTrigger.inc"
+#include "sgFinishSleepTrigger.inc"
 #include "sgMarkSleepTrigger.inc"
 static int ownedLeaseChild(const char* readyName,const char* stopName){
  HANDLE ready=OpenEventA(EVENT_MODIFY_STATE,FALSE,readyName);
@@ -526,7 +530,7 @@ static int runOwnedLease(const std::string& mode){
  const auto pending=g_sleepPowerDispatch.pendingReplay();
  const auto receipt=g_sleepPowerDispatch.forwarded(pending.sequence,pending.type,GetTickCount64());
  if(!receipt||receipt.fileTime100ns!=200||receipt.tick!=receiptTime)throw std::runtime_error("owned trigger exact receipt not claimed");
- sgMarkSleepTrigger(&receipt);g_sleepPowerDispatch.complete(receipt,GetTickCount64());
+ sgMarkSleepTrigger(&receipt,nullptr);g_sleepPowerDispatch.complete(receipt,GetTickCount64());
  if(olderTask)g_powerGeneration=12; // Retain the old task and lease as Native advances.
  const auto taskBefore=g_sgTask.generation;
  if(newer){incoming={506,1,0,400};sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(1));}

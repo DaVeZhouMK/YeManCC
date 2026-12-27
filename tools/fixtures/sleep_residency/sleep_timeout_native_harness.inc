@@ -302,6 +302,12 @@ static BOOL unselectedTimeoutPost(HWND,UINT,WPARAM,LPARAM){throw std::runtime_er
 static SgSleepMode sgPowerButtonSleepMode();
 static bool sgKnownIdleDisplayExit(ULONGLONG at) noexcept;
 static bool sgNonUserWakeAccountingDenied(ULONGLONG at) noexcept;
+// The timeout replay has no foreground window.
+namespace sleepGameFocus {
+static void finish(const char*, ULONGLONG) {}
+static ULONGLONG beforeResleep(ULONGLONG, ULONGLONG) { return 0; }
+static void cancelResleep(ULONGLONG) {}
+}
 // The timeout replay has no battery history store.
 namespace sleepBatteryHistory {
 static void outcome(const char*,ULONGLONG) noexcept {}

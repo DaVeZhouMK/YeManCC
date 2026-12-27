@@ -496,6 +496,8 @@
   "断开蓝牙外设，唤醒后恢复原状态": "Disconnect Bluetooth devices and restore Bluetooth on wake",
   "断开蓝牙外设，唤醒后需手动开启": "Disconnect Bluetooth devices and turn Bluetooth back on manually",
   "保持系统蓝牙状态": "Leave Bluetooth unchanged",
+  "睡眠时让游戏失焦": "Move focus away from games",
+  "睡眠、熄屏和插电唤醒后重睡前移开游戏焦点": "Shift focus on sleep, display off, and before returning to sleep after a charger wake",
   "睡眠暂停游戏": "Pause games",
   "暂停正在运行的游戏进程": "Suspend running games during sleep",
   "重新读取睡眠保护设置": "Reload settings",

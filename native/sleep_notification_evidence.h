@@ -6,6 +6,61 @@
 #include "json.hpp"
 
 namespace ymcc::sleepnotifications {
+// A suspend callback may return before Windows schedules the posted UI
+// delivery or SleepWork. This handshake grants no pause authority: the
+// existing ordered handler and the one PID worker still make every decision.
+// A matching wake, rejection or completion can end the wait immediately.
+#pragma comment(lib, "synchronization.lib")
+class PauseCompletion {
+    using U64=std::uint64_t;
+    std::atomic<U64> eligible_{0}, validUntil_{0};
+    std::atomic<DWORD> owner_{0};
+    alignas(8) std::atomic<U64> pending_{0};
+    std::atomic<U64> timeout_{0};
+public:
+    static constexpr DWORD budgetMs=400;
+    void arm(U64 previous,U64 until) noexcept {
+        owner_.store(GetCurrentThreadId(),std::memory_order_relaxed);
+        validUntil_.store(until,std::memory_order_relaxed);
+        eligible_.store(previous+1,std::memory_order_release);
+    }
+    void disarm() noexcept { eligible_.store(0,std::memory_order_release); }
+    // Called under the receipt lock. Never wait or enter Dispatch here.
+    bool begin(ULONG type,U64 sequence,U64 tick) noexcept {
+        const auto older=pending_.load(std::memory_order_acquire);
+        if(older && older<sequence) release(older);
+        if(type!=PBT_APMSUSPEND || !sequence || !tick ||
+           eligible_.load(std::memory_order_acquire)!=sequence ||
+           tick>validUntil_.load(std::memory_order_relaxed) ||
+           owner_.load(std::memory_order_relaxed)==GetCurrentThreadId())return false;
+        U64 empty=0;
+        return pending_.compare_exchange_strong(empty,sequence,std::memory_order_acq_rel);
+    }
+    bool waiting(U64 seq) const noexcept {
+        return seq && pending_.load(std::memory_order_acquire)==seq;
+    }
+    bool timedOut(U64 seq) const noexcept {
+        return seq && timeout_.load(std::memory_order_acquire)==seq;
+    }
+    bool release(U64 seq) noexcept {
+        if(!seq || !pending_.compare_exchange_strong(seq,0,std::memory_order_acq_rel))return false;
+        WakeByAddressAll(&pending_);
+        return true;
+    }
+    // One bounded OS wait, outside Dispatch. A spurious wake simply shortens
+    // the grace period. A timeout never cancels or replays the worker.
+    void awaitWorker(U64 seq,U64 started) noexcept {
+        if (!waiting(seq)) return;
+        const auto now=GetTickCount64();
+        const auto elapsed=now>=started ? now-started : budgetMs;
+        const bool expired=elapsed>=budgetMs ||
+            (!WaitOnAddress(&pending_,&seq,sizeof(seq),budgetMs-static_cast<DWORD>(elapsed)) &&
+             GetLastError()==ERROR_TIMEOUT);
+        if(release(seq) && expired) timeout_.store(seq,std::memory_order_release);
+    }
+};
+inline PauseCompletion pauseCompletion;
+
 // REQUIRED ordinary-export evidence. Callbacks only update fixed atomic fields:
 // no allocation, disk write, locks, timer or polling. Never a power-action gate.
 class Evidence {

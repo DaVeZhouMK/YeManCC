@@ -98,7 +98,8 @@ assert receipt_helper.index('if (!sensorDetailLoggingGate()) return;') < receipt
 assert receipt_helper.count('WakeGameResume::queryThreads(candidate.pid)') == 1
 assert 'sleep-game-pause-receipt' in receipt_helper
 worker_pause = section('            if (item.kind == SgWork::Suspend)', '} else if (item.kind == SgWork::WakeAutomatic)')
-worker_pause_gate = worker_pause[worker_pause.index('                const auto dispatchPhase ='):worker_pause.index('// The cycle remains active')]
+worker_steam = section('            const auto tickSteam = [] {', '            if (item.generation == 0) {')
+worker_pause_gate = worker_steam + worker_pause[worker_pause.index('                const auto workerStarted ='):worker_pause.index('// The cycle remains active')]
 
 assert 'sgShouldKeepInputDuringStandby' not in worker_pause
 assert 'const SgSuspendResult result = sgPauseSleepTarget(item.generation, (item.pauseEntryFileTime || item.pauseOrdinaryWitness) ? &item : nullptr);' in worker_pause
@@ -212,6 +213,16 @@ enum class SgRetryKind { None, EntryFailure, UnexpectedWake, SleepTimeout };
 static void sgCancelEntryFailureRetry(const char*,SgRetryKind=SgRetryKind::EntryFailure,bool=false);
 static void sgSleepTimeoutStop(const char*) noexcept {}
 const char* sgRetryKindName(SgRetryKind kind){return kind==SgRetryKind::EntryFailure?"entry-failure":kind==SgRetryKind::UnexpectedWake?"unexpected-wake":kind==SgRetryKind::SleepTimeout?"sleep-timeout":"none";}
+// The full Windows callback wait is covered by the broadcast fixture.
+namespace ymcc::sleepnotifications {
+struct CompletionPort {
+ ULONGLONG expected=0;
+ unsigned acknowledgements=0;
+ bool release(ULONGLONG seq){if(!seq||seq!=expected)return false;expected=0;++acknowledgements;return true;}
+ bool timedOut(ULONGLONG)const{return false;}
+};
+static CompletionPort pauseCompletion;
+}
 enum class SgWork { Suspend, WakeAutomatic, WakeSuspend, WakeHibernate };
 struct SgWorkItem {
     SgWork kind;
@@ -329,7 +340,15 @@ std::atomic<bool> cancelEntered{false};
 std::vector<std::pair<std::string,json>> facts;
 ULONGLONG currentPowerGeneration(){return g_powerGeneration.load();}
 ULONGLONG GetTickCount64(){return nowTick;}
-void Sleep(DWORD){if(resumeDelayHook){auto hook=std::exchange(resumeDelayHook,{});hook();}}
+std::atomic<bool> g_sgDefocusGame{false};
+DWORD pauseForegroundPid=100;
+std::function<void()> focusWaitHook;
+HWND GetForegroundWindow(){return static_cast<HWND>(pauseForegroundPid);}
+DWORD GetWindowThreadProcessId(HWND w,DWORD* pid){*pid=static_cast<DWORD>(w);return *pid?1:0;}
+void Sleep(DWORD ms){
+ if(g_sgDefocusGame&&ms==8){nowTick+=ms;if(focusWaitHook)focusWaitHook();return;}
+ if(resumeDelayHook){auto hook=std::exchange(resumeDelayHook,{});hook();}
+}
 void KillTimer(int,int){}
 const char* powerLifecycleName(PowerLifecycle){return "test";}
 template<class... T> void traceLog(const char*,T...){}
@@ -1026,6 +1045,10 @@ FAMILY_VALUES
  }
  pass("all registered machine families: shared game pause and independent retained input policy");
  std::cout<<"native sleep-game pause selftest:'''.replace('FAMILY_VALUES',family_checks))
+functions += r"""
+static std::function<void()> steamTickHook;
+static void sleepRecoveryAutoTick(){if(steamTickHook)steamTickHook();}
+"""
 functions += '\nvoid runProductionSuspendPause(ULONGLONG generation,const SgWorkItem* scope=nullptr){\nconst SgWorkItem item=scope?*scope:SgWorkItem{SgWork::Suspend,generation};\nfor(unsigned once=0;once<1;++once){\n' + worker_pause_gate + '\n}}\n'
 hibernate_dispatch = section('            } else if (item.kind == SgWork::WakeHibernate) {',
                              '            } else if (item.kind == SgWork::WakeSuspend) {')
@@ -1423,11 +1446,11 @@ namespace SleepRecoveryAuto {
 static void captureReady(ULONGLONG){++ordinarySteamReadyCalls;if(ordinarySteamFault==2)throw std::bad_alloc();}
 }
 static void steamOriginalRecoverySuspend(ULONGLONG){++ordinarySteamOriginalCalls;if(ordinarySteamFault==3)throw std::bad_alloc();}
-static void sgQueueWork(SgWork,unsigned long long,ULONGLONG=0,const SgWorkItem* =nullptr,const ymcc::sleeppower::Dispatch::Receipt* =nullptr,bool gameReadyOnly=false);
+static void sgQueueWork(SgWork,unsigned long long,ULONGLONG=0,const SgWorkItem* =nullptr,const ymcc::sleeppower::Dispatch::Receipt* =nullptr,bool gameReadyOnly=false,SgWorkItem* =nullptr);
 """
     preamble=preamble.replace(fake,ports)
     steam_auto=args.source.parent/'sleep_recovery_auto.h'
-    functions+='\n'+function('sleepRecoveryAutoCaptureSuspend',steam_auto.read_text(encoding='utf-8-sig'),'native/sleep_recovery_auto.h')+'\n'+function('sgContinuingSleepWake')+'\n'+function('sgPublishedPauseIdentity')+'\n'+function('sgQueueWork')+'\n'
+    functions+='\n'+function('sleepRecoveryAutoCaptureSuspend',steam_auto.read_text(encoding='utf-8-sig'),'native/sleep_recovery_auto.h')+'\n'+function('sgContinuingSleepWake')+'\n'+function('sgPublishedPauseIdentity')+'\n'+function('sgQueueWork')+'\n'+function('sgFinishEarlyPause')+'\n'
 
 if args.returned_pause_only:
     choices=['normal','newer-entry','duplicate-queue','ordinary-already-queued','manual-before-queue','manual-after-queue','manual-and-new-entry','manual-at-metadata','manual-at-final-nt','changed-generation','phase-ready','exit-after-queue','pause-disabled','target-changed','partial-return','unknown-return','queue-stopped','option-at-metadata','guard-at-final-nt','repair-at-final-nt', 'public-auto-after-queue', 'public-user-after-queue', 'public-critical-after-queue', 'public-auto-at-metadata', 'public-auto-final-nt', 'public-auto-post-failed', 'public-auto-during-return', 'public-old-before-entry', 'public-unknown-before-queue', 'public-clock-back-after-queue', 'public-auto-during-clock-read', 'public-suspend-only', 'public-successor-after-stale-returned', 'public-successor-after-stale-ordinary']
@@ -1531,7 +1554,7 @@ int main(){
 """.replace('SELECTED_VALUES','{'+','.join(report_json.dumps(x) for x in selected)+'}')
 
 if args.ordinary_pause_only:
-    cases=['normal', 'empty-selection-before-capture','selection-during-capture','selection-aba-at-metadata','selection-before-final-nt','rules-before-final-nt','selection-heartbeat', 'manual-after-queue', 'manual-during-capture', 'manual-at-metadata', 'manual-before-final-nt', 'manual-before-queue', 'manual-and-new-entry', 'old-manual-before-new-suspend', 'no-original-receipt-no-manual', 'no-original-receipt-after-manual', 'future-suspend-receipt', 'resume-before-queue', 'resume-after-queue', 'resume-at-final-nt', 'resume-during-clock-read', 'old-resume-before-new-suspend', 'duplicate-suspend-boundary', 'guard-off-still-capture', 'pause-off-still-capture', 'generation-after-queue', 'exit-after-queue', 'option-at-metadata', 'resume-sequence-with-older-time', 'successor-after-stale-ordinary-resume', 'successor-after-stale-ordinary-manual', 'successor-after-stale-ordinary-both', 'successor-after-stale-returned-resume', 'successor-after-stale-returned-manual', 'successor-after-stale-returned-both', 'current-returned-already-queued', 'legacy-pause-already-queued']
+    cases=['normal','early-normal','early-late-worker','early-steam-overlaps-wake','early-steam-fault','early-wake','early-changed','early-focus-pending','early-focus-timeout','early-focus-unknown','early-focus-retaken','early-focus-wake','early-focus-background','early-focus-disabled','early-focus-replaced','early-focus-timeout-wake', 'empty-selection-before-capture','selection-during-capture','selection-aba-at-metadata','selection-before-final-nt','rules-before-final-nt','selection-heartbeat', 'manual-after-queue', 'manual-during-capture', 'manual-at-metadata', 'manual-before-final-nt', 'manual-before-queue', 'manual-and-new-entry', 'old-manual-before-new-suspend', 'no-original-receipt-no-manual', 'no-original-receipt-after-manual', 'future-suspend-receipt', 'resume-before-queue', 'resume-after-queue', 'resume-at-final-nt', 'resume-during-clock-read', 'old-resume-before-new-suspend', 'duplicate-suspend-boundary', 'guard-off-still-capture', 'pause-off-still-capture', 'generation-after-queue', 'exit-after-queue', 'option-at-metadata', 'resume-sequence-with-older-time', 'successor-after-stale-ordinary-resume', 'successor-after-stale-ordinary-manual', 'successor-after-stale-ordinary-both', 'successor-after-stale-returned-resume', 'successor-after-stale-returned-manual', 'successor-after-stale-returned-both', 'current-returned-already-queued', 'legacy-pause-already-queued']
     if args.ordinary_pause_case=='recovery-queue-ownership':cases=['recovery-queue-ownership']
     if args.ordinary_pause_case=='pause-completion-ownership':cases=['pause-completion-ownership']
     cases+=['steam-capture-failure','steam-ready-failure','steam-original-failure','steam-capture-failure-with-wake']
@@ -1768,6 +1791,91 @@ int main(){
    assert(g_sgWorkQ.empty()&&suspendCalls==0&&resumeCalls==0);
    observations.push_back({{"scenario",scenario},{"queued",queued},{"gameWakeFence",g_sgLastQueuedGameWake.wakeManualPauseFence}});
    g_sgLastQueuedGameWake={};g_sgManualPauseSerial=0;
+   continue;
+  }
+  if(scenario.starts_with("early-")){
+   g_sgOriginalPowerButtonWakeFileTime=100;
+   ordinarySteamReadyCalls=ordinarySteamOriginalCalls=ordinarySteamFault=0;
+   SgWorkItem early{SgWork::Suspend,7};
+   ymcc::sleeppower::Dispatch::Receipt receipt{};
+   receipt.sequence=1;receipt.fileTime100ns=200;receipt.callback=true;
+   auto& completion=ymcc::sleepnotifications::pauseCompletion;
+   completion={1,0};
+   sgQueueWork(SgWork::Suspend,7,200,nullptr,&receipt,false,&early);
+   assert(early.pauseBeforeSteam&&fixtureWorkDeliveryCount()==1&&!ordinarySteamCaptures);
+   const auto item=fixtureWorkDeliveryFront();fixtureWorkDeliveryPop();
+   const bool wake=scenario=="early-wake"||scenario=="early-focus-wake",changed=scenario=="early-changed";
+   if(scenario=="early-wake")returnedPublicPublish(18,300,true);
+   const auto started=nowTick;
+   g_sgDefocusGame=scenario.starts_with("early-focus-");
+   pauseForegroundPid=scenario=="early-focus-unknown"?0:100;
+   if(scenario=="early-focus-retaken"||scenario=="early-focus-background")pauseForegroundPid=901;
+   if(scenario=="early-focus-retaken")pauseFinalHook=[]{pauseForegroundPid=100;};
+   if(scenario=="early-focus-pending")focusWaitHook=[&]{
+    assert(!markerExists&&!suspendCalls);
+    if(nowTick-started>=150)pauseForegroundPid=901;
+   };
+   if(scenario=="early-focus-wake")focusWaitHook=[]{returnedPublicPublish(18,300,true);};
+   if(scenario=="early-focus-disabled")focusWaitHook=[]{g_sgPauseResume=false;};
+   if(scenario=="early-focus-replaced")focusWaitHook=[&]{
+    if(nowTick-started==32){++gameSelection.identityGeneration;pauseForegroundPid=901;}
+   };
+   if(scenario=="early-focus-timeout-wake")pauseFinalHook=[]{returnedPublicPublish(18,300,true);};
+   if(changed)++gameSelection.identityGeneration;
+   if(scenario=="early-late-worker")sgFinishEarlyPause(early);
+   // WIN 5: the previous Steam wake was still being retired when a new
+   // standby arrived. Model a return from its tick only after public wake.
+   const bool overlap=scenario=="early-steam-overlaps-wake";
+   unsigned ticks=0;
+   steamTickHook=[&]{
+    assert(completion.acknowledgements==1);
+    ++ticks;
+    if(overlap||scenario=="early-steam-fault"){
+     assert(suspendCalls==1&&markerExists&&freezeDepth==1&&g_sgGameActuallySuspended);
+     if(overlap){nowTick+=47300;returnedPublicPublish(18,300,true);}
+     else throw 1;
+    }
+   };
+   runProductionSuspendPause(item.generation,&item);
+   steamTickHook={};
+   assert(ticks==1&&completion.acknowledgements==1&&!completion.expected);
+   const auto timing=std::find_if(facts.begin(),facts.end(),[](const auto& f){return f.first=="sleep-game-pause-worker";});
+   assert(timing!=facts.end()&&timing->second.at("pauseBeforeSteamTick")==true);
+   assert(timing->second.at("steamTickMs")==int(overlap?47300:0));
+   if(overlap){
+    sgFinishEarlyPause(early);
+    assert(!ordinarySteamCaptures&&suspendCalls==1&&markerExists&&g_powerLifecycle==PowerLifecycle::Suspending);
+    const auto restored=sgResumeSleepTarget(7,false);
+    assert(restored.count==1&&!markerExists&&freezeDepth==0&&resumeCalls==1&&!fixtureWorkDeliveryCount());
+    observations.push_back({{"scenario",scenario},{"suspendCalls",suspendCalls},{"resumeCalls",resumeCalls},{"steamTicks",ticks}});
+    continue;
+   }
+   if(scenario!="early-late-worker"){
+    assert(g_powerLifecycle==PowerLifecycle::Suspending);
+    sgFinishEarlyPause(early);
+   }
+   const bool timeout=scenario=="early-focus-timeout"||scenario=="early-focus-unknown"||scenario=="early-focus-timeout-wake";
+   const bool fallback=timeout||scenario=="early-focus-retaken";
+   const bool canceled=wake||scenario=="early-focus-timeout-wake";
+   const bool expected=!canceled&&!changed&&scenario!="early-focus-replaced"&&scenario!="early-focus-disabled";
+   assert(suspendCalls==expected&&markerExists==expected);
+   if(scenario=="early-focus-pending")assert(nowTick-started>=150&&pauseForegroundPid!=100);
+   if(timeout)assert(nowTick-started>=250&&nowTick-started<258);
+   if(scenario=="early-focus-wake")assert(nowTick-started==8);
+   if(scenario=="early-focus-background"||!g_sgDefocusGame)assert(nowTick==started);
+   const auto summary=std::find_if(facts.begin(),facts.end(),[](const auto& f){return f.first=="sleep-game-pause-focus-fallback";});
+   assert((summary!=facts.end())==fallback);
+   if(fallback){
+    assert(summary->second.at("paused")==expected);
+    assert(summary->second.at("focusTimedOut")==timeout);
+    assert(summary->second.at("focusUnconfirmed")==expected);
+   }
+   focusWaitHook={};g_sgDefocusGame=false;pauseForegroundPid=100;
+   const bool capture=!wake&&(scenario!="early-focus-timeout-wake");
+   assert(ordinarySteamCaptures==capture&&ordinarySteamReadyCalls==capture&&ordinarySteamOriginalCalls==capture);
+   assert(g_powerLifecycle==(canceled?PowerLifecycle::Suspending:PowerLifecycle::Suspended));
+   assert(!fixtureWorkDeliveryCount());
+   observations.push_back({{"scenario",scenario},{"suspendCalls",suspendCalls},{"steamCaptures",ordinarySteamCaptures}});
    continue;
   }
   ordinarySteamFault=scenario.starts_with("steam-capture-failure")?1:scenario=="steam-ready-failure"?2:scenario=="steam-original-failure"?3:0;

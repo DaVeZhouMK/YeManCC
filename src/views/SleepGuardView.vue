@@ -62,10 +62,11 @@ const bluetoothOptions = [
   { label: '关闭并保持', value: 'off' },
   { label: '不干预', value: 'keep' },
 ];
-type SleepGuardOption = 'sleepBluetooth' | 'pauseGameOnSleep' | 'retryOnEntryFailure' | 'retryOnSleepTimeout' | 'retryOnNonUserWake' | 'deckS3Shelf';
+type SleepGuardOption = 'sleepBluetooth' | 'pauseGameOnSleep' | 'defocusGameOnSleep' | 'retryOnEntryFailure' | 'retryOnSleepTimeout' | 'retryOnNonUserWake' | 'deckS3Shelf';
 const cfg = reactive<Pick<SleepGuardStatus, SleepGuardOption>>({
   sleepBluetooth: 'temporary',
   pauseGameOnSleep: true,
+  defocusGameOnSleep: false,
   retryOnEntryFailure: true,
   retryOnSleepTimeout: true,
   retryOnNonUserWake: false,
@@ -1103,6 +1104,7 @@ async function refreshSleepGuardConfig(recoveringWrite = false, ownsRead = () =>
     }
     cfg.sleepBluetooth = s.sleepBluetooth;
     cfg.pauseGameOnSleep = s.pauseGameOnSleep;
+    cfg.defocusGameOnSleep = s.defocusGameOnSleep;
     cfg.retryOnEntryFailure = s.retryOnEntryFailure;
     cfg.retryOnSleepTimeout = s.retryOnSleepTimeout;
     cfg.retryOnNonUserWake = s.retryOnNonUserWake;
@@ -1424,7 +1426,7 @@ function setSleepBluetooth(value: string | number, accepted: () => void) {
 }
 async function setSleepGuardOption<K extends SleepGuardOption>(option: K, value: (typeof cfg)[K], accepted: () => void) {
   if (!staticWakeViewActive || busy.value || !sleepGuardReady.value || cfg[option] === value) return;
-  if (value === true && option !== 'pauseGameOnSleep' &&
+  if (value === true && option !== 'pauseGameOnSleep' && option !== 'defocusGameOnSleep' &&
       !(option === 'deckS3Shelf' ? canEnableDeckShelf.value : canEnableS0Repairs.value)) return;
   const epoch = staticWakeFeedbackEpoch;
   const submitted = getSharedPowerLifecycle();
@@ -1446,7 +1448,7 @@ async function setSleepGuardOption<K extends SleepGuardOption>(option: K, value:
     void reconcileSleepGuardConfig();
     return;
   }
-  if (value === true && option !== 'pauseGameOnSleep' &&
+  if (value === true && option !== 'pauseGameOnSleep' && option !== 'defocusGameOnSleep' &&
       (sleepCapabilities.value?.key !== key || sleepCapabilities.value?.publication !== publication)) {
     observeHibernateScope(key);
     void reconcileHibernateState(true);
@@ -2445,6 +2447,9 @@ refresh();
      <SleepBattery/>
      <div class="guard-option"><InlineIcon name="pause"/>
       <Toggle description="暂停正在运行的游戏进程" :model-value="cfg.pauseGameOnSleep" label="睡眠暂停游戏" :disabled="busy||!sleepGuardReady" :commit="(value,accepted)=>setSleepGuardOption('pauseGameOnSleep', value,accepted)" />
+     </div>
+     <div class="guard-option"><InlineIcon name="sleep"/>
+      <Toggle description="睡眠、熄屏和插电唤醒后重睡前移开游戏焦点" :model-value="cfg.defocusGameOnSleep" label="睡眠时让游戏失焦" :disabled="busy||!sleepGuardReady" :commit="(value,accepted)=>setSleepGuardOption('defocusGameOnSleep', value,accepted)" />
      </div>
      <div class="guard-option sleep-bluetooth">
       <svg aria-hidden="true" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="var(--accent)" stroke-width="1.8" stroke-linejoin="round"><path d="M5 5l13 12-6 5V2l6 5L5 19"/></svg>
