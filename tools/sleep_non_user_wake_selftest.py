@@ -49,7 +49,7 @@ parser._option_string_actions['--broadcast-consumer-case'].choices.extend([
     'common-s4-entry-boundary', 'common-s4-input-revocation', 'common-s4-input-release-revocation', 'common-s4-queue-revocation', 'common-s4-own-gate-close', 'ordered-delayed-automatic-after-critical', 'ordered-delayed-interactive-after-critical', 'ordered-delayed-wake-new-suspend'])
 parser._option_string_actions['--broadcast-consumer-case'].choices.append('ordered-distinct-wakes-with-window-backlog')
 parser._option_string_actions['--broadcast-consumer-case'].choices.extend(['classic-fallback-stale-interactive','classic-interactive-original-cutoff','critical-resume-original-cutoff','modern-interactive-original-cutoff','handheld-interactive-original-cutoff'])
-parser._option_string_actions['--broadcast-consumer-case'].choices.extend(['display-only-no-power-transition','receipt-time-provenance','suspend-confirmed-receipt-gap','suspend-confirmed-intervening-wake','suspend-confirmed-following-wake','suspend-steam-cross-sleep','suspend-steam-no-wake'])
+parser._option_string_actions['--broadcast-consumer-case'].choices.extend(['display-only-no-power-transition','receipt-time-provenance','suspend-confirmed-receipt-gap','suspend-confirmed-intervening-wake','suspend-confirmed-following-wake','suspend-steam-cross-sleep','suspend-steam-no-wake','suspend-read-ahead','suspend-read-expired','suspend-read-source','suspend-read-late','suspend-read-relit','suspend-read-policy','suspend-read-changed','suspend-read-button','suspend-read-scheme','suspend-read-pause-only','suspend-read-refresh','suspend-read-cold','suspend-read-wake','suspend-read-no-game','pause-callback-complete','pause-callback-wake','pause-callback-timeout','pause-callback-post-failed','pause-callback-disabled','pause-callback-owner','pause-callback-hibernate'])
 parser._option_string_actions['--broadcast-consumer-case'].choices.extend(['suspend-queue-original-witness','suspend-queue-resume-clock-regressed'])
 parser._option_string_actions['--broadcast-consumer-case'].choices.extend(['suspend-policy-bare','suspend-policy-query','suspend-nonsleep-bare','suspend-nonsleep-query','suspend-unknown-bare','suspend-unknown-query'])
 confirmed_suspend_cases = ['suspend-confirmed-suspended-gap', 'suspend-confirmed-suspended-intervening-wake',
@@ -308,7 +308,7 @@ for broadcast in ['PBT_APMRESUMEAUTOMATIC', 'PBT_APMRESUMESUSPEND']:
     if broadcast == 'PBT_APMRESUMESUSPEND':
         assert body.index('!modernCapability.value_or(false) || classicRequest') < body.index('sgObserveNonUserWake(')
         assert 'g_sgAutomaticSleepBudget.confirmed' not in body
-assert 'sgArmNonUserWakeGuard("sleep-trigger")' in function('sgMarkSleepTrigger')
+assert 'sgArmNonUserWakeGuard("sleep-trigger")' in function('sgFinishSleepTrigger')
 assert 'request(caps,' in function('sgRequestSystemSleep')
 request_terminal = function('sgRequestSystemSleep')
 assert 'SetSuspendState(FALSE,FALSE,FALSE)' in request_terminal
@@ -328,7 +328,7 @@ names = [
     'sgEvaluateExternalDeviceWake', 'sgObserveNonUserWake',
     'sgNoteExternalDeviceNodeChange', 'sgNoteExternalDeviceAcDcChange',
     'sgNoteExternalDeviceKernel507Reason5', 'sgNoteExternalDeviceKernel507Reason7',
-    'sgMarkSleepTrigger', 'sgStopSleepRetry', 'sgRealWake',
+    'sgBeginSleepTrigger', 'sgFinishSleepTrigger', 'sgMarkSleepTrigger', 'sgStopSleepRetry', 'sgRealWake',
     'sgFinishSleepRetryFailure', 'sgScheduleNextSleepRetry', 'sgCancelEntryFailureRetry', 'sgDispatchSameModeRetry',
     'sgStartSleepRetry', 'sgObserveUnattributedSleepRetryFailure', 'sgEntryFailureWindowEligible', 'sgS0EntryFailureEligible',
     'sgHandleModernStandbyWake','sgStopMonitorEntryFailureTimer','sgArmMonitorEntryFailureTimer','sgObserveEntryFailureDisplay','sgMonitorEntryFailureTick',
@@ -842,7 +842,11 @@ static void sgRealWake(const char*,unsigned long long,const SgWorkItem*);
 static void sgClearUnexpectedWake(const char*,bool,ULONGLONG,ULONGLONG);
 static bool sgS0EntryFailureEligible(int,ULONGLONG);
 static void sgObserveUnattributedSleepRetryFailure(const char*,int=-1,ULONGLONG=0);
-void sgQueueWork(SgWork w,ULONGLONG g,ULONGLONG=0,const void* =nullptr,const ymcc::sleeppower::Dispatch::Receipt* =nullptr){if(w==SgWork::Suspend)++suspendQueued;else if(w==SgWork::WakeSuspend){sgRealWake("resume_suspend",g,nullptr);g_powerLifecycle=PowerLifecycle::Ready;}}
+static bool g_sgPauseResume=false;
+static void sgFinishEarlyPause(const SgWorkItem&){assert(false);}
+// The isolated suspend fixture has no display edge to start a policy read.
+namespace sleepButtonPreflight {static bool take(const ymcc::sleeppower::Dispatch::Receipt&,ULONGLONG){return false;}}
+void sgQueueWork(SgWork w,ULONGLONG g,ULONGLONG=0,const void* =nullptr,const ymcc::sleeppower::Dispatch::Receipt* =nullptr,bool=false,SgWorkItem* =nullptr){if(w==SgWork::Suspend)++suspendQueued;else if(w==SgWork::WakeSuspend){sgRealWake("resume_suspend",g,nullptr);g_powerLifecycle=PowerLifecycle::Ready;}}
 void sgAbortSleepIntent(const char*, ULONGLONG){++abortCount;sgStopSleepRetry();sgRealWake("resume_suspend",generation,nullptr);g_powerLifecycle=PowerLifecycle::Ready;}
 void sgMarkUserStandby(const char*,int,ULONGLONG){}
 void sgBeginModernStandbyIntent(ULONGLONG=0){
@@ -2288,8 +2292,8 @@ int main(int argc,char** argv){
 }
 '''
 
-if 'static void sgMarkSleepTrigger(const ymcc::sleeppower::Dispatch::Receipt* receipt)' in source:
-    preamble=preamble.replace('static void sgMarkSleepTrigger();','static void sgMarkSleepTrigger(const ymcc::sleeppower::Dispatch::Receipt* receipt=nullptr);')
+if 'static void sgMarkSleepTrigger(const ymcc::sleeppower::Dispatch::Receipt* receipt, SgWorkItem* earlyPause)' in source:
+    preamble=preamble.replace('static void sgMarkSleepTrigger();','static void sgMarkSleepTrigger(const ymcc::sleeppower::Dispatch::Receipt* receipt=nullptr,SgWorkItem* earlyPause=nullptr);')
 if confirmed_retry:
     reset_anchor = 'g_sgConfirmedSuspendReceiptSequence=0;\n monitorTimerDue='
     assert checks.count(reset_anchor)==1

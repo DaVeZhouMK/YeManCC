@@ -273,7 +273,7 @@ static SgWorkItem fixtureWorkReceipt(SgWork kind,ULONGLONG gen){
  }return item;
 }
 std::vector<SgWorkItem> actualWakeQueue;
-void sgQueueWork(SgWork w,ULONGLONG g,ULONGLONG=0,const SgWorkItem* proof=nullptr,const ymcc::sleeppower::Dispatch::Receipt* =nullptr,bool gameReadyOnly=false){if(w==SgWork::Suspend){++suspendQueued;return;}auto item=proof?*proof:fixtureWorkReceipt(w,g);if(!proof)item.wakeGameReadyOnly=gameReadyOnly;actualWakeQueue.push_back(item);}''')
+void sgQueueWork(SgWork w,ULONGLONG g,ULONGLONG=0,const SgWorkItem* proof=nullptr,const ymcc::sleeppower::Dispatch::Receipt* =nullptr,bool gameReadyOnly=false,SgWorkItem* =nullptr){if(w==SgWork::Suspend){++suspendQueued;return;}auto item=proof?*proof:fixtureWorkReceipt(w,g);if(!proof)item.wakeGameReadyOnly=gameReadyOnly;actualWakeQueue.push_back(item);}''')
     p+='''
 void sgClearSleepTarget(){frozen=false;}
 void inputCaptureSuspendSensorsForPower(){}

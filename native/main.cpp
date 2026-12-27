@@ -1867,6 +1867,7 @@ static HPOWERNOTIFY       g_acdcNotify   = nullptr; // RegisterPowerSettingNotif
 static HPOWERNOTIFY       g_monitorNotify= nullptr; // 显示器开关通知句柄
 static HPOWERNOTIFY       g_idleDisplayNotify = nullptr; // diagnostic session on/off/dim only
 static std::atomic<int> g_idleSessionDisplayState{-1},g_idleLegacyMonitorState{-1};
+static HPOWERNOTIFY       g_buttonActionNotify = nullptr;
 static HPOWERNOTIFY       g_schemeNotify = nullptr; // 活动电源方案通知句柄
 static HPOWERNOTIFY       g_suspendResumeNotify = nullptr; // Windows 8+ 专用挂起/恢复订阅句柄
 static ymcc::sleepnotifications::Evidence g_sleepNotificationEvidence;
@@ -2316,7 +2317,8 @@ static void sgFinishResumeClassification(const char* reason,ULONGLONG acceptedBu
 static bool sgDeferModernResume(const ymcc::sleeppower::Dispatch::Receipt& receipt);
 static bool sgIgnorePowerReturnBeforeCurrentIntent(const ymcc::sleeppower::Dispatch::Receipt& receipt);
 static bool sgJoinPendingResumeEntry(int reason,ULONGLONG original);
-static void sgMarkSleepTrigger(const ymcc::sleeppower::Dispatch::Receipt* receipt=nullptr);
+struct SgWorkItem;
+static void sgMarkSleepTrigger(const ymcc::sleeppower::Dispatch::Receipt* receipt=nullptr, SgWorkItem* earlyPause=nullptr);
 static void sgResumeClassificationTick();
 static ULONGLONG g_sgSleepTriggerTick = 0; // 最近一次睡眠触发的单调时间
 static ULONGLONG g_lastResumeNotifyTick = 0; // 同一唤醒周期的前端事件去重时间
@@ -3386,6 +3388,9 @@ struct SgWorkItem {
     // A classified automatic receipt may finish shared Ready without owning a game wake.
     bool wakeGameReadyOnly=false;
     bool repeatInteractiveReady=false;
+    bool pauseBeforeSteam=false; // Confirmed broadcast owns the final lifecycle transition.
+    ULONGLONG pauseQueuedTick=0; // Diagnostic only, never a wake/entry witness.
+    ULONGLONG pauseCallbackSequence=0; // Acknowledge only this suspend callback.
     bool gameWakeCanCover(const SgWorkItem& next) const noexcept {
         return !wakeGameReadyOnly || next.wakeGameReadyOnly;
     }
@@ -3434,7 +3439,8 @@ static std::atomic<unsigned long long> g_sgManualPauseSerial{0};
 static SgWorkItem g_sgLastQueuedGameWake{};
 static void sgQueueWork(SgWork work, unsigned long long generation, ULONGLONG sourceOriginalFileTime=0,
                         const SgWorkItem* originalWake=nullptr,
-                        const ymcc::sleeppower::Dispatch::Receipt* suspendReceipt=nullptr,bool gameReadyOnly=false);
+                        const ymcc::sleeppower::Dispatch::Receipt* suspendReceipt=nullptr,bool gameReadyOnly=false,
+                        SgWorkItem* earlyPause=nullptr);
 struct SgSleepTarget {
     DWORD pid = 0;
     ULONGLONG processCreated = 0;
@@ -12181,7 +12187,7 @@ static bool sgBeginWakeGameRecovery(unsigned long long generation,const SgWorkIt
 static void sgWakeGameRecoveryTick();
 static void sgCancelWakeGameRecoveryUnlocked(const char* reason,
     const std::function<bool()>& requestCurrent);
-static void sgMarkSleepTrigger(const ymcc::sleeppower::Dispatch::Receipt* receipt) {
+static ULONGLONG sgBeginSleepTrigger(const ymcc::sleeppower::Dispatch::Receipt* receipt, SgWorkItem* earlyPause) {
     const auto observedTick=GetTickCount64(),observedFileTime=sgNowFileTime();
     // Keep the exact admitted ingress across a queued GUI delivery. Unknown
     // ingress cannot be rejuvenated into a new elapsed-time action window.
@@ -12208,6 +12214,18 @@ static void sgMarkSleepTrigger(const ymcc::sleeppower::Dispatch::Receipt* receip
     g_sgSleepCycleActive.store(g_sgRepairEligible, std::memory_order_release);
     g_sgGameActuallySuspended.store(false, std::memory_order_release);
     g_sgSleepIntentArmed = false;
+    // A confirmed standby can freeze this process during marker IO or Steam
+    // preparation. Publish the existing worker ticket once the guards are set.
+    // Queries, retry confirmations and standalone 506 retain their own paths.
+    if (earlyPause && receipt && knownReceipt && receipt->type==PBT_APMSUSPEND &&
+        g_sgRepairEligible && g_sgPauseResume && g_sgTask.mode==SgSleepMode::S3 &&
+        earlyPause->generation==g_sgTask.generation) {
+        sgQueueWork(SgWork::Suspend,g_sgTask.generation,triggerFileTime,nullptr,receipt,false,earlyPause);
+    }
+    return triggerFileTime;
+}
+
+static void sgFinishSleepTrigger(const ymcc::sleeppower::Dispatch::Receipt* receipt, ULONGLONG triggerFileTime) {
     closeJoyXoffAsync("sleep-trigger");
     g_sgLastS0WakeReason = -1;
     g_sgLastS0WakeTick = 0;
@@ -12253,6 +12271,10 @@ static void sgMarkSleepTrigger(const ymcc::sleeppower::Dispatch::Receipt* receip
     );}catch(...){}
     sgSleepTimeoutObserveSuspend();
     // EntryFailure 仅由本轮 506/507 或查询失败证据推进，不启动静默观察器。
+}
+
+static void sgMarkSleepTrigger(const ymcc::sleeppower::Dispatch::Receipt* receipt, SgWorkItem* earlyPause) {
+    sgFinishSleepTrigger(receipt,sgBeginSleepTrigger(receipt,earlyPause));
 }
 
 static void sgStopSleepRetry(bool preserveEntryObservation = false);
@@ -83661,6 +83683,34 @@ static SgSuspendResult sgPauseSleepTarget(unsigned long long generation, const S
         return finish("manual-lease");
     }
 
+    // SetForegroundWindow can return success before the foreground thread has
+    // processed deactivation. Freezing it while it still owns foreground can
+    // strand a fullscreen game there for the entire standby. Only observe
+    // Windows here: the receiver and retry timer belong to the UI thread.
+    const auto focusReady = [&] {
+        if (!g_sgDefocusGame.load(std::memory_order_acquire)) return true;
+        const HWND foreground = GetForegroundWindow();
+        DWORD owner = 0;
+        return foreground && GetWindowThreadProcessId(foreground, &owner) &&
+            owner && owner != target.pid && foreground == GetForegroundWindow();
+    };
+    // Focus is a head start for deactivation, never permission to suspend.
+    // Bound the wait on this worker only. Missing foreground (e.g. a locked
+    // desktop) must not disable the independently requested game pause.
+    bool focusTimedOut = false;
+    const auto focusStarted = GetTickCount64();
+    while (!focusReady()) {
+        if (!continuationCurrent() || g_exitRequested.load() || !g_guardEnabled ||
+            !g_sgPauseResume || !g_sgRepairEligible || currentPowerGeneration() != generation)
+            return finish("focus-wait-revoked");
+        if (GetTickCount64() - focusStarted >= 250) {
+            focusTimedOut = true;
+            break;
+        }
+        Sleep(8);
+    }
+    if (!continuationCurrent()) return finish("focus-wait-revoked");
+
     const SgSleepTarget provisional{target.pid, target.processCreated, valveGeneration, generation, true, false};
     {
         std::lock_guard<std::mutex> lock(g_sgSleepTargetMx);
@@ -83700,12 +83750,20 @@ static SgSuspendResult sgPauseSleepTarget(unsigned long long generation, const S
     // The helper has checked creation time on this exact handle. Keep the
     // selection stable across the last wake check and the single suspend call.
     bool selectionRevoked = false;
+    bool focusUnconfirmed = false;
     const auto suspendSelected = [&](HANDLE process, bool& attempted, ULONGLONG& dispatchTick) -> LONG {
         LONG status = static_cast<LONG>(-1);
         const bool current = nativeValveWithCurrentSelection(selection, [&] {
             if (!continuationCurrent() || g_exitRequested.load(std::memory_order_acquire) ||
                 !g_guardEnabled || !g_sgPauseResume || !g_sgRepairEligible ||
                 currentPowerGeneration() != generation || !fnNtSuspend) return false;
+            // The foreground can change during marker IO. Never wait or
+            // activate windows while holding the selection/operation locks.
+            focusUnconfirmed = !focusReady();
+            // Recheck wake/cancellation even if the foreground query yielded.
+            if (!continuationCurrent() || g_exitRequested.load(std::memory_order_acquire) ||
+                !g_guardEnabled || !g_sgPauseResume || !g_sgRepairEligible ||
+                currentPowerGeneration() != generation) return false;
             attempted = true;
             dispatchTick = GetTickCount64();
             status = fnNtSuspend(process);
@@ -83741,6 +83799,15 @@ static SgSuspendResult sgPauseSleepTarget(unsigned long long generation, const S
     const auto pauseReasonField = paused.find("pauseReason");
     const char* pauseReason = pauseReasonField != paused.end() && pauseReasonField->is_string()
         ? pauseReasonField->get_ref<const std::string&>().c_str() : "pause-result-unclassified";
+    if (focusTimedOut || focusUnconfirmed) {
+        try {
+            sgRecordFact("sleep-game-pause-focus-fallback", {
+                {"generation", generation}, {"pid", target.pid}, {"paused", result.frozen},
+                {"focusTimedOut", focusTimedOut}, {"focusUnconfirmed", focusUnconfirmed},
+                {"elapsedMs", GetTickCount64() - attemptStartedTick}
+            });
+        } catch (...) {}
+    }
     if (selectionRevoked && !result.frozen) return finish("sleep-pause-admission-revoked");
     return finish(result.frozen && !paused.value("paused", false) ? "sleep-marker-observed" : pauseReason);
 }
@@ -84230,7 +84297,8 @@ static SgSleepMode sgPowerButtonSleepMode() {
 static ULONGLONG sgContinuingSleepWake(ULONGLONG,ULONGLONG,ULONGLONG) noexcept;
 static void sgQueueWork(SgWork work, unsigned long long generation, ULONGLONG sourceOriginalFileTime,
                         const SgWorkItem* originalWake,
-                        const ymcc::sleeppower::Dispatch::Receipt* suspendReceipt,bool gameReadyOnly) {
+                        const ymcc::sleeppower::Dispatch::Receipt* suspendReceipt,bool gameReadyOnly,
+                        SgWorkItem* earlyPause) {
     SgWorkItem item=originalWake ? *originalWake : SgWorkItem{work,generation};
     if (originalWake && (item.kind!=work || item.generation!=generation ||
         !((work==SgWork::WakeHibernate && item.wakeOriginal107) ||
@@ -84268,11 +84336,15 @@ static void sgQueueWork(SgWork work, unsigned long long generation, ULONGLONG so
             g_sleepPowerDispatch.latestResumeBoundary().sequence;
         if (!sgOrdinaryPauseCurrent(item)) return;
         item.pauseSelectionIdentity=sgPublishedPauseIdentity();
+        item.pauseBeforeSteam=earlyPause!=nullptr;
+        if(item.pauseBeforeSteam && suspendReceipt && suspendReceipt->callback)
+            item.pauseCallbackSequence=suspendReceipt->sequence;
     }
     // Bind Steam resume to the game selected at this sleep boundary, not a
     // different game detected later after waking. A fallback Steam account
     // read has its own short budget and never queues behind a live setter.
-    if (work == SgWork::Suspend) sleepRecoveryAutoCaptureSuspend(generation,sourceOriginalFileTime);
+    if (work == SgWork::Suspend && !item.pauseBeforeSteam)
+        sleepRecoveryAutoCaptureSuspend(generation,sourceOriginalFileTime);
     if (work==SgWork::Suspend && !sgOrdinaryPauseCurrent(item)) return;
     std::lock_guard<std::mutex> lock(g_sgWorkMx);
     if (work==SgWork::Suspend && !sgOrdinaryPauseCurrent(item)) return;
@@ -84328,10 +84400,31 @@ static void sgQueueWork(SgWork work, unsigned long long generation, ULONGLONG so
     sgPruneRetainedWorkDeliveryLocked();
     if(sgWorkDeliveryAlreadyQueuedLocked(item,false))return;
     // 电源事件偶尔会成组到达；保持小而有界的队列，且不让旧事件无限堆积。
+    if(item.pauseBeforeSteam)item.pauseQueuedTick=GetTickCount64();
     if(!sgAppendWorkDeliveryLocked(item,false))return;
+    if(item.pauseBeforeSteam && earlyPause)*earlyPause=item;
     if(currentGameWake)g_sgLastQueuedGameWake=item;
     ++g_sgWorkWakeRevision;
     g_sgWorkCv.notify_one();
+}
+
+// The existing Steam consumer expects Suspending while binding an adjacent
+// generation. A fast pause must not close that window. Never use a new resume
+// sequence or select a new game when the original dispatch comes back late.
+static void sgFinishEarlyPause(const SgWorkItem& item) {
+    if (!item.pauseBeforeSteam) return;
+    const bool current=sgOrdinaryPauseCurrent(item);
+    if (current) sleepRecoveryAutoCaptureSuspend(item.generation,item.pauseTriggerFileTime);
+    if (current && sgOrdinaryPauseCurrent(item)) {
+        PowerLifecycle expected=PowerLifecycle::Suspending;
+        g_powerLifecycle.compare_exchange_strong(expected,PowerLifecycle::Suspended,std::memory_order_acq_rel);
+    }
+    try {
+        sgRecordFact("sleep-game-pause-dispatch", {
+            {"generation",item.generation},{"beforeSteam",true},{"currentBeforeCapture",current},
+            {"selectionIdentity",item.pauseSelectionIdentity},{"triggerFileTime100ns",item.pauseTriggerFileTime}
+        });
+    } catch (...) {}
 }
 
 // A suspend query can be vetoed after the game has already been frozen.  Undo
@@ -84599,7 +84692,12 @@ static void sgWorkLoop() {
                         {"businessCompletionProved", false}}); } catch (...) {}
                 }
             };
-            tickSteam();
+            // On rapid re-entry, retiring the previous Steam wake can involve
+            // synchronous reporting. Do not spend the new sleep's runnable
+            // window on it. Keep the same worker and one tick per delivery.
+            const bool pauseFirst = item.generation && item.kind == SgWork::Suspend &&
+                item.pauseBeforeSteam && !item.pauseCanceledDelivery;
+            if (!pauseFirst) tickSteam();
             if (item.generation == 0) {
                 const bool gameRecoveryWasPending=sgWakeGameRecoveryHasWork();
                 sgWakeGameRecoveryTick();
@@ -84614,6 +84712,29 @@ static void sgWorkLoop() {
             if (item.kind == SgWork::Suspend) {
                 // PBT_APMSUSPEND 是系统统一的睡眠入口；这里保持原有睡眠守护行为。
                 // 不再调用不存在的 sgIsHibernateAction()，避免 native 包无法编译。
+                // Run the deferred tick on every exit, after pause helpers have
+                // released their locks, including a veto or an exception.
+                const auto workerStarted = pauseFirst ? GetTickCount64() : 0;
+                const auto finishPause = [&]() noexcept {
+                    const bool callbackHeld=ymcc::sleepnotifications::pauseCompletion.release(item.pauseCallbackSequence);
+                    if (!pauseFirst) return;
+                    const auto pauseDone = GetTickCount64();
+                    tickSteam();
+                    const auto steamDone = GetTickCount64();
+                    try {
+                        sgRecordFact("sleep-game-pause-worker", {
+                            {"generation",item.generation},{"pauseBeforeSteamTick",true},
+                            {"pauseCallbackSequence",item.pauseCallbackSequence},{"callbackHeldThroughPause",callbackHeld},
+                            {"callbackTimedOut",ymcc::sleepnotifications::pauseCompletion.timedOut(item.pauseCallbackSequence)},
+                            {"queueWaitMs",workerStarted >= item.pauseQueuedTick ? workerStarted-item.pauseQueuedTick : 0},
+                            {"pauseWorkMs",pauseDone-workerStarted},{"steamTickMs",steamDone-pauseDone}
+                        });
+                    } catch (...) {}
+                };
+                struct FinishPause {
+                    const decltype(finishPause)& run;
+                    ~FinishPause() { run(); }
+                } finishOnExit{finishPause};
                 const auto dispatchPhase = g_powerLifecycle.load(std::memory_order_acquire);
                 if(item.pauseCanceledDelivery){sgCompletePauseWork(item.generation);continue;}
                 if (currentPowerGeneration() != item.generation ||
@@ -84658,7 +84779,7 @@ static void sgWorkLoop() {
                         {"pid", static_cast<unsigned long long>(result.pid)},
                         {"paused", result.frozen},
                         {"workingSetBytes", static_cast<unsigned long long>(result.ws)},
-                        {"pauseEnabled", g_sgPauseResume}
+                        {"pauseEnabled", g_sgPauseResume}, {"beforeSteam",item.pauseBeforeSteam}
                     });
                     // The receipt and completion journal may yield to a new
                     // public resume or actual UI cleanup after the pause returned.
@@ -84683,7 +84804,7 @@ static void sgWorkLoop() {
                 // A fast wake can arrive while the suspend worker is still
                 // enumerating processes. Never overwrite Resuming with the
                 // stale Suspended completion from that older work item.
-                if (currentPowerGeneration() == item.generation &&
+                if (!item.pauseBeforeSteam && currentPowerGeneration() == item.generation &&
                     g_powerLifecycle.load(std::memory_order_acquire) == PowerLifecycle::Suspending) {
                     PowerLifecycle expected = PowerLifecycle::Suspending;
                     g_powerLifecycle.compare_exchange_strong(
@@ -127014,7 +127135,11 @@ static DWORD WINAPI suspendResumeSubscriptionCallback(PVOID, ULONG type, PVOID) 
     if(ymcc::sleepnotifications::Evidence::index(type)<0)return ERROR_SUCCESS;
     g_sleepNotificationEvidence.callback(type,GetTickCount64());
     if(g_exitRequested.load(std::memory_order_acquire))return ERROR_SUCCESS;
-    const bool posted=g_sleepPowerDispatch.callback(type,GetTickCount64(),[&](const auto& receipt){
+    auto& completion=ymcc::sleepnotifications::pauseCompletion;
+    const auto started=GetTickCount64();
+    ULONGLONG waitSequence=0;
+    const bool posted=g_sleepPowerDispatch.callback(type,started,[&](const auto& receipt){
+        if(completion.begin(type,receipt.sequence,started))waitSequence=receipt.sequence;
         // Only immediate scalar sensor admission/wakeup and a nonblocking post
         // belong here. Shared generations, user/game intent and device cleanup
         // are consumed by the one ordered UI dispatcher, never this callback.
@@ -127026,6 +127151,12 @@ static DWORD WINAPI suspendResumeSubscriptionCallback(PVOID, ULONG type, PVOID) 
         g_sleepNotificationEvidence.forwarded(ok!=FALSE,error);
         return ok!=FALSE;
     },sgNowFileTime());
+    // Dispatch holds its mutex while forwarding. The ordinary worker must
+    // be able to read the wake fence before it can safely suspend the game.
+    if(waitSequence){
+        if(posted && !g_exitRequested.load(std::memory_order_acquire))completion.awaitWorker(waitSequence,started);
+        else completion.release(waitSequence);
+    }
     if(!posted)sleepPowerArmRedelivery(g_hwnd);
     return ERROR_SUCCESS;
 }
@@ -129611,10 +129742,10 @@ static void begin(const char* source, ULONGLONG at, ULONGLONG intent = 0,
     ShowWindow(item.receiver, SW_SHOWNOACTIVATE);
     if (!ours() || active.receiver != item.receiver) return;
     if (!current(item)) return finish("foreground-changed");
-    // If Windows immediately refuses, use a targeted window switch before
-    // the independent pause worker can freeze the game's message pump.
+    // Acceptance can be asynchronous. With pause enabled, give the original
+    // game's message pump the full worker grace period to release foreground.
     const bool accepted = SetForegroundWindow(item.receiver) != FALSE;
-    if ((!accepted || (intent && GetForegroundWindow() == item.game)) &&
+    if ((!accepted || ((intent || g_sgPauseResume) && GetForegroundWindow() == item.game)) &&
         ours() && active.receiver == item.receiver && current(item)) {
         active.fallback = true;
         SwitchToThisWindow(item.receiver, FALSE);
@@ -129652,9 +129783,10 @@ static void tick() {
     if (!item.verify) return finish("no-display-off");
     active.verify = false;
     LASTINPUTINFO input{sizeof(input)};
-    // At most one targeted fallback, only if the original game is still
-    // foreground. Never synthesize keys or share a game's input queue.
-    const bool retry = !item.fallback && elapsed < 600 && item.input.cbSize && GetLastInputInfo(&input) &&
+    // One verification while waiting for an ordinary sleep pause. Never
+    // reactivate after new input, a different foreground owner or a wake.
+    const bool canRetry = !item.fallback || (g_sgPauseResume && !item.resleepIntent);
+    const bool retry = canRetry && elapsed < 600 && item.input.cbSize && GetLastInputInfo(&input) &&
         input.dwTime == item.input.dwTime && current(item);
     if (retry) SwitchToThisWindow(item.receiver, FALSE);
     if (!ours() || item.receiver != active.receiver) return;
@@ -129678,7 +129810,80 @@ static void display(int before, DWORD state, const char* source) {
 }
 } // namespace sleepGameFocus
 
+// Read the button policy while the game is running. Only the UI owns
+// the ticket and its witnesses. A late background read cannot re-arm a
+// ticket invalidated by a scheme, source, display or power transition.
+namespace sleepButtonPreflight {
+constexpr UINT_PTR timer=0xA221;
+constexpr ULONGLONG refreshMs=10000, maxAgeMs=15000;
+static std::atomic<bool> busy{false};
+static std::atomic<ULONG_PTR> ready{0};
+static ULONG_PTR nextTicket=0, ticket=0;
+static ULONGLONG started=0, sequence=0, generation=0, revision=0, identity=0;
+static void CALLBACK readMode(PTP_CALLBACK_INSTANCE, void* context) noexcept {
+    try {
+        if (!g_exitRequested.load() && sgPowerButtonSleepMode()==SgSleepMode::S3)
+            ready.store(reinterpret_cast<ULONG_PTR>(context),std::memory_order_release);
+    } catch (...) {}
+    busy.store(false,std::memory_order_release);
+}
+static void refresh() {
+    if (!g_guardEnabled || !g_sgPauseResume || g_exitRequested.load()) {
+        ymcc::sleepnotifications::pauseCompletion.disarm();
+        ticket=0;
+        return;
+    }
+    // Display-off often leads the callback by just a few milliseconds.
+    // Keep the short-lived running-game hint through that gap.
+    if (g_idleSessionDisplayState.load()==0 || g_powerLifecycle.load()!=PowerLifecycle::Ready ||
+        g_sleepPowerDispatch.hasPending()) return;
+    const auto selected=sgPublishedPauseIdentity();
+    if (!selected) { ymcc::sleepnotifications::pauseCompletion.disarm();ticket=0; return; }
+    const auto now=GetTickCount64();
+    const auto source=ymcc::powerSource::snapshot().revision;
+    const auto serial=g_sleepPowerDispatch.observedSequence();
+    ymcc::sleepnotifications::pauseCompletion.arm(serial,now+maxAgeMs);
+    const auto power=currentPowerGeneration();
+    if (ticket && identity==selected && source==revision && serial==sequence &&
+        generation==power && now>=started && now-started<refreshMs) return;
+    ticket=0;
+    if (!source || busy.load()) return;
+    started=now;
+    sequence=serial;
+    generation=power;
+    revision=source;
+    identity=selected;
+    if (!++nextTicket) ++nextTicket;
+    ticket=nextTicket;
+    busy.store(true);
+    if (!TrySubmitThreadpoolCallback(readMode,reinterpret_cast<void*>(ticket),nullptr)) {
+        busy.store(false);
+        ticket=0;
+    }
+}
+static void display(int before, DWORD state) {
+    // Never wait for a new read at screen-off. Only a confirmed suspend
+    // can consume the previous sample. Relight retires any unused sample.
+    if (state==1 && before!=1) ticket=0;
+}
+static bool take(const ymcc::sleeppower::Dispatch::Receipt& receipt, ULONGLONG current) {
+    const auto id=ticket;
+    ticket=0;
+    const auto now=GetTickCount64();
+    return id && receipt && receipt.type==PBT_APMSUSPEND && receipt.sequence==sequence+1 &&
+        current==generation+1 && receipt.tick>=started && now>=receipt.tick && now-started<=maxAgeMs &&
+        g_guardEnabled && g_sgPauseResume && !g_exitRequested.load() &&
+        ready.load(std::memory_order_acquire)==id && sgPublishedPauseIdentity()==identity &&
+        g_sleepPowerDispatch.observedSequence()==receipt.sequence &&
+        ymcc::powerSource::snapshot().revision==revision;
+}
+} // namespace sleepButtonPreflight
+
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (h==g_hwnd && m==WM_TIMER && w==sleepButtonPreflight::timer) {
+        sleepButtonPreflight::refresh();
+        return 0;
+    }
     if (h == g_hwnd && m == kSleepFocusCancel) {
         if (!sleepGameFocus::enabled()) sleepGameFocus::finish("disabled");
         return 0;
@@ -130189,6 +130394,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
 
     case WM_SETTINGCHANGE:
+        sleepButtonPreflight::ticket=0;
         if (w == SPI_SETWORKAREA) {
             g_gamepadStatusOverlay.displayChanged(h);
             PostMessageW(h, ymcc::gesturesummon::kRefreshMessage, 1, 0);
@@ -130643,7 +130849,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (g_acdcNotify) { UnregisterPowerSettingNotification(g_acdcNotify); g_acdcNotify = nullptr; }
         if (g_monitorNotify) { UnregisterPowerSettingNotification(g_monitorNotify); g_monitorNotify = nullptr; }
         if (g_idleDisplayNotify) { UnregisterPowerSettingNotification(g_idleDisplayNotify); g_idleDisplayNotify = nullptr; }
-         if (g_schemeNotify) { UnregisterPowerSettingNotification(g_schemeNotify); g_schemeNotify = nullptr; }
+         KillTimer(g_hwnd,sleepButtonPreflight::timer);
+        if (g_buttonActionNotify) { UnregisterPowerSettingNotification(g_buttonActionNotify); g_buttonActionNotify = nullptr; }
+        if (g_schemeNotify) { UnregisterPowerSettingNotification(g_schemeNotify); g_schemeNotify = nullptr; }
          sgStopKernelPowerSubscription();
          if (g_suspendResumeNotify) { PowerUnregisterSuspendResumeNotification(g_suspendResumeNotify); g_suspendResumeNotify = nullptr; }
         ymcc::powerSource::owner().listen(nullptr);ymcc::powerSource::owner().observe(nullptr);stopPowerSourceRecovery(h);
@@ -131171,6 +131379,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (g_acdcNotify) { UnregisterPowerSettingNotification(g_acdcNotify); g_acdcNotify = nullptr; }
         if (g_monitorNotify) { UnregisterPowerSettingNotification(g_monitorNotify); g_monitorNotify = nullptr; }
         if (g_idleDisplayNotify) { UnregisterPowerSettingNotification(g_idleDisplayNotify); g_idleDisplayNotify = nullptr; }
+        KillTimer(g_hwnd,sleepButtonPreflight::timer);
+        if (g_buttonActionNotify) { UnregisterPowerSettingNotification(g_buttonActionNotify); g_buttonActionNotify = nullptr; }
         if (g_schemeNotify) { UnregisterPowerSettingNotification(g_schemeNotify); g_schemeNotify = nullptr; }
         sgStopKernelPowerSubscription();
         if (g_suspendResumeNotify) { PowerUnregisterSuspendResumeNotification(g_suspendResumeNotify); g_suspendResumeNotify = nullptr; }
@@ -132353,6 +132563,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         } sharedPowerDeliveryCompletion{h,powerReceipt};
         const auto suspendAdmission = w==PBT_APMSUSPEND ?
             sgAdmitSuspendNotification(powerReceipt) : SgSuspendAdmission{};
+        if(w==PBT_APMSUSPEND && suspendAdmission.kind!=SgSuspendAdmissionKind::New)
+            ymcc::sleepnotifications::pauseCompletion.release(powerReceipt.sequence);
         if(suspendAdmission.ignored())
             sharedPowerDeliveryCompletion.suspendDisposition=ymcc::sleeppower::Dispatch::SuspendDisposition::Ignored;
         if(w==PBT_APMSUSPEND&&sgIgnoreLateSuspendNotification(suspendAdmission)){
@@ -132509,6 +132721,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 desktopMouseNoteDisplayRelit(before,state);
                 sgObserveSleepSessionDisplay(before,state);
                 inputCaptureSessionDisplayPowerChanged(state);
+                sleepButtonPreflight::display(before,state);
                 sgAbnormalDisplay(state);
                 sgObserveEntryFailureDisplay(state,"session-display");
                 if(state==1&&before!=1)sgProbeMissingKernelWake(0,true);
@@ -132526,6 +132739,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 pbs->DataLength >= sizeof(DWORD)) {
                 DWORD cond=0;memcpy(&cond,pbs->Data,sizeof(cond));
                 if(cond<=2){
+                    sleepButtonPreflight::ticket=0;
                     // The notification carries the authoritative source; no second OS query.
                     const auto state=ymcc::powerSource::owner().sourceEvent(cond,GetTickCount64());
                     const bool edge=g_lastPowerEventAc>=0&&g_lastPowerEventAc!=state.ac;
@@ -132534,7 +132748,11 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                     publishPowerSourceReceipt(h,"native.acdc.windows-event");
                 }
             }
+        else if (IsEqualGUID(pbs->PowerSetting, GUID_POWERBUTTON_ACTION)) {
+                sleepButtonPreflight::ticket=0;
+            }
         else if (IsEqualGUID(pbs->PowerSetting, YM_GUID_ACTIVE_POWERSCHEME)) {
+                sleepButtonPreflight::ticket=0;
                 // Windows 活动电源方案变化广播：仅转发事件，方案是否恢复由前端 CPU guard 决定。
                 ipc_emit("power.schemeChanged", {
                     {"generation", currentPowerGeneration()},
@@ -132764,6 +132982,20 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 suspendStages.beforeFan=GetTickCount64();
                 fanHostScheduleEmergencySuspend("suspend-broadcast", generation,powerReceipt.fileTime100ns);
                 suspendStages.afterFan=GetTickCount64();
+                // The emergency fan handoff must come first. A matching
+                // preflight lets the single sleep worker start before device
+                // logging, trigger-file IO and Steam. No new freeze owner.
+                SgWorkItem earlyPause{SgWork::Suspend,generation};
+                auto modeStarted=GetTickCount64();
+                const bool readAhead=sleepButtonPreflight::take(powerReceipt,generation);
+                auto modeCompleted=GetTickCount64();
+                ULONGLONG triggerFileTime=0;
+                if (readAhead) {
+                    g_sgTask.mode=SgSleepMode::S3;
+                    g_sgSleepIntentArmed=true;
+                    sleepGameFocus::begin("suspend",powerReceipt.fileTime100ns);
+                    triggerFileTime=sgBeginSleepTrigger(&powerReceipt,&earlyPause);
+                }
                 sgBluetoothSuspend(generation,powerReceipt.sequence);
                 recordPowerBroadcast();
                 suspendStages.afterJournal=GetTickCount64();
@@ -132777,16 +133009,24 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                     inputHostRequestPowerRelease(generation, "suspend-confirmed");
                     gamepadResetNativeState(true);
                 }
-                rogEnsureXboxFaceEnabled("suspend");
-                powerConsumer("suspend-notification",[&]{ipc_emit("power.suspending", {
-                    {"generation", generation},
-                    {"hibernateAvailable", sgHibernateAvailable()}
-                });});
-                // A bare suspend broadcast has no action payload. Preserve
-                // its lifecycle without guessing S3 from missing action data.
-                g_sgTask.mode = sgPowerButtonSleepMode();
-                g_sgSleepIntentArmed = g_guardEnabled && g_sgTask.mode == SgSleepMode::S3;
+                const auto notifySuspend=[&] {
+                    rogEnsureXboxFaceEnabled("suspend");
+                    powerConsumer("suspend-notification",[&]{ipc_emit("power.suspending", {
+                        {"generation", generation},
+                        {"hibernateAvailable", sgHibernateAvailable()}
+                    });});
+                };
+                // Never infer standby from display-off. An expired or
+                // unavailable policy still uses the original live checks.
+                if (!readAhead) {
+                    modeStarted=GetTickCount64();
+                    g_sgTask.mode=sgPowerButtonSleepMode();
+                    modeCompleted=GetTickCount64();
+                    g_sgSleepIntentArmed=g_guardEnabled && g_sgTask.mode==SgSleepMode::S3;
+                }
                 if (g_sgTask.mode != SgSleepMode::S3) {
+                    ymcc::sleepnotifications::pauseCompletion.release(powerReceipt.sequence);
+                    notifySuspend();
                     // The adjacent-generation Steam reader uses Suspending.
                     prepareSteamSuspend();
                     powerConsumer("steam-commit-prepared-suspend",[&]{sleepRecoveryAutoCommitPreparedSuspend(generation,powerReceipt.fileTime100ns);});
@@ -132807,18 +133047,38 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
                 }
 
-                if (g_sgSleepIntentArmed)
-                    sleepGameFocus::begin(w == PBT_APMQUERYSUSPEND ? "query" : "suspend", powerReceipt.fileTime100ns);
-                sgMarkSleepTrigger(&powerReceipt);
+                if (readAhead) {
+                    sgFinishSleepTrigger(&powerReceipt,triggerFileTime);
+                } else {
+                    if (g_sgSleepIntentArmed)
+                        sleepGameFocus::begin("suspend",powerReceipt.fileTime100ns);
+                    sgMarkSleepTrigger(&powerReceipt,&earlyPause);
+                }
+                if(!earlyPause.pauseBeforeSteam)
+                    ymcc::sleepnotifications::pauseCompletion.release(powerReceipt.sequence);
+                if (g_sgPauseResume) powerConsumer("sleep-pause-timing",[&]{
+                    sgRecordFact("sleep-game-pause-timing",{
+                        {"generation",generation},{"buttonReadAhead",readAhead},
+                        {"pauseBeforeDeviceLog",readAhead && earlyPause.pauseBeforeSteam},
+                        {"callbackWaiting",ymcc::sleepnotifications::pauseCompletion.waiting(powerReceipt.sequence)},
+                        {"callbackTimedOut",ymcc::sleepnotifications::pauseCompletion.timedOut(powerReceipt.sequence)},
+                        {"suspendToQueueMs",earlyPause.pauseQueuedTick && powerReceipt.tick &&
+                            earlyPause.pauseQueuedTick>=powerReceipt.tick ? earlyPause.pauseQueuedTick-powerReceipt.tick : 0},
+                        {"buttonReadMs",modeCompleted-modeStarted},
+                        {"beforeReadMs",powerReceipt.tick && modeStarted>=powerReceipt.tick ? modeStarted-powerReceipt.tick : 0},
+                        {"queued",earlyPause.pauseBeforeSteam},
+                        {"resumeObserved",g_sleepPowerDispatch.latestResumeBoundary().sequence!=powerReceipt.precedingResumeSequence}
+                    });
+                });
                 sgSleepTimeoutStageReentry(generation,powerReceipt);
+                notifySuspend();
 
                 // Keep the original Steam boundary, but commit the sleep task
                 // before synchronous capture can straddle physical sleep.
                 prepareSteamSuspend();
                 powerConsumer("steam-commit-prepared-suspend",[&]{sleepRecoveryAutoCommitPreparedSuspend(generation,powerReceipt.fileTime100ns);});
-                // A wake can enter Dispatch while this handler owns delivery.
-                // Do not borrow it as a fresh pause witness on our way out.
-                sgQueueWork(SgWork::Suspend, generation, powerReceipt.fileTime100ns,nullptr,&powerReceipt);
+                if (earlyPause.pauseBeforeSteam) sgFinishEarlyPause(earlyPause);
+                else sgQueueWork(SgWork::Suspend, generation, powerReceipt.fileTime100ns,nullptr,&powerReceipt);
             }
         }
         else if (w == PBT_APMQUERYSUSPENDFAILED || w == PBT_APMQUERYSTANDBYFAILED) {
@@ -139560,6 +139820,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int ns) {
     appendNativeLifecycleLog("display-idle-state",{{"source","notification-registration"},
         {"sessionNotificationRegistered",g_idleDisplayNotify!=nullptr},{"legacyNotificationRegistered",g_monitorNotify!=nullptr},
         {"observationOnly",true}});
+    g_buttonActionNotify = RegisterPowerSettingNotification(
+        g_hwnd, &GUID_POWERBUTTON_ACTION, DEVICE_NOTIFY_WINDOW_HANDLE);
     g_schemeNotify = RegisterPowerSettingNotification(
         g_hwnd, &YM_GUID_ACTIVE_POWERSCHEME, DEVICE_NOTIFY_WINDOW_HANDLE);
     bool sleepReceiptWakeReady=false;
@@ -139588,6 +139850,10 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int ns) {
     g_startupResumeEnabled.store(!g_aiFanMockSession.isolated, std::memory_order_release);
     sgStartWorkThread();
     sgLoadConfig();
+    if (g_hwnd && !g_aiFanMockSession.isolated) {
+        SetCoalescableTimer(g_hwnd,sleepButtonPreflight::timer,2500,nullptr,500);
+        sleepButtonPreflight::refresh();
+    }
     // The login worker has one original startup deadline. Make its fixed pipe
     // available before input/WebView preparation, but only with live receipts.
     // This uses the existing reader without publishing or advancing Ready.

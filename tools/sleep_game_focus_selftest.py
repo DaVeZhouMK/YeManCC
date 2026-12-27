@@ -29,7 +29,7 @@ constexpr int WS_EX_TOOLWINDOW=1, WS_EX_TOPMOST=2, GWL_EXSTYLE=3, WS_POPUP=4,
 int windows[4];
 HWND g_hwnd=windows, game=windows+1, popup=windows+2, other=windows+3, foreground=game;
 HANDLE tagValue=nullptr;
-bool g_guardEnabled=true, g_sgPauseResume=false, refuse=false, denySwitch=false, iconic=false, changed=false;
+bool g_guardEnabled=true, g_sgPauseResume=false, refuse=false, pending=false, denySwitch=false, iconic=false, changed=false;
 std::atomic<bool> g_sgDefocusGame{false},g_sgGameActuallySuspended{false},g_exitRequested{false};
 std::atomic<int> g_idleSessionDisplayState{0},g_idleLegacyMonitorState{-1};
 std::atomic<ULONGLONG> g_gameRulesEpoch{1}, g_sgOriginalPowerButtonWakeFileTime{0};
@@ -74,7 +74,7 @@ void DestroyWindow(HWND w){assert(w==popup);tagValue=nullptr;if(foreground==popu
 void ShowWindow(HWND w,int flags){assert(w==popup&&flags==SW_SHOWNOACTIVATE);if(changed)foreground=other;if(manualDuringShow)g_sgLastPowerButtonWakeEventFileTime=201;}
 bool GetLastInputInfo(LASTINPUTINFO* i){i->dwTime=inputTime;return true;}
 bool SetForegroundWindow(HWND w){
-    assert(w==popup&&foreground==game);++calls;if(refuse)return false;foreground=w;return true;
+    assert(w==popup&&foreground==game);++calls;if(refuse)return false;if(!pending)foreground=w;return true;
 }
 void SwitchToThisWindow(HWND w,int alt){
     assert(w==popup&&foreground==game&&!alt);++switches;if(!denySwitch)foreground=w;
@@ -104,7 +104,7 @@ int main(){
     g_sgGameActuallySuspended=true;begin();g_sgGameActuallySuspended=false;
     g_gameValveObservation=nullptr;begin();g_gameValveObservation=&snapshot;
     changed=true;begin();changed=false;assert(!tagValue&&calls==2&&foreground==other);
-    foreground=game;refuse=true;begin();assert(switches==1&&foreground==popup);wake();
+    foreground=game;g_sgPauseResume=false;refuse=true;begin();assert(switches==1&&foreground==popup);wake();
     denySwitch=true;begin();verify();assert(!tagValue&&switches==2);
     refuse=denySwitch=false;
     begin();foreground=game;verify();assert(foreground==popup&&switches==3);wake();
@@ -115,6 +115,18 @@ int main(){
     foreground=game;begin();g_sgDefocusGame=false;verify();assert(!tagValue);
     g_sgDefocusGame=true;g_idleSessionDisplayState=1;begin();verify();assert(interval==5000);
     tickMs+=5000;f::tick();assert(!interval&&!tagValue);
+    // Win 5: the API accepts activation but the game still owns foreground.
+    foreground=game;pending=true;g_sgPauseResume=true;
+    auto before=switches;
+    begin();assert(result=="acquired"&&foreground==popup&&switches==before+1);wake();
+    denySwitch=true;begin();assert(result=="pending"&&foreground==game);
+    begin();assert(result=="already-requested");denySwitch=false;verify();
+    assert(result=="held"&&foreground==popup&&switches==before+3);wake();
+    denySwitch=true;begin();++inputTime;verify();
+    assert(!tagValue&&foreground==game&&switches==before+4);
+    begin();g_sleepPowerDispatch.receipt={2,now};verify();
+    assert(!tagValue&&foreground==game&&switches==before+5);
+    ++now;denySwitch=false;pending=false;
     auto resleep=[] {return f::beforeResleep(100,200);};
     foreground=game;g_sgDefocusGame=false;assert(!resleep()&&!tagValue);
     g_sgDefocusGame=true;g_sgResleepEnabled=false;assert(!resleep()&&!tagValue);

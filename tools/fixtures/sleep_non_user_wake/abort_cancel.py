@@ -110,7 +110,7 @@ def run(c):
         a=ms[0].start();b=mask.index('{',a)+1;d=1
         while d:d+=(mask[b]=='{')-(mask[b]=='}');b+=1
         assert mask[b]==';';return source[a:b+1]
-    names=['sgMarkSleepTrigger','sgRenewCancellationReady','sgAbortSleepIntent','sgKernelPowerEventCallback','sgPublishSleepEventTime','sgRememberKernelSleepEntry','currentPowerGeneration','openHardwareWriteGate','sgResumeSleepTargetUnlocked','hardwareWriteAllowed','sgReadSleepTarget','sgClearSleepTargetIfMatches','sgSleepLeaseOwnedByGeneration','sgDrainProcessSuspendCountIfCurrent','readSharedSystemPower']
+    names=['sgBeginSleepTrigger','sgFinishSleepTrigger','sgMarkSleepTrigger','sgRenewCancellationReady','sgAbortSleepIntent','sgKernelPowerEventCallback','sgPublishSleepEventTime','sgRememberKernelSleepEntry','currentPowerGeneration','openHardwareWriteGate','sgResumeSleepTargetUnlocked','hardwareWriteAllowed','sgReadSleepTarget','sgClearSleepTargetIfMatches','sgSleepLeaseOwnedByGeneration','sgDrainProcessSuspendCountIfCurrent','readSharedSystemPower']
     fragments=[]
     ready=source[source.index('static bool powerLifecycleMatches('):source.index('static uint64_t recordPowerResumeReady(')]
     if 'sgKernelEventSupersededByS4(' in ready:
@@ -119,7 +119,7 @@ def run(c):
     fragments.append(dict(name='ready_lifecycle',sha256=hashlib.sha256(ready.encode()).hexdigest(),verbatim=True))
     for n in names:
         s=function(n)
-        if n=='sgMarkSleepTrigger':trigger=s
+        if n=='sgFinishSleepTrigger':trigger=s
         if n=='sgDrainProcessSuspendCountIfCurrent':assert 'template<class Current>\n'+s in source;s='template<class Current>\n'+s
         text(n+'.inc',s+'\n');fragments.append(dict(name=n,sha256=hashlib.sha256(s.encode()).hexdigest(),verbatim=True))
     for n in ['PowerLifecycle','SgSleepMode','SgRetryKind','SgSleepTask','SgSleepTarget','SgResumeResult','SgSuspendResult','SgWorkItem','SgDirectoryResumePurpose']:text(n+'.inc',type_body(n)+'\n')
@@ -237,7 +237,7 @@ def run(c):
             fragments.append(dict(name=name,origin='native/sleep_timeout_native.inc',sha256=hashlib.sha256(body.encode()).hexdigest(),verbatim=True))
         if 'sgSleepTriggerOrigin(' in trigger:
             body=function('sgSleepTriggerOrigin')
-            ports=ports.replace('#include "sgMarkSleepTrigger.inc"',body+'\n#include "sgMarkSleepTrigger.inc"')
+            ports=ports.replace('#include "sgFinishSleepTrigger.inc"',body+'\n#include "sgFinishSleepTrigger.inc"')
             fragments.append(dict(name='sgSleepTriggerOrigin',origin='native/main.cpp',sha256=hashlib.sha256(body.encode()).hexdigest(),verbatim=True))
         if 'static const char* sgS4WakeEntryConflict(' in source:
             body=function('sgS4WakeEntryConflict')
