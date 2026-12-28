@@ -1,9 +1,13 @@
 {
-  "version": "0.0.57",
-  "notes": "增强更新包自动换源、断点续传和安装诊断，修正部分辅助工具被误识别为游戏的问题，改进睡眠状态显示。",
-  "sha256": "",
-  "publishedAt": "",
-  "package": "Packages/YeManCC.zip",
-  "releaseMode": "fast",
-  "fixtureValidation": "NOT_RUN"
+    "version":  "0.0.57",
+    "notes":  "增强更新包自动换源、断点续传和安装诊断，修正部分辅助工具被误识别为游戏的问题，改进睡眠状态显示。",
+    "sha256":  "1E1A12F2452D2E82E5423C7E389716F851DB53D89E7548E9DC8AF213231B6C03",
+    "packageBytes":  118798504,
+    "publishedAt":  "2026-12-28",
+    "buildId":  "7b4abdc07e716af1e64c9e70ff815d4084d1149e1dfbf60251a5eeefb1f16731",
+    "nativeSha256":  "78f806efff19cc29cac012538833eb97227985bc776342128b230577fd53e014",
+    "pluginSha256":  "be4d36b1d8c5ad4a0ce43863cc85c5dc5eb698d99976070fcfd28c6a0662b6ac",
+    "package":  "Packages/YeManCC.zip",
+    "releaseMode":  "fast",
+    "fixtureValidation":  "NOT_RUN"
 }
