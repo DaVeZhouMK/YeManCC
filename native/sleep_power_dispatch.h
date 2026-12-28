@@ -33,6 +33,7 @@ public:
     // ring on completion, never the ingress/admission path. Zero is unknown.
     struct SuspendStages {
         Sequence beforePrivate=0, beforeShared=0, beforeFan=0, afterFan=0, afterJournal=0;
+        Sequence afterInput=0, afterNotification=0, beforePrepare=0, afterPrepare=0, afterModeRead=0;
     };
 private:
     // Fixed process-lifetime Native sink; it may only revoke owned events.
@@ -352,6 +353,14 @@ public:
         std::lock_guard lock(mutex_);
         return latestResumeBoundary_;
     }
+    // Include an active wake in the same snapshot as the queue watermark.
+    // A nested timer can run after claim and before the consumer returns.
+    Receipt resumeDeliverySnapshot(bool& unsettled) const {
+        std::lock_guard lock(mutex_);
+        unsettled=resumeRank(active_.type) || firstUnclaimedBoundary() ||
+            beforeSuspendResume_ || activeBeforeSuspendResume_ || latest_.sequence>claimed_;
+        return latestResumeBoundary_;
+    }
     bool pendingSuspend() const noexcept {
         return pendingSuspend_.load(std::memory_order_acquire);
     }
@@ -387,6 +396,12 @@ public:
                     {"beforeSharedSuspendBranch",tick(stage.beforeShared)},
                     {"beforeFanSuspendCall",tick(stage.beforeFan)},{"afterFanSuspendCall",tick(stage.afterFan)},
                     {"afterSuspendDiagnostics",tick(stage.afterJournal)}};
+                if(stage.afterInput){
+                    recent.back()["bareSuspendTailV1"]={{"afterInput",tick(stage.afterInput)},
+                        {"afterNotification",tick(stage.afterNotification)},{"afterModeRead",tick(stage.afterModeRead)},
+                        {"beforePrepare",tick(stage.beforePrepare)},
+                        {"afterPrepare",tick(stage.afterPrepare)}};
+                }
             }
         }
         return {{"schemaVersion",1},{"issued",issued_},{"claimed",claimed_},

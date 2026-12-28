@@ -2043,9 +2043,11 @@ if($Case -eq 'PrepareEditor'){& {
     return $script:PrepareOtherTarget
    }elseif($script:PrepareScenario -ceq 'drift-cleared'){
     [IO.File]::WriteAllText($script:PrepareForeign,'{"active":false,"Tone":"initial"}')
+    [IO.File]::WriteAllText($script:PrepareManifest,'{"name":"Fixture Foreign","manifest_version":1,"inject":{}}')
     $script:PrepareInjected=$true
    }
   }
+  if($script:PrepareScenario -like 'coexist-*' -and $Method -eq 'set_theme_state' -and $Arguments.name -ne 'Round'){throw 'Unexpected theme correction'}
   & $rpcOriginal $Method $Arguments
  }
  function Merge-PresetOriginalBackup([string]$OriginalDirectory,$Transaction){
@@ -2079,7 +2081,10 @@ if($Case -eq 'PrepareEditor'){& {
   $script:PrepareManagedEdit=$managed|ConvertTo-Json -Compress
   $script:PrepareOtherTarget=Join-Path $script:ThemeRoot 'another-target'
   [IO.File]::WriteAllText($script:PrepareForeign,$script:PrepareOriginal)
-  [IO.File]::WriteAllText((Join-Path $f 'theme.json'),'{"name":"Fixture Foreign","manifest_version":1,"inject":{}}')
+  # Keep the original editor and transaction races on a real name collision.
+  $script:PrepareManifest=Join-Path $f 'theme.json'
+  $fixtureName=if($Scenario -like 'coexist-*'){'Fixture Foreign'}else{'Art Hero'}
+  [IO.File]::WriteAllText($script:PrepareManifest,(@{name=$fixtureName;manifest_version=1;inject=@{}}|ConvertTo-Json -Compress))
   $script:PrepareScenario=$Scenario;$script:Editing=$Scenario -in @('already-open','explicit')
   $script:PrepareWrites=0;$script:PrepareMerges=0;$script:Resets=0;$script:Applied=0;$script:RenderSamples=0
  }
@@ -2119,6 +2124,26 @@ if($Case -eq 'PrepareEditor'){& {
  }
  $scopeResults.ToArray()|ConvertTo-Json -Depth 4|Set-Content -LiteralPath (Join-Path $Out 'prepare-scope.json') -Encoding UTF8
  foreach($scope in $scopeResults){Assert $scope.ok ('Automatic prepare must preserve newer scope or skip cleared drift: '+$scope.scenario)}
+ foreach($scenario in 'coexist-on','coexist-all-off','coexist-correct'){
+  Start-PrepareScenario $scenario
+  if($scenario -eq 'coexist-all-off'){
+   foreach($name in $script:ThemeNames){
+    $path=Join-Path $script:ThemeRoot ($name+'\config_USER.json')
+    $cfg=[IO.File]::ReadAllText($path)|ConvertFrom-Json;$cfg.active=$false
+    [IO.File]::WriteAllText($path,($cfg|ConvertTo-Json -Compress))
+   }
+   foreach($row in $script:Rows){$row.enabled=$false}
+  }
+  $script:Rows+=@([pscustomobject]@{name='Fixture Foreign';enabled=$true})
+  if($scenario -eq 'coexist-correct'){$script:MissingStyles=@('Round')}
+  $owner=Join-Path (Get-PresetStateDir) 'owner.json';$ownerHash=Get-ConfigHash $owner
+  $automatic=Invoke-AutomaticAppearanceRefresh -UpdateOwnedResources
+  $final=Invoke-AppearanceControl 'Idle'
+  Assert ($automatic.ok -and $final.ok -and !$final.snapshot.foreignActiveCount -and !$script:PrepareWrites -and !$script:PrepareMerges -and
+    !$script:Resets -and !$script:Delay.Count -and $script:Applied -eq [int]($scenario -eq 'coexist-correct') -and (Get-ConfigHash $owner) -ceq $ownerHash -and
+    ([IO.File]::ReadAllText($script:PrepareForeign) -ceq $script:PrepareOriginal) -and ($script:Rows|Where-Object name -eq 'Fixture Foreign').enabled) ('Leave independent CSS Loader theme in place; only correct a missing managed receipt: '+$scenario)
+  if($scenario -eq 'coexist-all-off'){Assert (@($final.snapshot.themes|Where-Object configured).Count -eq 0 -and $final.snapshot.themes.Count -eq 7) 'No automatic re-enable when all seven YMCC switches are off'}
+ }
  Start-PrepareScenario 'closed'
  $automatic=Invoke-AutomaticAppearanceRefresh -UpdateOwnedResources
  $final=Invoke-AppearanceControl 'Idle'
@@ -2126,7 +2151,7 @@ if($Case -eq 'PrepareEditor'){& {
  Assert ($automatic.ok -and $final.ok -and !$foreign.active -and $foreign.Tone -eq 'initial' -and $script:Resets -eq 1 -and $script:Delay.Count -eq 0) 'Closed editor allows normal automatic preparation, reload and final DOM confirmation'
  Start-PrepareScenario 'explicit'
  $manual=Invoke-AppearanceControl 'Prepare'
- Assert ($manual.ok -and $script:Editing -and $script:PrepareWrites -eq 1 -and $script:Resets -eq 0 -and !([IO.File]::ReadAllText($script:PrepareForeign)|ConvertFrom-Json).active) 'Explicit Prepare retains the authorized reversible takeover behavior'
+ Assert ($manual.ok -and $script:Editing -and $script:PrepareWrites -eq 2 -and $script:Resets -eq 0 -and ([IO.File]::ReadAllText($script:PrepareManifest)|ConvertFrom-Json).name -like '_ymcc-paused-*' -and !([IO.File]::ReadAllText($script:PrepareForeign)|ConvertFrom-Json).active) 'Explicit Prepare retains the authorized reversible takeover behavior'
  Assert ($script:Starts -eq 0) 'Automatic and explicit preparation start no Steam or CSS processes'
 }}
 
@@ -2340,7 +2365,7 @@ if($Case -eq 'ReloadFinalScope'){& {
    if($scenario -cin @('reset-resource-drift','reset-foreign-drift')){
     ($script:Rows|Where-Object name -eq 'Round').enabled=$false
     if($scenario -ceq 'reset-resource-drift'){[IO.File]::AppendAllText($css,'/* changed during reset */')}
-    else{[IO.File]::WriteAllText($foreignConfig,'{"active":true}')}
+    else{[IO.File]::WriteAllText((Join-Path $foreign 'theme.json'),'{"name":"Art Hero","manifest_version":1,"inject":{}}')}
    }
   }
   return $reply
@@ -2398,7 +2423,8 @@ if($Case -eq 'ReloadFinalScope'){& {
     if($scenario -ceq 'depth-overflow'){[IO.File]::WriteAllText($config,$deepInvalid)}
    [IO.File]::WriteAllBytes($themeManifest,$originalManifest)
    [IO.File]::WriteAllBytes($script:AppearanceContentManifestFile,$originalIndex)
-   [IO.File]::WriteAllText($foreignConfig,'{"active":false}')
+   [IO.File]::WriteAllText((Join-Path $foreign 'theme.json'),'{"name":"Fixture Foreign","manifest_version":1,"inject":{}}')
+   [IO.File]::WriteAllText($foreignConfig,'{"active":true}')
    $owner=Read-PresetState;$owner.pendingReload=$true;Save-PresetState $owner
    $before=Get-AppearanceStatus
    $hash=Get-ConfigHash $config
@@ -2412,6 +2438,7 @@ if($Case -eq 'ReloadFinalScope'){& {
    finally{if($script:ReloadHeldConfig){$script:ReloadHeldConfig.Dispose();$script:ReloadHeldConfig=$null}}
    if($script:ReloadCheckClock){$script:ReloadCheckClock.Stop()}
    $after=Get-AppearanceStatus
+   Assert ([IO.File]::ReadAllText($foreignConfig) -ceq '{"active":true}') ('Reload leaves external selection untouched: '+$channel+'/'+$scenario)
    [pscustomobject]@{
     channel=$channel;scenario=$scenario;ok=[bool]($result -and $result.ok);code=$script:AppearanceFailureCode;reason=$failure
     sameTarget=$after.targetId -ceq $before.targetId;prepared=$after.packPrepared;repair=$after.packRepairRequired;flagsMatched=$after.configuredMatchesBackend

@@ -11740,7 +11740,10 @@ static LibraryExeCandidate scoreLibraryExecutable(const fs::path& gameDirectory,
     const bool crashUtility = stemLower=="crashuploader.publish" || stemLower=="parfait_crash_handler" ||
         stemLower=="bootstrappercrashhandler" || stemLower=="a1hangcaptureworker" ||
         stemLower=="crashlogsgenerator" || stemLower=="codcrashhandler";
-    const bool bundledUtility = crashUtility || stemLower=="ffmpeg" || stemLower=="ffprobe" || stemLower=="cefsubprocess";
+    const bool bundledUtility = crashUtility || stemLower=="ffmpeg" || stemLower=="ffprobe" || stemLower=="cefsubprocess" ||
+        stemLower=="steam_cloud_register_cli" || stemLower=="ueprereqsetup_x64" || stemLower=="ueprereqsetup_x86" ||
+        stemLower=="qtwebengineprocess" || stemLower=="protoc" || stemLower=="fifaconfig" ||
+        stemLower=="旷野之息 存档编辑器离线版" || stemLower=="天空5.21辅助";
     const bool explicitCompanion=translationCompanion||supplementalContent||localProgram||bundledUtility;
     if(bundledUtility) {
         item.role=crashUtility?"crash-handler":"helper";
@@ -12005,7 +12008,16 @@ static json scanOneGameDirectory(
     std::string status = "needs-primary-exe-confirmation";
     std::string selectionSource = "none";
     bool selectionLocked = false;
-    const auto directoryKind = knownNonGameDirectoryKind(gameDirectory);
+    auto directoryKind = knownNonGameDirectoryKind(gameDirectory);
+    // A frontend bundle owns its nested emulator binaries. Demoting just
+    // the frontend would promote the next MAME executable instead.
+    if (!directoryKind && !nativeSteamAppId && platformExecutable.empty() &&
+        std::any_of(candidates.begin(), candidates.end(), [&](const auto& item) {
+            if (item.depth != 0) return false;
+            const auto name = asciiLower(toUtf8(item.path.filename().wstring()));
+            return (name == "天马g 极速版.exe" && scanLabelKey(toUtf8(gameDirectory.filename().wstring())) == "pegasusg") ||
+                (asciiLower(item.productName) == "pegasus-frontend" && asciiLower(item.fileDescription) == "pegasus emulator frontend");
+        })) directoryKind = "emulator-frontend";
     const auto manualIt = config["manualPrimary"].find(gameKey);
     if (manualIt != config["manualPrimary"].end() && manualIt->is_object()) {
         const auto manualPath = fs::path(toWide(manualIt->value("exe", std::string{})));
@@ -12252,6 +12264,7 @@ static std::optional<std::vector<json>> independentCollectionGames(
     const fs::path& directory, const json& parentGame, int maxDepth,
     const json& config, const std::vector<TrainerRecord>& trainers) {
     if (maxDepth < 2 || jsonBoolSafe(parentGame, "selectionLocked", false) ||
+        jsonStringOr(parentGame, "directoryClassification") == "emulator-frontend" ||
         steamNativeGameInfoForDirectory(directory)) return std::nullopt;
     // An installation with its own primary executable owns its child bins,
     // mods and bundled components. Never split Win32/Win64 or patch folders.

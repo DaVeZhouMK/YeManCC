@@ -117,7 +117,10 @@ function runFlagReaderStorm() {
     const fixturePath = path.join(repo, 'tools/inputhost_cpu_cost_window_selftest.cs');
     const runnerPath = fileURLToPath(import.meta.url);
     const programBytes = fs.readFileSync(programPath), fixtureBytes = fs.readFileSync(fixturePath);
-    const begin = Buffer.from(msi?'    private static bool ReadFlag(string stateDir)':'        private static bool CostLoggingRequestedByFlag()');
+    const sharedPath = path.join(repo, 'InputHost/MsiCostWindowDiagnostics.cs');
+    const sharedBytes = msi ? programBytes : fs.readFileSync(sharedPath);
+    const sharedSignature = '    internal static bool ReadFlag(string stateDir)';
+    const begin = Buffer.from(msi?sharedSignature:'        private static bool CostLoggingRequestedByFlag()');
     const finish = Buffer.from(msi?'    [DllImport(': '        internal bool CostEnabledForRead');
     const a = programBytes.indexOf(begin), b = programBytes.indexOf(finish, a);
     if (a < 0 || b <= a || programBytes.indexOf(begin, a + 1) >= 0) throw Error('Non-unique actual reader span');
@@ -136,14 +139,23 @@ function runFlagReaderStorm() {
     const marker = Buffer.from('    // ACTUAL_FLAG_READER_INSERTED_BY_RUNNER');
     const mi = selectedFixture.indexOf(marker);
     if (mi < 0 || selectedFixture.indexOf(marker, mi + 1) >= 0) throw Error('Fixture reader insertion marker');
-    const expanded = Buffer.concat([selectedFixture.subarray(0, mi), actual, selectedFixture.subarray(mi + marker.length)]);
+    const startShared = sharedBytes.indexOf(sharedSignature);
+    const endShared = sharedBytes.indexOf('    [DllImport(', startShared);
+    if(startShared<0 || endShared<=startShared || sharedBytes.lastIndexOf(sharedSignature)!==startShared)
+        throw Error('Non-unique shared flag reader');
+    const shared=sharedBytes.subarray(startShared,endShared);
+    const expanded = Buffer.concat([selectedFixture.subarray(0, mi), actual, selectedFixture.subarray(mi + marker.length),
+        ...(msi?[]:[Buffer.from('\ninternal static class MsiCostWindowDiagnostics\n{\n'),shared,Buffer.from('\n}\n')])]);
+    if(!expanded.includes(shared))throw Error('Shared flag reader missing');
     if (!expanded.includes(actual)) throw Error('Verbatim extraction failed');
     const sourceFile = path.join(out, 'FlagReaderFixture.cs');
     fs.writeFileSync(sourceFile, expanded);
     fs.writeFileSync(path.join(out, 'actual-reader.txt'), actual);
     const project = path.join(out, 'FlagReaderSelection.csproj');
     fs.writeFileSync(project, `<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><ImplicitUsings>disable</ImplicitUsings><Nullable>enable</Nullable><EnableDefaultCompileItems>false</EnableDefaultCompileItems><NuGetAudit>false</NuGetAudit><RuntimeFrameworkVersion>10.0.11</RuntimeFrameworkVersion><RollForward>Disable</RollForward><UseSharedCompilation>false</UseSharedCompilation><StartupObject>InputHostFlagReaderStorm</StartupObject></PropertyGroup><ItemGroup><Compile Include="FlagReaderFixture.cs" /></ItemGroup></Project>\n`);
-    const originalInputs = [programPath, fixturePath, runnerPath].map(pin);
+    const sources = [programPath,fixturePath,runnerPath,...(msi?[]:[sharedPath])];
+    const originalInputs = sources.map(pin);
+    if((msi?originalInputs[0]:originalInputs[3]).sha256!==sha(sharedBytes))throw Error('Flag input changed');
     if(originalInputs[0].sha256!==sha(programBytes)||originalInputs[1].sha256!==sha(fixtureBytes))throw Error('Reader source changed during extraction');
     const empty = path.join(out, 'empty-nuget-source'); fs.mkdirSync(empty);
     const records = [];
@@ -172,7 +184,7 @@ function runFlagReaderStorm() {
     }
     const resultFile = path.join(out, 'RESULT.json');
     const result = fs.existsSync(resultFile) ? JSON.parse(fs.readFileSync(resultFile, 'utf8')) : null;
-    const currentInputs = [programPath, fixturePath, runnerPath].map(pin);
+    const currentInputs = sources.map(pin);
     const sourceDrift = originalInputs.filter((entry, index) => entry.sha256 !== currentInputs[index].sha256);
     const generated = [sourceFile, project, path.join(out, 'obj/project.assets.json')];
     if (fs.existsSync(path.join(out, 'obj/Release/net10.0'))) {
@@ -181,6 +193,8 @@ function runFlagReaderStorm() {
     }
     const manifest = { status: result ? 'EXECUTED_CURRENT_READER' : 'PREPARATION_FAILED', program: originalInputs[0], runner: originalInputs[2], fixture: originalInputs[1],
         actualReader: { startByte: a, endByte: b, bytes: actual.length, sha256: sha(actual), verbatim: expanded.includes(actual) },
+        sharedReader: { source: msi?originalInputs[0]:originalInputs[3], startByte:startShared, endByte:endShared,
+            sha256:sha(shared), verbatim:expanded.includes(shared) },
         actualReaderFile: pin(path.join(out, 'actual-reader.txt')), expandedFixture: pin(sourceFile), generatedInputs: generated.filter(fs.existsSync).map(pin),
         productCompiledAsWhole: false, hostProfileOrSdkConstructed: false, sourceDrift, tools: [pin(dotnet)], compiledProfile: 'Release only',
         selected: chosen || 'flag-reader-only', defaultCostLifecycleOrWriterGroupsRun: false,
@@ -254,7 +268,7 @@ function runCostRetention() {
     const fixture=fs.readFileSync(path.join(out,'inputhost_cpu_cost_retention_selftest.cs'));
     const expected=[...fixture.toString('utf8').matchAll(/\bCheck\("([^"]+)"/g)].map(m=>m[1]);
     const complete=sha(fixture)===bindings.find(row=>row.relative===paths[2]).sha256&&
-        expected.length===26&&new Set(expected).size===expected.length&&
+        expected.length===31&&new Set(expected).size===expected.length&&
         Array.isArray(result.checks)&&result.checks.length===expected.length&&
         result.checks.every((row,i)=>row.name===expected[i]&&row.pass===true);
     const report={...result,pass:result.pass===true&&stable&&complete,checksComplete:complete,bindings,sourceStable:stable,hostStarted:false,hardwareAccess:false,runDirectory:out};

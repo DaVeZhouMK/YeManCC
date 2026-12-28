@@ -1,16 +1,25 @@
 import { ref, watch } from 'vue';
-import { invoke, isNativeRuntime } from './ipc';
+import { invoke, isNativeRuntime, IpcTimeoutError } from './ipc';
 import { captureSharedPowerPublicationPermit } from './powerLifecycleState';
 
 /** Fan-only diagnostics. Disabled by default and isolated from app.log. */
 export const fanDiagnosticLoggingEnabled = ref(false);
 let fanDiagnosticLoggingEpoch = 0;
 let fanGateObserved = false;
+type FanGateRead = 'not-observed' | 'pending' | 'on' | 'off' | 'invalid' | 'rejected' | 'timeout' | 'error' | 'gate-busy';
+let lastFanGateRead: { outcome: FanGateRead } = { outcome: 'not-observed' };
+// A query response and adoption by this renderer are separate observations.
+export function getRendererFanGateReadEvidence(): FanGateRead {
+  return lastFanGateRead.outcome;
+}
 // Only called on ordinary export. The default-off ref is not a Native read.
 export function getRendererFanGateEvidence() {
   return { enabled: fanDiagnosticLoggingEnabled.value, observed: fanGateObserved };
 }
-watch(fanDiagnosticLoggingEnabled, () => { fanDiagnosticLoggingEpoch += 1; }, { flush: 'sync' });
+// A clear can remove the snapshot referenced by an unchanged telemetry row.
+// Retire the baseline without changing the user's logging preference.
+export function retireFanDiagnosticBaseline(): void { fanDiagnosticLoggingEpoch += 1; }
+watch(fanDiagnosticLoggingEnabled, retireFanDiagnosticBaseline, { flush: 'sync' });
 export function getFanDiagnosticLoggingEpoch(): number { return fanDiagnosticLoggingEpoch; }
 export const fanDiagnosticLogPath = ref<string | null>(null);
 let activePowerGeneration = 0;
@@ -38,7 +47,13 @@ export async function getFanDiagnosticLogPath(): Promise<string | null> {
 export async function clearFanDiagnosticLogs(permit: ReturnType<typeof captureSharedPowerPublicationPermit>): Promise<{ ok: boolean; reason?: string; cleared?: number }> {
   if (!isNativeRuntime) return { ok: false };
   if (!permit?.current()) return { ok: false, reason: 'power-transition' };
-  return invoke('fanLog.clear', permit.wire);
+  retireFanDiagnosticBaseline();
+  try {
+    return await invoke<{ ok: boolean; reason?: string; cleared?: number }>('fanLog.clear', permit.wire);
+  } finally {
+    // Observations during the operation may have been removed, even on timeout.
+    retireFanDiagnosticBaseline();
+  }
 }
 
 export interface FanDiagnosticExportResult {
@@ -110,15 +125,29 @@ export function fanDiagnosticStateKey(state: unknown, receipt: unknown): string 
   return key.length >= 1024 && key.length <= 16384 ? key : undefined;
 }
 
+type FanGateReply = {
+  enabled?: unknown; path?: unknown; ok?: unknown; reason?: unknown; runtimeApplied?: unknown;
+  hostFlagIssueV1?: unknown; gateRefusalV1?: unknown; gateAdmissionV1?: unknown; appliedOrdinalV1?: unknown;
+};
+
+// The legacy Fan IPC shares the gate, not the Domain read bits or write metadata.
+function isFanGateReply(reply: FanGateReply | null): reply is FanGateReply & { enabled: boolean; path?: string | null } {
+  return typeof reply?.enabled === 'boolean' && !('virtual' in reply || 'gyro' in reply || 'gateRetirementV1' in reply || 'settingsLockTimeoutV1' in reply) &&
+    (reply.path == null || typeof reply.path === 'string') &&
+    reply.hostFlagIssueV1 === undefined && reply.gateRefusalV1 === undefined &&
+    reply.gateAdmissionV1 === undefined && reply.appliedOrdinalV1 === undefined;
+}
+
 export async function configureFanDiagnosticLogging(enabled: boolean, adopt = adoptFanDiagnosticLoggingState): Promise<string | null> {
   if (isNativeRuntime) {
     const permit = captureSharedPowerPublicationPermit();
     const expired = '电源状态已变化，请在唤醒后重试';
     if (!permit?.current()) throw new Error(expired);
-    const result = await invoke<{ enabled?: boolean; path?: string | null; reason?: string; ok?: boolean; runtimeApplied?: boolean }>(
+    const result = await invoke<FanGateReply | null>(
       'fanLog.setEnabled', { enabled, ...permit.wire });
-    if (result.reason === 'power-transition') throw new Error(expired);
+    if (result?.reason === 'power-transition') throw new Error(expired);
     if (!permit.current()) throw new Error('电源状态已变化，请重新检查日志开关');
+    if (!isFanGateReply(result)) throw new Error('风扇诊断日志开关未能应用');
     if (result.ok === false && result.reason === 'settings-save-unconfirmed' &&
         result.runtimeApplied === true && result.enabled === enabled) {
       adopt(enabled);
@@ -126,7 +155,7 @@ export async function configureFanDiagnosticLogging(enabled: boolean, adopt = ad
     }
     if (result.enabled !== enabled || result.reason !== undefined ||
         (result.ok !== undefined && result.ok !== true) ||
-        (result.runtimeApplied !== undefined && result.runtimeApplied !== true))
+        result.runtimeApplied !== undefined)
       throw new Error('风扇诊断日志开关未能应用');
     fanDiagnosticLogPath.value = result.path ?? null;
   }
@@ -138,12 +167,25 @@ export async function configureFanDiagnosticLogging(enabled: boolean, adopt = ad
  *  旧壳可能不认识该命令 ⇒ 返回 null（调用方必须保留原值，不得回落写默认）。 */
 export async function readFanDiagnosticLogging(): Promise<boolean | null> {
   if (!isNativeRuntime) return null;
+  const read: typeof lastFanGateRead = { outcome: 'pending' };
+  lastFanGateRead = read;
   try {
-    // Optional logging metadata must not hold Fan initialization indefinitely.
-    // This is a read only: unknown preserves saved settings and never writes a default.
-    const result = await invoke<{ enabled?: unknown; ok?: boolean }>('fanLog.setEnabled', {}, { timeoutMs: 1000 });
-    return result?.ok !== false && typeof result?.enabled === 'boolean' ? result.enabled : null;
-  } catch {
+    // The legacy read returns enabled and optionally path. A write receipt
+    // or error carrying a Boolean is not an authoritative read.
+    const result = await invoke<FanGateReply | null>(
+      'fanLog.setEnabled', {}, { timeoutMs: 1000 });
+    if (!isFanGateReply(result) || (result.ok !== undefined && result.ok !== true) ||
+        result.reason !== undefined || result.runtimeApplied !== undefined) {
+      // Only the exact nonblocking Native refusal identifies contention.
+      // Never adopt a value, issue a write or retry a busy startup read.
+      const busy = result?.ok === false && result.reason === 'gate-busy' && Object.keys(result).length === 2;
+      read.outcome = busy ? 'gate-busy' : result?.ok === false ? 'rejected' : 'invalid';
+      return null;
+    }
+    read.outcome = result.enabled ? 'on' : 'off';
+    return result.enabled;
+  } catch (error) {
+    read.outcome = error instanceof IpcTimeoutError ? 'timeout' : 'error';
     return null;
   }
 }
@@ -172,11 +214,61 @@ export function adoptFanDiagnosticLoggingState(authoritative: boolean): void {
 // The write may still finish: never replay it or change any fan control deadline.
 const FAN_DIAGNOSTIC_IPC_OPTIONS = { timeoutMs: 5000 } as const;
 
+// Only full telemetry snapshots request an acknowledgement. This bit
+// belongs to one offer and does not prove file retention or delivery.
+export interface FanSnapshotOffer { acknowledged: boolean }
+
+// Count renderer entry points, not Native destinations: the Native
+// allowlist decides independently whether to bypass the detail gate.
+// Reuse callbacks so each write still has just one settlement observer.
+function fanWriteObserver() {
+  const counts = { invoked: 0, returnedTrue: 0, returnedFalse: 0, otherReply: 0,
+    timeout: 0, error: 0, prepareFailed: 0 };
+  function note(key: keyof typeof counts) {
+    if (counts[key] < Number.MAX_SAFE_INTEGER) ++counts[key];
+  }
+  function replied(value: unknown) {
+    note(value === true ? 'returnedTrue' : value === false ? 'returnedFalse' : 'otherReply');
+  }
+  function failed(error: unknown) {
+    note(error instanceof IpcTimeoutError ? 'timeout' : 'error');
+  }
+  return {
+    counts,
+    prepareFailed() { note('prepareFailed'); },
+    send(event: string, details: unknown, offer?: FanSnapshotOffer) {
+      note('invoked');
+      try {
+        const pending = invoke('fanLog.write', { event, details }, FAN_DIAGNOSTIC_IPC_OPTIONS);
+        void pending.then(offer ? value => {
+          replied(value);
+          if (value === true) {
+            try { offer.acknowledged = true; } catch { /* Keep the next snapshot full. */ }
+          }
+        } : replied, failed);
+      } catch { note('error'); }
+    },
+  };
+}
+const detailWrites = fanWriteObserver();
+const lifecycleWrites = fanWriteObserver();
+export function getRendererFanWritesEvidence() {
+  return { detail: { ...detailWrites.counts }, lifecycle: { ...lifecycleWrites.counts } };
+}
+
+// Factories and property getters can synchronously change the local gate.
+// A retired detail is neither an IPC attempt nor a preparation failure.
+function sendCurrentDetail(event: string, details: unknown, epoch: number, offer?: FanSnapshotOffer): void {
+  if (epoch !== fanDiagnosticLoggingEpoch) return;
+  const payload = sanitize(details ?? {});
+  if (epoch === fanDiagnosticLoggingEpoch) detailWrites.send(event, payload, offer);
+}
+
 export function fanDiagnosticLog(event: string, details?: unknown): void {
   if (!fanDiagnosticLoggingEnabled.value || !event || !isNativeRuntime) return;
   try {
-    void invoke('fanLog.write', { event, details: sanitize(details ?? {}) }, FAN_DIAGNOSTIC_IPC_OPTIONS).catch(() => {});
-  } catch { /* Diagnostic projection failures cannot change control results. */ }
+    sendCurrentDetail(event, details, fanDiagnosticLoggingEpoch);
+  } catch { detailWrites.prepareFailed(); }
 }
 
 /**
@@ -184,11 +276,14 @@ export function fanDiagnosticLog(event: string, details?: unknown): void {
  * diagnostic gate is enabled. This preserves the ordinary fire-and-forget
  * semantics while avoiding a short-lived allocation on steady heartbeat ticks.
  */
-export function fanDiagnosticLogLazy(event: string, detailsFactory: () => unknown): void {
+export function fanDiagnosticLogLazy(event: string, detailsFactory: () => unknown,
+  snapshot?: () => FanSnapshotOffer | undefined): void {
   if (!fanDiagnosticLoggingEnabled.value || !event || !isNativeRuntime) return;
   try {
-    void invoke('fanLog.write', { event, details: sanitize(detailsFactory() ?? {}) }, FAN_DIAGNOSTIC_IPC_OPTIONS).catch(() => {});
-  } catch { /* Keep lazy factories and sanitization outside the control contract. */ }
+    const epoch = fanDiagnosticLoggingEpoch;
+    const details = detailsFactory();
+    if (epoch === fanDiagnosticLoggingEpoch) sendCurrentDetail(event, details, epoch, snapshot?.());
+  } catch { detailWrites.prepareFailed(); }
 }
 
 /**
@@ -214,8 +309,8 @@ export function fanLifecycleEvidence(event: string, details?: unknown): void {
   // 使"谁投递了这条责任事件"在缺失关联字段的现场也能判读，不再只靠事件名猜来路。
   try {
     const base = details && typeof details === 'object' && !Array.isArray(details)
-      ? { caller: FAN_LIFECYCLE_EVIDENCE_CALLER, ...(details as Record<string, unknown>) }
+      ? { ...(details as Record<string, unknown>), caller: FAN_LIFECYCLE_EVIDENCE_CALLER }
       : { caller: FAN_LIFECYCLE_EVIDENCE_CALLER };
-    void invoke('fanLog.write', { event, details: sanitize(base) }, FAN_DIAGNOSTIC_IPC_OPTIONS).catch(() => {});
-  } catch { /* Failed evidence projection must not block sleep, exit or manual ON. */ }
+    lifecycleWrites.send(event, sanitize(base));
+  } catch { lifecycleWrites.prepareFailed(); }
 }

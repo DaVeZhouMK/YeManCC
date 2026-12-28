@@ -22,6 +22,7 @@ bool live(Target t,bool foreground,bool identityOnly=false){
 }
 }
 struct Reader::Impl {
+    detail::HudDxgi hudDxgi;
     detail::KernelSubmits kernel;
     PMTraceConsumer consumer{4096};
     PMTraceSession trace;
@@ -49,6 +50,8 @@ struct Reader::Impl {
         // A missing stop/flip marker must not hold the whole completed ring
         // behind a one-second deferral. No synthetic frame types on timeout.
         consumer.mDeferralTimeLimit=frequency/5;
+        consumer.mHudContext=&hudDxgi;
+        consumer.mHudDxgi=&detail::HudDxgi::observe;
         consumer.mKernelTarget=g.pid;consumer.mKernelContext=&kernel;
         consumer.mKernelEnd=&detail::KernelSubmits::observe;
         consumer.AddTrackedProcessForFiltering(g.pid);
@@ -78,10 +81,20 @@ struct Reader::Impl {
         Result r;
         const auto done=terminal.load(std::memory_order_acquire);
         if(done!=ERROR_IO_PENDING){r.error=done;r.status="trace-exited";return r;}
+        // One existing DXGI observer. LS owns the entire route while active;
+        // diagnostics/control alone do not create a game submit stream.
+        const bool lsActive=bool(output.target);
+        const auto& track=lsActive?output:game;
+        const auto hudPid=hudRequested?track.target.pid:0u;
+        if(consumer.mHudPid.load(std::memory_order_relaxed)!=hudPid){
+            hudDxgi.retarget(clockNow());
+            consumer.mHudPid.store(hudPid,std::memory_order_relaxed);
+        }
         processes.clear();
         consumer.DequeueProcessEvents(processes);
         consumer.DequeuePresentEvents(events);
         kernel.drain();
+        hudDxgi.drain();
         const U now=clockNow();
         EtwStatus stats{};
         if(!trace.QueryEtwStatus(&stats)){r.error=ERROR_READ_FAULT;r.status="trace-query-failed";return r;}
@@ -95,7 +108,7 @@ struct Reader::Impl {
             if(p.ProcessId==game.target.pid && p.QpcTime>game.after)game.bind(game.target,now);
             if(p.ProcessId==output.target.pid && p.QpcTime>output.after)output.bind(output.target,now);
         }
-        U received=0,newest=0,wrongWindow=0,failed=0,tooOld=0,lsRejected=0;
+        U received=0,newest=0,wrongWindow=0,missingWindow=0,failed=0,tooOld=0,lsRejected=0;
         U lostPresents=0,failedPresents=0,zeroChain=0,other=0,displayed=0,seenKernel=0;
         for(const auto& p:events){
             if(!p)continue;
@@ -106,7 +119,9 @@ struct Reader::Impl {
                     zeroChain+=!p->SwapChainAddress;other+=p->Runtime==Runtime::Other;
                     displayed+=!p->Displayed.empty();seenKernel+=p->SeenDxgkPresent;
                     newest=(std::max)(newest,U(p->PresentStartTime));
-                    wrongWindow+=p->Hwnd && p->Hwnd!=game.target.hwnd;
+                    const U window=detail::presentWindow(*p);
+                    missingWindow+=!window;
+                    wrongWindow+=window && window!=game.target.hwnd;
                     failed+=p->IsLost || p->PresentFailed;
                     tooOld+=detail::delta(now,p->PresentStartTime)>=2*frequency;
                 }
@@ -121,35 +136,49 @@ struct Reader::Impl {
         U gameId=0,lsId=0;bool multi=false,lsMulti=false;
         auto* g=game.choose(now,frequency,gameId,multi);
         auto* s=output.choose(now,frequency,lsId,lsMulti);
-        const auto gRate=g?g->displays.rate(now,frequency,hudRequested):detail::Rate{};
-        const auto lsRate=s?s->displays.rate(now,frequency,hudRequested):detail::Rate{};
+        const auto gRate=g?g->displays.rate(now,frequency,false):detail::Rate{};
+        const auto lsRate=s?s->displays.rate(now,frequency,false):detail::Rate{};
         const auto submission=kernel.sample(game.target,game.after,now,frequency);
         const bool scaled=lsRate.ready();
         // Source is selected by verified output lifetime, never by whichever
         // rate happened to be ready at this instant. A 50->100->50 jump
         // during LS warm-up is not a change in the output frame rate.
-        const bool lsActive=bool(output.target);
         const auto* hud=lsActive?s:g;
         const auto& selected=lsActive?lsRate:gRate;
-        const auto& track=lsActive?output:game;
+        const auto appRate=g && (hudRequested || detailed) ? g->app.rate(now,frequency,false) : detail::Rate{};
         U hudId=lsActive?lsId:gameId;
         bool hudAmbiguous=lsActive?lsMulti:multi;
-        bool delayed=false;
-        if(hudRequested&&hud&&selected.ready())
-            r.hud=detail::packet(game.target,name,hud->displays,selected,scaled,now,frequency,epoch);
-        else if(hudRequested && !discontinuity && (lsActive || !failedPresents)){
+        bool delayed=false,lsPresented=false;
+        const auto* history=hud?&hud->displays:nullptr;
+        auto rate=selected;
+        if(hudRequested && !rate.ready() && !discontinuity && (lsActive || !failedPresents)){
             if(const auto* late=track.delayedHud(now,frequency,hudId,hudAmbiguous)){
-                const auto& history=late->displays;
-                const auto rate=history.rate(history.points.back().stamp,frequency,true);
-                if(rate.ready()){
-                    r.hud=detail::packet(game.target,name,history,rate,lsActive,now,frequency,epoch,true);
-                    delayed=r.hud.is_object();
-                }
+                history=&late->displays;
+                rate=history->rate(history->points.back().stamp,frequency,false);
+                delayed=rate.ready();
             }
         }
+        const auto raw=hudRequested && !discontinuity ?
+            hudDxgi.sample(track,hudId,hudAmbiguous,now,frequency,!lsActive) : detail::Rate{};
+        const char* gameVeto=!hudRequested?"hud-off":lsActive?"ls-active":discontinuity?"event-loss":
+            hudAmbiguous?"ambiguous":!g?"no-live-chain":failedPresents?"present-failed":
+            detail::gameDxgiVeto(*g,hudDxgi,raw,rate,appRate,now,frequency);
+        bool gamePresented=false;
+        if(lsActive && raw.ready()){
+            r.hud=detail::lsSubmissionPacket(game.target,name,hudDxgi,raw,rate,now,frequency,epoch);
+            lsPresented=r.hud.is_object();
+            if(lsPresented)delayed=now-raw.last>=frequency;
+        }else if(!gameVeto){
+            r.hud=detail::gameSubmissionPacket(game.target,name,hudDxgi,raw,rate,now,frequency,epoch);
+            gamePresented=r.hud.is_object();
+            if(gamePresented)delayed=false;
+        }
+        if(!lsPresented && !gamePresented && hudRequested && history && rate.ready())
+            r.hud=detail::packet(game.target,name,*history,rate,lsActive,now,frequency,epoch,delayed,
+                lsActive||delayed?detail::Rate{}:appRate);
         const bool held=continuity.update(r.hud,track,hudId,now,frequency,epoch,
-            hudRequested && !discontinuity && !hudAmbiguous);
-        const bool fallback=!lsActive&&!discontinuity&&!multi&&!held&&!delayed&&!hudAmbiguous&&!gRate.ready()&&
+            hudRequested && !discontinuity && !hudAmbiguous && !lsPresented && !gamePresented);
+        const bool fallback=!lsActive&&!gamePresented&&!discontinuity&&!multi&&!held&&!delayed&&!hudAmbiguous&&!gRate.ready()&&
             !failedPresents && submission.ready();
         if(hudRequested&&fallback)
             r.hud=detail::submitPacket(game.target,name,submission,now,frequency,epoch);
@@ -159,7 +188,7 @@ struct Reader::Impl {
             const auto app=g->app.rate(now,frequency);
             r.control=detail::gameControl(game.target,name,app,lsActive,now,frequency,epoch);
         }
-        r.status=discontinuity?"event-loss":delayed?(lsActive?"ls-display-late":"game-display-late"):scaled?"ls-output":
+        r.status=discontinuity?"event-loss":gamePresented?"game-presented":lsPresented?"ls-presented":delayed?(lsActive?"ls-display-late":"game-display-late"):scaled?"ls-output":
                  lsActive?(lsMulti?"ls-ambiguous":held?"ls-held":"ls-warmup"):gRate.ready()?"game-display":
                  fallback?"kernel-submit":multi?"ambiguous-chain":g?"display-warmup":"no-target-events";
         r.starting=!r.hud.is_object()&&!multi&&now>=started&&now-started<frequency/5;
@@ -174,18 +203,24 @@ struct Reader::Impl {
                 {"isLost",lostPresents},{"presentFailed",failedPresents},{"zeroChain",zeroChain},
                 {"runtimeOther",other},{"hasDisplayPoints",displayed},{"seenDxgkPresent",seenKernel},
                 {"flushCode",flushCode},{"gameEvents",received},{"windowMismatch",wrongWindow},
+                {"gameWindowMatched",received-wrongWindow-missingWindow},{"gameWindowMissing",missingWindow},
                 {"failedOrLost",failed},{"tooOld",tooOld},
                 {"newestSubmitAgeMs",newest&&now>=newest?Json(detail::round3(detail::ms(now-newest,frequency))):Json(nullptr)},
                 {"hudLate",delayed},{"hudHeld",held},{"hudAgeMs",r.hud.is_object()?Json(epoch-r.hud.at("fpsObservedAt").get<U>()):Json(nullptr)},
                 {"displayAgeMs",selected.ready()?Json(detail::round3(detail::ms(now-selected.last,frequency))):Json(nullptr)},
                 {"gameChain",std::to_string(gameId)},{"lsChain",std::to_string(lsId)},
                 {"lsAgeMs",s&&!s->displays.points.empty()?Json(detail::round3(detail::ms(detail::delta(now,s->displays.points.back().stamp),frequency))):Json(nullptr)},
+                {"lsDxgiFps",lsActive && raw.ready()?Json(raw.fps):Json(nullptr)},
+                {"lsDxgiAccepted",lsActive?hudDxgi.accepted:0},{"lsDxgiForeign",lsActive?hudDxgi.foreign:0},
+                {"gameDxgiFps",!lsActive && raw.ready()?Json(raw.fps):Json(nullptr)},
+                {"gameDxgiAccepted",!lsActive?hudDxgi.accepted:0},{"gameDxgiForeign",!lsActive?hudDxgi.foreign:0},
+                {"gameDxgiMatchedLossQpc",std::to_string(!lsActive && !discontinuity && hudId?hudDxgi.matchedLoss:0)},
+                {"gameDxgiStatus",gameVeto?gameVeto:gamePresented?"selected":"invalid-packet"},
                 {"lsRejectedPresents",lsRejected},{"lsPoints",s?s->displays.points.size():0},{"lsWindow",lsActive},{"lsAmbiguous",lsMulti},{"lost",lost},
                 {"displayFps",gRate.ready()?Json(gRate.fps):Json(nullptr)},
                 {"lsFps",scaled?Json(lsRate.fps):Json(nullptr)}};
             if(g){
-                const auto app=g->app.rate(now,frequency,false);
-                r.evidence["appFps"]=app.ready()?Json(app.fps):Json(nullptr);
+                r.evidence["appFps"]=appRate.ready()?Json(appRate.fps):Json(nullptr);
                 // Aggregate the latest closed second in event time, not an
                 // incomplete wall-clock second sliced by ETW batch latency.
                 // Do not mint new timestamps or vote on stale measurements.

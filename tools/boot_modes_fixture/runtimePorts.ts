@@ -93,6 +93,7 @@ export async function compareAndSwapInputSettings(expected:number,patch:any,isCu
 }
 export async function loadPerformanceSchedule(){return typeof state.performanceLoad==='function'?state.performanceLoad():copy(settings.performanceSchedule);}
 export function cachedPerformanceTemplate(){return hooks.cachedTemplate?.()??'portable';}
+export function cachedInitialTdpWatts(){return hooks.initialTdpWatts?.();}
 export async function detectPerformanceTemplate(){return await hooks.performanceTemplate?.()??'portable';}
 export const snapshotPerformanceSchedule=(value:any)=>typeof state.performanceSnapshot==='function'?state.performanceSnapshot(value):copy(value);
 export const continuousControlsFromSchedule=(config:any)=>typeof state.performanceControls==='function'?state.performanceControls(config):copy(config.controls);

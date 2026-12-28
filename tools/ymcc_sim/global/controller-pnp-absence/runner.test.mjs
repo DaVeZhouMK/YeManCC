@@ -55,18 +55,26 @@ test('wrapper launches the existing selftest child and propagates its real failu
  assert.throws(()=>run(['--out',REPO]),/fresh/);
 });
 test('acceptance uses pass, variants and fences, without interpreting the historical status label',t=>{
- const toolchain=resolveToolchain();
- const names=['Release','Checked','negative-enum-error-absent','negative-property-error-absent','negative-observed-id-authority-alphabet','negative-forget-family','negative-ps-unclassified-absent'];
- const required=[null,null,'enumeration/error-before-first','property/read-error','id/opaque-colon-before-live-target','family/new-epoch-0','ps/unclassified-generic-root'];
+ checkAcceptance(t,resolveToolchain());
+});
+test('isolated PnP receipt rejects stale variants, missing Deck decisions and exception-only failures',t=>{
+ const root=fixture(t),file=path.join(root,'identity-only.txt');
+ fs.writeFileSync(file,'synthetic verifier input only',{flag:'wx'});
+ checkAcceptance(t,{root,frozen:[{path:file,sha256:crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex')}]});
+});
+function checkAcceptance(t,toolchain){
+ const names=['Release','Checked','negative-deck-skip-ancestry','negative-enum-error-absent','negative-property-error-absent','negative-observed-id-authority-alphabet','negative-forget-family','negative-ps-unclassified-absent'];
+ const required=[null,null,'neptune/only-exact-local-composite-can-be-excluded','enumeration/error-before-first','property/read-error','id/opaque-colon-before-live-target','family/new-epoch-0','ps/unclassified-generic-root'];
  const privateRoot=fixture(t),missing=path.join(privateRoot,'missing-input');
  const artifact=file=>{const bytes=fs.readFileSync(file);return {path:file,bytes:bytes.length,sha256:crypto.createHash('sha256').update(bytes).digest('hex')};};
- const positiveNames=[...required.slice(2),...Array.from({length:119},(_,index)=>'positive-contract-'+index)];
+ const positiveNames=[...required.slice(2),'neptune/production-bus-predicate',...Array.from({length:121},(_,index)=>'positive-contract-'+index)];
  const variants=names.map((variant,index)=>{
   const positive=index<2,dir=path.join(privateRoot,variant);fs.mkdirSync(dir);
   const binary=path.join(dir,'PnpAbsenceFixture.exe');fs.writeFileSync(binary,'not-an-executable; verifier identity control only');
-  const cases=(positive?positiveNames:[required[index]]).map(name=>({case:name,checks:1,pass:positive}));
-  const failures=positive?[]:[{case:required[index],message:'intentional original semantic rejection'}];
-  const raw={pass:positive,caseCount:cases.length,assertions:positive?1198:3,cases,failures,caseFilter:positive?null:required[index],
+  const cases=(positive?positiveNames:[required[index]]).map(name=>({case:name,checks:positive?(name===positiveNames[6]?40:name===required[2]?8:1):1,pass:positive}));
+  if(positive)cases.at(-1).checks+=1466-cases.reduce((n,c)=>n+c.checks,0);
+  const failures=positive?[]:[{case:required[index],message:index===2?'unverified USB ancestry':'intentional original semantic rejection'}];
+  const raw={pass:positive,caseCount:cases.length,assertions:positive?1466:3,cases,failures,caseFilter:positive?null:required[index],
    realDeviceApiExecuted:false,hardwareAccepted:false,physicalOrOwnershipAuthority:false,deviceWritesThreadsTimersRetries:false,
    productionReaderCompiledAndExportedNotCalled:true,productionPsProfileReaderCompiledAndExportedNotCalled:true};
   const file=path.join(dir,'RESULT.json');fs.writeFileSync(file,JSON.stringify(raw));
@@ -85,4 +93,47 @@ test('acceptance uses pass, variants and fences, without interpreting the histor
  assert.match(field.regressionInputs.meaning,/not captured G3E node identity/);
  assert.throws(()=>verifyResult({...receipt,variants:receipt.variants.map((row,index)=>index===6?{...row,cases:2}:row)},toolchain),/count|one case/i);
  assert.throws(()=>verifyResult({...receipt,variants:receipt.variants.map((row,index)=>index===6?{...row,requiredCase:'wrong-case'}:row)},toolchain),/selector/i);
+ assert.throws(()=>verifyResult({...receipt,variants:variants.filter((_,i)=>i!==2)},toolchain),/eight/);
+ function rejectChangedRaw(index,mutate,reason){
+  const row=variants[index],file=row.result.path,original=fs.readFileSync(file);
+  const raw=JSON.parse(original);
+  mutate(raw);
+  try{
+   fs.writeFileSync(file,JSON.stringify(raw));
+   const changed=variants.map(v=>v===row?{...v,result:artifact(file)}:v);
+   assert.throws(()=>verifyResult({...receipt,variants:changed},toolchain),reason);
+  }finally{fs.writeFileSync(file,original);}
+ }
+ rejectChangedRaw(0,r=>{r.cases.at(-1).checks--;},/Unaccounted/);
+ rejectChangedRaw(1,r=>{r.cases.at(-1).checks--;r.cases.at(-2).checks++;},/Release.*Checked/);
+ rejectChangedRaw(0,r=>{r.cases.find(c=>c.case==='neptune/production-bus-predicate').checks--;},/bus decisions/);
+ rejectChangedRaw(2,r=>{r.failures[0].message='different failure';},/unverified ancestry/);
+ rejectChangedRaw(2,r=>{r.failures[0].exception='simulated';},/Exception is not semantic/);
+}
+
+test('isolated PnP receipt distinguishes inventory overlap from capture authority',async ()=>{
+ const {bindHistoricalSdk}=await import('../../../fixtures/virtual_target_return_pnp_absence/verify.mjs');
+ const root=path.join(REPO,'synthetic-only');
+ const dependencies=Array.from({length:280},(_,i)=>({
+   original:'C:/Program Files (x86)/Windows Kits/10/Include/'+i+'.h',sha256:'a'.repeat(64)}));
+ const spec={schemaVersion:1,inventorySource:{boundInputs:280},dependencies};
+ const inventory=new Map(dependencies.map(({sha256},i)=>{
+   const file=path.join(root,'sdk','Include',i+'.h');
+   return [file.toLowerCase(),{path:file,sha256}];
+ }));
+ const extra=path.join(root,'sdk','extra.lib');
+ inventory.set(extra.toLowerCase(),{path:extra,sha256:'b'.repeat(64)});
+ const compare=bindHistoricalSdk(spec,root,inventory);
+ const actual=new Map(inventory);
+ actual.delete(actual.keys().next().value);
+ assert.deepEqual(compare(actual),{registered:280,used:279,unused:1,additional:1,
+   additionalExamples:[path.relative(root,extra)],capturedToolchainVerified:false});
+ actual.set(extra.toLowerCase(),{path:extra,sha256:'c'.repeat(64)});
+ assert.throws(()=>compare(actual),/PNP_ACTUAL_DRIFT/);
+ for(const [replacement,reason] of [[dependencies[1],/DUPLICATE/],
+   [{...dependencies[0],sha256:'f'.repeat(64)},/DRIFT/],
+   [{...dependencies[0],original:dependencies[0].original.replace('Include','..')},/PATH/],
+   [{...dependencies[0],original:'unknown/0.h'},/ROOT/]]){
+   assert.throws(()=>bindHistoricalSdk({...spec,dependencies:[replacement,...dependencies.slice(1)]},root,inventory),reason);
+ }
 });

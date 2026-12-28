@@ -13,7 +13,7 @@ import type { TdpRuntimeSnapshot } from './tdpRuntimeState';
 // Display-only model shared by the YMCC settings preview and future Decky carrier.
 // No hardware reads, timers, bridge initialization or RTSS sensor formulas here.
 import type { MonitorSnapshotView } from './monitorData';
-import { isDisplayWave, hasFrameTimeCurve, presentedFrameTime, boundedFrameTimeValues, hasExplicitFpsMetadata, hudFpsDisplayFresh, fps1DisplayFresh, isMonitorFpsSource, isPmFpsSource, validFrameKinds, MONITOR_MISSING_GRACE_MS, type MonitorFpsSource } from './monitorFrameTime';
+import { isDisplayWave, hasFrameTimeCurve, presentedFrameTime, boundedFrameTimeValues, hasExplicitFpsMetadata, hudFpsDisplayFresh, fps1DisplayFresh, isMonitorFpsSource, validFrameKinds, MONITOR_MISSING_GRACE_MS, type MonitorFpsSource } from './monitorFrameTime';
 export type MonitorOutput = 'steam' | 'ymcc' | 'rtss';
 export type RtssMonitorTemplate = 'W' | 'L' | 'J';
 export const RTSS_MONITOR_TEMPLATES = [{ value: 'W', label: '横版监控' }, { value: 'L', label: '竖版监控' }, { value: 'J', label: '极端简单' }];
@@ -782,7 +782,8 @@ export function boundedHudData(data: HudData, stale = data.stale): HudData {
     ...(!rejectFrames && typeof data.fpsObservedAt === 'number' && Number.isSafeInteger(data.fpsObservedAt) && data.fpsObservedAt > 0 ? { fpsObservedAt: data.fpsObservedAt } : {}),
     ...(knownFpsSource ? { fpsSource: data.fpsSource } : {}),
     ...(!rejectFrames && typeof data.fpsTarget === 'string' && data.fpsTarget.length > 0 && data.fpsTarget.length <= 400 ? { fpsTarget: data.fpsTarget } : {}), batteryPowerEstimated: data.batteryPowerEstimated === true, batteryTimeEstimated: data.batteryTimeEstimated === true, values, coreUsage, coreLabels: freezeCoreUsageLabels(data.coreLabels, coreUsage.length),
-    ...(isPmFpsSource(data.fpsSource) && validFrameKinds(data.frameKinds,data.frameTimes) ? {frameKinds:data.frameKinds} : {}),
+    ...((data.fpsSource==='pm-displayed'||data.fpsSource==='pm-lossless-displayed') &&
+      validFrameKinds(data.frameKinds,data.frameTimes) ? {frameKinds:data.frameKinds} : {}),
     coreClocks: numbers(data.coreClocks, 128), frameTimes: boundedFrameTimeValues(rejectFrames || data.fpsSource==='pm-kernel-submit' ? null : data.frameTimes,isDisplayWave(data.fpsSource)) };
   Object.freeze(values); if(freshUntil)Object.freeze(freshUntil);
   Object.freeze(owned); boundedOwned.add(owned as object);

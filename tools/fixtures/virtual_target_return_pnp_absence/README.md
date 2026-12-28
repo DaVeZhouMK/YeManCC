@@ -17,3 +17,5 @@ node tools/virtual_target_return_pnp_absence_selftest.mjs --out ABS_FRESH_PRIVAT
 ```
 
 The runner rejects existing/relative/product/toolchain/tool-root output and binds actual compiler sources, headers, linker libraries, static imports, exported compile-only ProductionReader ABI, tools, and selected Host match rules. Release `/O2 /MT` and Checked `/Od /RTC1 /MT` run only fake Reader cases. The production export is never called. Four compiled semantic controls wrongly map enum failure, property failure, or supported-family presence to Absent; each must fail its original designated assertion without a crash or timeout. No real device API, product, Host, Steam, driver, service, or installed appdata is executed or changed.
+
+日常离线运行：node tools/virtual_target_return_pnp_absence_selftest.mjs --workspace-msvc 。使用当前 G 盘 SDK 与归还记录共用的 hwinfo-cold-return-single 固定槽；显式 --out / --toolchain 仍用于捕获工具链留证。设备列表由夹具提供，真实读取函数仅编译、不调用。Release 和 Checked 均须覆盖 Neptune 规则；另在临时副本中去掉本地总线验证，必须命中 unverified USB ancestry，不能以异常代替断言。

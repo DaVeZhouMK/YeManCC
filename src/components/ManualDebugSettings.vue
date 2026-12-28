@@ -5,8 +5,11 @@ import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import Toggle from './Toggle.vue';
 
 type Scope = { permanent: boolean; logs: boolean; messages: boolean };
-type Wake = { enabled: boolean; planReady: boolean; ready: boolean; armed: boolean; seconds: number; restorePending: boolean };
+const onlyAc = ref(true);
+type Wake = { acOnlySupported?: boolean; acOnly?: boolean; enabled: boolean; planReady: boolean; ready: boolean; armed: boolean; seconds: number; restorePending: boolean };
 const wakeErrors: Record<string, string> = {
+  'wake-ac-required': '请接通交流电后重试。',
+  'wake-window': '唤醒时间超出授权窗口，请重新开启插电测试。',
   'wake-power': '电源状态正在切换，请稍后重试。',
   'wake-plan': '请先切换到野蛮电源计划，并检查唤醒定时器设置。',
   'wake-policy': '系统策略不允许更改唤醒定时器。',
@@ -19,13 +22,13 @@ const wakeErrors: Record<string, string> = {
   'wake-disabled': '请先手动打开睡眠适配唤醒。',
   'wake-restore': '请先恢复原电源设置。',
 };
-type State = Partial<Scope> & { wake?: Wake } & { enabled: boolean; needsRevoke?: boolean; requests?: number;
+type State = Partial<Scope> & { wake?: Wake; study?: boolean } & { enabled: boolean; needsRevoke?: boolean; requests?: number;
   message?: string; reply?: string; reason?: string };
 const storageKey = 'ymcc.debug.preferences.v1';
 function preferences(): Scope {
   try {
     const p = JSON.parse(localStorage.getItem(storageKey) || '{}');
-    return { permanent: false, logs: p.logs === true, messages: p.messages === true };
+    return { permanent: p.permanent === true, logs: p.logs === true, messages: p.messages === true };
   } catch { return { permanent: false, logs: false, messages: false }; }
 }
 const scope = ref(preferences());
@@ -35,9 +38,9 @@ const busy = ref(false);
 const hint = ref('');
 const draft = ref('');
 const saveError = ref(false);
-watch(scope, ({logs, messages}) => {
+watch(scope, ({permanent, logs, messages}) => {
   try {
-    localStorage.setItem(storageKey, JSON.stringify({ logs, messages }));
+    localStorage.setItem(storageKey, JSON.stringify({ permanent, logs, messages }));
     saveError.value = false;
   } catch { saveError.value = true; }
 }, { deep: true });
@@ -60,16 +63,17 @@ function scheduleRefresh() {
     else void request('state');
   }, 3000);
 }
-async function request(action: 'state'|'open'|'close'|'copy'|'reply'|'wakeEnable'|'wakeDisable'|'armWake'|'cancelWake') {
+async function request(action: 'state'|'open'|'close'|'copy'|'reply'|'studyEnable'|'studyDisable'|'wakeEnable'|'wakeDisable'|'armWake'|'cancelWake') {
   clearTimeout(timer);
   timer = undefined;
   pausedRefresh = false;
   const epoch = ++serial;
   if (action !== 'state') { busy.value = true; hint.value = ''; }
-  const args = action === 'open' ? { ...scope.value } :
+  const args = action === 'wakeEnable' && onlyAc.value && state.value?.wake?.acOnlySupported === true ? { acOnly: true } :
+    action === 'open' ? { ...scope.value } :
     action === 'reply' ? { message: state.value?.message, text: draft.value.trim() } : {};
   try {
-    const result = await invoke<State>('debugSession.' + action, args, {timeoutMs: action === 'open' || action === 'wakeEnable' ? 0 : 5000});
+    const result = await invoke<State>('debugSession.' + action, args, {timeoutMs: action === 'open' || action === 'wakeEnable' || action === 'studyEnable' ? 0 : 5000});
     if (epoch !== serial) return;
     if (typeof result?.enabled !== 'boolean') throw new Error();
     if (result.message !== state.value?.message || action === 'reply') draft.value = '';
@@ -85,7 +89,6 @@ async function request(action: 'state'|'open'|'close'|'copy'|'reply'|'wakeEnable
       if (action === 'reply') hint.value = '已回复';
       scheduleRefresh();
     } else if (result.reason === 'cancelled') {
-      scope.value.permanent = false;
       hint.value = '已取消授权';
     }
     else if (result.reason) hint.value = '接口启动失败，请重试。';
@@ -128,7 +131,7 @@ void request('state');
         <Toggle v-model="scope.logs" label="读取诊断日志" description="允许分段读取指定日志，可能含设备标识和路径。" :disabled="busy"/>
         <Toggle v-model="scope.messages" label="双向文字反馈" description="允许接收调试消息并手动回复。" :disabled="busy"/>
         <Toggle v-model="scope.permanent" label="永久授权" color="danger"
-          description="默认仅本次运行有效，不限时。开启后重启仍有效，直到手动撤销。" :disabled="busy"/>
+          description="记住此选择。确认授权后重启仍有效，关闭接口即撤销。睡眠设置调试仍需单独授权。" :disabled="busy"/>
         <button class="action-btn outline" type="button" :disabled="busy" @click="request('open')">开启调试接口</button>
       </div>
     </template>
@@ -137,9 +140,14 @@ void request('state');
         <p class="body"><strong>{{ state.permanent ? '永久授权' : '仅本次运行' }}</strong> · 已处理 {{ state.requests }} 次请求</p>
         <p class="muted body">运行状态和更新进度{{ state.logs ? ' · 诊断日志' : '' }}{{ state.messages ? ' · 文字反馈' : '' }}</p>
         <p class="muted body">{{ state.permanent ? '重启后配对码仍有效，关闭即撤销。' : '退出或关闭后配对码失效。' }}远程软件可能同步剪贴板。</p>
+        <Toggle v-if="typeof state.study === 'boolean'" :model-value="state.study" label="临时调试睡眠设置" color="danger" :disabled="busy"
+          description="授权 15 分钟，允许调整睡眠模式、蓝牙、游戏暂停和重试。结束后尝试恢复原值，不会直接触发睡眠。"
+          @update:model-value="value => request(value ? 'studyEnable' : 'studyDisable')" />
         <div v-if="state.wake && !state.wake.restorePending" class="debug-inbox">
+          <Toggle v-if="state.wake.acOnlySupported && !state.wake.enabled" v-model="onlyAc" label="仅允许插电测试" :disabled="busy"
+            description="只调整交流唤醒定时器，不改电池设置。拔电时不允许开始测试。" />
           <Toggle :model-value="state.wake.enabled" label="睡眠适配唤醒" color="danger" :disabled="busy"
-            description="仅本次运行有效。允许野蛮电源计划在插电和电池供电时定时唤醒。"
+            :description="(state.wake.enabled ? state.wake.acOnly : state.wake.acOnlySupported && onlyAc) ? '授权 15 分钟，只调整交流唤醒设置。到期后尝试恢复原值。' : '仅本次运行有效。允许野蛮电源计划在插电和电池供电时定时唤醒。'"
             @update:model-value="value => request(value ? 'wakeEnable' : 'wakeDisable')" />
           <template v-if="state.wake.enabled">
             <p v-if="!state.wake.planReady" class="body debug-warning">电源计划或唤醒设置已变化，睡眠适配已阻止。</p>

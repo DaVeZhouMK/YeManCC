@@ -8,14 +8,21 @@ const sha=p=>crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex'
 // Load the locked router with only @decky/ui.sleep substituted. The socket
 // redirect is isolated to this page. No installed service is used.
 ;(async()=>{
+ const {withBrowserFixtureOutput}=await import('../browser_fixture_output.mjs')
+ const {fixtureBrowserExecutable}=await import('../hwinfo_fixture_output.mjs')
+ const {launchBootBrowser}=await import('../../boot_modes_fixture/harness.mjs')
+ const override=process.env.YMCC_UI_BROWSER_EXE
+ const options=override?{executablePath:fixtureBrowserExecutable(override)}:{channel:'msedge'}
+ await withBrowserFixtureOutput(null,async()=>{
  const pins=require('./inputs.json')
  for(const file of ['wsrouter.ts','logger.ts'])assert.equal(sha(path.join(root,file)),pins[file])
  const server=new wsServer({host:'127.0.0.1',port:0})
  await once(server,'listening')
  const port=server.address().port
- let browser
+ let session
  try{
-  browser=await chromium.launch({channel:'msedge',headless:true})
+  session=await launchBootBrowser(()=>chromium,options)
+  const {browser}=session
   const page=await browser.newPage(),errors=[],start=Date.now(),events=[]
   const note=(event,fields={})=>{const row={event,ms:Date.now()-start,...fields};events.push(row);console.log(JSON.stringify(row))}
   note('inputs',{browser:browser.version(),router:sha(path.join(root,'wsrouter.ts')),client:sha('decky-plugin/src/mirrorClient.ts')})
@@ -216,5 +223,13 @@ const sha=p=>crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex'
   await page.evaluate(()=>c.dispose());await sleep(450);assert.equal(mid,last+1)
   note('PASS',{mid,rid,writeCount,attempts,freezes,errors,tagged:events.filter(x=>x.tagged).length})
   }
- }finally{if(browser)await browser.close();for(const s of server.clients)s.terminate();server.close()}
+ }finally{
+  try{await session?.close()}
+  finally{
+   for(const socket of server.clients)socket.terminate()
+   await new Promise((resolve,reject)=>server.close(error=>error?reject(error):resolve()))
+  }
+ }
+ })
+ console.log(JSON.stringify({event:'cleanup',mode,closed:true}))
 })().catch(e=>{console.error(e);process.exitCode=1})

@@ -57,7 +57,7 @@ class ReverseSignalTests(unittest.TestCase):
         self.assertNotIn('readCompletedTick', encoded['source'])
         self.assertNotIn('sampleSequence', encoded['frameProof']['hostReceipt'])
 
-        with fixture_temporary_directory(pathlib.Path(__file__).absolute().parents[1], prefix='ymcc-controller-reverse-') as directory:
+        with fixture_temporary_directory(pathlib.Path(__file__).absolute().parents[1], prefix='ymcc-controller-reverse-', single_slot=True) as directory:
             path = pathlib.Path(directory) / 'frame.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 for member in ('native-lifecycle.log', 'native-detail.log.1', 'nested/native-detail.log'):
@@ -68,6 +68,41 @@ class ReverseSignalTests(unittest.TestCase):
                 self.assertEqual(item['value'], encoded)
                 self.assertEqual(item['commonFrameCopies'], projection)
 
+    def test_inactive_frame_defaults_preserve_negative_flags_only(self):
+        from ai_log_reader import iter_ai_records,inactive_frame_defaults_projection,native_frame_activity
+        source=dict(snapshotKnown=True,inactiveWithoutSource=True,inputSource='none',live=False,
+            readContextStable=True,admittedMask=0,powerGeneration=5,topologyGeneration=1,readStartedTick=7)
+        row=dict(event='input-host-frame-evidence',formatVersion=2,diagnosticOnly=True,
+            diagnosticRecoveryReoffer=False,snapshotReason='periodic',frameScopeSchema=1,
+            hostActive=False,hostSubmission='publication-suppressed',publicationReason='virtual-target-disabled',
+            source=source,frameProof={},physicalIdentityCache=None,steamConsumptionProven=False,
+            inactiveFrameDefaultsV1=1,frameCopiesV1=1)
+        expected=dict(physicalIdentitySampleBindingProven=False,
+                      source=dict(hardwarePacketAgeKnown=False,steamConsumptionProven=False))
+        self.assertEqual(inactive_frame_defaults_projection(row),dict(state='restorable',restoredFields=expected))
+        for edit in [dict(inactiveFrameDefaultsV1=True),dict(frameCopiesV1=True),dict(frameCopiesV1=3),
+                     dict(physicalIdentityCache={}),dict(frameProof={'private':1}),dict(hostActive=True),
+                     dict(diagnosticRecoveryReoffer=True),dict(snapshotReason='state-change'),dict(success=False),
+                     dict(physicalIdentitySampleBindingProven=False),dict(steamConsumptionProven=0),
+                     *(dict(source=dict(source,**v)) for v in [dict(hardwarePacketAgeKnown=True),
+                         dict(steamConsumptionProven=False),dict(live=True),dict(admittedMask=False),
+                         dict(inactiveTopologySample=True),dict(readCompletedTick=7),dict(powerGeneration=0)])]:
+            bad=dict(row,**edit)
+            self.assertNotIn('restoredFields',inactive_frame_defaults_projection(bad))
+            self.assertEqual(native_frame_activity(bad),'unqualified-marker')
+        with fixture_temporary_directory(pathlib.Path(__file__).absolute().parents[1],prefix='ymcc-controller-reverse-', single_slot=True) as folder:
+            path=pathlib.Path(folder)/'idle.zip'
+            with zipfile.ZipFile(path,'w') as archive:
+                for member in ('native-detail.log','native-detail.log.1','virtual-gamepad-frames.log',
+                               'native-lifecycle.log','nested/native-detail.log','virtual-gamepad-samples.log'):
+                    archive.writestr(member,json.dumps(row)+'\n')
+            projected=[v for v in iter_ai_records(path) if 'inactiveFrameDefaults' in v]
+            self.assertEqual(len(projected),3)
+            for v in projected:
+                self.assertEqual(v['value'],row)
+                self.assertEqual(v['inactiveFrameDefaults']['restoredFields'],expected)
+                self.assertEqual(v['commonFrameCopies']['restoredFields'],{'source':{'readCompletedTick':7}})
+
     def test_virtual_frame_copy_projection_preserves_original_and_validates_lane(self):
         from ai_log_reader import iter_ai_records
         encoded=dict(frame(),diagnosticOnly=True,diagnosticRecoveryReoffer=False,
@@ -77,7 +112,7 @@ class ReverseSignalTests(unittest.TestCase):
         conflict=dict(encoded,source=dict(encoded['source'],readCompletedTick=1000))
         edge=dict(encoded,snapshotReason='state-change')
         del edge['frameScopeSchema']
-        with fixture_temporary_directory(pathlib.Path(__file__).absolute().parents[1], prefix='ymcc-controller-reverse-') as directory:
+        with fixture_temporary_directory(pathlib.Path(__file__).absolute().parents[1], prefix='ymcc-controller-reverse-', single_slot=True) as directory:
             path=pathlib.Path(directory)/'virtual-frame.zip'
             with zipfile.ZipFile(path,'w') as archive:
                 for member, records in [('virtual-gamepad.log',[edge]),('virtual-gamepad.log.1',[encoded]),
@@ -102,7 +137,7 @@ class ReverseSignalTests(unittest.TestCase):
         row.update(snapshotReason='periodic', frameCopiesV1=2)
         del row['frameProof']['hostReceipt']['sampleSequence']
         wire = json.dumps(row)
-        with fixture_temporary_directory(pathlib.Path(__file__).absolute().parents[1], prefix='ymcc-controller-reverse-') as directory:
+        with fixture_temporary_directory(pathlib.Path(__file__).absolute().parents[1], prefix='ymcc-controller-reverse-', single_slot=True) as directory:
             path = pathlib.Path(directory) / 'frame.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('native-detail.log', wire + '\n' + '{"frameCopiesV1":3,' + wire[1:] + '\n')
@@ -345,7 +380,7 @@ class ReverseSignalTests(unittest.TestCase):
         self.assertEqual(result["rearFrameCandidates"][0]["candidateHostReceipts"], 0)
 
     def test_rear_ack_in_native_rotation_and_duplicate_name_keep_physical_location(self):
-        with fixture_temporary_directory(pathlib.Path(__file__).absolute().parents[1], prefix='ymcc-controller-reverse-') as directory:
+        with fixture_temporary_directory(pathlib.Path(__file__).absolute().parents[1], prefix='ymcc-controller-reverse-', single_slot=True) as directory:
             path = pathlib.Path(directory) / "export.zip"
             with zipfile.ZipFile(path, "w") as bundle:
                 bundle.writestr("native-lifecycle.1.log", json.dumps(self.rear_ack(pid=20)))
@@ -365,12 +400,12 @@ class ReverseSignalTests(unittest.TestCase):
             self.assertEqual(receipt["line"], 2)
 
     def archive(self, files):
-        tmp = fixture_temporary_directory(pathlib.Path(__file__).absolute().parents[1], prefix='ymcc-controller-reverse-'); self.addCleanup(tmp.cleanup)
-        path = pathlib.Path(tmp.name) / "export.zip"
-        with zipfile.ZipFile(path, "w") as bundle:
-            for filename, rows in files.items():
-                bundle.writestr(filename, rows if isinstance(rows, str) else "\n".join(json.dumps(row) for row in rows))
-        return audit_archive(path)
+        with fixture_temporary_directory(pathlib.Path(__file__).absolute().parents[1], prefix='ymcc-controller-reverse-', single_slot=True) as directory:
+            path = pathlib.Path(directory) / "export.zip"
+            with zipfile.ZipFile(path, "w") as bundle:
+                for filename, rows in files.items():
+                    bundle.writestr(filename, rows if isinstance(rows, str) else "\n".join(json.dumps(row) for row in rows))
+            return audit_archive(path)
 
     def test_dedicated_frame_only_admits_periodic_and_deduplicates_native(self):
         periodic=dict(frame(),diagnosticOnly=True,diagnosticRecoveryReoffer=False,

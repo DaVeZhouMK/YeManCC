@@ -1540,6 +1540,17 @@ static void recordedMouseSetup(const json& inputs,const char* trigger="press") {
     oemBackMappingRefreshGate(false,"disabled",false);oemBackMappingReconcileOnUi();sampledDesktopTick();
 }
 static void nativeRecordedMousePulseCases() {
+    for(const char* trigger:{"press","hold","release","repeat","double"}){
+        auto blocked=sampledDesktopRule(recordedMouseInputs("MouseLeft"),trigger);
+        blocked["origin"]="native-default";blocked["defaultKey"]="bDoubleMinimize";
+        blocked["actionId"]="window.hideToTray";blocked["holdMs"]=2000;
+        sampledDesktopSetup(blocked);const auto original=fixtureInput;
+        const auto down=recordedMouse(VK_LBUTTON);fixtureTick+=2200;
+        const auto up=recordedMouse(VK_LBUTTON,true);recordedMouseDrain();
+        check(!down&&!up&&fixtureOwnActions.empty()&&fixtureReplayed.empty()&&fixtureInput==original&&
+              !g_desktopChordCaptureKeys.has(VK_LBUTTON)&&g_nativeKeyboardShortcuts.empty(),
+              std::string("Win4: global lone left passes without hide, replay or settings mutation: ")+trigger);
+    }
     recordedMouseSetup(recordedMouseInputs("MouseForward"));
     recordedMouseKeyboard('Q');fixtureTick+=500;
     check(recordedMouse(VK_XBUTTON2)&&recordedMouse(VK_XBUTTON2,true),"stale keyboard DOWN cannot veto an explicit mouse shortcut");
@@ -1549,6 +1560,11 @@ static void nativeRecordedMousePulseCases() {
                          Item{"MouseBack",VK_XBUTTON1},Item{"MouseForward",VK_XBUTTON2}}){
         recordedMouseSetup(recordedMouseInputs(item.code));const auto saved=fixtureInput;
         const auto down=recordedMouse(item.vk),up=recordedMouse(item.vk,true);recordedMouseDrain();
+        if(item.vk==VK_LBUTTON){
+            check(!down&&!up&&fixtureOwnActions.empty()&&fixtureReplayed.empty()&&!oemKeyboardConsumeBusy()&&fixtureInput==saved,
+                "custom lone left passes both edges without replay or dispatch");
+            continue;
+        }
         check(fixtureOwnActions.size()==1&&!g_inputHostProcess&&!g_realStickTest.virtualTargetEnabled,
             "retained mouse pulse dispatches once without a virtual Host: "+std::string(item.code));
         check(down==1&&up==1&&fixtureReplayed.empty()&&!oemKeyboardConsumeBusy()&&fixtureInput==saved,
@@ -1670,6 +1686,12 @@ static void nativeRecordedMouseOnlyHookCases() {
                          Item{"MouseBack",VK_XBUTTON1},Item{"MouseForward",VK_XBUTTON2}}){
         mouseOnlyHookSetup(recordedMouseInputs(item.code));const auto saved=fixtureInput;
         const auto a=recordedMouse(item.vk),b=recordedMouse(item.vk,true);
+        if(item.vk==VK_LBUTTON){
+            recordedMouseDrain();
+            check(!a&&!b&&fixtureOwnActions.empty()&&fixtureReplayed.empty()&&!oemKeyboardConsumeBusy()&&fixtureInput==saved,
+                "lone left remains usable even if the keyboard hook is unavailable");
+            continue;
+        }
         check(a==1&&b==1&&g_desktopFunctionEdges.size()==2,
             "mouse-only source retains and consumes both short edges without keyboard hook: "+std::string(item.code));
         recordedMouseDrain();

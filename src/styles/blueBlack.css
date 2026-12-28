@@ -7,12 +7,17 @@
   --lens-popup:linear-gradient(152deg,#142233,#0c1420 42%,#090f18);
   --veil-alpha:var(--wall-veil,.8);
   --rail-alpha:var(--wall-railShade,.9);
-  --card-alpha:var(--wall-cardShade,.95);
-  --lens-thin:rgb(16 25 35 / var(--card-alpha));
-  --lens-panel:linear-gradient(155deg,rgb(136 179 219 / calc(var(--card-alpha)*.09)),transparent 42%,rgb(94 140 194 / calc(var(--card-alpha)*.025))),rgb(10 16 25 / var(--card-alpha));
-  --lens-edge:inset 0 1px 0 #d9f2ff09,inset 0 -1px 0 #0002,0 3px 8px #02060d24;
-  --lens-selected:linear-gradient(119deg,#1b507c,#103759 72%,#10304d);
-  --lens-beam:inset 0 1px #d0f0ff1f,inset 0 -1px #0921387a;
+  --card-alpha:var(--wall-cardShade,.8);
+  --veil-paint:radial-gradient(ellipse 70% 36% at 90% 0%,rgb(32 85 139 / calc(var(--veil-alpha)*.36)),transparent),
+      linear-gradient(155deg,rgb(5 12 20 / var(--veil-alpha)),rgb(6 12 20 / var(--veil-alpha)) 48%,rgb(4 7 13 / var(--veil-alpha)));
+  --rail-paint:linear-gradient(177deg,rgb(9 18 29 / var(--rail-alpha)),rgb(6 10 17 / var(--rail-alpha)) 68%,rgb(8 15 24 / var(--rail-alpha)));
+  --edge-light:197 231 255;
+  --plate-top:34 52 71;
+  --lens-thin:var(--key-glass);
+  --lens-panel:radial-gradient(ellipse at 2% -35%,rgb(153 203 248 / calc(var(--card-alpha)*.20)),transparent 62%),
+    linear-gradient(158deg,rgb(18 32 47 / var(--card-alpha)),rgb(9 15 24 / var(--card-alpha)) 64%,rgb(16 28 42 / var(--card-alpha)));
+  --lens-edge:inset 0 1px #d9f2ff26,inset 0 -1px #a2d6ff12,0 3px 8px #02060d24;
+  --lens-selected:var(--key-sheen),rgb(24 86 137 / .72);
 
   /* Never change the video's fit, or override the user's power/visibility gates.
      Panning is a 160% layer translated over its original viewport, not the wider Y window. */
@@ -30,18 +35,15 @@
     & .app-root.game-pinned .user-background-image.panning {width:calc(1.6 * var(--pinned-pane))}
   }
   & .app-root .app-backdrop {
-    background:
-      radial-gradient(ellipse 70% 36% at 90% 0%,rgb(32 85 139 / calc(var(--veil-alpha)*.36)),transparent),
-      linear-gradient(155deg,rgb(5 12 20 / var(--veil-alpha)),rgb(6 12 20 / var(--veil-alpha)) 48%,rgb(4 7 13 / var(--veil-alpha))) !important;
+    background:var(--veil-paint) !important;
     box-shadow:inset 0 1px #dff6ff1f,inset 1px 0 #a4dbff20,inset -1px 0 #a4dbff16;
   }
   & .navrail {
-    background:linear-gradient(177deg,rgb(9 18 29 / var(--rail-alpha)),rgb(6 10 17 / var(--rail-alpha)) 68%,rgb(8 15 24 / var(--rail-alpha))) !important;
+    background:var(--rail-paint) !important;
     border-color:#bddcfc1e !important;
   }
   & .navrail .nav-item.active {
-    background:linear-gradient(90deg,#1769a55e,#0f4b783a 85%,#11527b20) !important;
-    box-shadow:inset 0 1px #8cd7ff20,inset 0 -1px #8cd7ff12;
+    background:var(--key-sheen),rgb(23 94 148 / .29) !important;
   }
   & .navrail .nav-quit:not(:hover,:focus-visible,.focused,.gp-focus) {
     background:linear-gradient(125deg,#b93743,#942937);
@@ -54,7 +56,7 @@
   }
   /* Battery mode retains the product's amber power-source channel. */
   & .continuous-performance.dc {
-    --lens-selected:linear-gradient(115deg,#604521,#392910);
+    --lens-selected:var(--key-sheen),rgb(103 69 29 / .74);
     --lens-active-line:color-mix(in srgb,var(--dc-accent) 69%,transparent);
     --lens-track:linear-gradient(90deg,#d38c22,var(--dc-accent));
     --lens-trace:#f2b34a30;
@@ -84,14 +86,13 @@
   }
   & :is(.topmon-bar .game-recognition-status,.simulation-entry,.continuous-performance .dd-trigger):not(:hover,:focus-visible,.focused,.gp-focus) {
     background:var(--lens-thin) !important;
-    box-shadow:var(--lens-edge);
+    border-color:var(--key-line);
   }
   & :is(.continuous-performance .control-modes,.continuous-performance .power-modes) button.active,
   & .game-quick-menu :is(.custom-profile-actions button,.custom-auto-memory)[aria-pressed=true] {
     background:var(--lens-selected) !important;
     border-color:var(--lens-active-line,#4eb6ffa8) !important;
     color:#f1f8ff !important;
-    &:not(:focus-visible,.focused,.gp-focus) {box-shadow:var(--lens-beam)}
   }
   & :is(.continuous-performance,.game-quick-menu) .slider-track-bg {
     background-color:#bad9ff1c;
@@ -123,11 +124,10 @@
   & .game-quick-header.illustrated .game-quick-target {z-index:1}
   & .game-quick-menu :is(.quick-game-controls>button:not(.focused,:focus-visible,.gp-focus),.custom-profile-actions,.custom-auto-memory,.quick-action,.quick-speed,.y-lossless-gear,.menu-display .dd-trigger,.game-rules-head,.wireless,.game-quick-footer>button):not(.recording,.pending,.active,[aria-pressed=true],:hover) {
     background:var(--lens-thin) !important;
-    border-color:#accce426 !important;
-    &:not(:focus-visible,.focused,.gp-focus) {box-shadow:var(--lens-edge)}
+    border-color:var(--key-line) !important;
   }
   & .game-quick-menu .game-menu-steam-row:not(.focused,.gp-focus,:focus-visible,:hover) {
-    box-shadow:inset 0 0 0 1px #accce424,var(--lens-edge) !important;
+    box-shadow:inset 0 0 0 1px var(--key-line) !important;
   }
   & .game-quick-menu .menu-level {background:transparent !important}
   & .game-quick-menu .quick-game-controls>button:not(.danger,.active,.pending):is(.focused,:focus-visible,.gp-focus) {
@@ -169,7 +169,7 @@
         .monitor-metric-region,.launch .app,.launch .chooser,.custom-library-summary>div,
         .input-panel .backend-panel,.boot-module .pair.tune,.rule-item:not(.active,.selected),
         .output-summary,.binding,.child-list,.preview-selector,.monitor-data-editor) {
-    background:var(--lens-thin);
+    background:rgb(16 25 35 / var(--card-alpha));
     border-color:var(--console-line);
   }
   & .app-content :is(.chart-wrap,.visual-well,.controller-preview-host,.pad-stage,
@@ -199,13 +199,12 @@
     &:not(.ymcc-switch,.danger,.offline,.unavailable,.remove,.primary,.pending,.on,.lit) {
       &:not(:hover,:focus-visible,.focused,.gp-focus,.active,.selected,[aria-pressed=true]) {
         background:var(--lens-thin);
-        border-color:var(--console-line);
+        border-color:var(--key-line);
       }
       &:is([aria-pressed=true],.active,.selected):enabled {
         background:var(--lens-selected);
         border-color:var(--lens-active-line,#4eb6ffa8);
         color:#f1f8ff;
-        &:not(:focus-visible,.focused,.gp-focus) {box-shadow:var(--lens-beam)}
       }
     }
   }
@@ -221,7 +220,7 @@
        .cpu-entry,.eco,.pair.links .entry,.pair.foot button,.chips button) {
     &:not(.active,.enabled,.lit,.selected,.on,.offline,.pending,.ymcc-switch,.primary,.new-action,
           .danger,.remove-child,.uninstall,[aria-pressed=true],[aria-checked=true],:hover,:focus-visible,.focused,.gp-focus) {
-      background:var(--lens-thin);border-color:var(--console-line);
+      background:var(--lens-thin);border-color:var(--key-line);
     }
   }
   & .app-content :is(.shortcut-editor-open,.gyro-simulation-open,.mapping-button,
@@ -233,11 +232,11 @@
       background:var(--lens-selected);border-color:#4eb6ff94;color:#eaf6ff;
     }
   }
-  & :is(.settings-console-page,.controller-page,.gyro-integrated-page,.touch-mouse-page,
+  & :is(.settings-console-page,.fan-control-page,.controller-page,.gyro-integrated-page,.touch-mouse-page,
       .steam-console,.quick-app-page,.sleep-console,.mhome,.mwing,.boot-workbench,.editor-dialog,
       .radial-editor-window,.gyro-simulation-window,.standalone-body)
       .dd:not(.enabled,.open) .dd-trigger:not(.active,:hover,:focus-visible,.focused,.gp-focus) {
-    background:var(--lens-thin);border-color:var(--console-line);
+    background:var(--lens-thin);border-color:var(--key-line);
   }
   & :is(.app-content,.standalone-body,.editor-dialog,.boot-workbench,.mwing) .slider:not(.bias-slider,.core-slider) {
     & .slider-track-bg {background-color:#bad9ff1c}

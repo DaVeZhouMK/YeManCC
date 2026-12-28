@@ -79,13 +79,15 @@ static UINT_PTR classificationPublicationSetTimer(HWND window,UINT_PTR id,UINT i
  return classificationTimerSucceeds?id:0;
 }
 static void classificationConsumePublicationPost(WPARAM);
-static void publishSharedPowerLifecycle(const char*);
+static void publishSharedPowerLifecycle(const char*,bool=false);
 '''
     if tagged:
         ports += '\n'+'\n'.join(declarations)+'\n'
     if 'steamOverlayStartupIdentityPublished();' in actual:
         ports += '\nstatic void steamOverlayStartupIdentityPublished() noexcept {}\n'
-    if 'notifySharedMediaSleepPower();' in actual:
+    if 'notifySharedMediaSleepPower(suppressDownloadWake);' in actual:
+        ports += '\nstatic void notifySharedMediaSleepPower(bool) noexcept {}\n'
+    elif 'notifySharedMediaSleepPower();' in actual:
         ports += '\nstatic void notifySharedMediaSleepPower() noexcept {}\n'
     elif 'if(ymcc::sleeppower::task::allowed())notifySharedMediaDownloadsPower();' in actual:
         ports += r'''
@@ -302,7 +304,13 @@ void publishPowerResumeReady(ULONGLONG g,PowerResumeBoundary boundary,PowerResum
         assert abort.count(abort_stop)==1, 'actual abort no longer retires timeout'
         abort_classification='sgStopResumeClassificationWait("sleep-intent-canceled");'
         assert abort.count(abort_classification)==1, 'actual abort no longer retires classification'
-        p=replace_function(p,'sgAbortSleepIntent','void sgAbortSleepIntent(const char* reason, ULONGLONG){'+abort_classification+abort_stop+'++abortCount;sgStopSleepRetry();sgRealWake("resume_suspend",generation,nullptr);g_powerLifecycle=PowerLifecycle::Ready;}')
+        # Restore the production journal veto omitted by the simulated recovery leaf.
+        # No standalone-entry or hardware boundary is claimed by this port.
+        abort_prefix=abort[abort.index('{')+1:abort.index('sgClearInternalSleepRequest(')]
+        assert abort_prefix.count('if (!abortCurrent()) return;')==3
+        assert abort_stop in abort_prefix and abort_classification in abort_prefix
+        assert 'sgKernelPowerWakePredatesLatestEntry(0,cutoff,nullptr)' in abort_prefix
+        p=replace_function(p,'sgAbortSleepIntent','void sgAbortSleepIntent(const char* reason, ULONGLONG canceledThroughFileTime){'+abort_prefix+'++abortCount;sgStopSleepRetry();sgRealWake("resume_suspend",generation,nullptr);g_powerLifecycle=PowerLifecycle::Ready;}')
         p+='\n#define YMCC_TIMEOUT_OBSERVATION_ENABLE 1\n'
         p+=(Path(__file__).with_name('timeout_observation_ports.inc')).read_text(encoding='utf-8')
         if not getattr(c['args'],'resume_classification_sender_only',False):

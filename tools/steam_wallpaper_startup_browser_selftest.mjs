@@ -57,8 +57,47 @@ if(focusVideo&&(onlyScenario!=='normal-home-delayed-holder'||selectedArgs.filter
 const saverVideo=selectedArgs.includes('--saver-video');
 if(saverVideo&&(onlyScenario!=='screensaver-keeps-main-focus'||selectedArgs.filter(arg=>arg==='--saver-video').length!==1))
  throw Error('WALLPAPER_SAVER_VIDEO_SCOPE');
-const wakeFixture=onlyScenario===wakeScenario||focusVideo||saverVideo?fs.readFileSync(path.join(out,'wake-fixture.mp4')):null;
-fs.mkdirSync(out,{recursive:true});
+const shared=selectedArgs.filter(arg=>arg.startsWith('--decky-shared=')||arg.startsWith('--decky-copies='));
+const copies=shared[0]?.startsWith('--decky-copies=')===true;
+const compact=shared.length!==0;
+if(compact){
+ assert(shared.length===1&&onlyScenario===wakeScenario&&wakeVariant&&selectedArgs.length===3&&
+    selectedArgs.includes('--single-viewport'),'Decky shared assets require an isolated wake variant');
+ const allowedWake=['power-ready-first-frame','power-ready-held-play','hint-before-freeze',
+   'hint-before-freeze-host-off','late-menu-open','context-timeout-reordered-probe',
+   'context-timeout-older-probe','context-timeout-withdrawn','context-timeout-superseded',
+   'isolated-context-timeout','selection-replaced','late-trusted-focus'];
+ const testing=path.resolve(root,'../../../Testing/YMCC');
+ const parent=path.relative(testing,path.dirname(out)).split(path.sep).join('/');
+ assert(allowedWake.includes(wakeVariant)&&path.isAbsolute(out)&&path.basename(out)==='wp-'+wakeVariant&&
+   (/^Evidence\/DeckyRecovery\/D4-\d{8}-\d{6}-[a-f0-9]{8}$/.test(parent)||
+    /^Workspace\/scratch-[a-zA-Z0-9]{6}$/.test(parent)),'DECKY_WALLPAPER_OUTPUT_SCOPE');
+ const {withBrowserFixtureOutput}=await import('./fixtures/browser_fixture_output.mjs');
+ await withBrowserFixtureOutput(null,async()=>runWallpaper());
+}else await runWallpaper();
+
+async function runWallpaper(){
+const assets=new Map();
+let session,sharedSources;
+if(compact){
+ const {displayOwnerDirectory}=await import('./boot_modes_fixture/harness.mjs');
+ const {resolveHwinfoInput}=await import('./fixtures/hwinfo_fixture_output.mjs');
+ const base=displayOwnerDirectory(shared[0].slice(shared[0].indexOf('=')+1));
+ displayOwnerDirectory(out);
+ if(!copies)sharedSources=displayOwnerDirectory(path.join(path.dirname(out),'wallpaper-tested-source'));
+ assert(path.isAbsolute(out)&&fs.statSync(out).isDirectory()&&fs.readdirSync(out).length===0,'Expected fresh Decky output');
+ const pins=JSON.parse(fs.readFileSync(path.join(root,'tools/fixtures/decky_recovery/inputs.json'),'utf8'));
+ for(const name of ['react.js','react-dom.js','wake-fixture.mp4']){
+  const file=resolveHwinfoInput(path.join(base,name));
+  assert(fs.statSync(file).size<=4*1024**2,'Oversized wallpaper input');
+  const bytes=fs.readFileSync(file);
+  assert.equal(createHash('sha256').update(bytes).digest('hex'),pins[name],'Wallpaper input changed: '+name);
+  assets.set(name,bytes);
+ }
+}
+const inputBytes=name=>compact?assets.get(name):fs.readFileSync(path.join(out,name));
+const wakeFixture=onlyScenario===wakeScenario||focusVideo||saverVideo?inputBytes('wake-fixture.mp4'):null;
+if(!compact)fs.mkdirSync(out,{recursive:true});
 const {build}=createRequire(root+'/package.json')('esbuild');
 const testedSources=[];
 let providerExpression='',listenerExpression='',entryText='',reconcileExpression='',dismountExpression='',consumerStartupExpression='',reconcileFactory='';
@@ -90,8 +129,15 @@ if(bindingWaitVariant){
  const snapshot=path.join(out,'tested-source/decky-plugin/src/index.tsx');fs.mkdirSync(path.dirname(snapshot),{recursive:true});fs.writeFileSync(snapshot,entryText);testedSources.push({path:path.join(root,'decky-plugin/src/index.tsx'),actualSource:entrySource,snapshot,sha256:createHash('sha256').update(entryText).digest('hex')});
 }
 const pinSources={name:'wallpaper-exact-tested-sources',setup(builder){builder.onLoad({filter:bootstrapConsumers?/\.(?:tsx?|m?js|json|vue|png|svg)$/:/\.tsx?$/},args=>{
- const actualSource=wallpaperSourceOverride&&args.path===path.join(root,'decky-plugin/src/steamWallpaper.tsx')?wallpaperSourceOverride:args.path;const bytes=fs.readFileSync(actualSource),relative=path.relative(root,args.path),saved=relative.startsWith('..')||path.isAbsolute(relative)?path.join(out,'tested-source/external',createHash('sha256').update(args.path).digest('hex'),path.basename(args.path)):path.join(out,'tested-source',relative);
- fs.mkdirSync(path.dirname(saved),{recursive:true});fs.writeFileSync(saved,bytes);
+ const actualSource=wallpaperSourceOverride&&args.path===path.join(root,'decky-plugin/src/steamWallpaper.tsx')?wallpaperSourceOverride:args.path;const bytes=fs.readFileSync(actualSource),relative=path.relative(root,args.path),saved=sharedSources?path.join(sharedSources,createHash("sha256").update(args.path).digest("hex")):relative.startsWith('..')||path.isAbsolute(relative)?path.join(out,'tested-source/external',createHash('sha256').update(args.path).digest('hex'),path.basename(args.path)):path.join(out,'tested-source',relative);
+ fs.mkdirSync(path.dirname(saved),{recursive:true});
+ if(sharedSources){
+  // A path has one immutable source generation per suite, even across variants.
+  const stat=fs.lstatSync(saved,{throwIfNoEntry:false});
+  if(!stat)fs.writeFileSync(saved,bytes,{flag:'wx'});
+  else assert(stat.isFile()&&stat.nlink===1&&stat.size===bytes.length&&fs.readFileSync(saved).equals(bytes),
+    'DECKY_WALLPAPER_SOURCE_DRIFT: '+args.path);
+ }else fs.writeFileSync(saved,bytes);
  testedSources.push({path:args.path,actualSource,snapshot:saved,sha256:createHash('sha256').update(bytes).digest('hex')});
  if(bootstrapConsumers&&/\.(vue|png|svg)$/.test(args.path))return;
  return{contents:bytes.toString('utf8'),loader:args.path.endsWith('.tsx')?'tsx':args.path.endsWith('.ts')?'ts':args.path.endsWith('.json')?'json':'js',resolveDir:path.dirname(args.path)};
@@ -100,10 +146,21 @@ const startupExport=hudStartupVariant?"export {installLoaderUpdateRow} from './d
 const consumerExports=bootstrapConsumers?startupExport+"export {installSteamMonitorHud} from './decky-plugin/src/steamMonitorHud';export {DeckyUpdaterClient} from './decky-plugin/src/deckyUpdaterClient';export function actualInstallReconcile(client){"+reconcileFactory+"}export function actualDismountFactory({client,stopBootstrapReconcile,stopBootstrapConnection,stopBootstrapWait,bootstrapListener,disposeMonitorHud,disposeWallpaper,disposeLoaderUpdate,placement}){let dismounted=false;const frontendReceipt={},disposeHudProbe=null,activeContentIntents=new Set(),committedQamPanels=new Map(),pagehideListener=null,qamConnectionListener=null;"+dismountExpression+";return dismount;}":'';
 const consumerPlugins=bootstrapConsumers?[(await import('./monitor_hud_vue_build.mjs')).monitorHudVuePlugin(root)]:[];
 const retirementExports=documentRetirement?"export {installWallpaperRouteFallback} from './decky-plugin/src/wallpaperRouteFallback';":'';
-const bundleBuild=await build({metafile:bootstrapConsumers||!!teardownVariant,stdin:{contents:consumerExports+retirementExports+"export {installSteamWallpaper} from './decky-plugin/src/steamWallpaper';export {MirrorClient} from './decky-plugin/src/mirrorClient';"+(bindingWaitVariant?"export const actualBootstrap="+providerExpression+";export const actualBootstrapListener=(client,mountHealth={})=>("+listenerExpression+");":""),resolveDir:root,loader:'ts'},bundle:true,platform:'browser',format:'iife',globalName:'WallpaperStartup',plugins:[pinSources,...consumerPlugins],outfile:out+'/wallpaper-startup-bundle.js'});
+const bundleBuild=await build({write:!compact,metafile:bootstrapConsumers||!!teardownVariant,stdin:{contents:consumerExports+retirementExports+"export {installSteamWallpaper} from './decky-plugin/src/steamWallpaper';export {MirrorClient} from './decky-plugin/src/mirrorClient';"+(bindingWaitVariant?"export const actualBootstrap="+providerExpression+";export const actualBootstrapListener=(client,mountHealth={})=>("+listenerExpression+");":""),resolveDir:root,loader:'ts'},bundle:true,platform:'browser',format:'iife',globalName:'WallpaperStartup',plugins:[pinSources,...consumerPlugins],outfile:out+'/wallpaper-startup-bundle.js'});
 if(bootstrapConsumers||teardownVariant){const actualInputPaths=Object.keys(bundleBuild.metafile.inputs).filter(p=>p!=='<stdin>').map(p=>path.resolve(root,p));for(const p of actualInputPaths)assert(testedSources.some(row=>path.resolve(row.path)===p),'actual compiled input must have an exact snapshot: '+p);const drift=testedSources.filter(row=>createHash('sha256').update(fs.readFileSync(row.actualSource||row.path)).digest('hex')!==row.sha256);assert.deepEqual(drift,[],'no source drift during actual bundle compilation');fs.writeFileSync(path.join(out,'BUNDLE-INPUTS.json'),JSON.stringify({actualInputPaths,testedSources,metafile:bundleBuild.metafile},null,2)+String.fromCharCode(10));}
+let browser;
+if(compact){
+ assets.set('wallpaper-startup-bundle.js',Buffer.from(bundleBuild.outputFiles[0].contents));
+ if(copies)for(const [leaf,bytes] of assets)fs.writeFileSync(path.join(out,leaf),bytes,{flag:'wx'});
+ const {fixtureBrowserExecutable}=await import('./fixtures/hwinfo_fixture_output.mjs');
+ const {launchBootBrowser}=await import('./boot_modes_fixture/harness.mjs');
+ const {chromium}=createRequire(import.meta.url)('playwright');
+ session=await launchBootBrowser(()=>chromium,process.env.YMCC_UI_BROWSER_EXE?{executablePath:fixtureBrowserExecutable(process.env.YMCC_UI_BROWSER_EXE)}:{channel:'msedge'});
+ browser=session.browser;
+}else{
 const {chromium}=createRequire('C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/package.json')('playwright');
-const browser=await chromium.launch({headless:true,executablePath:'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
+browser=await chromium.launch({headless:true,executablePath:'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
+}
 const fixturePage='<!doctype html><style>html,body,#root{height:100%;margin:0}.native-detail,.native-home,.native-home-root{position:absolute;inset:0}.native-images{position:absolute;inset:0;background:red}</style><div id="root"></div>';
 const results=[],errors=[],lifecycleResults=[];let checks=0;
 const check=(value,label)=>{checks++;assert.ok(value,label)};
@@ -125,7 +182,7 @@ try{
     return route.fulfill({status:match?206:200,contentType:'video/mp4',headers:{'accept-ranges':'bytes',
      ...(match?{'content-range':`bytes ${first}-${last}/${size}`}:{})},body:wakeFixture.subarray(first,last+1)});
    });
-   await page.goto(rangeMedia?.pageUrl??'http://127.0.0.1:13140/');for(const file of ['react.js','react-dom.js','wallpaper-startup-bundle.js']){if(realSiblingStartup&&file==='wallpaper-startup-bundle.js')await page.evaluate(()=>{window.SP_REACT=window.React;window.SP_REACTDOM=window.ReactDOM;});await page.addScriptTag({path:path.join(out,file)});}
+   await page.goto(rangeMedia?.pageUrl??'http://127.0.0.1:13140/');for(const file of ['react.js','react-dom.js','wallpaper-startup-bundle.js']){if(realSiblingStartup&&file==='wallpaper-startup-bundle.js')await page.evaluate(()=>{window.SP_REACT=window.React;window.SP_REACTDOM=window.ReactDOM;});await page.addScriptTag(compact?{content:inputBytes(file).toString('utf8')}:{path:path.join(out,file)});}
    await page.evaluate(({scenario,bindingWaitVariant,bootstrapConsumers,hudOnlyVariant,teardownVariant,hudTeardownVariant,hudStartupVariant,realSiblingStartup,documentRetirement})=>{
     // Instrument only this isolated document. Forward every browser operation;
     // count actual live owners rather than inferring cleanup from DOM absence.
@@ -1547,7 +1604,7 @@ try{
      await page.evaluate(fault=>{startup.teardownFault=fault;try{startup.dispose()}catch(error){startup.teardownError=String(error?.message??error);}startup.dispose();},teardownVariant==='router-failure');
      await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
      const probe=await page.evaluate(()=>({error:startup.teardownError,resources:startup.resources(),patches:startup.patches.size,globalComponents:startup.globalComponents.size,surfaces:document.querySelectorAll('[data-ymcc-wallpaper-surface]').length,timers:startup.timers.size,wallpaperDemand:startup.client.passiveConsumers.has('wallpaper'),extraListeners:startup.client.extraListeners.size,connectionListeners:startup.client.connectionListeners.size,connected:startup.client.snapshot().connected}));
-     fs.writeFileSync(path.join(out,'TEARDOWN-PROBE.json'),JSON.stringify({scenario,viewport,teardownVariant,before,probe,browserVersion:browser.version(),fixtureSha256:createHash('sha256').update(fs.readFileSync(new URL(import.meta.url))).digest('hex'),runtimeScripts:['react.js','react-dom.js'].map(name=>({name,sha256:createHash('sha256').update(fs.readFileSync(path.join(out,name))).digest('hex')})),scope:'Original late Home cleanup consumer with real React/Edge and simulated current native foreground receipt; image only, no live Steam or video decode acceptance'},null,2)+'\n',{flag:'wx'});
+     fs.writeFileSync(path.join(out,'TEARDOWN-PROBE.json'),JSON.stringify({scenario,viewport,teardownVariant,before,probe,browserVersion:browser.version(),fixtureSha256:createHash('sha256').update(fs.readFileSync(new URL(import.meta.url))).digest('hex'),runtimeScripts:['react.js','react-dom.js'].map(name=>({name,sha256:createHash('sha256').update(inputBytes(name)).digest('hex')})),scope:'Original late Home cleanup consumer with real React/Edge and simulated current native foreground receipt; image only, no live Steam or video decode acceptance'},null,2)+'\n',{flag:'wx'});
      check(teardownVariant==='router-failure'?probe.error==='inert wallpaper global removal failure':probe.error===undefined,'original router error is preserved only for the injected failure');
      check(probe.patches===0&&probe.surfaces===0&&!probe.wallpaperDemand&&probe.extraListeners===0&&probe.connectionListeners===0,'router failure must not strand local wallpaper owners');
      check(probe.resources.listeners===0&&probe.resources.historyListeners===0&&probe.resources.mutationObservers===0&&probe.resources.intersectionObservers===0,'router failure must not strand local wallpaper observations');
@@ -1605,6 +1662,8 @@ try{
    await page.evaluate(()=>{startup.unmount();startup.dispose();startup.disposeGlobals();startup.client.dispose()});await page.close();
   }
  }
- check(results.length===(onlyScenario?1:scenarios.length)*viewports.length,'all requested viewport/scenario pairs executed');check(errors.length===0,'no browser exceptions');fs.writeFileSync(out+'/wallpaper-startup-results.json',JSON.stringify({ok:true,checks,results,lifecycleResults,errors,testedSources,scenarioSelection:onlyScenario||'all',bindingWaitVariant,viewports,bootstrapConsumers,hudOnlyVariant,teardownVariant,hudTeardownVariant,hudStartupVariant,realSiblingStartup,documentRetirement,sourceOverrides:{wallpaper:wallpaperSourceOverride,entry:entrySourceOverride},fixtureSha256:createHash('sha256').update(fs.readFileSync(new URL(import.meta.url))).digest('hex'),runtimeScripts:['react.js','react-dom.js'].map(name=>({name,sha256:createHash('sha256').update(fs.readFileSync(path.join(out,name))).digest('hex')})),browserVersion:browser.version(),bundleSha256:createHash('sha256').update(fs.readFileSync(out+'/wallpaper-startup-bundle.js')).digest('hex'),scope:'Production wallpaper consumer and MirrorClient with React18/Edge; deterministic transport/Steam route fixtures. No live Steam mutation.'},null,2));console.log('WALLPAPER_STARTUP_BROWSER_OK '+checks+' checks / '+results.length+' cases');
-}finally{try{await browser.close();}finally{await rangeMedia?.close();}}
+ check(results.length===(onlyScenario?1:scenarios.length)*viewports.length,'all requested viewport/scenario pairs executed');check(errors.length===0,'no browser exceptions');fs.writeFileSync(out+'/wallpaper-startup-results.json',JSON.stringify({ok:true,checks,results,lifecycleResults,errors,testedSources,scenarioSelection:onlyScenario||'all',bindingWaitVariant,viewports,bootstrapConsumers,hudOnlyVariant,teardownVariant,hudTeardownVariant,hudStartupVariant,realSiblingStartup,documentRetirement,sourceOverrides:{wallpaper:wallpaperSourceOverride,entry:entrySourceOverride},fixtureSha256:createHash('sha256').update(fs.readFileSync(new URL(import.meta.url))).digest('hex'),runtimeScripts:['react.js','react-dom.js'].map(name=>({name,sha256:createHash('sha256').update(inputBytes(name)).digest('hex')})),browserVersion:browser.version(),bundleSha256:createHash('sha256').update(inputBytes('wallpaper-startup-bundle.js')).digest('hex'),sharedInputs:compact&&!copies,retainedInputs:copies,wakeInputSha256:compact?createHash('sha256').update(wakeFixture).digest('hex'):undefined,scope:compact?'Offline Decky wake replay with pinned inputs and Chromium; no live Steam.':'Production wallpaper consumer and MirrorClient with React18/Edge; deterministic transport/Steam route fixtures. No live Steam mutation.'},null,2));console.log('WALLPAPER_STARTUP_BROWSER_OK '+checks+' checks / '+results.length+' cases');
+}finally{try{if(session)await session.close();else await browser.close();}finally{await rangeMedia?.close();}}
 
+
+}

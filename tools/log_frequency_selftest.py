@@ -24,6 +24,22 @@ def extract(source: str, signature: str) -> str:
     raise ValueError("Unclosed function: " + signature)
 
 
+def postflight_labels_preserved(source):
+    # Both labels must reach the real reader in their original action order.
+    selector='const auto inspectAfterAction=[&](const char* purpose){'
+    if source.count(selector)!=1:
+        return False
+    helper=extract(source,selector)
+    if 'report=SleepSteamRecovery::inspect(gen,purpose);' not in helper:
+        return False
+    order=(selector,'receipt=SleepSteamRecovery::reconcile(',
+           'if(!inspectAfterAction("reconcile-postflight"))return;',
+           'auto inputReceipt=SleepSteamRecovery::resumeInputContext(',
+           'if(!inspectAfterAction("input-postflight"))return;')
+    positions=[source.find(s) for s in order]
+    return all(source.count(s)==1 for s in order) and positions==sorted(positions)
+
+
 def check_neptune_writer_readback(folder, bundle, *, control=None):
     """Replay the writer's two actual files. Only the manifest/operation and named controls are synthetic."""
     import zipfile
@@ -114,10 +130,38 @@ def run_input_capture_writer_identity_case(args):
               'static bool domainLogExportSourceBoundary(',
               'static void decorateDomainLogWriter(', 'template<class Detail>\nstatic void appendDomainLogRecord(',
               'static void appendDomainLog(const char* domain, const char* event, const json& detail) {')
+    # Real close branch and field writes; replace unrelated UI/BUS counter
+    # collection by empty trees, not the shared domain writer.
+    cost_guard=extract(main[main.index('g_inputCaptureBusWindowStart = tickNow;',main.index('const auto busWindowMs =')):],
+                       'if (tickCostEnabled()) {')
+    assert cost_guard.count('g_inputCaptureBusTickGlobal')==1
+    ports=[]
+    for kind,var,event in (('Tick','tickDetail','tick'),('Ui','detail','ui')):
+        signature='static void emit'+kind+'CostWindow(long long windowMs, unsigned long long busWindowV1 = 0) {'
+        body=extract(main,signature)
+        begin=body.index(var+'["windowMs"] = windowMs;')
+        fields=body[begin:body.index('\n',body.index('catch (...) {}',begin))]
+        sink='appendDomainLogRecord("virtual", "input-capture-'+event+'-cost", std::move('+var+'));'
+        assert body.count(sink)==1 and 'busWindowV1' in fields
+        ports.append('auto emit'+kind+'CostWindow=[&](long long windowMs, unsigned long long busWindowV1){json '+
+                     var+'=json::object();\n'+fields+'\n'+sink+'\n};')
+    (run/'cost-window.inc').write_text('\n'.join(ports+[cost_guard]),encoding='utf-8')
     sensor_guard = 'if (g_sensorDetailLogging.load(std::memory_order_acquire)) {'
     imu_body = extract(main[main.index('// This is a per-frame diagnostic, not a lifecycle event.'):], sensor_guard)
     status_guard = main.index(sensor_guard,main.index(imu_body)+len(imu_body))
-    cadence = main[status_guard:main.index('            if (gyroSequence > 0',status_guard)]
+    declaration=main.rindex('    std::uint64_t statusAdmission = 0;',0,status_guard)
+    cadence = main[declaration:main.index('            if (gyroSequence > 0',status_guard)]
+    decision=main.index('    const bool detailSampleGate = domainLogEnabled("virtual");',status_guard)
+    (run/'detail-decision.inc').write_text(main[decision:main.index('    if (wantFullSample) {',decision)],encoding='utf-8')
+    submit=main.index('            inputCaptureQueueSample(std::move(rec));',decision)
+    completed=main.index('        if (statusAdmission) g_inputCaptureDrainEvidence.noteDetailQueued(statusAdmission);',submit)
+    # Keep actual queue call and publication, excluding only the timing scope's closing brace.
+    assert [s.strip() for s in main[main.index('\n',submit):completed].splitlines()
+            if s.strip() and not s.strip().startswith('//')]==['}']
+    marker=main.index('        if (statusAdmission && statusAdmission <',decision,submit)
+    marker_end=main.index('\n',main.index('rec["detailAdmissionV1"] = statusAdmission;',marker,submit))
+    (run/'detail-queued.inc').write_text(main[marker:marker_end+1]+main[submit:main.index('\n',submit)+1]+
+        main[completed:main.index('\n',completed)+1],encoding='utf-8')
     if 'statusTick - g_gyroStatusLastTick >= 1000' not in cadence or cadence.count('GetTickCount64()')!=1:
         raise ValueError('unexpected status gate or cadence')
     (run/'neptune-cadence.inc').write_text(cadence.replace('GetTickCount64()','fixtureTick'),encoding='utf-8')
@@ -187,10 +231,18 @@ def run_input_capture_writer_identity_case(args):
     (run/'neptune-capture.inc').write_text(imu_body, encoding='utf-8')
     ready=main.index('                {"processorReady", motionProcessorReady},',status_guard,status_start)
     (run/'neptune-status.inc').write_text(main[ready:main.index('\n',ready)+1]+main[status_start:status_end], encoding='utf-8')
-    finish_start=main.index('            // Only an unselected stable Deck read',status_end)
+    finish_start=main.index('            // Bind this BUS iteration',status_end)
+    window=extract(main,'const auto detailWindowOpen=[&]() noexcept {')
+    (run/'neptune-detail-window.inc').write_text(window+';',encoding='utf-8')
+    if 'if (detailSampleGate && detailWindowOpen()) {' not in main:
+        raise ValueError('periodic status and detail producer must share the time predicate')
     finish_end=main.index('            appendDomainLogRecord("gyro", "gyro-status-second", std::move(gyroStatus));',finish_start)
     (run/'neptune-status-finish.inc').write_text(main[finish_start:main.index('\n',finish_end)+1],encoding='utf-8')
+    (run/'neptune-prior.inc').write_text(main[finish_start:main.index(
+        '            if (deckMotionRoute && !controllerMotion) {',finish_start,finish_end)],encoding='utf-8')
     section=main[main.index('rec["matrixAdmission"] = hcMatrixAdmitted;',status_end):]
+    (run/'neptune-selection.inc').write_text(extract(main,'static const char* neptuneSubmissionRefusal(')+
+        '\n'+extract(main,'static std::optional<ymcc::legion_motion::Sample> neptuneMotionSnapshot('),encoding='utf-8')
     (run/'neptune-missing-selection.inc').write_text(extract(main,'static const char* neptuneMissingSelectionReason('),encoding='utf-8')
     (run/'neptune-controller.inc').write_text(extract(section,'if (controllerMotionRoute) {'),encoding='utf-8')
     from input_capture_recipe_selftest import HARNESS, context_source
@@ -200,6 +252,13 @@ def run_input_capture_writer_identity_case(args):
     extracted.write_text(main[start:end]+'\n\n'+'\n\n'.join(extract(main, signature) for signature in signatures)
         + '\nstatic void resetFixture(){\n'+main[init_start:init_end]+'}\n'
         + 'static json clearFixture(const json& args) '+clear[clear.index('{'):]+'\n',encoding='utf-8')
+    reset_lock='std::lock_guard<std::mutex> queueLock(g_inputCaptureSampleQueueMx);'
+    reset_block=main[init_start:init_end]
+    queue_only=extract(reset_block[reset_block.rindex('{',0,reset_block.index(reset_lock)):],'{')
+    if 'g_inputCaptureDrainEvidence.resetQueued(' not in queue_only:
+        raise ValueError('missing startup queue reset')
+    with extracted.open('a',encoding='utf8') as out:
+        out.write('static void resetQueueOnlyFixture(){ [[maybe_unused]] std::uint64_t resetQueueOrdinal=0; '+queue_only+'}\n')
     recipe = json.loads((ROOT / 'tools/ymcc_sim/global/decky-update-recovery/native-launch-noio/native-tools.json')
                         .read_text(encoding='utf-8-sig'))['native']
     fixture = ROOT / 'tools/fixtures/input_capture_writer_identity.cpp'
@@ -216,6 +275,224 @@ def run_input_capture_writer_identity_case(args):
             raise RuntimeError(f'{name} failed with exit {result.returncode}: {run}')
     writer = json.loads(result.stdout)
     motion_checks = {}
+    cut_dir=run/'deck-clear-history'
+    cut_dir.mkdir()
+    cut_run=subprocess.run([str(exe),'--neptune','deck-clear-history'],cwd=cut_dir,
+                           capture_output=True,timeout=15,check=True)
+    (cut_dir/'snapshots.json').write_bytes(cut_run.stdout)
+    cuts=json.loads(cut_run.stdout)
+    motion_checks['deckClearHistory']=(
+        [s['failureObservations'] for s in cuts]==[0,1,2,3,3]
+        and [s.get('deckAppendObservationV1') for s in cuts]==[None,1,None,3,3]
+        and [s['deckClearObservationV1'] for s in cuts]==[0,0,2,2,2]
+        and all(a['snapshotTickMs']<b['snapshotTickMs'] for a,b in zip(cuts,cuts[1:]))
+        and 'lastDeckAppendFailureV1' not in cuts[2])
+    history_dir=run/'deck-fault-history'
+    history_dir.mkdir()
+    history_run=subprocess.run([str(exe),'--neptune','deck-fault-history'],cwd=history_dir,
+                               capture_output=True,timeout=15,check=True)
+    (history_dir/'snapshots.json').write_bytes(history_run.stdout)
+    history_views=json.loads(history_run.stdout)
+    motion_checks['deckFaultHistory']=(
+        [s['failureObservations'] for s in history_views]==[1,1,2,3]
+        and [s['deckAppendObservationV1'] for s in history_views]==[1,1,1,3]
+        and all(a['snapshotTickMs']<b['snapshotTickMs'] for a,b in zip(history_views,history_views[1:]))
+        and all(s['lastDeckAppendFailureV1']['busTick']==9 for s in history_views))
+    motion_checks['deckFaultRows']=True
+    for suffix,slots,append_batch in (('one',[1,1,1],1),('two',[2,1,2],1),('separate',None,2)):
+        case='deck-fault-'+suffix
+        fault_rows=run/case
+        fault_rows.mkdir()
+        fault_run=subprocess.run([str(exe),'--neptune',case],cwd=fault_rows,capture_output=True,timeout=15,check=True)
+        (fault_rows/'snapshots.json').write_bytes(fault_run.stdout)
+        pair=json.loads(fault_run.stdout)
+        io=pair['inputCaptureLogFailureEvidence']
+        motion_checks['deckFaultRows'] &= (
+            io['deckRotationBatchV1']==[1,0,0] and io['deckAppendBatchV1']==[append_batch,0,0]
+            and io.get('deckFaultRowsV1')==slots and io['rotationV1']['lastFailure']['win32Error']==32
+            and io['lastDeckAppendFailureV1']['stage']=='stream-open-or-tail'
+            and io['lastRotationDeckSampleV1']['sampleTick']==io['lastDeckAppendFailureV1']['sampleTick']
+            and io['failureObservations']==(1 if suffix=='one' else 2))
+        from verify_log_decision_summary import verify_neptune_streams
+        from steamdeck_field_fixture import capture_queue_snapshot
+        from route_log_field_returns import intake_receipt
+        fault_pid=io['writerPid']
+        fault_tick=io['snapshotTickMs']
+        op=dict(schema=1,id=f'{fault_pid}-{fault_tick}-1',ordinal='1',startedTickMs=str(fault_tick),
+                writerPid=fault_pid,writerProcessCreation100ns=io['writerProcessCreation100ns'],
+                scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        pair.update(schemaVersion=1,files=[],exportOperation=op,
+                    evidenceScope='discovery-before-snapshot-not-packed-byte-proof')
+        zipped=fault_rows/'pair.zip'
+        with zipfile.ZipFile(zipped,'x') as z:
+            z.writestr('YeManCC-export-manifest.txt',f'processId={fault_pid}\nexportOperation={json.dumps(op)}\n')
+            z.writestr('log-export-availability.json',json.dumps(pair))
+        backlog={}
+        with zipfile.ZipFile(zipped) as z:
+            capture_queue_snapshot(z,(fault_pid,op['writerProcessCreation100ns']),op,backlog=backlog)
+        ar=audit_zip(zipped,{'baseEvents':[]})
+        stream=verify_neptune_streams(dict(archives=[ar],neptuneStreamReplayVersion=3),[zipped])
+        match=stream['captureIoByArchiveV1'][ar['zipSha256']]['deckFaultPairV1']
+        motion_checks['deckFaultRows'] &= (
+            match==intake_receipt(zipped)['deckFaultPairV1']==backlog['ioSnapshot']['deckFaultPairV1']
+            and match['state']=={'one':'same-append-attempt','two':'different-batch-rows',
+                                 'separate':'different-batches'}[suffix])
+    stamp_dir=run/'deck-fault-batch'
+    stamp_dir.mkdir()
+    stamped=subprocess.run([str(exe),'--neptune','deck-fault-batch'],cwd=stamp_dir,
+                           capture_output=True,timeout=15,check=True)
+    (stamp_dir/'snapshots.json').write_bytes(stamped.stdout)
+    stamps=[s['inputCaptureLogFailureEvidence'] for s in json.loads(stamped.stdout)]
+    motion_checks['deckFaultBatch']=(
+        [s.get('deckAppendBatchV1') for s in stamps]==[[1,1,2],[2,2,2],[3,3,2],[3,3,2],None]
+        and [s['lastDeckAppendFailureV1']['busTick'] for s in stamps]==[11,12,13,13,15]
+        and all('deckRotationBatchV1' not in s for s in stamps))
+    link_dir=run/'queue-file-reset'
+    link_dir.mkdir()
+    linked=subprocess.run([str(exe),'--neptune','queue-file-reset'],cwd=link_dir,
+                          capture_output=True,timeout=15,check=True)
+    (link_dir/'snapshots.json').write_bytes(linked.stdout)
+    from ai_log_reader import capture_detail_gates
+    pairs=[]
+    for item in json.loads(linked.stdout):
+        q=item['inputCaptureQueueEvidence']
+        io=item['inputCaptureLogFailureEvidence']
+        item['exportOperation']=dict(writerPid=q['writerPid'],writerProcessCreation100ns=q['writerProcessCreation100ns'],
+                                     startedTickMs=str(io['snapshotTickMs']))
+        pairs.append(capture_detail_gates(q,item)['queueFileResetV1'])
+    motion_checks['queueFileReset']=(
+        all(left['queueTick']<right['ioTick'] for left,right in zip(pairs,pairs[1:])) and
+        [p['state'] for p in pairs]==['same-reset','later-queue-reset','same-reset','same-reset']
+        and [p['fileQueueOrdinal'] for p in pairs]==[1,1,3,4]
+        and [p['fileAttempts'] for p in pairs]==[1,1,2,3]
+        and [p['fileFailures'] for p in pairs]==[0,0,1,1]
+        and [p['lastFileOk'] for p in pairs]==[True,True,False,True])
+    detached_dir=run/'queue-reset-drain'
+    detached_dir.mkdir()
+    overlap=subprocess.run([str(exe),'--neptune','queue-reset-drain'],cwd=detached_dir,
+                           capture_output=True,timeout=15,check=True)
+    (detached_dir/'snapshots.json').write_bytes(overlap.stdout)
+    idle,blocked,retired,again=json.loads(overlap.stdout)
+    motion_checks['queueResetDrain']=(
+        idle['resetDrainV1']==dict(resetsWithActive=0,lastResetActive=0,lastResetStarted=0)
+        and blocked['resetDrainV1']==retired['resetDrainV1']==dict(resetsWithActive=1,lastResetActive=1,lastResetStarted=1)
+        and again['resetDrainV1']==dict(resetsWithActive=1,lastResetActive=0,lastResetStarted=1)
+        and [v['activeDrainBatches'] for v in (idle,blocked,retired,again)]==[0,1,0,0]
+        and [v['queueStartupResetV1']['resets'] for v in (idle,blocked,retired,again)]==[1,2,2,3]
+        and blocked['queuedRows']==0 and blocked['queueStartupResetV1']['queuedRowsRemoved']==1)
+    from ai_log_reader import capture_queue_progress
+    reset_seen={}
+    intervals=[]
+    for n,snap in enumerate((idle,blocked,retired,again),1):
+        progress,updates=capture_queue_progress(snap,n,(snap['writerPid'],snap['writerProcessCreation100ns']),reset_seen)
+        reset_seen.update(updates)
+        intervals.append(progress.get('resetDrainIntervalV1',{}))
+    (detached_dir/'intervals.json').write_text(json.dumps(intervals,indent=2),encoding='utf8')
+    motion_checks['resetDrainIntervals']=(
+        [item.get('comparison') for item in intervals]==['initial','later','later','later']
+        and [item['delta']['resetsWithActive'] for item in intervals[1:]]==[1,0,0]
+        and [item['delta']['batchesRetired'] for item in intervals[1:]]==[0,1,0]
+        and intervals[2]['priorStillActiveMax']==0)
+    reset_dir=run/'deck-reset-order'
+    reset_dir.mkdir()
+    reset_probe=subprocess.run([str(exe),'--neptune','deck-reset-order'],cwd=reset_dir,
+                               capture_output=True,timeout=15,check=True)
+    (reset_dir/'snapshots.json').write_bytes(reset_probe.stdout)
+    initial,blocked_reset,moved_reset,new_append=json.loads(reset_probe.stdout)
+    motion_checks['deckResetOrder']=(
+        'deckResetOrderV1' not in initial and blocked_reset['restartV1']['state']=='open-failed'
+        and moved_reset['restartV1']['state']=='moved-to-previous'
+        and all(s['deckResetOrderV1']==dict(resetTickMs=s['restartV1']['tickMs'],
+                    appendBeforeReset=True,rotationBeforeReset=True) for s in (blocked_reset,moved_reset))
+        and new_append['deckResetOrderV1']==dict(moved_reset['deckResetOrderV1'],appendBeforeReset=False)
+        and new_append['lastDeckAppendFailureV1']['busTick']==3
+        and all(s['lastRotationDeckSampleV1']['busTick']==2 for s in (initial,blocked_reset,moved_reset,new_append))
+        and (reset_dir/'before.jsonl').read_bytes()==(reset_dir/'input-capture.jsonl.prev').read_bytes())
+    fence_dir=run/'deck-clear-fence'
+    fence_dir.mkdir()
+    fence=subprocess.run([str(exe),'--neptune','deck-clear-fence'],cwd=fence_dir,
+                         capture_output=True,timeout=15,check=True)
+    (fence_dir/'snapshots.json').write_bytes(fence.stdout)
+    first,second,partial,recovered,cleared,fresh,denied,new_fault=json.loads(fence.stdout)
+    rot_key='lastRotationDeckSampleV1'
+    app_key='lastDeckAppendFailureV1'
+    motion_checks['deckClearFence']=(
+        [r[rot_key]['busTick'] for r in (first,second,partial,recovered)]==[2,3,3,3] and
+        all(r[app_key]['busTick']==1 for r in (first,second,partial,recovered)) and
+        second['rotationRetryV1']['sharingFailures']==second['rotationRetryV1']['failedAttempts']==2 and
+        partial['maintenanceV1']['lastClear']['queueBoundaryApplied'] is False and
+        recovered['rotationV1']['replaced']==1 and recovered['rotationV1']['lastAttemptFailed'] is False and
+        cleared['maintenanceV1']['lastClear']['queueBoundaryApplied'] is True and
+        cleared['rotationV1']==recovered['rotationV1'] and cleared['rotationRetryV1']==recovered['rotationRetryV1'] and
+        cleared['failureObservations']==1 and fresh['failureObservations']==2 and
+        rot_key not in cleared and app_key not in cleared and 'deckClearBoundaryV1' not in partial and
+        cleared['deckClearBoundaryV1']==dict(startTickMs=cleared['maintenanceV1']['lastClear']['tickMs'],
+                                           rotationFailureBeforeClear=True) and
+        rot_key not in fresh and fresh[app_key]['busTick']==5 and
+        all(s['deckClearObservationV1']==1 for s in (cleared,fresh,denied,new_fault)) and
+        cleared['deckClearBoundaryV1']==fresh['deckClearBoundaryV1']==denied['deckClearBoundaryV1'] and
+        denied['maintenanceV1']['lastClear']['queueBoundaryApplied'] is False and
+        new_fault[rot_key]['busTick']==6 and new_fault['rotationRetryV1']['failedAttempts']==1 and
+        new_fault['deckClearBoundaryV1']==dict(cleared['deckClearBoundaryV1'],rotationFailureBeforeClear=False))
+    rotation_dir=run/'deck-rotation-retention'
+    rotation_dir.mkdir()
+    rot=subprocess.run([str(exe),'--neptune','deck-rotation-retention'],cwd=rotation_dir,
+                       capture_output=True,timeout=15,check=True)
+    (rotation_dir/'snapshots.json').write_bytes(rot.stdout)
+    from verify_log_decision_summary import verify_neptune_streams
+    from steamdeck_field_fixture import capture_io_evidence
+    from route_log_field_returns import intake_receipt
+    blocked,retried=json.loads(rot.stdout)
+    field='lastRotationDeckSampleV1'
+    retained=(rotation_dir/'blocked.jsonl').read_bytes()
+    previous=(rotation_dir/'input-capture.jsonl.prev').read_bytes()
+    active=(rotation_dir/'input-capture.jsonl').read_bytes()
+    rotation_ok=(retained==previous and blocked[field]==retried[field] and
+        blocked['deckRotationBatchV1']==retried['deckRotationBatchV1']==[1,0,0] and
+        blocked['rotationV1']['lastFailure']['win32Error']==32 and
+        blocked['rotationV1']['lastAttemptFailed'] and not retried['rotationV1']['lastAttemptFailed']
+        and retried['rotationV1']['replaced']==1 and retried['failureObservations']==0 and
+        json.loads(active)['busTick']==2**53+2)
+    for tag,io,files,expected in (
+            ('blocked',blocked,{'input-capture.jsonl':retained},'input-capture.jsonl'),
+            ('retried',retried,{'input-capture.jsonl':active,'input-capture.jsonl.prev':previous},'input-capture.jsonl.prev')):
+        pid=io['writerPid']
+        end=io['snapshotTickMs']
+        op=dict(schema=1,writerPid=pid,writerProcessCreation100ns=io['writerProcessCreation100ns'],
+                id=f'{pid}-{end}-1',startedTickMs=str(end),ordinal='1',
+                scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        doc=dict(schemaVersion=1,files=[],evidenceScope='discovery-before-snapshot-not-packed-byte-proof',
+                 exportOperation=op,inputCaptureLogFailureEvidence=io)
+        path=rotation_dir/(tag+'.zip')
+        with zipfile.ZipFile(path,'x',compression=zipfile.ZIP_DEFLATED) as z:
+            z.writestr('YeManCC-export-manifest.txt',f'processId={pid}\nexportOperation={json.dumps(op)}\n')
+            z.writestr('log-export-availability.json',json.dumps(doc))
+            for name,data in files.items():
+                z.writestr(name,data)
+        ar=audit_zip(path,{'baseEvents':[]})
+        verified=verify_neptune_streams(dict(archives=[ar],neptuneStreamReplayVersion=3),[path])
+        view=verified['captureIoByArchiveV1'][ar['zipSha256']]
+        result=view['deckSampleRetentionV1'][field]
+        ref=result['members'][expected]['first']
+        line=files[expected][ref['byteOffset']:][:ref['byteLength']]
+        rotation_ok &= (verified['state']=='verified' and result['state']=='retained' and result['rows']==1
+            and json.loads(line)['busTick']==2**53+1 and ref['rawLineSha256']==hashlib.sha256(line).hexdigest()
+            and capture_io_evidence(doc,(pid,op['writerProcessCreation100ns']),op)[field]==view[field]==intake_receipt(path)[field])
+        (rotation_dir/(tag+'-view.json')).write_text(json.dumps(view,indent=2),encoding='utf8')
+    motion_checks['deckRotationRetention']=rotation_ok
+    fault_dir=run/'deck-append-fault'
+    fault_dir.mkdir()
+    faults=subprocess.run([str(exe),'--neptune','deck-append-fault'],cwd=fault_dir,
+                          capture_output=True,timeout=15,check=True)
+    (fault_dir/'snapshots.json').write_bytes(faults.stdout)
+    snapshots=json.loads(faults.stdout)
+    stages=('stream-open-or-tail','stream-not-ready','stream-write','stream-flush')
+    motion_checks['deckAppendFault']=(len(snapshots)==5 and all(
+        s['lastDeckAppendFailureV1']==dict(s['last'],sampleTick=1,busTick=bus)
+        and s['last']['stage']==stage and s['failureObservations']==i
+        for i,(s,stage,bus) in enumerate(zip(snapshots[:4],stages,(0,1,2,2**53+1)),1))
+        and snapshots[4]['lastDeckAppendFailureV1']==snapshots[3]['lastDeckAppendFailureV1']
+        and snapshots[4]['last']['stage']=='stream-not-ready' and snapshots[4]['failureObservations']==5)
     mouse_result=subprocess.run([str(exe),'--neptune','mouse-observer'],cwd=run,capture_output=True,timeout=15)
     (run/'mouse-observer.stdout').write_bytes(mouse_result.stdout)
     (run/'mouse-observer.stderr').write_bytes(mouse_result.stderr)
@@ -347,6 +624,16 @@ def run_input_capture_writer_identity_case(args):
         z.writestr('YeManCC-export-manifest.txt',f"processId={first['writerPid']}\nexportOperation={json.dumps(seq_op)}\n")
         z.writestr('input-capture.jsonl',active)
         z.writestr('input-capture.jsonl.prev',previous)
+    from steamdeck_field_fixture import read_input as read_deck_input
+    sequence_backlog={}
+    with zipfile.ZipFile(seq_path) as z:
+        read_deck_input(z,(first['writerPid'],first['writerProcessCreation100ns']),30,backlog=sequence_backlog)
+    paths=sequence_backlog['controllerMotionCandidates']['processorEvidenceV1']['byPath']
+    motion_checks['processorAxisRotation']=(
+        paths['processed']['exactAxisStates']=={'matchedWithAxes':1,'noRetainedKey':1} and
+        paths['reused']['exactAxisStates']=={'matchedWithAxes':1} and
+        paths['reused']['exactReadClocks']=={'sameReadAndLogTick':1} and
+        paths['reused']['first']['rawLineSha256']==hashlib.sha256(active.splitlines(keepends=True)[2]).hexdigest())
     seq_audit=audit_zip(seq_path,{'baseEvents':[]})
     seq_summary=verify_neptune_streams(dict(archives=[seq_audit],neptuneStreamReplayVersion=3),[seq_path])
     seq_view=seq_summary['controllerSamplesV1'][seq_audit['zipSha256']]
@@ -467,6 +754,8 @@ def run_input_capture_writer_identity_case(args):
         json.loads(early_lines[1])['deckRefreshReasonV1']=='revision' and
         [r['deckRefreshReasonV1'] for r in evicted_rows if 'deckRefreshReasonV1' in r]==['revision'])
     motion_checks['contextEviction']=(
+        [r.get('firstDeckSampleDropV1') for r in evicted_rows if r['kind']=='sample-queue-drop']
+            ==[[5000,9007199254740993],None] and
         [(r['dropped'],r['contextSlotsDroppedV1'],r['evictionBatchV1']) for r in evicted_rows
          if r['kind']=='sample-queue-drop']==[(3,3,1),(1,0,2)]
         and [r['busTick'] for r in evicted_rows if r.get('deckContextRefreshV1') is True]==[1]
@@ -495,6 +784,12 @@ def run_input_capture_writer_identity_case(args):
     all_views = replay.get('queueWindowsV1',[])
     views = all_views[:4]
     origins = [v['progress']['neptunePackingV1'].get('foldOriginsV1') for v in all_views]
+    intervals=[v['progress'].get('neptuneDrainIntervalV1') for v in all_views]
+    motion_checks['drainIntervals']=(
+        len(intervals)==7 and intervals[0] is None
+        and all(v and v['comparison']=='later' and v['previousOrdinal']==i for i,v in enumerate(intervals[1:],1))
+        and [v['offers'] for v in intervals[1:]]==[0,1,7,0,0,3]
+        and [v['tails'] for v in intervals[1:]]==[0,1,1,0,0,1])
     mixed_rows = [json.loads(line) for line in (windows/'mixed.jsonl').read_bytes().splitlines()]
     motion_checks['mixedOrigins'] = (
         origins == [None,dict(priorTailMin=9,priorTailMax=9,newSlotsMin=0,newSlotsMax=0),
@@ -603,6 +898,41 @@ def run_input_capture_writer_identity_case(args):
              for row in snapshots]==[(2,17),(1,0)]
         and [row.get('neptuneEvictedFoldsV1') for row in snapshots]==[
             dict(drained=0,cleared=0,startupReset=0),dict(drained=17,cleared=0,startupReset=0)])
+    def verify_drain_boundary(interval):
+        boundary=run/f'drain-{interval}'
+        boundary.mkdir()
+        subprocess.run([str(exe),'--neptune',boundary.name],cwd=boundary,timeout=15,check=True)
+        raw=(boundary/'input-capture.jsonl').read_bytes().splitlines(keepends=True)
+        queue=json.loads((boundary/'boundary.json').read_bytes())
+        width=min(interval,16)
+        expected=[min(width,109-i) for i in range(0,109,width)]
+        return (
+            [json.loads(r).get('neptuneCopiesV1',1) for r in raw]==expected
+            and len(set(raw[:109//width]))==1
+            and all(json.loads(r)['neptuneRevSeqV1']==[22,7] for r in raw)
+            and queue['neptunePackingV1']==dict(queuedSlots=len(expected),foldedOffers=109-len(expected))
+            and queue.get('neptuneDrainTailsV1')==[sum(1 for i in range(0,109,interval)
+                if ((min(interval,109-i)-1)%16)+1==copies) for copies in range(1,17)]
+            and queue['drainBatchesStarted']==(109+interval-1)//interval and queue['queuedRows']==0
+            and queue['evictionsTakenByDrains']==0 and not any(queue['drainFailuresV1'].values()))
+    for interval in (1,2,16,109):
+        motion_checks[f'drain{interval}']=verify_drain_boundary(interval)
+    burst=run/'repeat-burst'
+    burst.mkdir()
+    subprocess.run([str(exe),'--neptune','repeat-burst'],cwd=burst,timeout=15,check=True)
+    burst_rows=list(map(json.loads,(burst/'input-capture.jsonl').read_bytes().splitlines()))
+    burst_queue=json.loads((burst/'burst.json').read_bytes())
+    # Verify the exact split at both drains, not just the total offers.
+    expected_burst=[(age,min(16,count-i)) for age,count in
+                    ((0,116),(15,250),(15,255),(31,1),(31,277),(46,1)) for i in range(0,count,16)]
+    motion_checks['burstPacking']=(
+        [(r['sampleAgeMs'],r.get('neptuneCopiesV1',1)) for r in burst_rows]==expected_burst
+        and all(r['kind']=='controller-family-imu' and r['neptuneRevSeqV1']==[22,0]
+                and r['t']==100+r['sampleAgeMs'] and r['capturedAt']==100
+                and json.dumps(r['dps']['y'])=='-0.0' for r in burst_rows)
+        and burst_queue['neptunePackingV1']==dict(queuedSlots=60,foldedOffers=840)
+        and burst_queue['evictionsTakenByDrains']==0 and burst_queue['queuedRows']==0
+        and burst_queue['drainBatchesStarted']==3 and not any(burst_queue['drainFailuresV1'].values()))
     repeated = run/'repeat'
     repeated.mkdir()
     subprocess.run([str(exe), '--neptune', 'repeat'], cwd=repeated, timeout=15, check=True)
@@ -617,6 +947,62 @@ def run_input_capture_writer_identity_case(args):
     gate_dir.mkdir()
     subprocess.run([str(exe),'--neptune','gate-cycle'],cwd=gate_dir,timeout=15,check=True)
     gates=json.loads((gate_dir/'gate-cycle.json').read_bytes())
+    # Real close/replace/reopen files and Native IO receipt. Only the outer
+    # export operation is a fixture; no periodic status member is supplied.
+    from route_log_field_returns import intake_receipt
+    actual_io=json.loads((gate_dir/'detail-physical.json').read_bytes())
+    actual_pid=actual_io['writerPid']
+    cut=str(actual_io['snapshotTickMs'])
+    actual_op=dict(schema=1,id=f'{actual_pid}-{cut}-1',writerPid=actual_pid,
+        writerProcessCreation100ns=actual_io['writerProcessCreation100ns'],startedTickMs=cut,ordinal='1',
+        scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+    physical_zip=run/'detail-physical.zip'
+    with zipfile.ZipFile(physical_zip,'w') as archive:
+        archive.writestr('YeManCC-export-manifest.txt',f'processId={actual_pid}\nexportOperation={json.dumps(actual_op)}\n')
+        archive.writestr('log-export-availability.json',json.dumps(dict(exportOperation=actual_op,
+            inputCaptureLogFailureEvidence=actual_io)))
+        for suffix in ('','.prev'):
+            archive.write(gate_dir/('detail-physical.jsonl'+suffix),'input-capture.jsonl'+suffix)
+    physical_capture=intake_receipt(physical_zip,capture_volume=True)['captureVolumeIntakeV1']
+    physical_view=physical_capture['rotationCarriersV1']
+    active_marker=physical_capture['unrotatedCarriersV1']['byOrdinal']['47']
+    motion_checks['unrotatedCarrierJoin']=(active_marker['state']=='retained'
+        and active_marker['first']['member']=='input-capture.jsonl' and active_marker['laterReplacements']=='none')
+    keys=physical_view['byOrdinal']
+    motion_checks['rotationCarrierJoin']=(physical_view['counts']=={'no-retained-key':1,'retained':1}
+        and keys['45']['state']=='no-retained-key' and keys['45']['laterReplacements']=='at-least-two'
+        and keys['46']['state']=='retained' and keys['46']['laterReplacements']=='one'
+        and keys['46']['first']['member']=='input-capture.jsonl.prev' and '47' not in keys)
+    decisions=json.loads((gate_dir/'detail-decisions.json').read_bytes())
+    motion_checks['detailDecision']=('gyroDetailDecisionV1' not in gates[0] and
+        [q.get('gyroDetailDecisionV1') for q in decisions]==[[1,'build'],[2,'window-closed'],[3,'gate-off']] and
+        all(q['gyroStatusDueV1']==i for i,q in enumerate(decisions,1)) and
+        all(q['gyroDetailDecisionV1']==[2,'window-closed'] for q in gates[1:]))
+    steps=json.loads((gate_dir/'detail-queued.json').read_bytes())
+    motion_checks['detailQueued']=(
+        [q.get('gyroLastDetailQueuedV1') for q in steps]==[None,4,4,4,4,4] and
+        [q['gyroDetailDecisionV1'] for q in steps]==[[4,'build']]*2+[[5,'window-closed']]*4 and
+        [q['queuedRows']-steps[0]['queuedRows'] for q in steps]==[0,1,1,1,1,2] and
+        all('gyroLastDetailQueuedV1' not in q for q in decisions))
+    retained=list(map(json.loads,(gate_dir/'detail-retained.jsonl').read_bytes().splitlines()))
+    drained=json.loads((gate_dir/'detail-drained.json').read_bytes())
+    motion_checks['detailRetained']=([r.get('detailAdmissionV1') for r in retained]==[4,None] and
+        'detailAdmissionV1' not in retained[1] and drained['gyroLastDetailQueuedV1']==4 and
+        drained['queuedRows']==0 and drained['rowsTakenByDrains']==steps[0]['rowsTakenByDrains']+2 and
+        all(r['writerPid']==drained['writerPid'] and r['writerProcessCreation100ns']==drained['writerProcessCreation100ns']
+            for r in retained))
+    attempts=json.loads((gate_dir/'detail-append.json').read_bytes())
+    motion_checks['detailAppend']=(
+        json.loads((gate_dir/'detail-progress.json').read_bytes())==[
+            [4,True,'accepted'],[5,False,'unobserved'],[6,True,'no-path'],
+            [7,True,'stream-open-or-tail'],[8,True,'accepted'],[7,False,'unobserved']] and
+        all('gyroDetailAppendV1' not in q for q in steps) and
+        drained.get('gyroDetailAppendV1')==[4,'accepted'] and
+        [q.get('gyroDetailAppendV1') for q in attempts]==[[6,'no-path'],[7,'stream-open-or-tail'],[8,'accepted']] and
+        [q['gyroLastDetailQueuedV1'] for q in attempts]==[6,7,8] and
+        attempts[-1]['drainFailuresV1']['no-path']==1 and
+        attempts[-1]['drainFailuresV1']['stream-open-or-tail']==1 and
+        json.loads((gate_dir/'recovered-detail.jsonl').read_bytes())['detailAdmissionV1']==8)
     begin,end=json.loads((gate_dir/'virtual-clock.json').read_bytes())
     periodic=[json.loads(line) for line in (gate_dir/'virtual-gamepad-samples.log').read_bytes().splitlines()]
     urgent=json.loads((gate_dir/'virtual-gamepad.log').read_bytes())
@@ -624,11 +1010,22 @@ def run_input_capture_writer_identity_case(args):
         [r['event'] for r in periodic]==['input-capture-tick-cost','input-capture-ui-cost',
                                        'system-xinput-heartbeat','input-idle-window']
         and all(type(r['domainEncodeTickV1']) is int and begin<=r['domainEncodeTickV1']<=end for r in periodic[:3])
+        and [r.get('busWindowV1') for r in periodic]==[9007199254740993,9007199254740993,None,None]
+        and [r.get('windowMs') for r in periodic[:2]]==[1007,1007]
         and periodic[-1]['windowEndTick']==begin and 'domainEncodeTickV1' not in periodic[-1]
         and urgent['ok'] is False and 'domainEncodeTickV1' not in urgent)
     gate_capture=[json.loads(line) for line in (gate_dir/'input-capture.jsonl').read_bytes().splitlines()]
     samples=json.loads((gate_dir/'controller-samples.json').read_bytes())
+    motion_checks['deckBusPower']=(len(samples)==6 and
+        [s.get('controllerMotion',{}).get('busPowerV1') for s in samples]==
+        [9007199254740993]*3+[None,9007199254740993,None] and
+        all(s['controllerMotion']['powerGeneration']==1 for s in samples[:3]) and
+        'powerGeneration' not in samples[4]['controllerMotion'])
     gate_status=[json.loads(line) for line in (gate_dir/'gyro-motion-samples.log').read_bytes().splitlines()]
+    motion_checks['detailDecision'] &= ([row.get('priorDetailDecisionV1') for row in gate_status]==
+        [None,[1,'build']] and 'priorDetailDecisionV1' not in gate_status[0] and
+        'priorDetailProgressV1' not in gate_status[0] and
+        gate_status[1].get('priorDetailProgressV1')==[1,False,'unobserved'])
     gap_dir=run/'gate-divergence'
     gap_dir.mkdir()
     subprocess.run([str(exe),'--neptune','gate-divergence'],cwd=gap_dir,timeout=15,check=True)
@@ -750,12 +1147,63 @@ def run_input_capture_writer_identity_case(args):
             status_rows=list(map(json.loads,(folder/'status-boundary.log').read_bytes().splitlines()))
             omitted=[json.loads(line)['controllerMotion'] for line in (folder/'missing-selections.jsonl').read_bytes().splitlines()]
             from ai_log_reader import NEPTUNE_NO_SNAPSHOT_REASONS
+            motion_checks['deckSampleProcessorPath']=(
+                [s['controllerMotion'].get('processorV1') for s in samples[:3]]==['processed','reused','processed']
+                and all('processorV1' not in s.get('controllerMotion',{}) for s in samples[3:])
+                and all('processorV1' not in m for m in omitted))
+            report_tick,=(r['neptuneMissingBusV1'][0] for r in status_rows
+                          if r.get('neptuneSelectionV1')=='submission-check-rejected')
+            expected_guard=('report-future' if report_tick<123 else
+                            'report-expired' if report_tick-123>50 else 'report-unpublished')
             motion_checks['missingSelection']=(tuple(m['missingSelectionV1'] for m in omitted)==NEPTUNE_NO_SNAPSHOT_REASONS
                 and [m['missingSelectionV1'] for m in omitted]==[r['neptuneSelectionV1'] for r in status_rows if not r['neptuneSampleCurrent']]
                 and all(m['sampleObserved'] is False and 'seqV1' not in m for m in omitted)
+                and [m.get('submissionGuardV1') for m in omitted]==[None]*6+[expected_guard]
+                and [r.get('neptuneSubmissionGuardV1') for r in status_rows if not r['neptuneSampleCurrent']]==[None]*6+[expected_guard]
+                and all('neptuneSubmissionGuardV1' not in r for r in status_rows if r['neptuneSampleCurrent'])
+                and all('submissionGuardV1' not in s.get('controllerMotion',{}) for s in samples)
+                and omitted[-1]['submissionClockV1']==[123,50]
+                and omitted[-1]['rejectedReportV1']==[1,8,22,4294967295]
+                and all('rejectedReportV1' not in m for m in omitted[:-1])
+                and all('rejectedReportV1' not in s.get('controllerMotion',{}) for s in samples)
+                and all('submissionClockV1' not in m for m in omitted[:-1])
+                and all('submissionClockV1' not in s.get('controllerMotion',{}) for s in samples)
                 and all('missingSelectionV1' not in s['controllerMotion'] for s in samples[:4])
                 and samples[4]['controllerMotion']['missingSelectionV1']=='frame-unavailable')
+            motion_checks['zeroReadClockOnly']=(sum('neptuneZeroClockV1' in r for r in status_rows)==1 and
+                all((type(r.get('neptuneZeroClockV1')) is int and r['neptuneZeroClockV1']==1)
+                    if 'neptuneZeroTailV1' in r else 'neptuneZeroClockV1' not in r for r in status_rows)
+                and all('neptuneZeroClockV1' not in m for m in omitted))
+            motion_checks['zeroTailOnly']=([r.get('neptuneZeroBatchV1') for r in status_rows]==[
+                'earlier-motion-invalid' if r['neptuneSelectionV1']=='motion-unobserved' else None for r in status_rows] and
+                sum('neptuneZeroTailV1' in r for r in status_rows)==1 and
+                all((r.get('neptuneZeroTailV1')==[8,22,0,r['neptuneMissingBusV1'][0]]
+                     if r['neptuneSelectionV1']=='motion-unobserved' else 'neptuneZeroTailV1' not in r)
+                    for r in status_rows) and all('neptuneZeroTailV1' not in m for m in omitted))
+            motion_checks['gyroBusPower']=(len(status_rows)==9 and
+                all(r.get('gyroBusPowerV1')==2**53+1 if r['neptuneSampleCurrent'] else
+                    'gyroBusPowerV1' not in r for r in status_rows))
+            motion_checks['periodicPower']=(len(status_rows)==9 and len(omitted)==7 and
+                all('neptuneBusPowerV1' not in r for r in status_rows if r['neptuneSampleCurrent']) and
+                [r.get('neptuneBusPowerV1') for r in status_rows if not r['neptuneSampleCurrent']]==
+                [m.get('busPowerV1') for m in omitted]==[2**53+1]*7)
+            selected_frames=[r['neptuneReceiptV1'].get('detailFrameV1') for r in status_rows if r['neptuneSampleCurrent']]
+            motion_checks['detailElapsed']=(len(status_rows)==9 and
+                [f[1:] if isinstance(f,list) else None for f in selected_frames]==
+                    [[2**53,True,None],[2**53+7,True,99]] and
+                all(0<r['neptuneReceiptV1']['detailFrameV1'][0]<=r['sampleTickMs']
+                    for r in status_rows if r['neptuneSampleCurrent']) and
+                all('neptuneDetailElapsedMsV1' not in r for r in status_rows if r['neptuneSampleCurrent']) and
+                [r['neptuneDetailElapsedMsV1'] for r in status_rows if not r['neptuneSampleCurrent']]==
+                [None,49,50,51,0,-1,99])
             motion_checks['unselectedRead']=(len(status_rows)==9 and
+                [r.get('neptuneDetailWindowV1') for r in status_rows if not r['neptuneSampleCurrent']]
+                    ==[True,False,True,True,False,False,True] and
+                all('neptuneDetailWindowV1' not in r for r in status_rows if r['neptuneSampleCurrent']) and
+                [r['neptuneMissingBusV1'][1] for r in status_rows if not r['neptuneSampleCurrent']]
+                    ==list(range(2**53+1,2**53+8)) and
+                all('neptuneMissingBusV1' not in r if r['neptuneSampleCurrent'] else
+                    0<r['neptuneMissingBusV1'][0]<=r['sampleTickMs'] for r in status_rows) and
                 all((r.get('neptuneNoSampleReadV1')==[1,71,9000] if r['neptuneSelectionV1'] in
                     ('revision-unavailable','motion-unobserved','submission-check-rejected')
                     else 'neptuneNoSampleReadV1' not in r)
@@ -820,6 +1268,8 @@ def run_input_capture_writer_identity_case(args):
     quick=classify_manifest(paired,marker_targets={})['motionIntakeV1']
     joint=verify_neptune_streams(dict(archives=[audit_zip(paired,{'baseEvents':[]})],neptuneStreamReplayVersion=3),[paired])
     clocks=[v['detailGatesV1']['ioQueueClockV1'] for v in (sd,quick,joint['queueWindowsV1'][0])]
+    from route_log_field_returns import intake_receipt
+    starts=intake_receipt(paired)['captureIoSummaryV1']['rotationStartsV1']
     archive = run / 'fixture.zip'
     with zipfile.ZipFile(archive, 'x') as bundle:
         bundle.writestr('YeManCC-export-manifest.txt', f'processId={pid}\nexportOperation={json.dumps(operation)}\n')
@@ -879,6 +1329,9 @@ def run_input_capture_writer_identity_case(args):
                   neptunePendingAtExport=motion_checks['pending'],
                   neptuneRepeatBoundaries=motion_checks['repeat'],
                   neptuneRepeatTiming=motion_checks['repeatTiming'],
+                  neptuneDrainBoundary=all(motion_checks[f'drain{n}'] for n in (1,2,16,109)),
+                  neptuneDrainIntervalsThroughZip=motion_checks['drainIntervals'],
+                  neptuneBurstPacking=motion_checks['burstPacking'],
                   neptunePackedOverflow=motion_checks['packedOverflow'],
                   neptuneFoldTransfer=motion_checks['foldTransfer'],
                   neptuneStartupQueue=motion_checks['startupQueue'],
@@ -921,6 +1374,17 @@ def run_input_capture_writer_identity_case(args):
                   deckContextRotation=motion_checks['contextRotation'],
                   deckContextEarlyDrain=motion_checks['contextEarlyDrain'],
                   validConfigAfterRotation=motion_checks['validConfigAfterRotation'],
+                  resetDrainIntervals=motion_checks['resetDrainIntervals'],
+                  deckClearHistory=motion_checks['deckClearHistory'],
+                  deckFaultHistory=motion_checks['deckFaultHistory'],
+                  deckFaultRows=motion_checks['deckFaultRows'],
+                  deckFaultBatch=motion_checks['deckFaultBatch'],
+                  queueFileReset=motion_checks['queueFileReset'],
+                  queueResetDrain=motion_checks['queueResetDrain'],
+                  deckResetOrder=motion_checks['deckResetOrder'],
+                  deckClearFence=motion_checks['deckClearFence'],
+                  deckRotationRetention=motion_checks['deckRotationRetention'],
+                  deckAppendFault=motion_checks['deckAppendFault'],
                   deckContextEviction=motion_checks['contextEviction'],
                   deckContextDropBoundary=motion_checks['contextDropBoundary'],
                   deckRefreshReason=motion_checks['deckRefreshReason'],
@@ -949,8 +1413,25 @@ def run_input_capture_writer_identity_case(args):
                       and all(s.get('neptuneTailCopiesV1')==0 for s in snapshots)),
                   neptuneRetainedPackedWindow=motion_checks['retainedPackedWindow'],
                   neptuneClearPendingCopies=cleared['beforeFresh'].get('neptuneExtraCopiesDroppedV1')==0,
+                  neptuneZeroReadClockOnly=motion_checks['zeroReadClockOnly'],
+                  neptuneZeroTailOnly=motion_checks['zeroTailOnly'],
                   neptuneNoSampleReadThroughZip=motion_checks['unselectedRead'],
+                  captureRuntimeFlags=(activity['queued']['captureRuntimeV1']==dict(oemOnly=True,ready=False,initRequested=True,stopRequested=False)
+                    and activity['detached']['captureRuntimeV1']==dict(oemOnly=False,ready=True,initRequested=False,stopRequested=False)
+                    and activity['retired']['captureRuntimeV1']==dict(oemOnly=False,ready=True,initRequested=False,stopRequested=True)),
                   neptuneMissingSelectionSample=motion_checks['missingSelection'],
+                  deckBusPower=motion_checks['deckBusPower'],
+                  periodicPower=motion_checks['periodicPower'],
+                  gyroBusPower=motion_checks['gyroBusPower'],
+                  detailElapsed=motion_checks['detailElapsed'],
+                  detailDecision=motion_checks['detailDecision'],
+                  detailQueued=motion_checks['detailQueued'],
+                  detailRetained=motion_checks['detailRetained'],
+                  rotationCarrierJoin=motion_checks['rotationCarrierJoin'],
+                  unrotatedCarrierJoin=motion_checks['unrotatedCarrierJoin'],
+                  detailAppend=motion_checks['detailAppend'],
+                  neptuneSampleProcessorPath=motion_checks['deckSampleProcessorPath'],
+                  neptuneProcessorAxisRotation=motion_checks['processorAxisRotation'],
                   neptuneSelectionThroughZip=motion_checks['selection'],
                   windowSurvivedRotation=window['replaced'] and retained['state']=='receipt-only' and
                     retained['previousComparison']=='missing' and retained['reported']==window['moved']['restartWindowV1']
@@ -983,6 +1464,9 @@ def run_input_capture_writer_identity_case(args):
                     v['writerProcessCreation100ns']==operation['writerProcessCreation100ns'] for v in io_views)
                     and io_views[0]['snapshotTickMs']<=io_views[1]['snapshotTickMs']
                     and io_views[1]['rotationRetryV1']['reported']['successStartTickMs']<=io_views[1]['snapshotTickMs']),
+                  rotationStartsThroughZip=('rotationStartsV1' not in io_views[0]
+                    and starts==io_views[1]['rotationStartsV1']==next(iter(joint['captureIoByArchiveV1'].values()))['rotationStartsV1']
+                    and starts['ticks']==[rotation['recoveredIo']['rotationRetryV1']['successStartTickMs']]),
                   rotationRetryThroughZip=(
                     audited['commonEvidence']['inputCaptureLogFailureEvidence']['rotationRetryV1']['lastFailureToSuccessStartMs']>=1000
                     and audited['commonEvidence']['inputCaptureLogFailureEvidence']['rotationRetryV1']['reported']
@@ -2329,15 +2813,23 @@ struct FixtureOutput:std::ofstream {
     return result.returncode if report['sourceStable'] else 4
 
 
+def fan_gate_interleave(writer):
+    # Deterministic port between the fast check and the real writer lock.
+    lock='std::lock_guard<std::mutex> lock(g_fanLogMtx);'
+    if writer.count(lock)!=1:
+        raise ValueError('Fan writer lock changed')
+    return writer.replace(lock,'fanBeforeLock(); '+lock,1)
+
+
 def coordinator_rewrite_fixture(source: str) -> str:
     """Full original coordinator source read and owned staged-commit ports."""
     common=(ROOT/'tools/fixtures/log_frequency_fan_failure.cpp.in').read_text(encoding='utf-8-sig').split('@@ACTUAL_WRITER@@',1)[0]
     common=common.replace('#include <fstream>','#include <fstream>\n#include <deque>',1)
     common=common.replace('static std::string nativeLifecycleTimestamp','[[maybe_unused]] static std::string nativeLifecycleTimestamp',1)
     template=common+(ROOT/'tools/fixtures/log_frequency_coordinator_rewrite.inc').read_text(encoding='utf-8-sig')
-    writer=extract(source,'static void writeCoordinatorDiagnosticLog(const std::string& event, const json& details) {')
+    writer=extract(source,'static void writeCoordinatorDiagnosticLog(const std::string& event, const json& details,')
     if writer.count('std::ifstream in')!=1 or writer.count('std::ofstream out') not in (0,1):raise ValueError('coordinator source stream port changed')
-    writer=writer.replace('std::ifstream in','CoordinatorInput in',1).replace('std::ofstream out','CoordinatorOutput out',1)
+    writer=fan_gate_interleave(writer).replace('std::ifstream in','CoordinatorInput in',1).replace('std::ofstream out','CoordinatorOutput out',1)
     writer='[[maybe_unused]] '+extract(source,'static void decorateDomainLogWriter(json& line) {')+'\n'+writer
     declaration=extract(source,'enum class CoordinatorRewriteResult {')+';'
     helper=extract(source,'static CoordinatorRewriteResult commitCoordinatorLogRewrite(const std::wstring& path,const std::string& content,const char* event) noexcept {')
@@ -2356,9 +2848,13 @@ def fan_detail_failure_fixture(source: str) -> str:
     common=common.replace('static std::wstring yemancc_data_dir','[[maybe_unused]] static std::wstring yemancc_data_dir',1).replace('static std::string nativeLifecycleTimestamp','[[maybe_unused]] static std::string nativeLifecycleTimestamp',1)
     common=common.replace(' FailureOutput& operator<<(char value){',' FailureOutput& operator<<(const char* value){static_cast<std::ostream&>(*this)<<value;return *this;}'+chr(10)+' FailureOutput& operator<<(char value){',1)
     template=common+(ROOT/'tools/fixtures/log_frequency_fan_detail_failure.inc').read_text(encoding='utf-8-sig')
-    writer=extract(source,'static void writeFanDiagnosticLog(const std::string& event, const json& details) {')
+    writer=extract(source,'static bool writeFanDiagnosticLog(const std::string& event, const json& details,')
+    registration='ipc_on("fanLog.write", '
+    handler=extract(source,registration+'[](const json& a) -> json {')
+    assert template.count('@@DETAIL_HANDLER@@')==1
+    template=template.replace('@@DETAIL_HANDLER@@','static const auto fanWrite='+handler[len(registration):]+';',1)
     if writer.count('std::ofstream f')!=1:raise ValueError('original Fan detail stream port changed')
-    writer=writer.replace('std::ofstream f','FailureOutput f',1)
+    writer=fan_gate_interleave(writer).replace('std::ofstream f','DetailOutput f',1)
     writer='[[maybe_unused]] '+extract(source,'static void decorateDomainLogWriter(json& line) {')+'\n'+writer
     marker='        try {\n            availability["fanDetailLogFailureEvidence"]'
     start=source.index(marker);end=source.index('        try {\n            availability["fanLifecycleLogFailureEvidence"]',start)
@@ -2373,7 +2869,7 @@ def fan_lifecycle_failure_fixture(source: str) -> str:
     template=(ROOT/'tools/fixtures/log_frequency_fan_failure.cpp.in').read_text(encoding='utf-8-sig')
     writer=extract(source,'static void appendFanLifecycleLog(const char* event, json detail) {')
     if writer.count('std::ofstream out;')!=1:raise ValueError('original Fan stream port changed')
-    writer=writer.replace('std::ofstream out;','FailureOutput out;',1)
+    writer=writer.replace('std::ofstream out;','LifecycleOutput out;',1)
     marker='        try {\n            availability["fanLifecycleLogFailureEvidence"]'
     start=source.index(marker);end=source.index('        try {\n            availability["touchHapticSummaryPreparationEvidence"]',start)
     for token,value in (('@@ACTUAL_WRITER@@',writer),('@@ACTUAL_EXPORT@@',source[start:end])):
@@ -2778,8 +3274,21 @@ def run_native_sink_failure_case(args):
         code = code.replace(functions, dependencies + functions, 1)
     if args.native_sink_case=='common-frame-recovery':
         selected=(ROOT/'tools/fixtures/log_frequency_common_frame_recovery.inc').read_text(encoding='utf-8-sig').replace('\r\n','\n')
-        producer=extract(source,'static void inputCaptureCommonFrameEvidence(const json& hostFrame,bool semanticNeutral) noexcept {')
+        producer=extract(source,'static void inputCaptureCommonFrameEvidence(const json& hostFrame,bool semanticNeutral')
         if selected.count('@@PRODUCER@@')!=1:raise ValueError('common frame source fixture token changed')
+        begin=source.index('    bool cadenceSkipped=false;',source.index(producer)+len(producer))
+        call=source[begin:source.index('    virtualUiOutputNote(',begin)]
+        prior=source.index('            // Bind this BUS iteration, not the later periodic status clock.')
+        carry=source[prior:source.index('            if (deckMotionRoute && !controllerMotion) {',prior)]
+        if selected.count('@@QUIET_CALL@@')!=1 or selected.count('@@QUIET_PRIOR@@')!=1:
+            raise ValueError('Deck frame cadence fixture token changed')
+        selected=selected.replace('@@QUIET_CALL@@',call).replace('@@QUIET_PRIOR@@',carry)
+        rate_start=source.index('        const auto buildRateEvidence = [&](bool sample) -> json {')
+        rate_end=source.index('        if (abnormal) {',rate_start)
+        rate=source[rate_start:rate_end]
+        assert rate.count('GetTickCount64();')==1 and rate.count('appendNativeLifecycleLog(')==3
+        assert selected.count('@@BUS_RATE@@')==1
+        selected=selected.replace('@@BUS_RATE@@',rate)
         code=code[:code.index('int wmain(')]+selected.replace('@@PRODUCER@@',producer,1)
     if args.native_sink_case=='quarantine-source':
         selected=(ROOT/'tools/fixtures/log_frequency_quarantine_source_recovery.inc').read_text(encoding='utf-8-sig').replace('\r\n','\n')
@@ -3099,7 +3608,7 @@ using HidHideQuarantineResultLog = ymcc::logging::HidHideQuarantineResultLogStat
         sourcePaths.extend(ROOT/'native'/name for name in (*frame_headers,'log_ai_index.h','log_export_evidence.h'))
     if args.native_sink_case=='common-frame-recovery':
         sourcePaths.extend(ROOT/'native'/name for name in frame_headers)
-        sourcePaths.extend([ROOT/'tools/fixtures/log_frequency_common_frame_recovery.inc',ROOT/'native/log_ai_index.h',ROOT/'native/log_export_evidence.h',ROOT/'native/common_frame_log_scope.h'])
+        sourcePaths.extend([ROOT/'tools/fixtures/log_frequency_common_frame_recovery.inc',ROOT/'native/input_capture_log_evidence.h',ROOT/'native/log_ai_index.h',ROOT/'native/log_export_evidence.h',ROOT/'native/common_frame_log_scope.h'])
     if args.native_sink_case=='quarantine-source':
         sourcePaths.extend(ROOT/'native'/name for name in frame_headers)
         sourcePaths.extend([ROOT/'tools/fixtures/log_frequency_quarantine_source_recovery.inc',ROOT/'native/log_ai_index.h',ROOT/'native/log_export_evidence.h'])
@@ -3403,11 +3912,20 @@ def main() -> int:
             raise ValueError("GPU Windows result is not a passing production transport fixture")
     else:
         gpu_result_bytes = None
-    extra_headers = {name:(ROOT/"native"/name).read_bytes() for name in ("input_capture_log_evidence.h", "log_snapshot_state.h", "virtual_start_protection.h", "rog_fse_experiment_policy.h", "sleep_fact_log_record.h", "log_jsonl_boundary.h", "sleep_steam_recovery.h", "decky_sidebar_diagnostics.h", "model_adaptation_log.h", "virtual_adaptation_evidence.h", "virtual_adaptation_log_native.inc", "model_adaptation_log_native.inc", "../capabilities/HcOneXVendorInputContract.h", "../capabilities/HcOemInputCapabilityBinding.h", "../capabilities/hc-device-catalog.generated.h")}
+    extra_headers = {name:(ROOT/"native"/name).read_bytes() for name in ("input_capture_log_evidence.h", "log_snapshot_state.h", "virtual_start_protection.h", "rog_fse_experiment_policy.h", "sleep_fact_log_record.h", "log_jsonl_boundary.h", "sleep_steam_recovery.h", "sleep_recovery_auto.h", "decky_sidebar_diagnostics.h", "model_adaptation_log.h", "model_adaptation_summary.h", "onex_x2_protocol.h", "virtual_adaptation_evidence.h", "virtual_adaptation_log_native.inc", "model_adaptation_log_native.inc", "../capabilities/HcOneXVendorInputContract.h", "../capabilities/HcOemInputCapabilityBinding.h", "../capabilities/hc-device-catalog.generated.h")}
     source_path = args.source.resolve() if args.source else ROOT / "native/main.cpp"
     source_bytes = source_path.read_bytes()
     source = source_bytes.decode("utf-8-sig").replace("\r\n", "\n")
-    identity_observer = extract(source, "static void hidHideObserveRawInputDevice(HANDLE rawDevice) {")
+    # Bind one known definition, not a forward declaration or the call site.
+    observer_signatures = (
+        "static void hidHideObserveRawInputDevice(HANDLE rawDevice) {",
+        "static void hidHideObserveRawInputDevice(HANDLE rawDevice, const RAWINPUT* packet, UINT receivedBytes, DWORD deckMessageTime) {",
+    )
+    def extract_observer(text):
+        if sum(text.count(sig) for sig in observer_signatures)!=1:
+            raise ValueError("Missing or ambiguous raw input identity observer")
+        return extract(text,next(sig for sig in observer_signatures if sig in text))
+    identity_observer = extract_observer(source)
     header = ROOT / "native/log_frequency_policy.h"
     header_bytes = header.read_bytes()
     (run / "bound-main.cpp").write_bytes(source_bytes)
@@ -3422,6 +3940,8 @@ def main() -> int:
         "static bool nativeLifecycleRecordIsStreaming(const char* event, const json& detail) {",
         "static void appendNativeLifecycleLog(const char* event, const json& observed) {",
         "static void domainLogGateRecord(const char* source, bool enabled) {",
+        "static const char* syncDiagnosticHostFlag(const std::wstring& flag, bool enabled) noexcept {",
+        "static std::atomic<const char*>& inputHostFlagSyncOutcome() noexcept {",
         "static void inputHostCostFlagSync() {",
         "template<class Record>\nstatic auto inputCaptureAppendRecord(Record&& rec, const ymcc::logging::CaptureDrainEvidence::Batch* batch=nullptr) {",
         "static void inputCaptureAppend(const json& rec) {",
@@ -3588,7 +4108,24 @@ static const ymcc::capabilities::oem::InputBinding<OemCatalogRef>& oemUnifiedInp
         return canonical=="HandheldCompanion.Devices.OneXPlayerApex"?OemCatalogRef{kOneXApexKeys,static_cast<int>(std::size(kOneXApexKeys))}:OemCatalogRef{nullptr,0};});
 }
 """
-    prelude += "\n" + oem_constants + catalog_fixture + '\n#include "model_adaptation_log_native.inc"\n'
+    prelude += "\n" + oem_constants + catalog_fixture + r"""
+#include "onex_x2_protocol.h"
+#include "model_adaptation_summary.h"
+#include "model_adaptation_log_native.inc"
+// Offline permission port, not the system power controller.
+static std::atomic<bool> g_exitRequested{false};
+struct PowerWriteAdmissionRejected {};
+struct PowerPolicyWriteScope {
+    explicit PowerPolicyWriteScope(const json& args) {
+        if(args.at("powerScope")!=json::array({7,2,11}) || args.at("powerPublicationRevision")!=13)
+            throw PowerWriteAdmissionRejected{};
+    }
+    bool publicationCurrent() const { return !g_exitRequested.load(); }
+};
+static json fixtureFanPermit(bool enabled) {
+    return {{"enabled",enabled},{"powerScope",json::array({7,2,11})},{"powerPublicationRevision",13}};
+}
+"""
     rog_signature=("static void rogOemKeyParse(const BYTE* data, size_t len, uint64_t actionGeneration,\n"
                    "                           const ymcc::sleeppower::SharedPowerV1& observationPower) {")
     onex_signature=("static void onexBackParse(const BYTE* data, size_t len, uint64_t actionGeneration,\n"
@@ -4044,11 +4581,23 @@ int wmain(int argc, wchar_t** argv) {
     check("blocked-backup-preserves-active-and-new-event", held != INVALID_HANDLE_VALUE && contents.str().find("retained-before") == 0 && contents.str().find("app-exit-ipc") != std::string::npos);
     active.close(); if(held != INVALID_HANDLE_VALUE) CloseHandle(held);
     reset(root, L"fan-toggle");
-    const json enabled = fanToggle({{"enabled", true}});
+    const auto beforeRejected=configWrites;
+    const auto missingPermit=fanToggle({{"enabled",true}});
+    auto stale=fixtureFanPermit(true); stale["powerPublicationRevision"]=12;
+    const auto rejected=fanToggle(stale);
+    g_exitRequested=true;
+    const auto exiting=fanToggle(fixtureFanPermit(true));
+    g_exitRequested=false;
+    check("fan-entry-rejects-exit",exiting.at("reason")=="power-transition");
+    check("fan-entry-rejects-missing-or-stale-permit",
+        missingPermit.at("reason")=="power-transition" && rejected.at("reason")=="power-transition" &&
+        configWrites==beforeRejected && !g_domainLogEnabled[1] && !g_sensorDetailLogging &&
+        !fspath::exists(fspath::path(g_testRoot)/L"input-host-cost-enabled.flag"));
+    const json enabled = fanToggle(fixtureFanPermit(true));
     const auto costFlag = fspath::path(g_testRoot)/L"input-host-cost-enabled.flag";
     check("fan-entry-on-syncs-authoritative-and-derived-gates", enabled["enabled"] == true && g_domainLogEnabled[0] && g_domainLogEnabled[1] && g_sensorDetailLogging && fspath::exists(costFlag));
     appendNativeLifecycleLog("real-stick-frame", {{"partialBatch", true}});
-    fanToggle({{"enabled", false}});
+    fanToggle(fixtureFanPermit(false));
     const auto rowsAfterOff = readRows(L"native-detail.log");
     check("fan-entry-off-flushes-and-closes-detail-stream", rowsAfterOff.size() == 1 && !g_nativeDetailLog.is_open());
     check("fan-entry-off-clears-sensor-detail-and-cost-flag", !g_domainLogEnabled[0] && !g_domainLogEnabled[1] && !g_sensorDetailLogging && !fspath::exists(costFlag));
@@ -4799,7 +5348,7 @@ int wmain(int argc,wchar_t**argv){
                      'const auto nativeDetailLogPath = appDir + L"\\\\native-detail.log";\n        addRotated(nativeDetailLogPath);' in source)
     static_checks = {
         "identity-observation-helper-called-after-selected-update": identity_observer.index("g_hidHidePhysicalIdentity = resolved;") < identity_observer.index("hidHideLogPhysicalIdentityObservation(resolved, resolvedGeneration, changed, generationNotification);"),
-        "identity-observer-stable-during-selftest": extract(current_source, "static void hidHideObserveRawInputDevice(HANDLE rawDevice) {") == identity_observer,
+        "identity-observer-stable-during-selftest": extract_observer(current_source) == identity_observer,
         "identity-detail-off-gates-before-json": extract(source,"static void hidHideLogPhysicalIdentityObservation(").index('if (!changed && (!selectedChanged || !domainLogEnabled("virtual"))) return;') < extract(source,"static void hidHideLogPhysicalIdentityObservation(").index('appendNativeLifecycleLog('),
         "wake-truth-gated-before-json-construction": wake.index('if (!domainLogEnabled("virtual")) return;') < wake.index('appendDomainLog('),
         "mirror-gated-before-string-allocation": mirror.index('if (!domainLogEnabled("gyro") && !domainLogEnabled("virtual")) return;') < mirror.index('std::string name'),
@@ -4816,7 +5365,7 @@ int wmain(int argc,wchar_t**argv){
         "policy-header-stable-during-selftest": header.read_bytes() == header_bytes,
         "screen-off-fast-path-before-wrapper": screen_log.index('ymcc::logging::observationEqual(') < screen_log.index('appendNativeLifecycleLog('),
         "suppressed-writer-skips-deep-copy": functions[7].index("NativeLane::suppressed") < functions[7].index("json detail = *evidence"),
-        "sleep-post-action-read-labels-preserved": all(x in (ROOT/"native/sleep_recovery_auto.h").read_text(encoding="utf-8-sig") for x in ('inspect(gen,"reconcile-postflight")','inspect(gen,"input-postflight")')),
+        "sleep-post-action-read-labels-preserved": postflight_labels_preserved(extra_headers["sleep_recovery_auto.h"].decode("utf-8-sig")),
         "sleep-pre-action-labels-preserved": all(x in inspection_source for x in ('"input-preflight"','"reconcile-preflight"','"native-return-preflight"','"suspend-baseline"')),
     }
     onex_parser=extract(source,onex_signature)

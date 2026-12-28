@@ -4877,7 +4877,52 @@ await test('ordinary core and scheme edits preserve legacy global banks through 
  await ready();
  const {createPerformanceMemoryFixture}=await import('./fixtures/performance_memory_fixture.mjs');
  const seed=m.createBootModeDocument(await b.captureBootModeSnapshot()),rows=[];
- for(const side of ['ac','dc'])for(const edit of ['core','scheme','watts','slider','cap'])for(const shape of ['nested','both']){
+ const {evaluatePerformanceModule,models}=await import('./fixtures/performance_memory_fixture.mjs');
+ const ts=createRequire(import.meta.url)('typescript');
+ function editorFunction(file,name){
+  const script=fs.readFileSync('src/components/'+file+'.vue','utf8').split('</script>')[0].split('<script setup lang="ts">')[1];
+  const ast=ts.createSourceFile(file+'.ts',script,ts.ScriptTarget.Latest,true);
+  return ast.statements.find(s=>ts.isFunctionDeclaration(s)&&s.name?.text===name).getText(ast);
+ }
+ const handlers='export '+editorFunction('BootPerformanceSettings','change')+'\n'+editorFunction('BootModeFields','set');
+ for(const side of ['ac','dc'])for(const enabled of [false,true])for(const mode of m.BOOT_MODE_IDS){
+  const f=createPerformanceMemoryFixture(),doc=structuredClone(seed),scene=mode!=='global';
+  const schedule=structuredClone(f.settings.performanceSchedule);
+  Object.assign(schedule,{configured:!enabled,enabled:!enabled});
+  const controls=schedule.controls;
+  controls[side].mode='auto';
+  Object.assign(controls[side].auto,{bias:60,saving:'none',floatProtection:!enabled});
+  doc.global.performance={schedule};
+  const props={bank:side,module:'performance',scene,storedValue:scene?{}:doc.global.performance};
+  let saved;
+  const editor=evaluatePerformanceModule(handlers,{},{
+   props,side:{value:side},performanceManual:{value:false},powerScheme:{value:'yeman'},
+   data:{value:{controls}},patchContinuousBank:models.patchContinuousBank,
+   emit:(event,value)=>{assert.equal(event,'change');saved=JSON.parse(JSON.stringify(value))},
+  });
+  editor.change({auto:{floatProtection:enabled}});
+  if(scene){
+   assert.deepEqual(saved,{controls:{[side]:{auto:{floatProtection:enabled}}}});
+   doc.scenes[mode].overrides.performance=saved;
+  }else doc.global.performance=saved;
+  doc.bootEnabled=true;doc.boot=mode;
+  const a=await runtimeBundle(out),q=a.ports,key='guard/'+mode+'/'+side+'/'+enabled;
+  q.state.performanceSnapshot=f.schedule.snapshotPerformanceSchedule;
+  q.state.performanceControls=f.schedule.continuousControlsFromSchedule;
+  q.settings.extensions.bootModes=JSON.parse(JSON.stringify(doc));
+  try{
+   await a.boot.restoreSelectedBootMode();
+   const applied=q.settings.performanceSchedule;
+   assert.equal(applied.configured,true,key);
+   assert.equal(applied.enabled,true,key);
+   assert.equal(applied.controls[side].auto.floatProtection===true,enabled,key);
+   assert.equal(applied.controls[side].auto.bias,60,key);
+   const other=side==='ac'?'dc':'ac';
+   assert.deepEqual(structuredClone(applied.controls[other]),controls[other],key);
+   rows.push(key);
+  }finally{a.boot.cancelBootModeLaunches();a.boot.cancelBootModeDeferredMouse()}
+ }
+ for(const side of ['ac','dc'])for(const edit of ['core','scheme','watts','slider','cap','guardOn','guardOff'])for(const shape of ['nested','both']){
   const other=side==='ac'?'dc':'ac',key=side+'/'+edit+'/'+shape;
   const f=createPerformanceMemoryFixture({side:other}),doc=structuredClone(seed);
   const schedule=structuredClone(f.settings.performanceSchedule);
@@ -4886,6 +4931,11 @@ await test('ordinary core and scheme edits preserve legacy global banks through 
   if(edit==='watts'||edit==='cap')schedule.controls[side].tdp=12;
   schedule.controls[other].manual.coreMode='bigOnly';
   schedule.powerSchemes={[side]:'yeman',[other]:'bestperf'};
+  const guard=edit.startsWith('guard');
+  if(guard){
+   schedule.controls[side].mode='auto';
+   schedule.controls[side].auto.floatProtection=edit==='guardOff';
+  }
   const expected=structuredClone(schedule);
   if(edit==='watts'&&side==='dc')schedule.controls[side].tdpValid=false;
   doc.global.performance={schedule};
@@ -4896,15 +4946,22 @@ await test('ordinary core and scheme edits preserve legacy global banks through 
   }
   doc.current='steam';
   doc.scenes.steam.overrides.performance={controls:structuredClone(f.settings.performanceSchedule.controls)};
+  if(guard)delete doc.scenes.steam.overrides.performance.controls[side].auto.floatProtection;
   f.settings.extensions={bootModes:structuredClone(doc)};
   const live=f.settings.performanceSchedule.controls[side];
   live.tdp=16;
+  if(guard){
+   live.mode='auto';
+   live.auto.floatProtection=edit==='guardOff';
+  }
   const current=await f.schedule.getContinuousPerformanceSnapshot('global',side);
   const patch={core:{manual:{coreMode:'littleOnly'}},scheme:{powerScheme:'besteff'},
-   watts:{tdp:16,tdpCeiling:16},slider:{tdp:17},cap:{tdpCeiling:16}}[edit];
+   watts:{tdp:16,tdpCeiling:16},slider:{tdp:17},cap:{tdpCeiling:16},guardOn:{auto:{floatProtection:true}},guardOff:{auto:{floatProtection:false}}}[edit];
   await f.schedule.updateContinuousPerformanceControls(current.identity,patch);
   if(edit==='core')expected.controls[side].manual.coreMode='littleOnly';
   else if(edit==='scheme')expected.powerSchemes[side]='besteff';
+  else if(edit==='guardOn')expected.controls[side].auto.floatProtection=true;
+  else if(edit==='guardOff')expected.controls[side].auto.floatProtection=false;
   else Object.assign(expected.controls[side],patch);
   const saved=structuredClone(f.settings.extensions.bootModes);
   assert.equal(saved.revision,doc.revision+1,key);
@@ -4918,7 +4975,10 @@ await test('ordinary core and scheme edits preserve legacy global banks through 
    try{
     await a.boot.restoreSelectedBootMode();
     const applied=structuredClone(q.settings.performanceSchedule);
-    assert.deepEqual(applied.controls,mode==='steam'?doc.scenes.steam.overrides.performance.controls:expected.controls,key+'/'+mode);
+    const sceneControls=structuredClone(doc.scenes.steam.overrides.performance.controls);
+    // Missing scene leaves follow ordinary changes; explicit off is covered above.
+    if(guard)sceneControls[side].auto.floatProtection=edit==='guardOn';
+    assert.deepEqual(applied.controls,mode==='steam'?sceneControls:expected.controls,key+'/'+mode);
     assert.deepEqual(applied.powerSchemes,expected.powerSchemes,key+'/'+mode);
     rows.push(key+'/'+mode);
    }finally{a.boot.cancelBootModeLaunches();a.boot.cancelBootModeDeferredMouse()}

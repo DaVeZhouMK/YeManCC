@@ -79,12 +79,21 @@ int wmain(int argc,wchar_t**argv){
   const auto targetFile=std::filesystem::path(argv[2]).parent_path()/L"target-witness-cross-process.json";
   auto target=tr::load(targetFile.wstring(),empty().machineBinding);const auto targetExpected=targetWitness();
   const bool targetPass=target.state==tr::LoadState::Valid&&target.record&&encoded(*target.record)==encoded(targetExpected)&&target.record->obligations[0].targetMayExist&&!target.record->obligations[0].acceptedPsPin&&target.record->obligations[0].paths.empty()&&target.record->obligations[0].origin.physicalRoot.empty();
-  if(!targetPass){std::cout<<J({{"pass",false},{"mode","independent-process-target-witness-read"}}).dump()<<"\n";return 1;}
   const auto nativeFile=std::filesystem::path(argv[2]).parent_path()/L"native-owned-set-cross-process.json";
   auto native=tr::load(nativeFile.wstring(),empty().machineBinding);tr::Record nativeExpected;
   const bool nativeBuilt=tr::reserveNativeOwnedSet(empty(),1,nativeOrigin(),nativePaths(2),nativeSetProof,nativeExpected);
   const bool nativePass=nativeBuilt&&native.state==tr::LoadState::Valid&&native.record&&encoded(*native.record)==encoded(nativeExpected)&&native.record->schema==1&&native.record->obligations[0].paths.size()==2;
-  std::cout<<J({{"pass",pass&&nativePass},{"mode","independent-process-read"},{"targetWitnessRoundtrip",targetPass},{"nativeOwnedSetRoundtrip",nativePass},{"obligationCount",r.record?r.record->obligations.size():0},{"historicalOnly",true}}).dump()<<"\n";return pass&&nativePass?0:1;
+  const auto describe=[](const tr::LoadResult& value,bool matched){
+   const char* state=value.state==tr::LoadState::Valid?"valid":value.state==tr::LoadState::Missing?"missing":
+     value.state==tr::LoadState::RetryableIo?"retryable-io":"invalid";
+   return J{{"state",state},{"error",value.win32Error},{"matched",matched}};
+  };
+  const bool complete=pass&&targetPass&&nativePass;
+  std::cout<<J({{"pass",complete},{"mode","independent-process-read"},{"readerPid",GetCurrentProcessId()},
+    {"loads",J::array({describe(r,pass),describe(target,targetPass),describe(native,nativePass)})},
+    {"targetWitnessRoundtrip",targetPass},{"nativeOwnedSetRoundtrip",nativePass},
+    {"obligationCount",r.record?r.record->obligations.size():0},{"historicalOnly",true}}).dump()<<"\n";
+  return complete?0:1;
  }
  if(argc==4&&std::wstring(argv[3])==L"--storm")stormOnly=true;
  else if(argc==5&&std::wstring(argv[3])==L"--case"){const auto w=std::wstring(argv[4]);selectedCase=std::string(w.begin(),w.end());}
@@ -93,6 +102,33 @@ int wmain(int argc,wchar_t**argv){
  run("reserve/single-path-idempotence",[]{auto r=one();auto before=encoded(r);tr::Record c;check(tr::reservePath(r,r.revision,origin(),pathA,proof,c),"reserve duplicate accepted");check(c.revision==r.revision&&encoded(c)==before,"duplicate is idempotent without revision change");auto lower=pathA;for(auto&v:lower)if(v>='A'&&v<='Z')v=char(v-'A'+'a');check(tr::reservePath(r,r.revision,origin(),lower,proof,c),"case variant idempotent");check(c.obligations[0].paths[0].instanceId==pathA,"exact original spelling retained");check(c.obligations[0].paths.size()==1,"no speculative batch tail");});
  run("reserve/prehidden-and-unreached-rejected",[]{auto r=empty();for(const auto&p:std::vector<tr::ReservationProof>{{false,true,true},{true,false,true},{true,true,false}}){auto c=one();const auto sentinel=encoded(c);check(!tr::reservePath(r,r.revision,origin(),pathA,p,c),"missing producer authority rejects");check(encoded(c)==sentinel,"rejection preserves output");}});
  run("origin/immutable-and-conflict",[]{auto r=one();auto sentinel=encoded(r);tr::Record c=r;auto o=origin();++o.epoch;check(!tr::reservePath(r,r.revision,o,pathB,proof,c),"same transaction cannot rewrite tuple");check(encoded(c)==sentinel,"rewrite leaves candidate");check(!tr::reservePath(r,r.revision,origin(2),pathA,proof,c),"different origin cannot claim same path");check(encoded(c)==sentinel,"conflict leaves debt");});
+ run("carry/sd-two-path-owner-change",[]{
+  auto prior=one();prior.machineBinding="windows-machine-guid:fixture";
+  auto& g=prior.obligations.front();g.origin=origin(1,"elite");g.origin.cliWriterProtocol=1;
+  g.paths.front().stage=tr::DispatchStage::HideMayHaveIssued;
+  g.paths.push_back({g.origin.physicalRoot,tr::DispatchStage::HideMayHaveIssued});
+  const auto original=encoded(prior);
+  auto current=prior;current.revision++;
+  auto& next=current.obligations.front();next.origin=origin(2);next.origin.cliWriterProtocol=1;
+  next.paths.front().instanceId[0]='h';
+  auto candidate=empty();const auto sentinel=encoded(candidate);std::string error;
+  check(!tr::mergeForCarry(current,current.revision,prior,candidate,&error)&&
+        error=="cross-origin-path-conflict","persona switch rejects shared paths");
+  check(encoded(candidate)==sentinel&&encoded(prior)==original,"rejection leaves candidate and inherited record untouched");
+  next.paths.pop_back();
+  check(!tr::mergeForCarry(current,current.revision,prior,candidate,&error)&&
+        error=="cross-origin-path-conflict","case-folded child alone still conflicts");
+  next.origin.transactionId=g.origin.transactionId;
+  check(!tr::mergeForCarry(current,current.revision,prior,candidate,&error)&&
+        error=="origin-rewrite-rejected","same token cannot rewrite the owner");
+  next.origin=g.origin;
+  check(tr::mergeForCarry(current,current.revision,prior,candidate)&&
+        candidate.revision==current.revision+1&&candidate.obligations.front().paths.size()==2,
+        "exact owner restores only missing root once");
+  tr::Record again;
+  check(tr::mergeForCarry(candidate,candidate.revision,prior,again)&&encoded(again)==encoded(candidate),
+        "two-path carry is idempotent");
+ });
  run("multiple-origins-and-carry",[]{auto r=one();tr::Record c;check(tr::reservePath(r,r.revision,origin(2,"elite"),pathB,proof,c),"second origin accepted");auto target=empty();tr::Record carried;check(tr::mergeForCarry(target,target.revision,c,carried),"carry exact inherited origins");check(carried.obligations.size()==2,"both obligations retained");check(tr::sameOrigin(carried.obligations[0].origin,origin())&&tr::sameOrigin(carried.obligations[1].origin,origin(2,"elite")),"carry never replaces old owner with current run");auto old=encoded(carried);check(tr::mergeForCarry(carried,carried.revision,c,target),"duplicate carry accepted");check(encoded(target)==old,"duplicate borrow/carry idempotent");c.machineBinding="DIFFERENT";check(!tr::mergeForCarry(carried,carried.revision,c,target),"foreign machine carry rejected");});
  run("dispatch/stage-retains-reservation",[]{auto r=one();tr::Record c;check(tr::markMayHaveIssued(r,r.revision,origin(),pathA,c),"dispatch boundary stage advances");check(c.obligations[0].paths[0].stage==tr::DispatchStage::MayHaveIssued,"stage carries possible effect, not success");tr::Record carried;check(tr::mergeForCarry(r,r.revision,c,carried),"stage upgrades across carry");check(carried.obligations[0].paths[0].stage==tr::DispatchStage::MayHaveIssued,"carry never downgrades possible dispatch");});
  run("dispatch/write-ahead-is-not-a-root-observation",[]{
@@ -125,7 +161,7 @@ int wmain(int argc,wchar_t**argv){
  mutate("owner-pid-overflow",[](J&j){j["obligations"][0]["origin"]["parent"]["pid"]=4294967296ULL;});mutate("owner-negative",[](J&j){j["obligations"][0]["origin"]["host"]["pid"]=-1;});mutate("owner-zero",[](J&j){j["obligations"][0]["origin"]["host"]["pid"]=0;});mutate("creation-overflow",[](J&j){j["obligations"][0]["origin"]["host"]["creationTime"]="18446744073709551616";});mutate("creation-alias",[](J&j){j["obligations"][0]["origin"]["host"]["creationTime"]="0001";});mutate("creation-number",[](J&j){j["obligations"][0]["origin"]["host"]["creationTime"]=17;});
  mutate("unknown-owner-field",[](J&j){j["obligations"][0]["origin"]["host"]["complete"]=true;});mutate("unknown-origin",[](J&j){j["obligations"][0]["origin"]["authority"]=true;});mutate("retired-persona",[](J&j){j["obligations"][0]["origin"]["persona"]="xbox360";});mutate("zero-epoch",[](J&j){j["obligations"][0]["origin"]["epoch"]=0;});
  mutate("empty-machine",[](J&j){j["machineBinding"]="";});mutate("long-machine",[](J&j){j["machineBinding"]=std::string(4097,'x');});mutate("control-machine",[](J&j){j["machineBinding"]="MSI\n";});mutate("unknown-obligation",[](J&j){j["obligations"][0]["claimed"]=true;});mutate("no-duty-group",[](J&j){j["obligations"][0]["paths"]=J::array();});
- for(const auto&bad:std::vector<std::string>{"HID\\VID_1234&PID_5678\\..","HID\\VID_1234&PID_5678\\*","\\\\?\\HID#interface","HID\\VID/PID\\x","HID\\VID\\x:stream","HID\\VID\\\"quoted\"","HID\\VID\\space x",std::string(513,'x')})mutate("illegal-instance-"+std::to_string(bad.size()),[&](J&j){j["obligations"][0]["paths"][0]["instanceId"]=bad;});
+ for(const auto&bad:std::vector<std::string>{"HID\\VID_1234&PID_5678\\..","HID\\VID_1234&PID_5678\\*","\\\\?\\HID#interface","HID\\VID/PID\\x","HID\\VID\\x:stream","HID\\VID\\\"quoted\"","HID\\VID\\space x",std::string(513,'x')})mutate("illegal-instance-"+std::to_string(bad.size())+(bad.find('"')!=std::string::npos?"-quoted":""),[&](J&j){j["obligations"][0]["paths"][0]["instanceId"]=bad;});
  mutate("unknown-stage",[](J&j){j["obligations"][0]["paths"][0]["stage"]="hidden-success";});mutate("duplicate-path",[](J&j){j["obligations"][0]["paths"].push_back(j["obligations"][0]["paths"][0]);});mutate("duplicate-origin",[](J&j){j["obligations"].push_back(j["obligations"][0]);});
  auto nestedDup=baseline;auto at=nestedDup.find("\"transactionId\":");nestedDup.insert(at,"\"transactionId\":\"tx-FAKE\",");reject("duplicate-nested-origin",nestedDup);
  auto escapedDup=baseline;escapedDup.insert(1,"\"schema\\u0056ersion\":1,");reject("duplicate-escaped-key",escapedDup);

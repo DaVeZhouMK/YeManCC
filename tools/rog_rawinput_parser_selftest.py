@@ -259,6 +259,23 @@ def boundary_cases() -> list[dict]:
     fallback["id"] = "generic-retained-8bit-no-caps-fallback"
     fallback["caps"] = []
     cases.append(fallback)
+    # Scaled HidP values are signed LONG, unlike raw usage values. Exercise
+    # negative values and both Y inversions, then change descriptors again.
+    for index, values in enumerate(((-32768, -32768, -68, -1), (32767, 32767, 0, 1))):
+        signed = copy.deepcopy(generic)
+        signed["id"] = f"generic-signed-scaled-{index}"
+        for cap in signed["caps"]:
+            if cap["usage"] != 57:
+                cap.update(bits=16, min=-32768, max=32767)
+        for usage, name, scaled in zip((48, 49, 50, 53), ("sThumbLX", "sThumbLY", "sThumbRX", "sThumbRY"), values):
+            next(v for v in signed["values"] if v["usage"] == usage)["scaled"] = scaled
+            signed["expected"][name] = normalized(scaled, -32768, 32767, usage in (49, 53))
+        cases.append(signed)
+    for count in (16, 17):
+        large = copy.deepcopy(generic)
+        large["id"] = f"generic-capacity-{count}"
+        large["caps"].extend({"usage": 100+i, "min": 0, "max": 255} for i in range(count-len(large["caps"])))
+        cases.append(large)
     return cases
 
 

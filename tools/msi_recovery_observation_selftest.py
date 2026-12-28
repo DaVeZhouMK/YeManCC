@@ -28,7 +28,7 @@ def wrap(rows):
 
 class Observation(unittest.TestCase):
     def test_overlap_and_rotation(self):
-        with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='ymcc-msi-recovery-') as temp:
+        with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='ymcc-msi-recovery-', single_slot=True) as temp:
             paths=[]
             for i in range(2):
                 path=Path(temp)/f'{i}.zip'
@@ -91,7 +91,7 @@ class Observation(unittest.TestCase):
         self.assertNotIn('recentOwnedLabelBeforeResend',r['counts'])
 
     def test_parse_errors_are_accounted(self):
-        with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='ymcc-msi-recovery-') as temp:
+        with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='ymcc-msi-recovery-', single_slot=True) as temp:
             p=Path(temp)/'bad.zip'
             with zipfile.ZipFile(p,'w') as z:z.writestr('native-lifecycle.log','{truncated\n'+json.dumps(base()[0]))
             events,_,issues=audit.collect([p])

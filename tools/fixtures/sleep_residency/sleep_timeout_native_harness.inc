@@ -37,6 +37,8 @@ static bool g_sgRetryInProgress=false,g_sgModernWakeClassified=false,g_sgModernS
 static std::atomic<bool> g_exitRequested{false};
 static bool g_sgNonUserWakeObserved=false;
 [[maybe_unused]] static std::atomic<ULONGLONG> g_sgObservedNonUserWakeFileTime{0};
+[[maybe_unused]] static std::atomic<ULONGLONG> g_sgTimeoutEnabledAfter{0};
+[[maybe_unused]] static std::atomic<ULONGLONG> g_sgDisplayEnabledAfter{0};
 [[maybe_unused]] static std::atomic<ULONGLONG> g_sgResleepEnabledAfter{0};
 static std::mutex g_sgOpMtx;
 static std::mutex g_powerResumeReadyMx;
@@ -73,6 +75,7 @@ static std::uint64_t sourceRevision=0;
 static ULONG acAction=1,dcAction=1;
 static DWORD lastError=0,apiError=ERROR_ACCESS_DENIED;
 static bool privilegeDenied=false;
+static unsigned legacyPortCalls=0;
 static unsigned timerWrites=0,timerKills=0,powerReads=0,capabilityReads=0,apiCalls=0,finishes=0,aborts=0,markerClears=0,boundaryCalls=0,monitorCalls=0;
 static std::map<UINT_PTR,ULONGLONG> timers;
 static std::vector<std::array<BOOLEAN,3>> apiArguments;
@@ -106,7 +109,7 @@ static void sgCompleteSharedWakeClassification(ULONGLONG) {}
 static bool sgResumeClassificationOwned(ULONGLONG) {return false;}
 static bool sgClassifyAgedNonUserWake(ULONGLONG,ULONGLONG,ULONGLONG){throw std::runtime_error("unselected classification owner");}
 static void sgFinishResumeClassification(const char*,ULONGLONG) {throw std::runtime_error("unselected classification owner");}
-static bool sgEntryFailureLifecycleAllowed() {throw std::runtime_error("unselected entry lifecycle");}
+static bool sgEntryFailureLifecycleAllowed() {if(g_powerLifecycle.load()==PowerLifecycle::Resuming)return false; throw std::runtime_error("unselected entry lifecycle");}
 #endif
 // No recovery worker is created by this confirmed506 companion.
 static void sgCancelRetryAdmission(SgRetryKind) {}
@@ -193,7 +196,7 @@ static void sgFinishSleepRetryFailure(const char*,const SgSleepRetryFailureScope
 static void sgAbortSleepIntent(const char* reason, ULONGLONG){++aborts;g_sgRetryInProgress=false;sgSleepTimeoutStop(reason);}
 static std::atomic<bool> g_sensorSuspendCallbackActive{false};
 static void sgRevokeResumeEntryObservation(){}
-static void publishSharedPowerLifecycle(const char*){}
+static void publishSharedPowerLifecycle(const char*,bool=false){}
 static void sgStopSleepRetry(bool=false);
 static void sgCancelEntryFailureRetry(const char*,SgRetryKind=SgRetryKind::EntryFailure,bool=false);
 #ifndef YMCC_SLEEP_LATE_WAKE_ENABLE
@@ -303,10 +306,47 @@ static SgSleepMode sgPowerButtonSleepMode();
 static bool sgKnownIdleDisplayExit(ULONGLONG at) noexcept;
 static bool sgNonUserWakeAccountingDenied(ULONGLONG at) noexcept;
 // The timeout replay has no battery history store.
+// This residency matrix has no enabled hibernate-on-rejection policy.
+static std::atomic<ULONGLONG> g_sgFailureS4Since{0};
+static std::uint64_t sgFailureSupplyRevision(){
+    if(g_sgFailureS4Since.load())throw std::runtime_error("unmodelled S4 supply");
+    return 0;
+}
+static ymcc::sleeprepair::TerminalResult sgFailureAfterRejection(
+    const SgSystemSleepRequestResult&,const ymcc::sleeprepair::TerminalTicket&,
+    std::uint64_t,std::uint64_t,SgRetryKind,const std::function<bool()>&){
+    throw std::runtime_error("unexpected terminal S4 request");
+}
 namespace sleepBatteryHistory {
+static void displayFact(ULONGLONG,ULONGLONG,bool,const char* = nullptr) noexcept {}
+static void terminalReceipt(ULONGLONG,ymcc::sleeprepair::TerminalResult){
+    throw std::runtime_error("unexpected terminal S4 receipt");
+}
 static void outcome(const char*,ULONGLONG) noexcept {}
 static void retry(ULONGLONG,const char*,bool,ULONGLONG=0,ULONGLONG=0) noexcept {}
 }
+static std::atomic<ULONGLONG> g_sgDisplayRetryOrigin{0};
+// No display or power endpoint in this replay. Fail on an unexpected dispatch.
+#ifdef YMCC_SLEEP_LATE_WAKE_ENABLE
+static bool sgButtonDisplaySend(ULONGLONG,bool,ULONGLONG*,ULONGLONG*);
+static std::string g_sgMode="custom";
+static ULONGLONG sgDisplayGeneration=0,sgDisplaySent=0,sgDisplayIntent=0;
+static std::atomic<int> g_sgLastKernel507Reason{-1};
+static struct {void record(ULONGLONG,ULONGLONG,ULONGLONG,ULONGLONG,bool){}} sgDisplayObservation;
+static bool allowFixtureDisplay=false;
+static unsigned displayCalls=0;
+static LRESULT fixtureDisplayOnly(HWND,UINT msg,WPARAM cmd,LPARAM value){
+    if(!allowFixtureDisplay||msg!=WM_SYSCOMMAND||cmd!=SC_MONITORPOWER||value!=2)throw std::runtime_error("wrong display endpoint");
+    ++displayCalls;return 0;
+}
+#else
+static ULONGLONG sgDisplaySent=0;
+static bool sgButtonDisplaySend(ULONGLONG,bool,ULONGLONG*,ULONGLONG*){throw std::runtime_error("unselected display retry");}
+#endif
+#ifdef YMCC_SLEEP_LATE_WAKE_ENABLE
+
+static bool sgEntryFailureWindowEligible(ULONGLONG,bool=false);
+#endif
 #include "production_timeout_bindings.inc"
 #define EvtQuery unselectedEvtQuery
 #define EvtNext unselectedEvtNext
@@ -333,7 +373,16 @@ static void retry(ULONGLONG,const char*,bool,ULONGLONG=0,ULONGLONG=0) noexcept {
 #ifdef YMCC_SLEEP_LATE_WAKE_ENABLE
 #include "production_late_wake_s4_state.inc"
 #include "production_late_wake_s4_veto.inc"
+static std::function<void()> duringDisplayPolicy;
+static SgSleepMode readDisplayPolicy(){
+    if(duringDisplayPolicy)afterPowerRead=duringDisplayPolicy;
+    return sgPowerButtonSleepMode();
+}
+#define sgPowerButtonSleepMode readDisplayPolicy
+#define DefWindowProcW fixtureDisplayOnly
 #include "production_late_wake_bindings.inc"
+#undef DefWindowProcW
+#undef sgPowerButtonSleepMode
 static void fanHostObserveKernelExit(unsigned long long,ULONGLONG,bool=false,std::uint64_t=0,ULONGLONG=0) noexcept {++fanExitCalls;}
 static bool s0WakePublicationNative(ULONGLONG callbackGeneration,ULONGLONG eventFileTime,
                                     std::uint64_t finalNoSleepUs,int reason=1){
@@ -439,11 +488,12 @@ static std::string windowsSession(ULONGLONG span,ULONGLONG slept,const char* sta
 static void originalEntry(ULONGLONG generation=771){sgSleepTimeoutRecordKernel(506,1,epoch,generation);}
 template<class F> static void scenario(const std::string& name,F body){
     reset();const auto before=sleepEvidenceChecks;
+    legacyPortCalls=0;
     try{body();for(const auto& values:apiArguments)check(values==std::array<BOOLEAN,3>{FALSE,FALSE,FALSE},name+": actual shared sender arguments are tripleFALSE");for(const auto& fact:facts)if(fact.first=="sleep-request-route-result")check(fact.second.at("arguments")==json::array({false,false,false})&&fact.second.at("hibernate")==false,name+": final shared route receipt explicitly records tripleFALSE and no hibernate");}
     catch(...){std::cerr<<"TIMEOUT_SCENARIO: "<<name<<'\n';throw;}
     check(unselectedTimeoutSourceCalls==0,name+": confirmed timeout companion did not execute source discovery");
     check(sleepEvidenceChecks>before,name+": selected scenario executed assertions");
-    scenarios.push_back({{"name",name},{"status","passed"},{"checks",sleepEvidenceChecks-before},{"mockSuspendCalls",apiCalls},{"timerWrites",timerWrites},{"powerPlanReads",powerReads},{"sharedBudgetConsumed",g_sgAutomaticSleepBudget.requests()}});
+    scenarios.push_back({{"legacySenderPortCalls",legacyPortCalls},{"name",name},{"status","passed"},{"checks",sleepEvidenceChecks-before},{"mockSuspendCalls",apiCalls},{"timerWrites",timerWrites},{"powerPlanReads",powerReads},{"sharedBudgetConsumed",g_sgAutomaticSleepBudget.requests()}});
 }
 } // namespace sleep_timeout_fixture
 static void sgSleepTimeoutObserveCompleted(const json& evidence,unsigned long long at,unsigned long long generation,int reason) noexcept {sleep_timeout_fixture::sgSleepTimeoutObserveCompleted(evidence,at,generation,reason);}
@@ -535,6 +585,8 @@ static unsigned runTests(){
         sgSleepTimeoutRecordKernel(506,1,epoch-200,771);
         sgSleepTimeoutRecordKernel(506,12,epoch-100,771);
         sgSleepTimeoutRecordKernel(507,5,epoch-50,771);
+        check(!sgProvenDrainContinuation(771,epoch-200,epoch-50,epoch-100),
+            "display idle cannot be a drain continuation");
         check(g_sgKernelCycles.latest().entry.at==epoch-100,"raw diagnostic evidence still includes display idle");
         check(sgLatestKernelControlSuspendEntryFileTime()==epoch-200 && sgKernelControlSuspendEntryCurrent(771,epoch-200),"display and exit cannot replace the confirmed entry");
         check(!sgKernelControlSuspendEntryCurrent(771,epoch-100) && !sgKernelControlSuspendEntryCurrent(772,epoch-200),"wrong timestamp and generation do not admit replay");
@@ -1234,6 +1286,8 @@ static unsigned runTests(){
             "G3E continuing 507 is not a completed exit for the in-flight retry branch");
         at(7220393);const auto laterEntry=fixtureFileTime;
         sgSleepTimeoutRecordKernel(506,55,laterEntry,771);
+        check(!sgProvenDrainContinuation(771,epoch,continuingAt,laterEntry),
+            "adjacent 507/506 alone cannot transfer drain accounting without boot and scenario identities");
         at(7225476);
         const auto noEntry=windowsSession(5083507,0,"false")+
             "<Data Name=\"IsCsSessionInProgressOnExit\">false</Data>";
@@ -1294,17 +1348,42 @@ static unsigned runTests(){
             g_sgInternalSleepRequest.kind==SgRetryKind::None&&aborts<=1,
             "retire both unissued windows without an OS call or duplicate recovery");
     });
-    scenario("entry retry permits a newer physical origin after a prior close",[&]{
+    // Historical sender contract only. The current EntryFailure dispatcher
+    // cannot reach this API. Replay the original typed sender directly so
+    // timeout handoff, accepted markers and last-read vetoes stay testable.
+    // The actual display dispatcher is covered by latewake_cases.inc.
+    const auto replayLegacySender=[]{
+        ++legacyPortCalls;
+        check(sgSleepRetryActive()&&g_sgTask.retryKind==SgRetryKind::EntryFailure&&g_sgRetryDueTick,
+              "legacy replay requires a scheduled entry owner");
+        if(g_sgRetryDueTick>fixtureTick)at(g_sgRetryDueTick-100000);
+        timers.erase(retryTimerId);
+        check(g_sgAutomaticSleepBudget.consume(),"legacy port charges before sender");
+        g_sgRetryDueTick=0;++g_sgTask.retryAttempt;
+        const auto seq=g_sleepPowerDispatch.observedSequence();
+        ymcc::sleeppower::SharedPowerV1 power;
+        (void)ymcc::sleeppower::capturePowerObservation(&readSharedSystemPower,power);
+        sgMarkInternalSleepRequest(SgRetryKind::EntryFailure,seq);
+        constexpr auto mode=ymcc::sleeprequest::Mode::ModernStandby;
+        const auto result=sgRequestSystemSleep(mode,mode,false,&power,currentPowerGeneration(),seq,
+            g_sgLastPowerButtonSleepIntentFileTime.load());
+        const auto& call=result.apiCalls[static_cast<unsigned>(mode)];
+        if(call.called&&call.accepted)return;
+        g_sgInternalSleepRequest={};
+        if(call.called)sgScheduleNextSleepRetry("legacy-port-rejected");
+        else sgFinishSleepRetryFailure("legacy-port-unissued");
+    };
+    scenario("legacy sender port: entry retry permits a newer physical origin after a prior close",[&]{
         startEntryRetry(10);
         const auto original=g_sgLastPowerButtonSleepIntentFileTime.load();
         check(original!=0,"the newer physical origin is present");
         g_sgClosedSleepIntentFileTime=original-1;
-        dispatch();
+        replayLegacySender();
         check(apiCalls==1&&g_sgAutomaticSleepBudget.requests()==1,
             "closing an older intent does not spend or suppress the next physical request");
     });
-    const auto sendAcceptedEntryRetry=[&]{
-        startEntryRetry(10);dispatch();
+    const auto replayAcceptedLegacyEntry=[&]{
+        startEntryRetry(10);replayLegacySender();
         check(apiCalls==1&&g_sgTask.retryAttempt==1&&g_sgAutomaticSleepBudget.requests()==1&&
             !g_sgRetryDueTick&&g_sgInternalSleepRequest.kind==SgRetryKind::EntryFailure,
             "accepted Windows return leaves the real retry in flight without a retry timer");
@@ -1323,7 +1402,7 @@ static unsigned runTests(){
     scenario("first retry accepted during deadline receipt retains its owner",[&]{
         startEntryRetry(239900);
         afterLog=[&](const char* event){
-            if(std::string_view(event)=="sleep-timeout-due")dispatch();
+            if(std::string_view(event)=="sleep-timeout-due")replayLegacySender();
         };
         deadline();
         check(apiCalls==1&&g_sgAutomaticSleepBudget.requests()==1&&!g_sgRetryDueTick,
@@ -1348,7 +1427,7 @@ static unsigned runTests(){
             "old deadline cannot retire or dispatch the next button intent");
     });
     scenario("accepted entry request at the original elapsed deadline",[&]{
-        sendAcceptedEntryRetry();const auto previousClears=markerClears;
+        replayAcceptedLegacyEntry();const auto previousClears=markerClears;
         const auto marker=g_sgInternalSleepRequest.dispatchFileTime;deadline();
         check(apiCalls==1&&g_sgTask.retryAttempt==1&&g_sgAutomaticSleepBudget.requests()==1&&
             g_sgTask.retryKind==SgRetryKind::EntryFailure&&!g_sgRetryDueTick&&markerClears==previousClears&&
@@ -1361,7 +1440,7 @@ static unsigned runTests(){
     });
     scenario("manual wake or newer entry or confirmed sleep vetoes elapsed dispatch after acceptance",[&]{
         for(const int veto:{0,1,2}){
-            reset();sendAcceptedEntryRetry();at(239999);
+            reset();replayAcceptedLegacyEntry();at(239999);
             if(veto==0)wake();
             if(veto==1){++fixtureGeneration;g_sgLatestSleepEntryFileTime=fixtureFileTime;sgSleepTimeoutRecordKernel(506,3,fixtureFileTime,fixtureGeneration);}
             if(veto==2){const auto span=(fixtureFileTime-epoch)/10;completed(windowsSession(span,span-1),fixtureFileTime);}
@@ -1371,7 +1450,7 @@ static unsigned runTests(){
         }
     });
     scenario("public suspend ingress during elapsed logging preserves the accepted entry owner",[&]{
-        sendAcceptedEntryRetry();const auto previousClears=markerClears;
+        replayAcceptedLegacyEntry();const auto previousClears=markerClears;
         const auto markerTime=g_sgInternalSleepRequest.dispatchFileTime;
         ULONGLONG sequence=0;
         afterLog=[&](const char* name){
@@ -1427,21 +1506,21 @@ static unsigned runTests(){
         for(const bool rejected:{false,true}){
             // First send at 239900, synchronous rejection schedules after 240000.
             reset();startEntryRetry(rejected?239400:239900);
-            if(rejected){apiAccepted=false;dispatch();check(apiCalls==1,"original entry request reached Windows and failed");}
+            if(rejected){apiAccepted=false;replayLegacySender();check(apiCalls==1,"original entry request reached Windows and failed");}
             const auto due=g_sgRetryDueTick;const auto writes=timerWrites;
             check(due>100000+240000,"existing retry is due after the original elapsed deadline");
             deadline();check(g_sgRetryDueTick==due&&timerWrites==writes&&apiCalls==static_cast<unsigned>(rejected),
                 "elapsed callback neither advances nor re-registers an already scheduled retry");
-            apiAccepted=true;dispatch();check(apiCalls==1+static_cast<unsigned>(rejected)&&g_sgAutomaticSleepBudget.requests()==apiCalls,
+            apiAccepted=true;if(rejected)replayLegacySender();else dispatch();check(apiCalls==1+static_cast<unsigned>(rejected)&&g_sgAutomaticSleepBudget.requests()==apiCalls,
                 "the retained deadline charges exactly one additional slot");
         }
     });
-    scenario("entry retry rechecks button action after privilege and dispatch log",[&]{
+    scenario("legacy sender port: entry retry rechecks button action after privilege and dispatch log",[&]{
         for(const bool duringPrivilege:{false,true}){
             reset();startEntryRetry(10);
             if(duringPrivilege)afterPrivilege=[]{acAction=2;};
             else afterLog=[](const char* event){if(std::string(event)=="sleep-request-dispatch")acKnown=false;};
-            dispatch();
+            replayLegacySender();
             check(!apiCalls&&!sgSleepRetryActive()&&!g_sgRetryDueTick,
                 "late hibernate or unreadable button action must retire entry retry before Windows call");
         }
@@ -1455,7 +1534,7 @@ static unsigned runTests(){
                 else afterPowerRead=revoke;
             };
             afterLog=[&](const char* event){if(std::string(event)=="sleep-request-dispatch")afterPowerRead=revoke;};
-            dispatch();
+            if(entryRetry)replayLegacySender();else dispatch();
             check(reads==finalSnapshot&&!afterPowerRead&&modern&&capabilitiesKnown,
                 "the real capability changes at the final source snapshot, without a new admission receipt");
             check(!apiCalls&&!sgSleepRetryActive()&&routeAttempt().at("apiCall").is_null(),
@@ -1467,21 +1546,21 @@ static unsigned runTests(){
         startEntryRetry(10);bool delivered=false;
         afterLog=[&](const char* event){if(std::string(event)=="sleep-request-dispatch")
             afterCapabilityRead=[&]{afterCapabilityRead=[&]{delivered=true;wake();};};};
-        dispatch();
+        replayLegacySender();
         check(delivered&&!afterCapabilityRead&&capabilityReads==3,"wake arrives during the post-plan S0 read");
         check(!apiCalls&&!sgSleepRetryActive()&&routeAttempt().at("apiCall").is_null(),
             "manual wake must retain priority without an additional timer");
     });
-    scenario("entry retry keeps same sleep action across AC DC switch",[&]{
-        startEntryRetry(10);afterPrivilege=[]{acLine=0;};dispatch();
+    scenario("legacy sender port: entry retry keeps same sleep action across AC DC switch",[&]{
+        startEntryRetry(10);afterPrivilege=[]{acLine=0;};replayLegacySender();
         check(apiCalls==1,"current applicable sleep action preserves original entry retry");
     });
-    scenario("entry retry rechecks original wake after final button action read",[&]{
+    scenario("legacy sender port: entry retry rechecks original wake after final button action read",[&]{
         startEntryRetry(10);
         afterLog=[](const char* event){if(std::string(event)=="sleep-request-dispatch")afterPowerRead=[]{wake();};};
-        dispatch();check(!apiCalls,"button wake arriving during final action read vetoes send");
+        replayLegacySender();check(!apiCalls,"button wake arriving during final action read vetoes send");
     });
-    scenario("entry retry honors a manual wake during preflight timestamp acquisition",[&]{
+    scenario("legacy sender port: entry retry honors a manual wake during preflight timestamp acquisition",[&]{
         startEntryRetry(10);
         unsigned reads=0;
         const std::function<void()> arrange=[&]{
@@ -1489,7 +1568,7 @@ static unsigned runTests(){
             else afterPowerRead=arrange;
         };
         afterLog=[&](const char* event){if(std::string(event)=="sleep-request-dispatch")afterPowerRead=arrange;};
-        dispatch();
+        replayLegacySender();
         check(reads==6&&!afterFileTimeRead&&g_sgLastPowerButtonWakeEventFileTime==fixtureFileTime,
             "manual wake must arrive during the preflight timestamp read");
         check(!apiCalls&&!sgSleepRetryActive()&&routeAttempt().at("apiCall").is_null(),
@@ -1497,7 +1576,7 @@ static unsigned runTests(){
     });
     scenario("existing retry at attempt limit never forks",[&]{startEntryRetry(10);g_sgTask.retryAttempt=SG_MAX_ENTRY_RETRIES-1;
         while(g_sgAutomaticSleepBudget.requests()<SG_MAX_ENTRY_RETRIES-1)check(g_sgAutomaticSleepBudget.consume(),"prepare remaining slot");
-        dispatch();deadline();sgDispatchSameModeRetry();check(apiCalls==1&&sgSleepRetryActive()&&!g_sgRetryDueTick&&
+        replayLegacySender();deadline();sgDispatchSameModeRetry();check(apiCalls==1&&sgSleepRetryActive()&&!g_sgRetryDueTick&&
             g_sgAutomaticSleepBudget.requests()==SG_MAX_ENTRY_RETRIES&&!g_sgSleepTimeoutWindow.requested,
             "elapsed deadline cannot retire or send over a last accepted call");});
     scenario("rejected shared API uses existing delayed retry budget",[]{arm();deadline();apiAccepted=false;dispatch();check(apiCalls==1&&g_sgAutomaticSleepBudget.requests()==1&&timers.count(retryTimerId),"rejection uses original delayed scheduler");dispatch();dispatch();check(apiCalls==3&&g_sgAutomaticSleepBudget.requests()==3&&!sgSleepRetryActive(),"original three-attempt budget remains bounded");});
@@ -1583,6 +1662,21 @@ static unsigned runTests(){
                 "unchanged classification returns the original timer");
             else check(!g_sgSleepTimeoutWindow.active()&&!timers.count(timeoutTimerId),
                 change==2?"changed suspend serial cannot rearm the old timer":"button wake cannot rearm the old timer");
+        }
+    });
+    scenario("S3 live pair requires two ordered same-generation records",[]{
+        using Observer=ymcc::sleep_residency::ClassicPairObserver;
+        const auto xml=[](int rid,int state){
+            return "<EventRecordID>"+std::to_string(rid)+"</EventRecordID><EventData><Data Name='TargetState'>4</Data><Data Name='EffectiveState'>"+std::to_string(state)+"</Data></EventData>";
+        };
+        for(int v=0;v<9;++v){
+            Observer observer;
+            check(!observer.observe(42,xml(10,v==1?5:4),100,7).rid,"entry alone");
+            if(v==2)observer.observe(506,xml(11,4),101,7);
+            if(v==3)observer.observe(107,"",102,7);
+            const auto start=observer.observe(107,xml(v==4?10:12,v==5?5:4),v==6?99:v==7?0:200,v==8?8:7);
+            check(start.rid==(v==0?10u:0u),"pair identity and effective state");
+            check(!observer.observe(107,xml(13,4),210,7).rid,"no reuse");
         }
     });
     scenario("107 malformed effective state cannot become legacy S4",[]{

@@ -6,9 +6,8 @@ import {createServer} from 'node:http';
 import {createHash} from 'node:crypto';
 const root=process.cwd(), req=createRequire(path.join(root,'package.json'));
 const {build}=req('esbuild'), {parse,compileScript,compileStyle}=req('vue/compiler-sfc');
-const runtime=process.env.YMCC_UI_BROWSER_MODULE_DIR||'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
-const {chromium}=createRequire(path.join(runtime,'_fan-wake-chain.cjs'))('playwright');
-const out=path.resolve(process.env.YMCC_FAN_OBSERVATION_CANCEL_EVIDENCE_DIR||path.join(root,'../../../_scratch/fan-observation-cancel-'+Date.now()));fs.mkdirSync(out,{recursive:true});
+import {withFanBrowser} from './fixtures/fan_browser_output.mjs';
+await withFanBrowser(root,process.env.YMCC_FAN_OBSERVATION_CANCEL_EVIDENCE_DIR,async(out,chromium,executablePath)=>{
 const readyOnly=process.argv.slice(2).length===1&&process.argv[2]==='--merged-ready-only';
 assert.ok(!process.argv[2]||readyOnly,'unknown fan observation selection');
 const fixture=path.join(root,'tools/fan_view_bridge_wake_fixture.ts');
@@ -16,7 +15,7 @@ const mocks={
   '@/bridge/fanHost':`export {fanHostLifecycle,resolveFanEntryAction} from ${JSON.stringify(fixture)};`,
   '@/bridge/topmon':'export const topMonitorData={value:{tempC:55}};',
   '@/bridge/fanFeature':`import ${JSON.stringify(fixture)};export const FAN_FORCE_PREVIEW=false;export function getFanFeatureSettings(){return {configured:true,preset:'balanced',presetCurves:window.__chain.curves,nodes:structuredClone(window.__chain.curves.balanced),motionEnabled:false};}export function getFanPresetCurve(n){return structuredClone(window.__chain.curves[n]);}export async function recordFanHandshake(){}export async function saveFanPresetSelection(name){const nodes=getFanPresetCurve(name);await saveFanCurve(nodes,name);return nodes;}export async function saveFanCurve(){}export function setFanDiagnosticLoggingEnabled(){}export function setFanControlActive(v){window.__chain.lastControlActive=v;}export function setFanNavigationDuty(v){window.__chain.lastNavDuty=v;}export async function setFanMotionEnabled(){}`,
-  '@/bridge/settingsRepository':'export async function readSettingsSection(){return {};}export async function saveSettingsSection(){}',
+  '@/bridge/settingsRepository':'export async function readSettingsSection(){return {};}export async function saveSettingsSection(){}export async function saveFanBootPreference(){throw Error("unexpected boot preference write")}',
 };
 const styles=[];
 const result=await build({stdin:{resolveDir:root,loader:'ts',contents:"import {createApp} from 'vue';import Page from './src/views/FanView.vue';createApp(Page).mount('#app');"},bundle:true,write:false,format:'iife',platform:'browser',alias:{'@':path.join(root,'src')},define:{'process.env.NODE_ENV':'"production"'},plugins:[{name:'real-fan-chain-with-platform-boundaries',setup(b){
@@ -34,14 +33,14 @@ await new Promise(r=>server.listen(0,'127.0.0.1',r));
 
 const errors=[],cases=[];let browser,page;
 try{
- browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
+ browser=await chromium.launch({headless:true,executablePath});
  page=await browser.newPage();page.on('pageerror',e=>errors.push(e.message));
  await page.addInitScript(()=>{const original=window.setInterval.bind(window),clear=window.clearInterval.bind(window),ticks=new Map();window.__fanPageObservationTicks=ticks;window.setInterval=(fn,ms,...args)=>{const id=original(fn,ms,...args);if(ms===5000&&typeof fn==='function')ticks.set(id,()=>fn(...args));return id;};window.clearInterval=id=>{ticks.delete(id);clear(id);};});
- const snapshot=()=>page.evaluate(()=>({pressed:document.querySelector('.fan-toggle').getAttribute('aria-pressed'),text:document.querySelector('.fan-toggle').textContent,disabled:document.querySelector('.fan-toggle').disabled,notice:document.querySelector('.fan-status-banner')?.textContent,globalActive:window.__chain.lastControlActive,writes:window.__chain.boundary.writes,intent:window.__chain.lifecycle.hasControlIntent,recovery:window.__chain.lifecycle.recoveryActive,enables:window.__chain.trace.filter(t=>t.op==='enable').length}));
+ const snapshot=()=>page.evaluate(()=>({pressed:document.querySelector('.fan-toggle [role=switch]').getAttribute('aria-checked'),text:document.querySelector('.fan-toggle [role=switch]').title,disabled:document.querySelector('.fan-toggle [role=switch]').disabled,notice:document.querySelector('.fan-status-banner')?.textContent,globalActive:window.__chain.lastControlActive,writes:window.__chain.boundary.writes,intent:window.__chain.lifecycle.hasControlIntent,recovery:window.__chain.lifecycle.recoveryActive,enables:window.__chain.trace.filter(t=>t.op==='enable').length}));
  if(!readyOnly)for(const shape of ['error','not-ready'])for(const action of ['new-manual','new-bridge-curve','off','hide']){
-  await page.goto('http://127.0.0.1:'+server.address().port+'/?family=ROGAlly&cold=1');await page.waitForSelector('.fan-toggle');
+  await page.goto('http://127.0.0.1:'+server.address().port+'/?family=ROGAlly&cold=1');await page.waitForSelector('.fan-toggle [role=switch]');
   await page.evaluate(()=>{const f=window.__chain;f.setNative(6,'ready');f.lifecycle.setPowerGeneration(6);f.lifecycle.observePowerBoundary('resume-ready',6);});
-  await page.locator('.fan-toggle').click();await page.waitForFunction(()=>document.querySelector('.fan-toggle').getAttribute('aria-pressed')==='true'&&!document.querySelector('.fan-toggle').disabled,null,{timeout:7000});
+  await page.locator('.fan-toggle [role=switch]').click();await page.waitForFunction(()=>document.querySelector('.fan-toggle [role=switch]').getAttribute('aria-checked')==='true'&&!document.querySelector('.fan-toggle [role=switch]').disabled,null,{timeout:7000});
   await page.evaluate(shape=>{
    const f=window.__chain,original=f.boundary.getState.bind(f.boundary),readPower=f.lifecycle.readNativePowerState.bind(f.lifecycle);let read=true,native=true;
    const test=window.__observationCancel={entered:false,release:null};
@@ -51,7 +50,7 @@ try{
   },shape);
   await page.waitForFunction(()=>window.__observationCancel.entered);
   if(action==='new-manual'){
-   await page.locator('.fan-toggle').click();await page.waitForFunction(()=>document.querySelector('.fan-toggle').getAttribute('aria-pressed')==='true',null,{timeout:7000});
+   await page.locator('.fan-toggle [role=switch]').click();await page.waitForFunction(()=>document.querySelector('.fan-toggle [role=switch]').getAttribute('aria-checked')==='true',null,{timeout:7000});
   }else if(action==='new-bridge-curve'){
    await page.evaluate(async()=>window.__chain.lifecycle.apply(window.__chain.curves.aggressive));
   }else if(action==='off'){
@@ -69,9 +68,9 @@ try{
   cases.push({shape,action,ok,error,before,after});
  }
  {
-  await page.goto('http://127.0.0.1:'+server.address().port+'/?family=GPDWin5&cold=1');await page.waitForSelector('.fan-toggle');
+  await page.goto('http://127.0.0.1:'+server.address().port+'/?family=GPDWin5&cold=1');await page.waitForSelector('.fan-toggle [role=switch]');
   await page.evaluate(()=>{const f=window.__chain;f.setNative(6,'ready');f.lifecycle.setPowerGeneration(6);f.lifecycle.observePowerBoundary('resume-ready',6);});
-  await page.locator('.fan-toggle').click();await page.waitForFunction(()=>document.querySelector('.fan-toggle').getAttribute('aria-pressed')==='true'&&!document.querySelector('.fan-toggle').disabled,null,{timeout:7000});
+  await page.locator('.fan-toggle [role=switch]').click();await page.waitForFunction(()=>document.querySelector('.fan-toggle [role=switch]').getAttribute('aria-checked')==='true'&&!document.querySelector('.fan-toggle [role=switch]').disabled,null,{timeout:7000});
   await page.evaluate(()=>{
    const f=window.__chain,original=f.boundary.getState.bind(f.boundary);
    const test=window.__mergedReady={reads:[],release:null};
@@ -91,9 +90,15 @@ try{
   });
    let ok=true,error='',admission,wake,before,after;
   try{
+    // Native Ready starts asynchronous reconciliation; inspect admission
+    // only once the coordinator has published Ready for this generation.
+    await page.waitForFunction(()=>{
+      const s=window.__chain.lifecycle.coordinatorSnapshot;
+      return s.phase==='ready'&&s.powerGeneration===7&&s.wakeReadyGeneration===7&&window.__mergedReady.reads.includes(7);
+    },null,{timeout:1250});
     admission=await page.evaluate(()=>{const {phase,powerGeneration,wakeReadyGeneration}=window.__chain.lifecycle.coordinatorSnapshot;return {phase,powerGeneration,wakeReadyGeneration};});
     assert.deepEqual(admission,{phase:'ready',powerGeneration:7,wakeReadyGeneration:7});
-   await page.waitForFunction(()=>window.__mergedReady.reads.includes(7),null,{timeout:1250});
+   assert(await page.evaluate(()=>window.__mergedReady.reads.includes(7)));
     wake=await page.evaluate(()=>window.__mergedReady.wake);
     before=await snapshot();
    await page.evaluate(()=>window.__mergedReady.release());await page.waitForTimeout(120);
@@ -102,5 +107,6 @@ try{
    cases.push({shape:'merged-ready',action:'retire-old-page-status',ok,error,admission,wake,before,after,reads:await page.evaluate(()=>window.__mergedReady.reads)});
  }
  assert.deepEqual(errors,[]);const result={ok:cases.every(c=>c.ok)&&!errors.length,selection:readyOnly?'merged-ready-only':'default',checks:cases.length,cases,pageErrors:errors,hardwareCalls:0,scope:'actual FanView + actual bridge; held pre-wake/page recovery reads; inert Host and Native; no device or CPU benchmark'};
- fs.writeFileSync(path.join(out,'results.json'),JSON.stringify(result,null,2));console.log(JSON.stringify({ok:result.ok,checks:result.checks,failed:cases.filter(c=>!c.ok).map(c=>c.shape+'/'+c.action+': '+c.error),evidenceRoot:out}));if(!result.ok)process.exitCode=1;
+ if(out)fs.writeFileSync(path.join(out,'results.json'),JSON.stringify(result,null,2));console.log(JSON.stringify({ok:result.ok,checks:result.checks,failed:cases.filter(c=>!c.ok).map(c=>c.shape+'/'+c.action+': '+c.error),evidenceRoot:out}));if(!result.ok)process.exitCode=1;
 }finally{if(browser)await browser.close();await new Promise(r=>server.close(r));}
+});

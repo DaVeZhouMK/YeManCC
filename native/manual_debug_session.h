@@ -15,6 +15,7 @@
 #include <vector>
 #include <json.hpp>
 
+#include "manual_debug_sleep_channel.h"
 namespace ymcc::manualdebug {
 using Json = nlohmann::json;
 struct Handle {
@@ -130,6 +131,7 @@ struct Session {
     Handle cancel{CreateEventW(nullptr,TRUE,FALSE,nullptr)},io{CreateEventW(nullptr,TRUE,FALSE,nullptr)},pipe;
     DWORD sessionId=0;
     std::string key;
+    std::shared_ptr<SleepStudyChannel> study; // installed only by a separate local grant
     std::mutex inbox;
     std::string lastMessage,reply;
     std::atomic<unsigned long> count{0};
@@ -207,7 +209,14 @@ struct Session {
             if(scope.logs)result["logs"]=logNames;
             return result;
         }
-        if(cmd=="wake"||cmd=="cancelwake"||cmd=="sleepcheck")return wakeRequest(req);
+        if(cmd=="wake"||cmd=="cancelwake"||cmd=="sleepcheck"||
+           cmd=="wake.ac"||cmd=="cancelwake.bound"||cmd=="sleepcheck.bound")return wakeRequest(req);
+        if(cmd=="study.read"||cmd=="study.set"||cmd=="study.restore"){
+            auto channel=std::atomic_load(&study);
+            if(!channel||!live())return error("denied");
+            try{return channel->request(req);}
+            catch(...){return error("study-conflict");}
+        }
         if(cmd=="log"&&scope.logs)return readLog(root,req);
         if(cmd=="message"&&scope.messages){
             std::lock_guard<std::mutex> guard(inbox);
@@ -242,6 +251,7 @@ struct Session {
             DisconnectNamedPipe(pipe.h);
         }
         stop();
+        std::atomic_exchange(&study,std::shared_ptr<SleepStudyChannel>{});
         releaseDebugWake();
     }
 };

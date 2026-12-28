@@ -35,6 +35,15 @@ struct FailureOutput:std::ofstream {
  FailureOutput& operator<<(char value){static_cast<std::ostream&>(*this)<<value;return *this;}
  ~FailureOutput(){exceptions(std::ios::goodbit);if(attached)static_cast<std::ostream&>(*this).rdbuf(buffer.original);}
 };
+struct LifecycleOutput:FailureOutput {
+ inline static int closeCalls=0,closeFault=0;
+ void close(){
+  ++closeCalls;
+  std::ofstream::close();
+  if(closeFault==1)setstate(std::ios::failbit);
+  if(closeFault==2)throw std::runtime_error("owned-close");
+ }
+};
 @@ACTUAL_WRITER@@
 static void exportFailureAvailability(json& availability){
 @@ACTUAL_EXPORT@@
@@ -70,7 +79,14 @@ int wmain(int argc,wchar_t** argv){try{
  check(count(Evidence::flushFailure)==1,"original-flush-false-after-accepted-write-retained");
  outputFault=OutputFault::flushException;appendFanLifecycleLog("fan-owned-flush-exception",payload);outputFault=OutputFault::none;
  check(count(Evidence::flushException)==1,"original-flush-exception-after-accepted-write-retained");
+ const auto prior=ymcc::logging::fanLifecycleLogFailureEvidence().snapshot();
+ check(LifecycleOutput::closeCalls==1&&prior["closeAfterFlushV1"]==initial["closeAfterFlushV1"],"only-good-flush-reaches-close");
+ LifecycleOutput::closeFault=1;appendFanLifecycleLog("close-failed",payload);
+ LifecycleOutput::closeFault=2;appendFanLifecycleLog("close-threw",payload);
+ LifecycleOutput::closeFault=0;
  const auto failureSnapshot=ymcc::logging::fanLifecycleLogFailureEvidence().snapshot();
+ check(LifecycleOutput::closeCalls==3&&failureSnapshot["closeAfterFlushV1"]==json{{"failed",1},{"threw",1}}&&prior["buckets"]==failureSnapshot["buckets"],"close-failure-and-exception-distinct-no-retry");
+ check(ymcc::logging::fanDetailLogFailureEvidence().snapshot()["closeAfterWriteV1"]==json{{"failed",0},{"threw",0}},"detail-close-independent");
  for(unsigned i=0;i<500;++i)appendFanLifecycleLog("fan-owned-next-original-operation",payload);
  check(ymcc::logging::fanLifecycleLogFailureEvidence().snapshot()==failureSnapshot,"500-healthy-original-operations-preserved-without-success-accounting");
  check(ymcc::logging::deckyLogFailureEvidence().snapshot()==originalDecky&&ymcc::logging::nativeLogFailureEvidence().snapshot()==originalNative,"fan-counter-storage-is-independent-of-decky-and-native-recovery");

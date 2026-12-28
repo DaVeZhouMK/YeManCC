@@ -299,7 +299,7 @@ def prepare_public_wake_parent(repo,out,prepare_only,route_terminal_case=None):
                     ('takeNext','takeNext','function'),
                 ]]
     mapping += [dict(token='A_'+name,path='native/sleep_recovery_auto.h',name=name,kind='function')
-                for name in ('terminalInteractiveReadCurrentLocked','runQueuedObservation')]
+                for name in ('terminalInteractiveReadCurrentLocked','runQueuedObservation','noteContactPeer')]
     template_path='tools/steam_original_recovery_dual_route_fixture.cpp.in'
     required=list(dict.fromkeys([r['path']for r in mapping]+[template_path,'tools/steam_original_recovery_dual_route_selftest.py','native/sleep_wake_admission.h','tools/ymcc_sim/global/decky-update-recovery/native-launch-noio/native-tools.json','tools/fixtures/recovery_startup_handoff_unsupported.h']))
     terminal_path='tools/steam_original_recovery_dual_route_terminal_cases.inc'

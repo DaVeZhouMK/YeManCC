@@ -25,7 +25,14 @@ internal sealed class MsiCostWindowDiagnostics : IDisposable
         WeakReference<object>? Controller,
         Func<object?, bool, object?>? ReadApprovedSdk, bool AssetVerified)
     {
+        // Producer selection, before the worker reads the flag again. Keep
+        // independent of any payload shedding at the record byte limit.
+        internal bool? PadCaptureGate { get; init; }
         internal object? SteamDeckPadSubmissions { get; init; }
+        internal string PadSelection => string.IsNullOrEmpty(Persona) ? "no-persona" :
+            Persona != "steamdeck" ? "other-persona" :
+            PadCaptureGate == false ? "gate-off" :
+            SteamDeckPadSubmissions is not null ? "captured" : "unknown";
         internal object? GameMotorOutput { get; init; }
     }
 
@@ -54,6 +61,7 @@ internal sealed class MsiCostWindowDiagnostics : IDisposable
     private readonly Action<string, string>? _writeSignalLog;
     internal const int SignalLogRecordMaxBytes = 8192;
     private long _signalOffered, _signalAccepted, _signalRejected, _signalInvalid;
+    private long _costRejectedBeforeSnapshot, _costRejectedAtPost;
     private long _signalWritten, _signalFailed, _signalFlagDisabled;
     private readonly HostCpuCostWindow _cpuWindow = new();
     private RuntimeScope? _previousScope;
@@ -106,8 +114,19 @@ internal sealed class MsiCostWindowDiagnostics : IDisposable
     internal bool LoggingEnabled => Volatile.Read(ref _loggingEnabled) != 0;
     internal long ControllerGeneration => Interlocked.Read(ref _controllerGeneration);
     internal void InvalidateController() => Interlocked.Increment(ref _controllerGeneration);
-    internal bool TryRejectBeforeSnapshot() => _dispatcher.TryRejectBeforeSnapshot();
-    internal bool TryRecord(Window window) => _dispatcher.TryPost(new(window, null));
+    internal bool TryRejectBeforeSnapshot()
+    {
+        if (!_dispatcher.TryRejectBeforeSnapshot()) return false;
+        Interlocked.Increment(ref _costRejectedBeforeSnapshot);
+        return true;
+    }
+
+    internal bool TryRecord(Window window)
+    {
+        if (_dispatcher.TryPost(new(window, null))) return true;
+        Interlocked.Increment(ref _costRejectedAtPost);
+        return false;
+    }
     // Preserve the existing public counter type and JSON member names for consumers.
     internal MsiCostWindowDispatcher<Window>.Counters QueueCounters
     {
@@ -210,13 +229,28 @@ internal sealed class MsiCostWindowDiagnostics : IDisposable
         }
     }
 
-    private static bool ReadFlag(string stateDir)
+    internal static bool ReadFlag(string stateDir)
     {
         try
         {
             var flag = Path.Combine(stateDir, "input-host-cost-enabled.flag");
             if (!File.Exists(flag)) return false;
-            var value = File.ReadAllText(flag).Trim();
+            // Native writes seven bytes. Keep BOM-aware legacy tokens, but
+            // never decode a truncated prefix or block a concurrent disable.
+            const int limit = 4096;
+            using var input = File.Open(flag, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            Span<byte> bytes = stackalloc byte[limit + 1];
+            int count = input.ReadAtLeast(bytes, bytes.Length, throwOnEndOfStream: false);
+            if (count > limit) return false;
+            ReadOnlySpan<byte> raw = bytes[..count];
+            var encoding = Encoding.UTF8;
+            int skip = 0;
+            if (raw.StartsWith(Encoding.UTF8.Preamble)) skip = 3;
+            else if (raw.StartsWith(Encoding.UTF32.Preamble)) { encoding = Encoding.UTF32; skip = 4; }
+            else if (raw.StartsWith(new byte[] { 0, 0, 0xFE, 0xFF })) { encoding = new UTF32Encoding(true, true); skip = 4; }
+            else if (raw.StartsWith(Encoding.Unicode.Preamble)) { encoding = Encoding.Unicode; skip = 2; }
+            else if (raw.StartsWith(Encoding.BigEndianUnicode.Preamble)) { encoding = Encoding.BigEndianUnicode; skip = 2; }
+            var value = encoding.GetString(raw[skip..]).Trim();
             return value.Equals("enabled", StringComparison.OrdinalIgnoreCase) || value == "1";
         }
         catch { return false; }
@@ -426,7 +460,8 @@ internal sealed class MsiCostWindowDiagnostics : IDisposable
             window.Controller is null || window.ReadApprovedSdk is null) return null;
         var currentBefore = window.ControllerGeneration == ControllerGeneration;
         if (!currentBefore || !window.Controller.TryGetTarget(out var controller))
-            return new { state = "omitted", reason = "controller-generation-ended-or-reference-unavailable" };
+            return new { state = "omitted", reason = "controller-generation-ended-or-reference-unavailable",
+                controllerGenerationCurrentBefore = currentBefore };
         var snapshot = window.ReadApprovedSdk(controller, true);
         var currentAfter = window.ControllerGeneration == ControllerGeneration;
         return new
@@ -612,6 +647,7 @@ internal sealed class MsiCostWindowDiagnostics : IDisposable
             threads = runtime.Threads.Length, gcHeapBytes = runtime.HeapBytes,
             gen0 = runtime.Gen0, gen1 = runtime.Gen1, gen2 = runtime.Gen2,
             phase = window.Phase, usbipTransport = observation,
+            padSelectionV1 = window.PadSelection,
             steamDeckPadSubmissions = window.SteamDeckPadSubmissions,
             gameMotorOutput = window.GameMotorOutput,
             logRetention = HostCostLog.Snapshot(),
@@ -642,6 +678,10 @@ internal sealed class MsiCostWindowDiagnostics : IDisposable
                 runtimeObserverNativeThreadId = runtime.ObserverNativeThreadId == 0
                     ? (uint?)null : runtime.ObserverNativeThreadId,
                 // Version 4 encodes the three fixed false observation boundaries in the schema.
+                // Lifetime cost-only subset, sampled separately before the shared queue.
+                // A failed post does not imply full; signal work shares the same slot.
+                costRejectV1 = new[] { Interlocked.Read(ref _costRejectedBeforeSnapshot),
+                                       Interlocked.Read(ref _costRejectedAtPost) },
                 queue = _dispatcher.SnapshotCounters()
             }
         });
@@ -657,6 +697,7 @@ internal sealed class MsiCostWindowDiagnostics : IDisposable
     {
         var originalBytes = line.Length;
         if (originalBytes <= DiagnosticRecordMaxBytes) return line;
+        if (WithoutOptionalCostCounters(line) is { } fitting) return fitting;
         ++_oversizedWindows;
         using var original = JsonDocument.Parse(line);
         // Reuse already captured scalar evidence when the large SDK payloads
@@ -724,6 +765,14 @@ internal sealed class MsiCostWindowDiagnostics : IDisposable
                 int truncatedStrings = 0, invalidScalars = 0;
                 CopyScalars(writer, transport, new[] { "controllerGenerationCurrentBefore",
                     "controllerGenerationCurrentAfter", "omission" }, ref truncatedStrings, ref invalidScalars);
+                // ObserveApprovedSdk returns before taking a snapshot when the
+                // generation is stale or the weak reference is gone. Preserve
+                // only that known reason together with the original pre-read check.
+                if (!transport.TryGetProperty("omission", out _) && !transport.TryGetProperty("snapshot", out _) &&
+                    transport.TryGetProperty("state", out var state) && state.ValueKind == JsonValueKind.String &&
+                    state.ValueEquals("omitted") && transport.TryGetProperty("reason", out var reason) &&
+                    reason.ValueKind == JsonValueKind.String && reason.ValueEquals("controller-generation-ended-or-reference-unavailable"))
+                    writer.WriteString("omission", "controller-generation-ended-or-reference-unavailable");
                 writer.WritePropertyName("snapshot");
                 if (transport.TryGetProperty("snapshot", out var snapshot) && snapshot.ValueKind == JsonValueKind.Object)
                 {
@@ -778,10 +827,51 @@ internal sealed class MsiCostWindowDiagnostics : IDisposable
         }
         if (buffer.Length <= DiagnosticRecordMaxBytes)
             return buffer.ToArray();
+        if (WithoutOptionalCostCounters(buffer.GetBuffer().AsSpan(0, (int)buffer.Length)) is { } reduced)
+            return reduced;
         // Unexpectedly large non-SDK metadata still gets an explicitly partial,
         // bounded identity receipt; it must not silently remove every later window.
         ++_summaryOnlyWindows;
         return SummaryRecord(window, "cost-window-summary", "non-bulk-metadata-over-budget", originalBytes);
+    }
+
+    // Only on near-limit worker rows. Both serializers put the optional
+    // pair before queue. Preserve every other byte, including SDK subtrees
+    // with similarly named properties. Missing counters mean unknown.
+    private static byte[]? WithoutOptionalCostCounters(ReadOnlySpan<byte> line)
+    {
+        // Property name, punctuation and two signed Int64 values fit in 64 bytes.
+        if (line.Length > DiagnosticRecordMaxBytes + 64) return null;
+        var reader = new Utf8JsonReader(line);
+        if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject) return null;
+        while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
+        {
+            if (!reader.ValueTextEquals("msiCostWindowDeferred"u8))
+            {
+                reader.Skip();
+                continue;
+            }
+            if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject) return null;
+            while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
+            {
+                if (!reader.ValueTextEquals("costRejectV1"u8))
+                {
+                    reader.Skip();
+                    continue;
+                }
+                int start = (int)reader.TokenStartIndex;
+                reader.Skip();
+                int end = (int)reader.BytesConsumed;
+                if (end >= line.Length || line[end] != (byte)',' ||
+                    line.Length - (end + 1 - start) > DiagnosticRecordMaxBytes) return null;
+                byte[] result = new byte[line.Length - (end + 1 - start)];
+                line[..start].CopyTo(result);
+                line[(end + 1)..].CopyTo(result.AsSpan(start));
+                return result;
+            }
+            return null;
+        }
+        return null;
     }
 
     // Preserve bounded witnesses from already-captured reports. The writer
@@ -842,6 +932,17 @@ internal sealed class MsiCostWindowDiagnostics : IDisposable
             writer.WriteNumber("SourceTick", sourceTick);
             writer.WriteNumber("SampleSequence", sequence);
             writer.WriteBoolean("NeutralCommand", neutral);
+            // Final scalar of the final summary: retain just the four raw
+            // pad bits, never the other buttons. Reserve all three closing
+            // braces so this optional check cannot displace older evidence.
+            if (report.TryGetProperty("ButtonBits", out var bits) && bits.ValueKind == JsonValueKind.Number &&
+                bits.TryGetUInt64(out var raw))
+            {
+                int pad = (int)((raw >> 17) & 15);
+                int extra = ",\"PadBitsV1\":"u8.Length + (pad < 10 ? 1 : 2) + 3;
+                if (writer.BytesCommitted + writer.BytesPending + extra <= DiagnosticRecordMaxBytes)
+                    writer.WriteNumber("PadBitsV1", pad);
+            }
             writer.WriteEndObject();
         }
         else writer.WriteNullValue();
@@ -904,6 +1005,7 @@ internal sealed class MsiCostWindowDiagnostics : IDisposable
             requestedSequence = window.Sequence, controllerGeneration = window.ControllerGeneration,
             requestedTick = window.CapturedTick, windowMs = window.WindowMs,
             capturedFrames = window.Frames, capturedFramesRejected = window.Rejected,
+            padSelectionV1 = window.PadSelection,
             diagnosticBudget = new
             {
                 schemaVersion = 1, policy = LogBudgetPolicy, state = kind, reason,

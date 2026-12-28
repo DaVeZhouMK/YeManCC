@@ -4,17 +4,24 @@
 param(
     [Parameter(ParameterSetName='Prompt')][Security.SecureString]$PairingCode,
     [Parameter(ParameterSetName='Clipboard',Mandatory)][switch]$FromClipboard,
-    [ValidateSet('status','log','message','wake','cancelwake','sleepcheck')][string]$Action='status',
+    [ValidateSet('status','log','message','wake','cancelwake','sleepcheck','study.read','study.set','study.restore')][string]$Action='status',
     [ValidateRange(30,3600)][int]$Seconds=120,
     [string]$Name,
     [long]$Offset=-1,
     [string]$FileId,
     [uint32]$ServerPid,
+    [string]$StudyGrant,
+    [string]$StudyRevision,
+    [hashtable]$StudyPatch,
+    [switch]$RequireAcOnly,
+    [string]$AlarmId,
     [string]$Text
 )
 $ErrorActionPreference='Stop'
 if ($FromClipboard) {
-    $value=(Get-Clipboard -Raw).Trim()
+    $value=Get-Clipboard -Raw
+    if ([string]::IsNullOrWhiteSpace($value)) { throw 'Use Copy pairing code in YMCC on the same desktop first.' }
+    $value=$value.Trim()
 } else {
     if (!$PairingCode) { $PairingCode=Read-Host 'YMCC pairing code' -AsSecureString }
     $ptr=[Runtime.InteropServices.Marshal]::SecureStringToBSTR($PairingCode)
@@ -53,6 +60,39 @@ if ($target -ceq 'P') {
 }
 $request=@{op=$Action.ToLowerInvariant();key=$token}
 $secret=$token=$null
+if ($Action -in 'study.set','study.restore') {
+    if ($StudyGrant -cnotmatch '^[1-9][0-9]{0,19}$' -or $StudyRevision -cnotmatch '^[1-9][0-9]{0,19}$') {
+        throw 'Study requires grant and revision from study.read'
+    }
+    $request.grant=$StudyGrant
+    $request.revision=$StudyRevision
+} elseif ($StudyGrant -or $StudyRevision) { throw 'Unexpected study binding' }
+if ($Action -eq 'study.set') {
+    if (!$StudyPatch -or !$StudyPatch.Count -or $StudyPatch.Count -gt 6) { throw 'Empty or oversized study patch' }
+    foreach ($k in $StudyPatch.Keys) {
+        $v=$StudyPatch[$k]
+        if ($k -isnot [string]) { throw 'Invalid study field' }
+        if ($k -cin 'pauseGameOnSleep','retryOnEntryFailure','retryOnSleepTimeout','retryOnNonUserWake') {
+            if ($v -isnot [bool]) { throw 'Study field requires boolean' }
+        } elseif ($k -ceq 'mode') {
+            if ($v -isnot [string] -or $v -cnotin 'custom','off') { throw 'Invalid study mode' }
+        } elseif ($k -ceq 'sleepBluetooth') {
+            if ($v -isnot [string] -or $v -cnotin 'temporary','keep','off') { throw 'Invalid study Bluetooth' }
+        } else { throw 'Invalid study field' }
+    }
+    $request.patch=$StudyPatch
+} elseif ($PSBoundParameters.ContainsKey('StudyPatch')) { throw 'Unexpected study patch' }
+if ($RequireAcOnly) {
+    if ($Action -ne 'wake') {throw 'AC-only applies to wake'}
+    $request.op='wake.ac'
+}
+if ($PSBoundParameters.ContainsKey('AlarmId')) {
+    if ($Action -notin 'sleepcheck','cancelwake' -or
+        $AlarmId -cnotmatch '^([1-9][0-9]{0,9}):[1-9][0-9]{17}:[1-9][0-9]{0,19}$' -or
+        $Matches[1] -cne [string]$ServerPid) {throw 'Invalid alarm binding'}
+    $request.op=$Action.ToLowerInvariant()+'.bound'
+    $request.alarmId=$AlarmId
+}
 if ($Action -eq 'wake') { $request.seconds=$Seconds }
 if ($Action -eq 'log') {
     $request.name=$Name

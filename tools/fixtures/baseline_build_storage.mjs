@@ -16,8 +16,36 @@ export function pinMotionProcessorBuild(out,program,debug=false) {
   return pinBuild(out,program,names);
 }
 
+export function pinShortcutBuild(out) {
+  return pinBuild(out,'input-shortcut-real-route.fixture',['input-shortcut-real-route.fixture.obj']);
+}
+
 export function pinInputFrameBuild(out) {
   return pinBuild(out,'fixture',['fixture.obj']);
+}
+
+export function pinReturnProcessBuild(out) {
+  return pinBuild(out,'ProcessIdentityFixture',['fixture.obj']);
+}
+
+export function pinPhysicalPathBuild(out) {
+  return pinBuild(out,'PhysicalPathFixture',['fixture.obj','PhysicalPathFixture.lib','PhysicalPathFixture.exp']);
+}
+
+export function pinPnpAbsenceBuild(out) {
+  return pinBuild(out,'PnpAbsenceFixture',['fixture.obj','PnpAbsenceFixture.lib','PnpAbsenceFixture.exp']);
+}
+
+export function pinReturnSessionBuild(out) {
+  return pinBuild(out,'SessionFixture',['fixture.obj']);
+}
+
+export function pinReturnExportBuild(out) {
+  return pinBuild(out,'ExportFixture',['fixture.obj']);
+}
+
+export function pinReturnRecordBuild(out) {
+  return pinBuild(out,'RecordFixture',['fixture.obj']);
 }
 
 export function pinColdReturnBuild(out) {

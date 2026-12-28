@@ -132,7 +132,7 @@ class OrdinaryExportTransactionTests(unittest.TestCase):
   row=self.terminal();row.update(terminalStage='body-exception-after-archive',bodyReturned=False,ok=True);r=self.view([row])['terminal']['terminal'];self.assertEqual(r['terminalStageState'],'coherent-reported-stage');self.assertTrue(r['reported']['ok']);self.assertFalse(r['reported']['bodyReturned'])
  def test_real_archive_audit_integration(self):
   source=(Path(__file__).resolve().parents[1]/'native/main.cpp').read_text('utf-8-sig')
-  with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='ymcc-export-operation-') as d:
+  with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='ymcc-export-operation-', single_slot=True) as d:
    p=Path(d)/'example.zip'
    with zipfile.ZipFile(p,'w') as z:z.writestr('log-export-availability.json',json.dumps(self.availability()));z.writestr('native-lifecycle.log.1',json.dumps(self.terminal())+'\n')
    r=a.audit_zip(p,a.source_policy(source))
@@ -141,7 +141,7 @@ class OrdinaryExportTransactionTests(unittest.TestCase):
   source=(Path(__file__).resolve().parents[1]/'native/main.cpp').read_text('utf-8-sig')
   current=self.availability();current['exportOperation'].update(id='7012-10458843-2',ordinal='2',startedTickMs='10458843')
   prior=self.terminal();terminal=dict(prior,exportOperation=current['exportOperation'],ok=False)
-  with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='ymcc-export-two-operations-') as d:
+  with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='ymcc-export-two-operations-', single_slot=True) as d:
    p=Path(d)/'example.zip'
    with zipfile.ZipFile(p,'w') as z:
     z.writestr('log-export-availability.json',json.dumps(current));z.writestr('native-lifecycle.log.1',json.dumps(prior)+'\n');z.writestr('native-lifecycle.log',json.dumps(terminal)+'\n')
@@ -518,7 +518,7 @@ class OrdinaryExportTransactionTests(unittest.TestCase):
  def test_duplicate_availability_refused_in_full_archive(self):
   source=(Path(__file__).resolve().parents[1]/'native/main.cpp').read_text('utf-8-sig')
   carrying,_=self.carrying_availability()
-  with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='ymcc-export-duplicate-') as d:
+  with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='ymcc-export-duplicate-', single_slot=True) as d:
    p=Path(d)/'example.zip'
    with warnings.catch_warnings():
     warnings.simplefilter('ignore',UserWarning)
@@ -530,7 +530,7 @@ class OrdinaryExportTransactionTests(unittest.TestCase):
  def cross_view(self, batches, *, capacity=None, manifests=None, basenames=None, snapshots=None):
   collector=a.CrossArchiveExportTerminals()
   if capacity is not None:collector.MAX_OPERATIONS=capacity
-  with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='ymcc-export-cross-archive-') as d:
+  with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='ymcc-export-cross-archive-', single_slot=True) as d:
    audits=[]
    for i,(availability,rows) in enumerate(batches):
     p=Path(d)/(basenames[i] if basenames else f'{i}.zip')
@@ -622,7 +622,7 @@ class OrdinaryExportTransactionTests(unittest.TestCase):
   current=self.cooldown_availability(); original=self.terminal(); intermediate=copy.deepcopy(original)
   intermediate['exportOperation'].update(id='7012-10286843-2',ordinal='2',startedTickMs='10286843')
   intermediate['phaseElapsedMs']['windowsSystemPowerReport']=0
-  with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='ymcc-export-cooldown-origin-') as d:
+  with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='ymcc-export-cooldown-origin-', single_slot=True) as d:
    p=Path(d)/'example.zip'
    with zipfile.ZipFile(p,'w') as z:
     z.writestr('log-export-availability.json',json.dumps(current))

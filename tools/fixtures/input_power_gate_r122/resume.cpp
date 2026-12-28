@@ -102,7 +102,7 @@ static bool inputHostUsesPublicPcWakeHandoff(){return false;} // Host policy has
 static void inputHostRequestWakeRescan(unsigned long long,bool=false){boundary("rescan");}
 static void inputHostQueueSubmitStatsJob(const char*){boundary("stats");}
 static bool projectInputPublications=false;
-static void productionPublishSharedPowerLifecycle(const char*);
+static void productionPublishSharedPowerLifecycle(const char*,bool=false);
 static void publishSharedPowerLifecycle(const char* reason){++publications;boundary("publish",false);if(projectInputPublications)productionPublishSharedPowerLifecycle(reason);}
 static void appendNativeLifecycleLog(const char* name,const json& data){
  const std::string n=name;if(n=="wake-input-chain-snapshot")boundary("snapshot",false);
@@ -270,7 +270,7 @@ static void projectSharedPowerLifecycle(HWND);
 
 namespace ymcc::batterycharge {static void notifySystemPower(){}}
 namespace ymcc::sleeppower::task {[[maybe_unused]] static bool allowed(){return false;}}
-static void notifySharedMediaSleepPower(){}
+static void notifySharedMediaSleepPower(bool){}
 static bool sgOfferStartupResume(const ymcc::sleeppower::SharedPowerV1&){return true;}
 static unsigned gameWakeReadyNotices=0;
 static void sgNotifyParkedWakeGameRecovery(){if(g_inputReady&&g_powerLifecycle.load()==PowerLifecycle::Ready)++gameWakeReadyNotices;}

@@ -172,7 +172,7 @@ static HWND uniquePresentationWindow(DWORD pid) {
 // fresh Valve overview. This spends no native publication or launch rights.
 static const char* refreshCapturedShortcut(DWORD account,DWORD gamePid,ULONGLONG gameBirth,
     DWORD steamPid,ULONGLONG steamBirth,DWORD appid,ULONGLONG power,ULONGLONG epoch,bool steamButton,
-    const std::function<bool()>& held,const auto& process,bool awaitingWake){
+    const std::function<bool()>& held,const auto& process,bool awaitingWake,json& menuTarget){
     namespace sleep=SleepSteamRecovery;
     const auto original=sleep::capturedFor(power);
     // A foreground button can outlive the sleep capture. Only the live
@@ -216,6 +216,30 @@ static const char* refreshCapturedShortcut(DWORD account,DWORD gamePid,ULONGLONG
         {"contactProof",{{"connected",true},
             {"appid",appid},{"pid",gamePid},{"created",std::to_string(gameBirth)},{"power",std::to_string(power)}}}},admit,nullptr,nullptr,current);
     if(!current())return "capture-retired";
+    // Win5: a manual read can land between the loss fallback and the
+    // scheduled automatic read. Only an actual complete, still-stopped
+    // response for the captured game may move the pacing clock.
+    const auto contract=reply.find("rescopeContract");
+    if(contract!=reply.end()&&contract->is_object()){
+        const auto refresh=contract->find("overviewRefresh");
+        if(refresh!=contract->end()&&*refresh=="coalesced")menuTarget["cardOverview"]="coalesced";
+        else if(refresh!=contract->end()&&*refresh=="complete"){
+            menuTarget["cardOverview"]=contract->value("overviewTarget",json{})=="local-11"?"complete-local-11":"complete";
+            const auto contact=reply.find("contactRecovery"),after=reply.find("after");
+            if(!liveOnly&&sleep::flag(reply,"mutated")&&reply.value("reason",json{})=="steam-contact-rescope-not-confirmed"&&
+               contact!=reply.end()&&sleep::flag(*contact,"requested")&&sleep::flag(*contact,"proofAccepted")&&
+               after!=reply.end()&&after->contains("overviews")){
+                const auto& rows=after->at("overviews");
+                if(rows.is_array()&&rows.size()==1&&rows.front().is_object()){
+                    const auto& card=rows.front();
+                    if(card.value("appid",json{})==appid&&card.value("localDisplayStatus",json{})==11&&
+                       card.value("inRunningList",json{})==false&&card.value("gameidString",json{})==
+                           std::to_string((std::uint64_t{appid}<<32)|0x02000000ULL))
+                        SleepRecoveryAuto::noteManualContact(power,epoch,appid,gamePid,gameBirth);
+                }
+            }
+        }
+    }
     if(!ymcc::sleepsteam::confirmedContact(reply,appid))return "not-confirmed";
     return sleep::flag(reply,"ok")&&sleep::flag(reply,"runtimeAccepted")?"running-confirmed":"not-confirmed";
 }
@@ -450,6 +474,7 @@ static json run(DWORD account,json request,const std::function<bool()>& allowed,
     request.erase("nativeQamMustKeepGame"); // Native ticket metadata, never sent to Steam.
     request.erase("menuGameExistingReceiverOnly"); // Only this held foreground route can mint the flag.
     request.erase("menuGameOtherBrowser");
+    request.erase("menuGameBackgroundBrowser");
     request.erase("menuGameOlderBrowser"); // Only a current host inspection can mint this exclusion.
     using Source=NativeSteamQamOrigin::Source;
     const bool pageQam=origin&&origin->source==Source::YmccGame&&origin->pageQuickAccessTick;
@@ -769,6 +794,7 @@ static json run(DWORD account,json request,const std::function<bool()>& allowed,
     std::size_t foreignHostCount=0;
     json olderBrowser,otherBrowser;
     const json* olderRow=nullptr;
+    const json* backgroundRow=nullptr;
     decltype(facts::HostInspection::olderInstance) olderInstance,otherInstance;
     unsigned olderBrowserCount=0;
     struct PendingExactHost { DWORD pid,browser; std::uint64_t birth; facts::TrackerIdentity registration; };
@@ -788,6 +814,7 @@ static json run(DWORD account,json request,const std::function<bool()>& allowed,
         otherBrowser=nullptr;
         olderBrowser=nullptr;
         olderRow=nullptr;
+        backgroundRow=nullptr;
         olderInstance.reset();
         olderBrowserCount=0;
         // A launcher can leave a second overlay for the same Steam AppID.
@@ -833,6 +860,12 @@ static json run(DWORD account,json request,const std::function<bool()>& allowed,
             const bool foreign=foreignMenuHost(candidate,game.pid,process->steamWitness().pid,static_cast<DWORD>(pid),id);
             const bool olderThanGame=candidate.rejection==facts::HostRejection::HostBirthMismatch&&
                 candidate.hostWitness.pid==pid&&candidate.hostWitness.created&&candidate.hostWitness.created<game.created;
+            // Win5: a second native game can remain listed after the
+            // foreground shortcut loses Running. Its host predates our game;
+            // pass it only as an exclusion, never as a candidate or a lease.
+            if(olderThanGame&&pinOlderShortcut&&read["menuGameBrowsers"].size()==2&&
+               app<=0xffffffu&&id==app&&app!=tracker.appid&&app!=769&&app!=413080&&app!=413090)
+                backgroundRow=&row;
             foreignHosts[index]=foreign||(!existingOnly&&olderThanGame);
             if(foreign)++foreignHostCount;
             // Two live copies of one shortcut can share a GameID. This host's
@@ -988,7 +1021,7 @@ static json run(DWORD account,json request,const std::function<bool()>& allowed,
                 const auto& client=process->steamWitness();
                 result["menuTarget"]["cardRefresh"]=refreshCapturedShortcut(account,game.pid,game.created,
                     client.pid,client.created,tracker.appid,power,recoveryEpoch,homeEdge!=0,current,process,
-                    publication["wakeHint"]=="wake-not-admitted");
+                    publication["wakeHint"]=="wake-not-admitted",result["menuTarget"]);
             }
         }catch(...){} // Never replay a button or turn a failed menu into success.
         return result;
@@ -1012,6 +1045,16 @@ static json run(DWORD account,json request,const std::function<bool()>& allowed,
        chosen["gameid64"]==std::to_string(tracker.fullGameId)&&chosen["hostPid"]!=otherBrowser["hostPid"]&&
        chosen["browserId"]!=otherBrowser["browserId"]&&otherBrowser["gamePid"]!=chosen["hostPid"])
         request["menuGameOtherBrowser"]=std::move(otherBrowser);
+    const bool heldBase=host->fact==facts::RegistrationFact::ReportedAliasBoundToHeldGame||
+        host->fact==facts::RegistrationFact::CanonicalFullIdReportedBaseBoundToHeldGame;
+    if(backgroundRow&&!existingOnly&&!olderInstance&&!otherInstance&&
+       ((chosen["appid"]==tracker.appid&&chosen["gameid64"]==std::to_string(tracker.fullGameId))||
+        (heldBase&&chosen["appid"].get<unsigned>()<=0xffffffu&&chosen["gameid64"]==std::to_string(chosen["appid"].get<unsigned>())))&&
+       chosen["appid"]!=backgroundRow->at("appid")&&chosen["gameid64"]!=backgroundRow->at("gameid64")&&
+       chosen["hostPid"]!=backgroundRow->at("hostPid")&&chosen["browserId"]!=backgroundRow->at("browserId")){
+        request["menuGameBackgroundBrowser"]={{"appid",backgroundRow->at("appid")},{"gameid64",backgroundRow->at("gameid64")},
+            {"hostPid",backgroundRow->at("hostPid")},{"browserId",backgroundRow->at("browserId")}};
+    }
     if(existingOnly){
         request["menuGameExistingReceiverOnly"]=true;
         request.erase("qamFollowup");
@@ -1107,8 +1150,14 @@ static json run(DWORD account,json request,const std::function<bool()>& allowed,
     // a stopped opening when the inventory still showed the game as running.
     const bool homeRunning=homeEdge&&publication.is_object()&&publication.value("overviewState",json())=="complete"&&
         publication.value("displayStatus",json())==4&&publication.value("runningListed",json())==true;
-    if(homeEdge&&(pairedShortcut||((stoppedShortcut()||homeRunning)&&read["menuGameBrowsers"].size()==1))&&
-       chosen["appid"]==tracker.appid&&chosen["gameid64"]==std::to_string(tracker.fullGameId)){
+    // An unrelated, older native registration does not make the held
+    // shortcut ambiguous. The UI must independently verify both tuples.
+    const bool singleTarget=read["menuGameBrowsers"].size()==1||request.contains("menuGameBackgroundBrowser");
+    const bool stoppedBaseHome=homeEdge&&singleTarget&&heldBase&&(stoppedShortcut()||
+        (homeRunning&&request.contains("menuGameBackgroundBrowser")));
+    if(homeEdge&&!stoppedShortcut()&&!homeRunning)request.erase("menuGameBackgroundBrowser");
+    if(stoppedBaseHome||(homeEdge&&(pairedShortcut||((stoppedShortcut()||homeRunning)&&singleTarget))&&
+       chosen["appid"]==tracker.appid&&chosen["gameid64"]==std::to_string(tracker.fullGameId))){
         // Home only has a monotonic enqueue tick. Charge all queue time to
         // the same gesture before handing its remaining budget to the UI.
         FILETIME wall{};GetSystemTimePreciseAsFileTime(&wall);
@@ -1145,7 +1194,7 @@ static json run(DWORD account,json request,const std::function<bool()>& allowed,
                 const auto& client=process->steamWitness();
                 result["menuTarget"]["cardRefresh"]=refreshCapturedShortcut(account,game.pid,game.created,
                     client.pid,client.created,tracker.appid,power,recoveryEpoch,homeEdge!=0,admitted,process,
-                    outcome=="wake-not-admitted");
+                    outcome=="wake-not-admitted",result["menuTarget"]);
             }
         }
     }catch(...){} // A diagnostic or hint failure cannot change a key result.

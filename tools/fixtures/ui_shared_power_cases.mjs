@@ -3558,13 +3558,14 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
     captureKeyFeedbackPopupActivation:actual=>{assert.equal(actual,event);return origin;},sendKeyFeedback:(...args)=>feedback.push(args),
     tdpDiagnosticDeliveryFailures:()=>0,frontendDiagnosticDeliveryFailures:()=>0,
     tdpDiagnosticDeliveryEvidence:()=>null,frontendDiagnosticDeliveryEvidence:()=>null,takeOrdinaryExportReplyEvidence:()=>null,
-    getRendererFanGateEvidence:()=>({enabled:false,observed:false}),getBootModeStartupEvidence:()=>null,
+    detailGateReadEvidence:()=>({lastRead:'not-observed',display:'unconfirmed',needsPair:false}),getRendererFanWritesEvidence:()=>null,getRendererFanGateReadEvidence:()=> 'not-observed',getRendererFanGateEvidence:()=>({enabled:false,observed:false}),getBootModeStartupEvidence:()=>null,
     rememberOrdinaryExportReply:(...args)=>replies.push(args),
     captureSharedPowerPublicationPermit:()=>({wire:{powerScope:[1,2,3],powerPublicationRevision:4}}),
     getSharedPowerLifecycleDiagnostics:module.exports.getSharedPowerLifecycleDiagnostics,invoke:async(...args)=>{calls.push(args);assert.equal(args[0],'logs.exportAll');return reply;}};
    vm.runInNewContext(compiled.outputFiles[0].text,context);await m.exports.exportAllLogs(event);
    assert.equal(calls.length,1,context.detailLogStatus.value);
    assert.deepEqual(calls[0][1].powerScope,[1,2,3]);assert.equal(calls[0][1].powerPublicationRevision,4);
+   assert.equal(calls[0][1].rendererFanGateReadV1,'not-observed');
    assert.equal(calls[0][1].sharedPowerLifecycleDiagnostics.schemaVersion,1);assert.equal(calls[0][1].sharedPowerLifecycleDiagnostics.active,false);assert.equal(calls[0][1].sharedPowerLifecycleDiagnostics.counters.readStarted,0);
    assert.deepEqual(replies,[[reply,0]]);assert.deepEqual(feedback,[['DefaultOk',target,origin]]);
    assert(context.detailLogStatus.value.includes(reply.path));assert.equal(context.detailLogBusy.value,false);

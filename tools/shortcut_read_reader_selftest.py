@@ -31,7 +31,7 @@ class ShortcutReadTests(unittest.TestCase):
   v=dict(event='wallpaper-inventory',pid=37,hostPid=37,**self.raw());r=a.decky_shortcut_read_evidence([('decky-sidebar.log',[(1,v)],{}),('steam/logs/decky-sidebar.log',[(1,v)],{}),('not-decky-sidebar.log',[(1,v)],{})],'37');self.assertEqual(r['rowsObserved'],1);self.assertIsNone(r['witnesses'][0]['writerPid']);self.assertIsNone(r['witnesses'][0]['currentPidMatch'])
  def test_original_common_summary_and_actual_audit_zip(self):
   v=dict(event='wallpaper-inventory',processPid=37,**self.raw(fileBytes=13));direct=a.common_evidence_summary({},[('decky-sidebar.log',[(1,v)],{})],'37');self.assertEqual(direct['shortcutReadEvidence']['rowsObserved'],1)
-  with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='ymcc-shortcut-reader-') as d:
+  with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='ymcc-shortcut-reader-', single_slot=True) as d:
    p=Path(d)/'one.zip'
    with zipfile.ZipFile(p,'w') as z:z.writestr('decky-sidebar.log',json.dumps(v)+'\n')
    before=p.read_bytes();r=a.audit_zip(p,{'baseEvents':[]});self.assertEqual(r['commonEvidence']['shortcutReadEvidence']['rowsObserved'],1);self.assertEqual(p.read_bytes(),before)

@@ -1,20 +1,20 @@
 // Admission/geometry only. Sampling is owned by YMCC's existing native worker.
 export const FRAME_TIME_SOURCE = 'hwinfo-presented-avg' as const;
-export type FrameTimeSource = typeof FRAME_TIME_SOURCE | 'pm-display-change' | 'pm-present-start';
+export type FrameTimeSource = typeof FRAME_TIME_SOURCE | 'pm-display-change' | 'pm-present-start' | 'pm-ls-present' | 'pm-game-present';
 export const MONITOR_MISSING_GRACE_MS = 5000;
 export const MONITOR_CURVE_DISPLAY_MS = 200;
 type LosslessFpsSource = 'hwinfo-lossless-presented' | 'hwinfo-lossless-displayed';
 export type HwinfoFpsSource = 'hwinfo-presented' | 'hwinfo-displayed' | LosslessFpsSource;
-export type PmFpsSource = 'pm-displayed' | 'pm-lossless-displayed' | 'pm-kernel-submit';
+export type PmFpsSource = 'pm-displayed' | 'pm-game-presented' | 'pm-lossless-displayed' | 'pm-lossless-presented' | 'pm-kernel-submit';
 export type MonitorFpsSource = HwinfoFpsSource | PmFpsSource;
 export function isPmFpsSource(source: unknown): source is PmFpsSource {
-  return source === 'pm-kernel-submit' || source === 'pm-displayed' || source === 'pm-lossless-displayed';
+  return source === 'pm-kernel-submit' || source === 'pm-game-presented' || source === 'pm-displayed' || source === 'pm-lossless-displayed' || source === 'pm-lossless-presented';
 }
 export function isMonitorFpsSource(source: unknown): source is MonitorFpsSource {
   return isPmFpsSource(source) || isHwinfoFpsSource(source);
 }
-export function isLosslessFpsSource(source: unknown): source is LosslessFpsSource | 'pm-lossless-displayed' {
-  return source === 'pm-lossless-displayed' || source === 'hwinfo-lossless-presented' || source === 'hwinfo-lossless-displayed';
+export function isLosslessFpsSource(source: unknown): source is LosslessFpsSource | 'pm-lossless-displayed' | 'pm-lossless-presented' {
+  return source === 'pm-lossless-presented' || source === 'pm-lossless-displayed' || source === 'hwinfo-lossless-presented' || source === 'hwinfo-lossless-displayed';
 }
 export function isHwinfoFpsSource(source: unknown): source is HwinfoFpsSource {
   return source === 'hwinfo-presented' || source === 'hwinfo-displayed' || source === 'hwinfo-lossless-presented' || source === 'hwinfo-lossless-displayed';
@@ -80,7 +80,8 @@ export function fps1DisplayFresh(packet: (FpsMetadataPacket & { ts?: unknown; fp
   if (!(typeof at==='number' && Number.isSafeInteger(at) && at>0 && at<=now &&
     typeof packet.ts==='number' && typeof upper==='number' && at<=upper &&
     typeof end==='number' && Number.isSafeInteger(end) && now<end)) return false;
-  if (pm) return packet.fps1Source === (packet.fpsSource==='pm-lossless-displayed' ? 'pm-lossless-low' : 'pm-display-low') &&
+  if (pm) return packet.fps1Source === (packet.fpsSource==='pm-game-presented' ? 'pm-game-low' :
+    isLosslessFpsSource(packet.fpsSource) ? 'pm-lossless-low' : 'pm-display-low') &&
     packet.fps1 > 0 && at === packet.fpsObservedAt && end === at+2500 && packet.fpsValidUntil === end &&
     packet.fpsPollPeriodMs === 1000 && packet.fps1PollPeriodMs === 1000;
   return observationDeadline(at,end,packet.fps1PollPeriodMs)>now;
@@ -90,7 +91,7 @@ export function fps1DisplayFresh(packet: (FpsMetadataPacket & { ts?: unknown; fp
 export const PM_WAVE_LIMIT=1440; // native monitor_pm_analysis.h::packet
 export const WAVE_MS=5000;
 export function isDisplayWave(source: unknown): boolean {
-  return source==='pm-displayed'||source==='pm-lossless-displayed';
+  return source==='pm-displayed'||source==='pm-game-presented'||source==='pm-lossless-displayed'||source==='pm-lossless-presented';
 }
 export function validFrameKinds(kinds: unknown, times: unknown): kinds is string {
   return typeof kinds==='string' && kinds.length>0 && kinds.length<=PM_WAVE_LIMIT && Array.isArray(times) &&
@@ -143,7 +144,11 @@ export function presentedFrameTime(packet: FpsMetadataPacket & { fps?: unknown; 
   const pm=isPmFpsSource(packet.fpsSource);
   const present=packet.fpsSource==='pm-displayed' && packet.frameTimeSource==='pm-present-start' &&
     packet.frameKindBits===undefined && (packet.frameKinds===undefined || (typeof packet.frameKinds==='string' && !packet.frameKinds.includes('G')));
-  if (pm && ((!present && packet.frameTimeSource!=='pm-display-change') || packet.fpsObservedAt!==ts ||
+  const dxgiSource=packet.fpsSource==='pm-lossless-presented' ? 'pm-ls-present' :
+    packet.fpsSource==='pm-game-presented' ? 'pm-game-present' : undefined;
+  if (pm && ((dxgiSource ? packet.frameTimeSource!==dxgiSource || packet.frameKindBits!==undefined ||
+      (packet.frameKinds!==undefined && (typeof packet.frameKinds!=='string' || /[^.]/.test(packet.frameKinds)))
+    : !present && packet.frameTimeSource!=='pm-display-change') || packet.fpsObservedAt!==ts ||
     packet.fpsPollPeriodMs!==1000 || packet.frameTimePollPeriodMs!==1000 || typeof ts!=='number' ||
     packet.frameTimeValidUntil!==ts+2500 || packet.fpsValidUntil!==ts+2500)) return null;
   if ((!pm && packet.frameTimeSource !== FRAME_TIME_SOURCE) || typeof packet.fps !== 'number' || !Number.isFinite(packet.fps) || packet.fps <= 0 || packet.fps > 1000000 ||

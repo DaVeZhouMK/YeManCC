@@ -38,7 +38,7 @@ class ExecGuardTests(unittest.TestCase):
   g=self.guard();g['nativeAccepted']=True;g['session']='private';r=a.frontend_exec_guard_record(self.row(g));self.assertFalse(r['nativeAdmissionProven']);self.assertNotIn('session',r['guard'])
  def test_actual_archive_rotated_lane_wiring(self):
   source=(Path(__file__).resolve().parents[1]/'native/main.cpp').read_text('utf-8-sig')
-  with fixture_temporary_directory(Path(__file__).absolute().parents[1],prefix='ymcc-exec-guard-') as d:
+  with fixture_temporary_directory(Path(__file__).absolute().parents[1],prefix='ymcc-exec-guard-', single_slot=True) as d:
    p=Path(d)/'x.zip'
    with zipfile.ZipFile(p,'w') as z:z.writestr('frontend-trace.log.1',json.dumps(self.row(self.guard()))+'\n')
    r=a.audit_zip(p,a.source_policy(source))

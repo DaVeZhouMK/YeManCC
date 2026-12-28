@@ -30,7 +30,8 @@ async function run(name,test){
         return terminal?terminal.promise:receipt;
     }};
     const power=load(read('src/bridge/powerLifecycleState.ts'),{'./ipc':ipc});
-    const module=load(read('src/bridge/diagnosticLogMaintenance.ts'),{'./ipc':ipc,'./powerLifecycleState':power});
+    const diagnostics=load(read('src/bridge/fanDiagnostics.ts'),{vue,'./ipc':ipc,'./powerLifecycleState':power});
+    const module=load(read('src/bridge/diagnosticLogMaintenance.ts'),{'./ipc':ipc,'./powerLifecycleState':power,'./fanDiagnostics':diagnostics});
     const gates={gyro:true,virtual:false};
     const receipt={protocol:'ymcc.current-diagnostic-logs.v4',ok:true,busy:false,captured:true,pauseAcknowledged:true,
         deleteAttempted:true,restored:true,originalGates:gates,restoredGates:gates,pauseError:'',deleteError:'',restoreError:'',

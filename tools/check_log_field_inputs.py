@@ -105,7 +105,12 @@ def retained_lane_evidence(path, expected_sha256, *, include_cold_return_identit
     volumes = []
     rotation_selection = inventory_sources = None
     frame_files = ('virtual-gamepad-frames.log', 'virtual-gamepad-frames.log.1')
-    selections = [(FIELD_LANE_MEMBERS, False), (FIELD_RUNTIME_MEMBERS, True),
+    # Keep the ledger and runtime rotations in one scan for mirror matching.
+    # Swap a single unrelated member to keep both reads within eight entries.
+    ledger, fatal = 'fan-host-fault.log', 'input-host-fatal.log'
+    first = tuple(fatal if name == ledger else name for name in FIELD_LANE_MEMBERS)
+    runtime = tuple(ledger if name == fatal else name for name in FIELD_RUNTIME_MEMBERS)
+    selections = [(first, False), (runtime, True),
                   (FIELD_LEGACY_ROTATIONS + frame_files, False),
                   (FIELD_FAN_LIFECYCLE_MEMBERS + STEAM_SLEEP_FACT_MEMBERS, False)]
     if include_cold_return_identity:
@@ -151,6 +156,10 @@ def retained_lane_evidence(path, expected_sha256, *, include_cold_return_identit
                 selections.append((tuple(selected), False))
         if with_rotations:
             rotation_selection = snapshot['fanRuntimeRotationSelectionV1']
+            mirror = snapshot['fanMirrorV1']
+            # Restore the public order before identity examples are selected.
+            order = {name: i for i, name in enumerate(FIELD_LANE_MEMBERS + FIELD_RUNTIME_MEMBERS)}
+            volumes.sort(key=lambda item: order.get(item['member'], len(order)))
     members = []
     for volume in volumes:
         member = {key: volume[key] for key in ('member', 'state', 'memberBytes', 'compressedBytes',
@@ -161,7 +170,7 @@ def retained_lane_evidence(path, expected_sha256, *, include_cold_return_identit
                     'fanPowerBoundaryScopeV1',
                     'foregroundRefreshAttemptVolumeV1', 'foregroundLocalWindowV1', 'exportMemberPresenceV1', 'fanHeartbeatVolumeV1',
                     'fanTimeoutEvidenceVolumeV1', 'gpdMouseReturnReceiptVolumeV1', 'msiCostBudgetEvidence',
-                    'inputHostCostCaptureWindowV1', 'fanHostReceiptWindowV1', 'virtualPeriodicLocalWindowV1',
+                    'inputHostCostCaptureWindowV1', 'inputHostCaptureBirthV1', 'fanHostReceiptWindowV1', 'virtualPeriodicLocalWindowV1',
                     'virtualLaneLocalWindowV1',
                     'displayTopologyLocalWindowV1', 'rtssStopLocalWindowV1',
                     'fanWakeCurveReceiptEvidence', 'fanNativeWakeReadyVolumeV1',
@@ -205,7 +214,7 @@ def retained_lane_evidence(path, expected_sha256, *, include_cold_return_identit
             instance['identityState'] = evidence['identityState'] if evidence else 'instance-not-in-identity-view'
             instance['reportedMvidGuidBytesHex'] = evidence['reportedMvidGuidBytesHex'] if evidence else None
     return dict(zipSha256=expected_sha256, members=members,
-                fanHostInstanceIdentityV1=fan_identity,
+                fanHostInstanceIdentityV1=fan_identity, fanMirrorV1=mirror,
                 fanRuntimeRotationSelectionV1=rotation_selection, exportMemberInventorySourcesV1=inventory_sources,
                 **({'nativeReceiptMemberCoverageV1': native_receipt_inventory} if receipt_windows else {}),
                 **({'recoveryReceiptMemberCoverageV1': recovery_receipt_inventory} if recovery_receipt_inventory is not None else {}))
@@ -295,6 +304,8 @@ def export_gate_timeline(lines, detail_state):
         return dict(state='no-observation', **bounds)
     if not 1 <= len(body) <= 64:
         return dict(state='invalid-row-count', **bounds)
+    if '(gate observation unavailable)' in body:
+        return dict(state='observation-gap', **bounds)
     pids = [line.partition('=')[2] for line in lines if line.startswith('processId=')]
     if len(pids) != 1 or re.fullmatch(r'[1-9][0-9]{0,9}', pids[0]) is None:
         return dict(state='process-id-unqualified', **bounds)
@@ -441,16 +452,32 @@ def native_digest_and_markers(exe, markers):
     return digest.hexdigest()
 
 
+def _recheck_readback_shape(data):
+    # Compact SettingsView byte signature only. A generic readback literal
+    # also appears in unrelated recovery code. Never execute packaged JS.
+    names=set(re.findall(rb'(?<![\w$])([a-zA-Z_$][\w$]{0,63})=\{direction:[^,{}]{1,96},'
+                         rb'reason:[^,{}]{1,64}\?"read-opposes-reply":"split",'
+                         rb'reply:[^,{}]{1,160}"confirmed":"opposite",readback:"skipped"\}',data))
+    return bool(names) and any(m[1] in names for m in re.finditer(
+        rb'(?<![\w$-])rendererGateRecheckV1:\{\.\.\.([a-zA-Z_$][\w$]{0,63})\}',data))
+
+
 def _renderer_gate_assets(archive):
     # Fixed paths and byte probes only. Do not execute scripts or follow imports.
     view={'scope':'packaged JS literals only; not loaded renderer, behavior or Native evidence'}
     for role,stem,markers in (
             ('settings','SettingsView',(b'diagnostic-log-entry',b'diagnostic-log-no-permit',b'diagnostic-log-manual-read',
-                                        b'logs.domainSetEnabled',b'powerRejected',b'retried',b'replyUnknown',
+                                        b'diagnostic-log-retry-retired',b'manual-ready-pending',b'manual-ready-deadline',b'manual-ready-mismatch',b'manual-ready-retired',b'retired-timeout',b'retired-error',b'blocked-rejected-proof',b'pair-incomplete',b'manualRefreshV1',
+                                        b'logs.domainSetEnabled',b'gateRefusalV1',b'gateAdmissionV1',b'gateRetirementV1',b'hostFlagIssueV1',b'appliedOrdinalV1',b'rendererGateAppliedOrdinalV1',b'powerRejected',b'retried',b'replyUnknown',
                                         b'settings-save-unconfirmed',b'runtimeApplied',b'rendererFanGateV1',
+                                        b'rendererFanGateReadV1',b'rendererFanWritesV1',b'rendererGateDisplayV1',b'rendererGateDisplayWriteV1',
+                                        b'rendererGateRecheckV1',b'read-opposes-reply',
+                                        b'initialInvocation',b'confirmation-deadline',b'confirmation-mismatch',
+                                        b'rendererGateReadV1',b'lastRead',b'needsPair',b'logs.domainGetEnabled',
                                         b'invalid-reply',b'post-failed',b'invoke-error',b'revision-not-newer',b'rejected-again')),
             ('diagnostics','main',(b'rendererGateStagesV1',b'powerRejected',b'noPermit',b'retried',b'replyUnknown',
-                                   b'rendererGateRecoveryV1',b'invocation',b'readback',b'rendererGatePowerV1'))):
+                                   b'rendererGateRecoveryV1',b'invocation',b'initialInvocation',b'readback',b'rendererGatePowerV1',
+                                   b'rendererGateRefusalV1',b'rendererGateAdmissionV1',b'rendererGateRetirementV1',b'retryInvocation',b'rendererGateRuntimeOnlyV1'))):
         pattern=re.compile(r'YeManCC/assets/'+stem+r'-[A-Za-z0-9_-]+[.]js',re.ASCII|re.I)
         entries=[m for m in archive.infolist() if pattern.fullmatch(m.filename.replace(chr(92),'/'))]
         if len(entries)!=1:
@@ -469,11 +496,38 @@ def _renderer_gate_assets(archive):
             continue
         data=archive.read(item)
         view[role]=dict(state='inspected',sha256=hashlib.sha256(data).hexdigest(),
-                        present={k.decode('ascii'):k in data for k in markers})
+                        present={k.decode('ascii'):bool(re.search(
+                            rb'(?<![A-Za-z0-9_$-])'+re.escape(k)+rb'(?![A-Za-z0-9_$-])',data))
+                            if k in (b'rendererGateRecheckV1',b'read-opposes-reply',b'initialInvocation',b'confirmation-deadline',b'confirmation-mismatch',
+                                     b'diagnostic-log-retry-retired',b'manual-ready-pending',b'manual-ready-deadline',b'manual-ready-mismatch',b'manual-ready-retired',b'retired-timeout',b'retired-error',b'blocked-rejected-proof',b'pair-incomplete',b'manualRefreshV1')
+                            else k in data for k in markers})
+        if role=='settings':
+            view[role]['recheckReadbackShapeV1']=_recheck_readback_shape(data)
     return view
 
 
-def package_identity(package, receipt, *, require_recovery=False, native_markers=None, renderer_gate=None):
+def _input_host_cost_asset(archive):
+    name='PowerControl/feature-assets/virtual-gamepad/YeManInputHost.dll'
+    entries=[m for m in archive.infolist() if m.filename.replace('\\','/').casefold()==name.casefold()]
+    if len(entries)!=1:
+        return dict(state='ambiguous' if entries else 'missing')
+    member=entries[0]
+    if member.orig_filename.replace('\\','/')!=name:
+        return dict(state='noncanonical')
+    if not 0<member.file_size<=16*1024**2:
+        return dict(state='size-unqualified')
+    raw=archive.read(member)
+    fields=('msiCostWindowDeferred','runtimeDeltaKnown','signalLogWriter','padSelectionV1','costRejectV1')
+    return dict(state='inspected',sha256=hashlib.sha256(raw).hexdigest(),
+                getters={k:b'get_'+k.encode('ascii')+b'\0' in raw for k in fields},
+                costMarkersV1={'PadBitsV1':b',"PadBitsV1":' in raw,
+                               'costTailV1':'{"costTailV1":"'.encode('utf-16le') in raw,
+                               'cost-tail-separated':'{"event":"cost-tail-separated","bodySha256":"'.encode('utf-16le') in raw},
+                scope='Packaged InputHost DLL getters and literal fragments only. Not loaded code, emitted rows or field support.')
+
+
+def package_identity(package, receipt, *, require_recovery=False, native_markers=None, renderer_gate=None,
+                     input_host_cost=None):
     expected_zip, expected_exe = receipt.get('zipSha256'), receipt.get('nativeSha256')
     if any(not isinstance(value, str) or not SHA256.fullmatch(value) for value in (expected_zip, expected_exe)):
         raise ValueError('invalid package receipt digest')
@@ -517,6 +571,8 @@ def package_identity(package, receipt, *, require_recovery=False, native_markers
                     raise ValueError('package Recovery EXE lacks target identity field marker')
             if renderer_gate is not None:
                 assets=_renderer_gate_assets(archive)
+            if input_host_cost is not None:
+                cost_asset=_input_host_cost_asset(archive)
         if native != expected_exe.lower():
             raise ValueError('package EXE does not match receipt')
     if native_markers is not None:
@@ -524,6 +580,9 @@ def package_identity(package, receipt, *, require_recovery=False, native_markers
     if renderer_gate is not None:
         renderer_gate.clear()
         renderer_gate.update(assets)
+    if input_host_cost is not None:
+        input_host_cost.clear()
+        input_host_cost.update(cost_asset)
     return digest, native
 
 
@@ -699,6 +758,10 @@ def log_identity(path, expected, *, expected_running_marker=None, inspect_disk_m
                 result.update(manifestSha256=hashlib.sha256(raw).hexdigest(), manifestBytes=len(raw))
                 lines = [line.removesuffix('\r') for line in raw.decode('utf-8-sig').split('\n')]
                 result['exportLocalClockV1'] = export_local_clock(lines)
+                from ai_log_reader import gate_manifest_read
+                gate_read, lines = gate_manifest_read(lines)
+                if gate_read:
+                    result['domainGateReadV1'] = gate_read
                 result['exportVirtualDetail'] = export_virtual_detail(lines)
                 result['exportGateTimelineV1'] = export_gate_timeline(lines, result['exportVirtualDetail']['state'])
                 result['exportFanDiagnosticV1'] = export_fan_diagnostic(lines, result['exportVirtualDetail']['state'])

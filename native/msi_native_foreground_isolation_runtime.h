@@ -492,17 +492,12 @@ static bool msiNativeForegroundPublishLightTicket(const std::shared_ptr<const Fo
     return true;
 }
 static bool msiNativeForegroundUiEligible() {
-    if ((focusLightIsolationCurrent() || steamLightGamepadAttemptActive()) && !steamLightGamepadFallbackRequired() &&
-        !radialHasInputOwner() && !customSteamLibraryInputSuppressed()) return false;
-    // The ordinary test above retires stale proofs. Do not replace a
-    // confirmed light lease with a physical isolation request just because
-    // the exact visibility repair currently owns the Host mutex.
-    if(const auto ticket=g_focusLightIsolationTicket.load(std::memory_order_acquire);
-       ticket && ticket->rogRepairAckUntil.load(std::memory_order_acquire)>GetTickCount64() &&
-       !steamLightGamepadFallbackRequired() && !radialHasInputOwner() && !customSteamLibraryInputSuppressed()){
-        bool defer=false;
-        if(!focusLightIsolationCurrent(&defer) && defer && g_focusLightIsolationTicket.load()==ticket)return false;
-    }
+    // A confirmed lease retained across a short Host read conflict also
+    // vetoes physical takeover. It does NOT permit a Steam send or renewal.
+    bool deferred = false;
+    if ((focusLightIsolationCurrent(&deferred) || deferred || steamLightGamepadAttemptActive()) &&
+        !steamLightGamepadFallbackRequired() && !radialHasInputOwner() &&
+        !customSteamLibraryInputSuppressed()) return false;
 #ifdef YMCC_MSI_FOREGROUND_ISOLATION_TEST
     if(g_msiNativeForegroundTestIo.ui) return g_controllerFrontendIsolationEnabled.load(std::memory_order_acquire) && g_msiNativeForegroundTestIo.ui();
 #endif

@@ -53,7 +53,11 @@ function enterPlay(power:KeyFeedbackScope|null=null){
  if(scene.value==='motorcycle'&&motorcycle.health<=0)restart();
  demo.value=false;clearInput();triggerArmed=(!isNativeRuntime||nativePad.connected)&&!nativePad.lt&&!nativePad.rt;restartHeld=nativePad.restart;playing.value=true;
  if(power)sendKeyFeedback('DefaultOk',playButton.value,power);
- void nextTick(()=>focusGamepadElement(canvas.value));
+ void nextTick(()=>{
+  if(!alive||!playing.value)return;
+  if(!ownsBack()||!canPlay()){stopPlay(false);return;}
+  focusGamepadElement(canvas.value);
+ });
 }
 function togglePlay(event:MouseEvent){
  const power=captureKeyFeedbackPopupActivation(event);
@@ -85,7 +89,13 @@ function pageCommand(event:Event){
 }
 function keydown(event:KeyboardEvent){
  if(event.defaultPrevented)return;
- if(event.key==='Escape'&&ownsBack()){event.preventDefault();const power=event.repeat?null:captureKeyFeedbackActivationPower(event);if(playing.value)stopPlay(true,power);else dismiss(power);return;}
+ if(event.key==='Escape'&&ownsBack()){
+  event.preventDefault();
+  if(event.repeat)return;
+  const power=captureKeyFeedbackActivationPower(event);
+  if(playing.value)stopPlay(true,power);else dismiss(power);
+  return;
+ }
  if(!playing.value||!ownsBack()||event.target instanceof HTMLInputElement||event.target instanceof HTMLTextAreaElement)return;
  if(['Space','ShiftLeft','ShiftRight','KeyW','KeyA','KeyS','KeyD','KeyI','KeyJ','KeyK','KeyL','KeyF','KeyR'].includes(event.code)){event.preventDefault();if(event.code==='KeyR'){if(!event.repeat)restart();}else keys.add(event.code);}
 }
@@ -227,12 +237,12 @@ onMounted(async()=>{
  window.addEventListener('ipc:gamepad-back',back);window.addEventListener('gp:page-command',pageCommand);
  window.addEventListener('keydown',keydown);window.addEventListener('keyup',keyup);window.addEventListener('blur',browserBlur);document.addEventListener('visibilitychange',visibility);
  scheduleFrame();await nextTick();
- if(alive){popupFeedback.show(modal.value,props.feedbackOrigin);focusGamepadElement(closeButton.value);}
+ if(alive){popupFeedback.show(modal.value,props.feedbackOrigin);if(ownsBack()&&!modal.value?.contains(document.activeElement))focusGamepadElement(closeButton.value);}
 });
 onBeforeUnmount(()=>{
  alive=false;haptics.dispose();range3d?.dispose();range3d=null;clearInput();stopPower?.();stopPad?.();stopVisibility?.();pauseRendering();emit('settings-host',null);
  window.removeEventListener('ipc:window.blur',neutralize);window.removeEventListener('ipc:gamepad-back',back);window.removeEventListener('gp:page-command',pageCommand);window.removeEventListener('keydown',keydown);window.removeEventListener('keyup',keyup);window.removeEventListener('blur',browserBlur);document.removeEventListener('visibilitychange',visibility);
- void widen();if(opener?.isConnected)opener.focus({preventScroll:true});
+ void widen();if(opener?.isConnected&&topLayer())opener.focus({preventScroll:true});
 });
 </script>
 <template>

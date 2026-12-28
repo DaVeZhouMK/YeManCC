@@ -23,6 +23,7 @@
 #include "fan_resume_evidence.h"
 #include "fan_resume_owner.h"
 #include "fan_response_contract.h"
+static ULONGLONG sgNowFileTime(){return 140;} // fixture close at 110
 #pragma comment(lib,"winhttp.lib")
 using json=nlohmann::json;
 INTERNET_PORT fixturePort=0;
@@ -209,7 +210,10 @@ int legacyMain(int argc,char** argv){
  }else if(mode=="f5-terminal"){
   (void)invoke(GetTickCount64());reopened=invoke(GetTickCount64());
  }else if(mode=="get")ok=fanHostEmergencyGetState(&body,&status);
- else if(mode=="suspend")ok=fanHostEmergencySuspend("fixture",1);
+ else if(mode=="suspend"){
+  fan_history::journal.close({1,2,3,4,5,6},100,1,110);
+  ok=fanHostEmergencySuspend("fixture",1);
+ }
  else if(mode=="resume"||mode=="resume-retry"){
   fanHostEmergencyResume(1);
   if(mode=="resume-retry"){
@@ -227,7 +231,9 @@ int legacyMain(int argc,char** argv){
  }
  else ok=fanHostEmergencyPost(mode=="post-safe"?L"/api/close":L"/api/resume","fixture",2,mode=="post-safe",&status,1,"native.power",&body);
  if(sharedCancel.joinable())sharedCancel.join();
- std::cout<<json{{"ok",ok},{"status",status},{"bodyBytes",body.size()},{"bodyParsed",!body.empty()&&!json::parse(body,nullptr,false).is_discarded()},{"elapsedMs",GetTickCount64()-started},{"availabilityQueries",availabilityQueries},{"authRejected",authRejected},{"headerFailed",headerFailed},{"leaseArms",leaseArms},{"armedLease",leaseArms?fixtureCurrentLease:std::string{}},{"currentLease",fixtureCurrentLease},{"leaseResponseStage",fixtureLeaseResponseStage},{"fanGeneration",currentFanPowerGeneration()},{"displayEpoch",fixtureDisplayEpoch},{"clockAdvancedAfterObservationSleeps",fixtureObservationSleeps.load()},{"fixtureClaims",fixtureBusinessClaims},{"lifecycle",lifecycle},{"requestViews",requestViews},{"reopened",reopened},{"unexpectedDrains",unexpectedDrains}}.dump()<<"\n";return 0;
+ fan_history::Journal::Close historyClose{};
+ const auto historyReturned=fan_history::journal.read(100,UINT64_MAX,&historyClose);
+ std::cout<<json{{"historyPartial",static_cast<int>(historyClose.partial)},{"historyReturned",historyReturned},{"ok",ok},{"status",status},{"bodyBytes",body.size()},{"bodyParsed",!body.empty()&&!json::parse(body,nullptr,false).is_discarded()},{"elapsedMs",GetTickCount64()-started},{"availabilityQueries",availabilityQueries},{"authRejected",authRejected},{"headerFailed",headerFailed},{"leaseArms",leaseArms},{"armedLease",leaseArms?fixtureCurrentLease:std::string{}},{"currentLease",fixtureCurrentLease},{"leaseResponseStage",fixtureLeaseResponseStage},{"fanGeneration",currentFanPowerGeneration()},{"displayEpoch",fixtureDisplayEpoch},{"clockAdvancedAfterObservationSleeps",fixtureObservationSleeps.load()},{"fixtureClaims",fixtureBusinessClaims},{"lifecycle",lifecycle},{"requestViews",requestViews},{"reopened",reopened},{"unexpectedDrains",unexpectedDrains}}.dump()<<"\n";return 0;
 }
 
 static int businessMain(int argc,char** argv) try {

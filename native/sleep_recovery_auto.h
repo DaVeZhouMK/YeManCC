@@ -18,6 +18,10 @@ struct State {
     std::string phase="idle",reason;
     json before,last,receipt,steamStatus,inputStatus,wakeAdmission,wakeReadiness,associationHistory,secondaryRejection,timeline=json::array();
     bool listAttempted=false,inputAttempted=false;unsigned inputDispatches=0;json preflightRejections=json::array();
+    // Pacing only. The original route never reserves or refunds our list slot.
+    DWORD contactPeerApp=0,contactPeerPid=0;
+    ULONGLONG contactPeerBirth=0;
+    std::optional<ULONGLONG> contactPeerWait,contactPeerComplete;
     bool commandInFlight=false;
     bool observeOnlyAfterActionBoundary=false;
     json commandWait;
@@ -32,6 +36,57 @@ static std::mutex& mx=ymcc::sleeppower::nativeWakeFacts.mutex;
 static std::mutex reportMx;
 static std::timed_mutex setMx;
 static State state;
+// The normal Steam overview receiver coalesces two automatic reads for 5s.
+// Record only a timing hint for the captured shortcut, never a command/proof.
+// No worker waits for another worker, and no IO is done under the wake lock.
+static void noteContactPeer(unsigned long long gen,unsigned long long epoch,DWORD appid,
+    DWORD pid,ULONGLONG birth,const SleepSteamRecovery::Session& client,bool completed) {
+    if(!g_sleepRecoveryAutoPending.load()||!appid||!pid||!birth||!client.account||!client.pid||!client.created)return;
+    const auto capture=SleepSteamRecovery::capturedFor(gen);
+    if(!capture.request||capture.configEpoch!=epoch||capture.game.pid!=pid||capture.game.created!=birth||
+       capture.client.pid!=client.pid||capture.client.created!=client.created||
+       capture.client.account!=client.account||capture.client.root!=client.root)return;
+    std::lock_guard<std::mutex> lock(mx);
+    if(!g_sleepRecoveryAutoPending.load()||state.generation!=gen||state.configEpoch!=epoch||
+       state.listAttempted||state.observeOnlyAfterActionBoundary||state.contactPeerComplete)return;
+    if(state.contactPeerApp&&state.contactPeerApp!=appid)return;
+    state.contactPeerApp=appid;state.contactPeerPid=pid;state.contactPeerBirth=birth;
+    if(completed)state.contactPeerComplete=GetTickCount64();
+}
+// A real intervening QAM/Home overview also starts Steam's 5s window.
+// Never wait behind wake work on the key path, arm a new peer, or renew
+// the wake budget. The original loss notification remains one-shot.
+static void noteManualContact(unsigned long long gen,unsigned long long epoch,DWORD appid,DWORD pid,ULONGLONG birth) {
+    if(!g_sleepRecoveryAutoPending.load()||!appid||!pid||!birth)return;
+    std::unique_lock<std::mutex> lock(mx,std::try_to_lock);
+    if(!lock.owns_lock()||!g_sleepRecoveryAutoPending.load()||state.generation!=gen||state.configEpoch!=epoch||
+       state.listAttempted||state.observeOnlyAfterActionBoundary||state.commandInFlight||
+       state.contactPeerApp!=appid||state.contactPeerPid!=pid||state.contactPeerBirth!=birth)return;
+    const auto now=GetTickCount64();
+    if(now>=state.armed&&now-state.armed<ymcc::sleepsteam::kWakeFinalizeMinimumMs)
+        state.contactPeerComplete=now;
+}
+// Only a newly observed, still stopped original can wait. If the independent
+// loss notification never comes, use our own slot after at most three existing
+// polls. A real completed overview starts the JS 5s coalescing window instead.
+// Do not hold an already Running card missing only its list entry, or the last
+// opportunity in the original wake budget. Never change the inspection cadence.
+static const char* contactPacingLocked(unsigned long long gen,unsigned long long epoch,const json& report) {
+    if(!state.contactPeerApp||state.generation!=gen||state.configEpoch!=epoch||state.listAttempted)return nullptr;
+    const auto& game=report.at("game");
+    if(number(game,"pid")!=state.contactPeerPid||text(game,"created")!=std::to_string(state.contactPeerBirth)||
+       number(report.at("tracker"),"appid")!=state.contactPeerApp)return nullptr;
+    const auto now=GetTickCount64();
+    if(now<state.armed)return nullptr;
+    const auto elapsed=now-state.armed;
+    if(elapsed>=ymcc::sleepsteam::kWakeFinalizeMinimumMs)return nullptr;
+    const bool completed=state.contactPeerComplete.has_value();
+    if(!completed&&!state.contactPeerWait)state.contactPeerWait=now;
+    const auto start=completed?*state.contactPeerComplete:*state.contactPeerWait;
+    const auto hold=completed?5000ULL:3*ymcc::sleepsteam::kWakePollMs;
+    if(now<start||now-start>=hold||hold-(now-start)>ymcc::sleepsteam::kWakeFinalizeMinimumMs-elapsed)return nullptr;
+    return completed?"overview-coalescing-window":"await-running-loss";
+}
 static std::uint64_t statusRevision=0; // guarded by mx; shared by reads, save receipts and pushes
 static std::uint64_t nextInitialInspection=0; // guarded by mx; not reset with an episode
 static ymcc::sleeppower::WakeProjection sharedWakeFactsLocked(){
@@ -972,7 +1027,14 @@ static void run(unsigned long long gen,unsigned long long epoch,bool verify,std:
         const auto originalGame=report.value("game",json::object());
         const bool nativeOriginalOwner=steamOriginalRecoveryOwnsRunning(static_cast<DWORD>(number(originalGame,"pid")),
             [] (const json& game){try{return std::stoull(game.value("created",std::string("0")));}catch(...){return 0ULL;}}(originalGame));
-        if(!observeOnly&&!nativeOriginalOwner&&!postReturnForegroundWait&&(flag(steamRecovery,"repairable")||flag(steamRecovery,"contactRepairable"))&&!listAttempted){
+        const bool canReconcile=!observeOnly&&!nativeOriginalOwner&&!postReturnForegroundWait&&!listAttempted&&
+            (flag(steamRecovery,"repairable")||flag(steamRecovery,"contactRepairable"));
+        const char* contactPacing=nullptr;
+        if(canReconcile&&flag(steamRecovery,"contactRepairable")&&flag(steamRecovery,"contactConnected")){
+            std::lock_guard<std::mutex> lock(mx);
+            contactPacing=contactPacingLocked(gen,epoch,report);
+        }
+        if(canReconcile&&!contactPacing){
             CommandReservation command(gen,epoch,entrySequence,expected,false,report);
             receipt=SleepSteamRecovery::reconcile(report,gen,epoch,stillCurrent,&command.command);
             if(command.resolve(receipt,before,actionAdmitted)){notify();return;}
@@ -1106,6 +1168,7 @@ static void run(unsigned long long gen,unsigned long long epoch,bool verify,std:
                 {"controllerCount",hasList?context.at("controllers").size():0},
                 {"interactive",context.value("interactive",json::object())},
                 {"foreground",report.value("foreground",json::object())},{"originalGameRecovery",report.value("originalGameRecovery",json::object())}});
+                if(contactPacing)state.timeline.back()["contactPacing"]=contactPacing;
             }
             if(!complete&&!expired){
                 state.phase=inputDeferred?"interaction-wait":receipt.is_object()?"confirm-wait":"settle-wait";

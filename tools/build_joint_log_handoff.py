@@ -735,6 +735,13 @@ def capture_diagnostics(row, item, verifier):
             if frames:
                 row['virtualFrameSnapshotsV1'] = frames
     if checked('neptuneStreams'):
+        detail_gates=verifier['neptuneStreams'].get('detailGatesByArchiveV1',{}).get(item.get('archiveSha256'))
+        if detail_gates:
+            row['detailGateReceiptsV1']=detail_gates
+            gate_windows=[w for w in verifier['neptuneStreams'].get('detailGateWindowsV1',())
+                          if w['inputIndex']==item['inputIndex'] and w['archiveSha256']==item['archiveSha256']]
+            if len(gate_windows)==1:
+                row['detailGateWindowV1']=gate_windows[0]
         admissions=verifier['neptuneStreams'].get('gyroStatusAdmissionsByArchiveV1',{}).get(item.get('archiveSha256'))
         if admissions:
             row['gyroStatusAdmissionsV1']=admissions

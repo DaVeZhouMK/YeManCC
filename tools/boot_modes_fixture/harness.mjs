@@ -122,11 +122,12 @@ export function workspaceChromium(){
  throw Error('Set YMCC_UI_BROWSER_MODULE_DIR to the workspace Playwright node_modules directory');
 }
 const browserScratchOwner=new AsyncLocalStorage();
-export async function withBootBrowserScratch(root,verify,run,onSettled){
- const owner={root:fixtureOutputDirectory(root),verify,active:true,pending:new Set()};
+export async function withBootBrowserScratch(root,verify,run,onSettled,beforeLaunch,afterClose){
+ const owner={root:fixtureOutputDirectory(root),verify,beforeLaunch,afterClose,active:true,pending:new Set()};
  try{
   const result=await browserScratchOwner.run(owner,run);
   if(owner.pending.size)throw Error('Browser fixture has unfinished sessions; profile retained');
+  if(owner.breach)throw owner.breach;
   return result;
  }
  finally{owner.active=false;if(!owner.pending.size)onSettled?.();}
@@ -141,13 +142,15 @@ async function removeBrowserScratch(scratch){
   }
  }
 }
-export async function launchBootBrowser(loadChromium,{executablePath}={}){
+export async function launchBootBrowser(loadChromium,{executablePath,channel='msedge'}={}){
  if(bootBrowserLaunching)throw Error('Concurrent boot browser launch would share temp state');
  if(process.env.SELENIUM_REMOTE_URL)throw Error('Boot browser fixture requires a local browser');
  const owner=browserScratchOwner.getStore();
  if(owner){
   if(!owner.active)throw Error('Browser fixture owner retired');
   owner.verify();
+  if(owner.breach)throw owner.breach;
+  owner.beforeLaunch?.();
  }
  const scratch=createBootScratch('boot-browser-',owner?.root);
  owner?.pending.add(scratch);
@@ -158,7 +161,14 @@ export async function launchBootBrowser(loadChromium,{executablePath}={}){
  try{
   // Playwright allocates its profile from the driver process temp; env below covers the child.
   for(const key of keys)process.env[key]=scratch.root;
-  browser=await loadChromium().launch({...executablePath?{executablePath}:{channel:'msedge'},headless:true,env:bootFixtureChildEnvironment(scratch.root),downloadsPath:scratch.root,tracesDir:scratch.root});
+  // Keep Chromium diagnostics with the owned profile, not beside a shared
+  // headless_shell.exe. Do not enable extra logging for ordinary runs.
+  const env=bootFixtureChildEnvironment(scratch.root);
+  for(const key of Object.keys(env))if(key.toUpperCase()==='CHROME_LOG_FILE')delete env[key];
+  const log=path.join(scratch.root,'chromium-debug.log');
+  env.CHROME_LOG_FILE=log;
+  browser=await loadChromium().launch({...executablePath?{executablePath}:{channel},
+   headless:true,env,args:['--log-file='+log],downloadsPath:scratch.root,tracesDir:scratch.root});
  }catch(error){
   try{await removeBrowserScratch(scratch);owner?.pending.delete(scratch);}catch(cleanup){throw new AggregateError([error,cleanup],'Browser launch and scratch cleanup failed: '+scratch.root);}
   throw error;
@@ -169,9 +179,15 @@ export async function launchBootBrowser(loadChromium,{executablePath}={}){
  return {browser,async close(){
   // Failed close leaves the directory in place rather than deleting from a live browser.
   try{await browser.close();}catch(error){throw new Error('Browser close failed; retained scratch: '+scratch.root,{cause:error});}
-  owner?.verify();
+  // Only a confirmed close and a complete, safe second scan permit
+  // retiring an over-budget profile. Keep the breach fatal to this run.
+  if(owner?.afterClose){
+   const breach=owner.afterClose();
+   if(breach)owner.breach??=breach;
+  }else owner?.verify();
   await removeBrowserScratch(scratch);
   owner?.pending.delete(scratch);
+  if(owner?.breach)throw owner.breach;
  }};
 }
 export function bootFixtureOutputFile(directory,name){

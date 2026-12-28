@@ -1,21 +1,30 @@
 // Run at the repository root with React 18, ReactDOM 18 and Playwright available to Node.
 // Steam widgets and hardware are inert. This runs the original production TSX in Chromium.
-const fs=require('fs'),path=require('path')
+const path=require('path')
+;(async()=>{
+ const {withBrowserFixtureOutput}=await import('./fixtures/browser_fixture_output.mjs')
+ const {fixtureBrowserExecutable}=await import('./fixtures/hwinfo_fixture_output.mjs')
+ const {launchBootBrowser}=await import('./boot_modes_fixture/harness.mjs')
+ const channel=process.env.YMCC_TEST_BROWSER
+ const override=process.env.YMCC_UI_BROWSER_EXE
+ if(channel&&override)throw Error('Specify one Decky browser selector')
+ const options=override?{executablePath:fixtureBrowserExecutable(override)}:{channel:channel||'msedge'}
+ const receipt=await withBrowserFixtureOutput(null,async()=>{
 const {chromium}=require('playwright')
 const esbuild=require(require.resolve('esbuild',{paths:[process.cwd()]}))
 const code=esbuild.buildSync({entryPoints:['decky-plugin/src/MenuSettings.tsx'],bundle:true,write:false,
  jsxFactory:'React.createElement',jsxFragment:'React.Fragment',format:'iife',globalName:'menuModule'}).outputFiles[0].text
-const dropdown=esbuild.transformSync(fs.readFileSync('decky-plugin/src/AnchoredDropdown.tsx','utf8'),
- {loader:'tsx',jsxFactory:'React.createElement',format:'iife',globalName:'dropdownModule'})
-;(async()=>{
- const browser=await chromium.launch({channel:process.env.YMCC_TEST_BROWSER||'msedge',headless:true})
+const dropdown=esbuild.buildSync({entryPoints:['decky-plugin/src/AnchoredDropdown.tsx'],bundle:true,write:false,
+ jsxFactory:'React.createElement',jsxFragment:'React.Fragment',format:'iife',globalName:'dropdownModule'}).outputFiles[0].text
+ const session=await launchBootBrowser(()=>chromium,options)
+ const {browser}=session
  try{
  const page=await browser.newPage()
  const errors=[]
  page.on('pageerror',e=>errors.push(String(e)))
  await page.setContent('<!doctype html><body></body>')
  for(const name of ['react','react-dom'])await page.addScriptTag({path:path.join(path.dirname(require.resolve(name+'/package.json')),'umd',name+'.production.min.js')})
- await page.addScriptTag({content:'const SP_REACT=React;'+code+';'+dropdown.code})
+ await page.addScriptTag({content:'const SP_REACT=React;'+code+';'+dropdown})
  const report=await page.evaluate(async()=>{
  const tick=()=>new Promise(r=>setTimeout(r,10)),flush=fn=>ReactDOM.flushSync(fn),el=React.createElement
  const requests=[],demand=new Set(),links=new Set(),replies=new Set(),tests=[]
@@ -344,7 +353,11 @@ const dropdown=esbuild.transformSync(fs.readFileSync('decky-plugin/src/AnchoredD
  check('all leases released',!links.size&&!replies.size&&!demand.size)
  return tests
  })
- console.log(JSON.stringify({report,errors},null,1))
- if(errors.length||report.some(([t,ok])=>!ok))process.exitCode=1
- }finally{await browser.close()}
+ return {report,errors}
+ }finally{await session.close()}
+ })
+ const {report,errors}=receipt
+ console.log(JSON.stringify({report,errors,cleanup:{closed:true,mode:'controls-browser'}}))
+ if(errors.length||report.length!==98||new Set(report.map(([title])=>title)).size!==98||
+    report.some(([,ok])=>ok!==true))process.exitCode=1
 })().catch(e=>{console.error(e);process.exitCode=1})

@@ -380,6 +380,22 @@ def export_operation_bound(payload, operation, pid):
             json.dumps(payload.get("exportOperation"), sort_keys=True) == json.dumps(operation, sort_keys=True))
 
 
+def suspend_checkpoint_spans(row, started, ended):
+    """Subdivide an independently validated handler, not the dispatch queue."""
+    keys = ("beforePrivateConsumers", "beforeSharedSuspendBranch", "beforeFanSuspendCall",
+            "afterFanSuspendCall", "afterSuspendDiagnostics")
+    labels = ("beforePrivateMs", "privateToSharedMs", "sharedToFanMs", "fanCallMs",
+              "postFanDiagnosticsMs", "afterDiagnosticsMs")
+    stages = row.get("suspendStageTicksMs")
+    points = [started, *(u64(stages.get(key)) for key in keys), ended] if isinstance(stages, dict) else []
+    # Partial or contradictory stages do not affect the separately checked
+    # handler/queue spans, but must never be turned into zero or inferred.
+    checkpoints = None
+    if points and all(points) and all(before <= after for before, after in zip(points, points[1:])):
+        checkpoints = dict(zip(labels, (after - before for before, after in zip(points, points[1:]))))
+    return checkpoints
+
+
 def suspend_dispatch_timing(receipt, operation, pid):
     """Report independently verified queue and handler spans in boot ticks."""
     state, payload = receipt
@@ -405,10 +421,6 @@ def suspend_dispatch_timing(receipt, operation, pid):
     if (any(seq is None or not max(1, issued - 7) <= seq <= issued for seq in sequences) or
             any(before >= after for before, after in zip(sequences, sequences[1:]))):
         return dict(result, state="INVALID_DISPATCH_SNAPSHOT")
-    keys = ("beforePrivateConsumers", "beforeSharedSuspendBranch", "beforeFanSuspendCall",
-            "afterFanSuspendCall", "afterSuspendDiagnostics")
-    labels = ("beforePrivateMs", "privateToSharedMs", "sharedToFanMs", "fanCallMs",
-              "postFanDiagnosticsMs", "afterDiagnosticsMs")
     for seq, row in zip(sequences, rows):
         status = row.get("status")
         if (u64(row.get("type")) != 4 or status not in ("claimed", "completed") or
@@ -430,13 +442,7 @@ def suspend_dispatch_timing(receipt, operation, pid):
         if not (ended and started <= ended and elapsed == ended - started):
             result["queueOnly"].append(dict(queue, handlerState="COMPLETION_TIMING_UNAVAILABLE"))
             continue
-        stages = row.get("suspendStageTicksMs")
-        points = [started, *(u64(stages.get(key)) for key in keys), ended] if isinstance(stages, dict) else []
-        # Partial or contradictory stages do not affect the separately checked
-        # handler/queue spans, but must never be turned into zero or inferred.
-        checkpoints = None
-        if points and all(points) and all(before <= after for before, after in zip(points, points[1:])):
-            checkpoints = dict(zip(labels, (after - before for before, after in zip(points, points[1:]))))
+        checkpoints = suspend_checkpoint_spans(row, started, ended)
         result["recent"].append(dict(queue, handlerElapsedMs=elapsed, checkpointElapsedMs=checkpoints))
     return dict(result, state="REPORTED" if result["recent"] else "NO_COMPLETED_SUSPEND_TIMING")
 

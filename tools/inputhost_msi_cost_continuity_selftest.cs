@@ -251,9 +251,50 @@ internal static class Tests
         IdentityWitnesses.Add(row);
     }
 
+    private static void PadOmissionBudget()
+    {
+        foreach (var oversized in new[] { true, false })
+        foreach (var mode in new[] { "retired-before", "reference-unavailable", "retired-during" })
+        {
+            using var h = new Harness();
+            var controller = new object();
+            var target = new WeakReference<object>(controller);
+            if (mode == "reference-unavailable") target.SetTarget(null!);
+            if (mode == "retired-before") h.Diagnostic.InvalidateController();
+            var window = new D.Window(1700000000000, Environment.TickCount64, 1000, 1, [],
+                0, 0, 0, 0, 0, 0, 0, 0, 0, [], "Active", "host", "run", 1, 1, "steamdeck",
+                "fixture-profile", 1, 0, target, (_, _) =>
+                {
+                    h.SdkReads++;
+                    h.Diagnostic.InvalidateController();
+                    return new { Status = "must-not-survive-retirement" };
+                }, true)
+                { PadCaptureGate = true, SteamDeckPadSubmissions = new { Version = 1, Entries = new[] { new string('x', oversized ? 17000 : 1) } } };
+            Check(h.Diagnostic.TryRecord(window), mode+": admitted");
+            Check(SpinWait.SpinUntil(()=>h.Diagnostic.QueueCounters.Completed==1,5000), mode+": consumed");
+            GC.KeepAlive(controller);
+            var row = h.Rows.Single();
+            var compact = row.GetProperty(oversized ? "usbipTransportSummary" : "usbipTransport");
+            bool during = mode == "retired-during";
+            Check(h.SdkReads == (during ? 1 : 0) && h.FlagReads==1 && h.AppendCalls==1, mode+": no retry");
+            Check(row.TryGetProperty("diagnosticBudget", out var budget)==oversized &&
+                (!oversized || budget.GetProperty("state").GetString()=="bulk-evidence-omitted") &&
+                System.Text.Encoding.UTF8.GetByteCount(row.GetRawText())<=D.DiagnosticRecordMaxBytes,mode+": bounded");
+            Check(compact.GetProperty("controllerGenerationCurrentBefore").GetBoolean()==(mode!="retired-before"),
+                mode+": original pre-read predicate");
+            Check((!compact.TryGetProperty("snapshot",out var snapshot) || snapshot.ValueKind==JsonValueKind.Null) &&
+                !row.GetRawText().Contains("must-not-survive-retirement"),mode+": no stale snapshot");
+            Check(compact.TryGetProperty(oversized || during ? "omission" : "reason",out var omission) && omission.GetString()==(during
+                ? "controller-generation-ended-during-observation" : "controller-generation-ended-or-reference-unavailable"),
+                mode+": omission preserved");
+            IdentityWitnesses.Add(row);
+        }
+    }
+
     private static void IdentityBudget()
     {
         ExactRecordBudgetBoundary();
+        PadOmissionBudget();
         foreach (var variant in new[] { "observed", "unsupported", "bounded-malformed", "empty-primary", "missing-primary", "invalid-primary",
             "button-null", "button-string", "button-negative", "button-overflow" })
         {
@@ -308,6 +349,7 @@ internal static class Tests
             object submittedReport = variant switch
             {
                 "observed" or "empty-primary" => new { PacketCounter = 0U, TouchMask = variant == "observed" ? 2 : 0,
+                    ButtonBits = variant == "observed" ? 0x8000000000100200UL : 0UL,
                     ClickMask = 0, SourceTick = 140UL, SampleSequence = ulong.MaxValue, NeutralCommand = variant == "empty-primary",
                     Extra = new string('p', 16000) },
                 "bounded-malformed" => new { PacketCounter = 0U, TouchMask = 4, ClickMask = 0,
@@ -332,6 +374,7 @@ internal static class Tests
             GC.KeepAlive(controller);
             var row=h.Rows[^1];
             Check(System.Text.Encoding.UTF8.GetByteCount(row.GetRawText())<=D.DiagnosticRecordMaxBytes, variant+": original 16KiB limit");
+            Check(row.GetProperty("padSelectionV1").GetString()=="captured", variant+": budget keeps capture selection");
             Check(row.GetProperty("byThread").GetArrayLength()==4, variant+": fallback retains four identities");
             Check(row.GetProperty("steamDeckPadSubmissions").ValueKind==JsonValueKind.Null && row.GetProperty("usbipTransport").ValueKind==JsonValueKind.Null, variant+": original bulk shedding policy");
             Check(row.GetProperty("byThread")[0].GetProperty("identity").GetProperty("description").GetString()!.Length==256, variant+": name cap survives budget fallback");
@@ -367,7 +410,8 @@ internal static class Tests
                 Check(submitted.ValueKind == JsonValueKind.Object && submitted.GetProperty("PacketCounter").GetUInt32() == 0 &&
                     submitted.GetProperty("TouchMask").GetByte() == (active ? 2 : 0) && submitted.GetProperty("ClickMask").GetByte() == 0 &&
                     submitted.GetProperty("SourceTick").GetUInt64() == 140 && submitted.GetProperty("SampleSequence").GetUInt64() == ulong.MaxValue &&
-                    submitted.GetProperty("NeutralCommand").GetBoolean() == !active && submitted.EnumerateObject().Count() == 6,
+                    submitted.GetProperty("NeutralCommand").GetBoolean() == !active && submitted.EnumerateObject().Count() == 7 &&
+                    submitted.GetProperty("PadBitsV1").GetByte() == (active ? 8 : 0),
                     variant+": submit report remains independent of the cached report, including known neutral and counter wrap");
             }
             else

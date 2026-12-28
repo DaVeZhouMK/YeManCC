@@ -7,19 +7,48 @@ struct Pending {
     Options scope;
     unsigned long long generation,suspend;
     int id;
-    bool showing=false,retired=false,wake=false;
+    bool showing=false,retired=false,wake=false,study=false,acOnly=false;
 };
 static std::optional<Pending> pending;
 static Authority authority;
 static GrantStore grants;
+static std::shared_ptr<SleepStudyChannel> makeStudy(std::weak_ptr<Session>,std::shared_ptr<std::atomic<bool>>);
+static std::shared_ptr<std::atomic<bool>> studyLive;
+static UINT_PTR studyTimer=0;
+// One UI timer, not a wake timer. Only the granting window may own or
+// release it. Wire requests neither create nor extend this permission.
+static UINT_PTR acGrantTimer=0;
+static ULONGLONG acGrantStart=0;
+static void endWakeGrant() noexcept {
+    if(acGrantTimer)KillTimer(nullptr,acGrantTimer);
+    acGrantTimer=0;
+    wakeGate.close();
+}
+static void CALLBACK expireAcGrant(HWND,UINT,UINT_PTR timer,DWORD){
+    if(timer&&timer==acGrantTimer&&GetTickCount64()-acGrantStart>=WakeGate::acWindowDuration())
+        endWakeGrant();
+}
+static ULONGLONG studyStarted=0;
+static constexpr UINT studyDuration=15*60*1000;
+static void revokeStudy() noexcept {
+    if(studyLive)studyLive->store(false);
+    studyLive.reset();
+    if(studyTimer)KillTimer(nullptr,studyTimer);
+    studyTimer=0;
+    if(auto s=authority.active())std::atomic_exchange(&s->study,std::shared_ptr<SleepStudyChannel>{});
+}
+static void CALLBACK expireStudy(HWND,UINT,UINT_PTR timer,DWORD){
+    if(timer&&timer==studyTimer&&GetTickCount64()-studyStarted>=studyDuration)revokeStudy();
+}
 static bool initialized=false,stored=false;
 static void cancelPrompt() noexcept {
     if(pending)pending->retired=true;
 }
 static void retire() noexcept {
     cancelPrompt();
+    revokeStudy();
     authority.revoke();
-    wakeGate.close();
+    endWakeGrant();
 }
 static Json runtime(){
     Json result={{"version",APP_VER_STR},{"nativeBuild",ymcc::buildidentity::marker()},
@@ -63,7 +92,7 @@ static Json state(){
     auto s=authority.active();
     if(!s)return {{"enabled",false},{"needsRevoke",stored},{"wake",wakeStatus()}};
     std::lock_guard<std::mutex> lock(s->inbox);
-    return {{"enabled",true},{"wake",wakeStatus()},{"permanent",s->scope.permanent},{"logs",s->scope.logs},{"messages",s->scope.messages},
+    return {{"enabled",true},{"study",bool(std::atomic_load(&s->study))},{"wake",wakeStatus()},{"permanent",s->scope.permanent},{"logs",s->scope.logs},{"messages",s->scope.messages},
         {"requests",s->count.load()},{"message",s->lastMessage},{"reply",s->reply}};
 }
 static bool copyKey(HWND owner,const Session& s){
@@ -103,21 +132,56 @@ static void confirm(HWND owner){
     };
     bool granted=false;
     try{
+        if(request.study){
+            const auto s=authority.active();
+            const auto valid=[&]{return s&&current()&&s==authority.active()&&!std::atomic_load(&s->study);};
+            const bool approved=valid()&&MessageBoxW(owner,
+                L"允许持有配对码的本机工具在 15 分钟内修改睡眠模式、蓝牙、游戏暂停和三项重试设置？"
+                L"\n关闭授权或到期后尝试恢复，若处于待机或恢复失败将在下次启动重试。此权限不能直接发起睡眠。",
+                L"高风险 · 临时调试睡眠设置",MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2|MB_APPLMODAL)==IDYES;
+            if(approved&&valid()){
+                revokeStudy();
+                studyLive=std::make_shared<std::atomic<bool>>(false);
+                auto channel=makeStudy(s,studyLive);
+                studyStarted=GetTickCount64();
+                if(channel&&valid()&&(studyTimer=SetTimer(nullptr,0,studyDuration,expireStudy))!=0){
+                    std::atomic_store(&s->study,channel);
+                    granted=true;
+                }else revokeStudy();
+            }
+            auto result=state();
+            if(!granted)result["reason"]=approved?"unavailable":"cancelled";
+            if(!current()||!ipc_post_json(0,{{"id",request.id},{"result",std::move(result)}},"debugSession.studyEnable")){
+                if(granted)revokeStudy();
+            }else if(granted&&studyLive)studyLive->store(true);
+            pending.reset();
+            return;
+        }
         if(request.wake){
             const auto session=authority.active();
             const auto valid=[&](){return session&&current()&&session==authority.active();};
             const auto result=valid()?MessageBoxW(owner,
+                request.acOnly?
+                L"允许在接下来的 15 分钟内进行插电睡眠适配？\n\n临时允许野蛮电源计划使用交流唤醒定时器，其他程序也可能唤醒设备。不修改电池供电设置。"
+                L"\n持有配对码的工具可安排一次定时唤醒。不会自动进入睡眠，硬件也可能无法按时唤醒。"
+                L"\n拔电后检查不通过。到期、关闭开关、关闭调试接口或退出时取消定时并尝试恢复原值。":
                 L"允许本次运行进行睡眠适配？\n\n将临时允许野蛮电源计划在插电和电池供电时使用唤醒定时器，其他程序也可能唤醒设备。"
                 L"\n持有配对码的工具可安排一次定时唤醒。不会自动进入睡眠，硬件也可能无法按时唤醒。"
                 L"\n关闭本开关、关闭调试接口或退出程序时取消定时并恢复原值。重启后需重新授权。",
                 L"高风险 · 唤醒与睡眠适配",MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2|MB_APPLMODAL):IDNO;
-            const char* reason=(result==IDYES&&valid())?wakeGate.enable():"cancelled";
-            if(!reason&&!valid()){wakeGate.close();reason="cancelled";}
+            const char* reason=(result==IDYES&&valid())?wakeGate.enable(request.acOnly):"cancelled";
+            if(!reason&&request.acOnly){
+                if(acGrantTimer)KillTimer(nullptr,acGrantTimer);
+                acGrantStart=GetTickCount64();
+                acGrantTimer=SetTimer(nullptr,0,WakeGate::acWindowDuration(),expireAcGrant);
+                if(!acGrantTimer){endWakeGrant();reason="wake-window";}
+            }
+            if(!reason&&!valid()){endWakeGrant();reason="cancelled";}
             auto reply=state();
             if(reason)reply["reason"]=reason;
             if(g_webviewGeneration.load()!=request.generation||
                !ipc_post_json(0,{{"id",request.id},{"result",std::move(reply)}},"debugSession.wakeEnable")){
-                if(!reason)wakeGate.close();
+                if(!reason)endWakeGrant();
             }
             pending.reset();
             return;
@@ -154,7 +218,7 @@ static void confirm(HWND owner){
             if(granted)closeAccess();
         }
     }catch(...){
-        if(request.wake)wakeGate.close();else closeAccess();
+        if(request.study)revokeStudy();else if(request.wake)endWakeGrant();else closeAccess();
         if(request.generation==g_webviewGeneration.load())
             ipc_post_json(0,{{"id",request.id},{"error","debug-session-unavailable"}});
     }
@@ -162,13 +226,25 @@ static void confirm(HWND owner){
 }
 static void control(const std::string& cmd,const Json& args,Json& resp,unsigned long long generation){
     if(cmd=="debugSession.close")closeAccess();
-    else if(cmd=="debugSession.wakeDisable"){
-        cancelPrompt();wakeGate.close();
+    else if(cmd=="debugSession.studyDisable"){
+        cancelPrompt();revokeStudy();
+    }else if(cmd=="debugSession.studyEnable"){
+        auto s=authority.active();
+        if(s&&!pending&&args.empty()&&!std::atomic_load(&s->study)&&
+           g_hwnd&&IsWindowVisible(g_hwnd)&&!IsIconic(g_hwnd)&&!g_exitRequested.load()){
+            pending=Pending{s->scope,generation,g_sharedPowerSuspendSerial.load(),resp.at("id").get<int>(),false,false,false,true};
+            if(PostMessageW(g_hwnd,confirmMessage,0,0))return;
+            pending.reset();
+        }
+        resp["error"]="study-unavailable";
+    }else if(cmd=="debugSession.wakeDisable"){
+        cancelPrompt();endWakeGrant();
     }else if(cmd=="debugSession.wakeEnable"){
         auto s=authority.active();
-        if(s&&!pending&&args.empty()&&!wakeStatus().value("enabled",false)&&
+        const bool acOnly=args.is_object()&&args.size()==1&&args.contains("acOnly")&&args.at("acOnly")==true;
+        if(s&&!pending&&(args.empty()||acOnly)&&!wakeStatus().value("enabled",false)&&
            g_hwnd&&IsWindowVisible(g_hwnd)&&!IsIconic(g_hwnd)&&!g_exitRequested.load()){
-            pending=Pending{s->scope,generation,g_sharedPowerSuspendSerial.load(),resp.at("id").get<int>(),false,false,true};
+            pending=Pending{s->scope,generation,g_sharedPowerSuspendSerial.load(),resp.at("id").get<int>(),false,false,true,false,acOnly};
             if(PostMessageW(g_hwnd,confirmMessage,0,0))return;
             pending.reset();
         }

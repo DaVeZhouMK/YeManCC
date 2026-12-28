@@ -53,7 +53,7 @@ import {
   shortcutPreviewKind,
   isHandheldExtendedKey,
   keyboardCodePattern,
-  validateControllerShortcutRules,
+  validateControllerShortcutRules, isStandaloneLeft, standaloneLeftHint, protectMouseShortcuts,
   type ControllerButtonCode,
   type ControllerShortcutInput,
   type ControllerShortcutRecordMode,
@@ -444,6 +444,7 @@ const activeInputText = computed(() => {
 
 const controllerCodes = new Set(CONTROLLER_BUTTONS.map((item) => item.value));
 const desktopHeld = new Set<string>();
+const mouseOwners = new Map<string, number>();
 const desktopRecorded = new Map<string, ControllerShortcutInput>();
 let nativeHeld = false;
 const nativeRecorded = new Map<string, ControllerShortcutInput>();
@@ -886,7 +887,7 @@ async function load(canAdopt = () => !editorDisposed, requireReady = false): Pro
   if (preset) {
     const catalog = await oemKeysGet().catch(() => OEM_EMPTY_SNAPSHOT);
     if (!current() || props.presetDraft !== preset) return false;
-    rules.value=cloneRules(preset.rules);quickAppChoices.value=(preset.apps||[]).map(app=>({value:app.path,label:app.name}));
+    rules.value=protectMouseShortcuts(cloneRules(preset.rules));quickAppChoices.value=(preset.apps||[]).map(app=>({value:app.path,label:app.name}));
     gamepad.value={...gamepad.value,...Object.fromEntries(NATIVE_DEFAULT_SHORTCUTS.map(definition=>[definition.defaultKey,rules.value.some(rule=>rule.origin==='native-default'&&rule.defaultKey===definition.defaultKey&&rule.enabled)]))};
     oemKeys.value=catalog;previewFocus.reset();newDraft.value=null;creationProblem.value='';rulePage.value=0;
     selectRule(visibleRules.value.find(rule=>rule.enabled)?.id||visibleRules.value[0]?.id||'');explicitFields.clear();dirty.value=false;status.value='正在编辑 '+preset.name+' 的手柄预设，应用保存后由外层保存。';return true;
@@ -914,12 +915,14 @@ async function load(canAdopt = () => !editorDisposed, requireReady = false): Pro
     : reconcileControllerShortcutRules(persisted, { ...nativeEnabledMap(), ...globalFlags });
   previewFocus.reset();
   newDraft.value=null;creationProblem.value='';rulePage.value=0;
-  rules.value = reconciled.rules;
+  rules.value = protectMouseShortcuts(reconciled.rules);
   selectRule(visibleRules.value.slice(0, RULES_PER_PAGE).find((rule) => rule.enabled)?.id || visibleRules.value[0]?.id || '');
   explicitFields.clear();
   dirty.value = false;
   status.value = hasStoredGlobalShortcuts(settings) && !Array.isArray(sharedRules.shortcutRules)
     ? '规则表格式异常，已保留原数据。可点击“恢复默认”修复，或新建动作。'
+    : reconciled.rules.some(rule => rule.enabled && isControllerShortcutActionVisible(rule.actionId) && isStandaloneLeft(rule.inputs))
+    ? '已停用单独绑定鼠标左键的快捷键，请重新录制组合键。'
     : reconciled.seeded > 0
     ? `已按默认模板生成 ${reconciled.seeded} 条默认快捷；修改后点击“应用保存”才会写入配置。`
     : visibleRules.value.length ? '已读取规则草稿。修改后需点击“应用保存”才会写入配置。' : '尚无快捷规则。可在左侧新建动作，或在顶部恢复默认。';
@@ -998,7 +1001,7 @@ async function apply(): Promise<boolean> {
     }
     const committed = result.globalShortcutRules ?? result.value.buttonMapping?.rules ?? {};
     snapshot.value = { ...result.value, buttonMapping: { ...result.value.buttonMapping, rules: committed } };
-    rules.value = readControllerShortcutRules(committed);
+    rules.value = protectMouseShortcuts(readControllerShortcutRules(committed));
     explicitFields.clear();
     const acknowledgeRetiredCommit = () => {
       dirty.value = false;
@@ -1047,6 +1050,7 @@ async function applyFromClick(event: MouseEvent): Promise<void> {
 
 function clearDesktopRecording(): void {
   desktopHeld.clear();
+  mouseOwners.clear();
   desktopRecorded.clear();
   nativeHeld = false;
   nativeRecorded.clear();
@@ -1079,6 +1083,10 @@ function finishRecording(inputs: ControllerShortcutInput[]): void {
     recordingInputs.value = [];
     if (recordMode.value === 'keyboard-mouse') clearDesktopRecording();
     recordingStatus.value = `没有识别到输入，请按下至少一个手柄或键盘按键后松开。`;
+    return;
+  }
+  if (isStandaloneLeft(normalized)) {
+    cancelRecording(standaloneLeftHint);
     return;
   }
   stageCombination(normalized);
@@ -1184,11 +1192,17 @@ function armDesktopRelease(): void {
   if (desktopReleaseTimer !== null) window.clearTimeout(desktopReleaseTimer);
   desktopReleaseTimer = window.setTimeout(() => {
     desktopReleaseTimer = null;
-    if (!nativeHeld && desktopHeld.size === 0) finishRecording(uniqueInputs([...nativeRecorded.values(), ...desktopRecorded.values()]));
+    if (nativeHeld || desktopHeld.size !== 0) return;
+    const captured = uniqueInputs([...nativeRecorded.values(), ...desktopRecorded.values()]);
+    // The release timer can straddle blur. Only the queued handheld input
+    // exception may complete before the focus-loss deadline.
+    if (recordingBlurTimer !== null && !captured.some(input => input.source === 'oem' || isHandheldExtendedKey(input))) return;
+    finishRecording(captured);
   }, 30);
 }
 function onCaptureKeydown(event: KeyboardEvent): void {
   if (!recording.value || !recordingAdmitted() || event.isComposing) return;
+  if (recordingBlurTimer !== null && !isHandheldExtendedKey({ source: 'keyboard', code: event.code })) return;
   event.preventDefault();
   event.stopImmediatePropagation();
   if (!keyboardCodePattern.test(event.code)) { recordingStatus.value = `暂未识别键码：${event.code || event.key}，请换一个按键或取消录制。`; return; }
@@ -1202,29 +1216,63 @@ function onCaptureKeydown(event: KeyboardEvent): void {
   recordingInputs.value = uniqueInputs([...nativeRecorded.values(), ...desktopRecorded.values()]);
 }
 function onCaptureKeyup(event: KeyboardEvent): void {
+  if (recordingBlurTimer !== null && !desktopHeld.has(`keyboard:${event.code}`)) return;
   if (!recording.value || !recordingAdmitted()) return;
   event.preventDefault();
   event.stopImmediatePropagation();
   desktopHeld.delete(`keyboard:${event.code}`);
   armDesktopRelease();
 }
+// A mouse pointer emits down/up only for the first press and last release.
+// Intermediate button transitions arrive as pointermove with a changed button.
+function onCaptureMouseChord(event: PointerEvent): void {
+  if (event.pointerType !== 'mouse' || event.button < 0 || event.button > 4) return;
+  const mask = event.button === 1 ? 4 : event.button === 2 ? 2 : 1 << event.button;
+  if (event.buttons & mask) onCapturePointerdown(event);
+  else onCapturePointerup(event);
+}
+watch(recording, (active, _, cleanup) => {
+  if (!active) return;
+  window.addEventListener('pointermove', onCaptureMouseChord, true);
+  window.addEventListener('pointercancel', onCaptureMouseCancel, true);
+  cleanup(() => {
+    window.removeEventListener('pointermove', onCaptureMouseChord, true);
+    window.removeEventListener('pointercancel', onCaptureMouseCancel, true);
+  });
+}, { flush: 'sync' });
+function onCaptureMouseCancel(event: PointerEvent): void {
+  if (event.pointerType !== 'mouse' || !recording.value) return;
+  for (const owner of mouseOwners.values()) {
+    if (owner === event.pointerId) {
+      cancelRecording('鼠标输入已中断，录制已取消，原组合已保留。');
+      return;
+    }
+  }
+}
 function onCapturePointerdown(event: PointerEvent): void {
-  if(!recording.value||!recordingAdmitted())return;
+  if (recordingBlurTimer !== null) return;
+  if(event.pointerType!=='mouse'||!recording.value||!recordingAdmitted())return;
   const path=event.composedPath();
   if(!path.includes(dialogEl.value as EventTarget)||path.some(node=>node instanceof Element&&node.matches('[data-record-control]')))return;
   const input=desktopInputFromMouse(event.button);if(!input)return;
   event.preventDefault();event.stopImmediatePropagation();const key=inputIdentity(input);
+  mouseOwners.set(key,event.pointerId);
   desktopHeld.add(key);desktopRecorded.set(key,input);
   recordingInputs.value=uniqueInputs([...nativeRecorded.values(),...desktopRecorded.values()]);
 }
 function onCapturePointerup(event: PointerEvent): void {
-  if(!recording.value||!recordingAdmitted())return;
-  const path=event.composedPath();
-  if(!path.includes(dialogEl.value as EventTarget)||path.some(node=>node instanceof Element&&node.matches('[data-record-control]')))return;
-  const input=desktopInputFromMouse(event.button);if(!input)return;
-  event.preventDefault();event.stopImmediatePropagation();desktopHeld.delete(inputIdentity(input));armDesktopRelease();
+  if(event.pointerType!=='mouse'||!recording.value||!recordingAdmitted())return;
+  // Ownership is decided on pointerdown. A drag can end over the recorder
+  // controls or outside the dialog; never swallow an unrelated release.
+  const input=desktopInputFromMouse(event.button);
+  if(!input)return;
+  const key=inputIdentity(input);
+  if(mouseOwners.get(key)!==event.pointerId)return;
+  mouseOwners.delete(key);
+  desktopHeld.delete(key);
+  event.preventDefault();event.stopImmediatePropagation();armDesktopRelease();
 }
-function onCaptureContextMenu(event: Event): void {if(recording.value&&recordingAdmitted()){event.preventDefault();event.stopImmediatePropagation()}}
+function onCaptureContextMenu(event: Event): void {if(recordingBlurTimer===null&&recording.value&&recordingAdmitted()){event.preventDefault();event.stopImmediatePropagation()}}
 function keepCapturedOemInput(): boolean {
   const inputs = uniqueInputs([...nativeRecorded.values(), ...desktopRecorded.values()]);
   if (!inputs.some(input => input.source === 'oem' || isHandheldExtendedKey(input)) ||
@@ -1235,8 +1283,15 @@ function keepCapturedOemInput(): boolean {
   return true;
 }
 function onWindowBlur(): void {
+  // No admitted capture exists yet. Retire the pending start rather than
+  // allowing its asynchronous acknowledgement to arm a background editor.
+  if (recordingBusy.value && !recording.value) {
+    cancelRecording('窗口失焦，录制已取消，原组合已保留。');
+    return;
+  }
   if (!recording.value || !recordingAdmitted() || keepCapturedOemInput()) return;
   // Allow the already queued native OEM receipt to arrive across an overlay focus edge.
+  if (recordingBlurTimer !== null) return;
   recordingBlurTimer = window.setTimeout(() => {
     recordingBlurTimer = null;
     if (recording.value && recordingAdmitted() && !keepCapturedOemInput()) cancelRecording('窗口失焦，录制已取消，原组合已保留。');
@@ -1244,6 +1299,13 @@ function onWindowBlur(): void {
 }
 function onNativeGamepadRecording(data: { session?: unknown; codes?: unknown; inputs?: unknown; released?: boolean; rogSourceKey?: unknown }): void {
   if (!recording.value || !recordingAdmitted() || !recordingSession || data?.session !== recordingSession || !dialogEl.value?.getClientRects().length) return;
+  // Legacy hosts may omit released. An explicit non-boolean must not
+  // add keys or turn an in-progress hold into a release.
+  if (data.released !== undefined && typeof data.released !== 'boolean') return;
+  // A damaged modern packet is not a legacy release. Preserve empty arrays
+  // for explicit neutral frames and the shared ROG volume-key path.
+  const packet = data.inputs === undefined ? data.codes : data.inputs;
+  if (!Array.isArray(packet)) return;
   const inputs: ControllerShortcutInput[] = [];
   for (const raw of Array.isArray(data?.inputs) ? data.inputs : []) {
     if (!raw || typeof raw !== 'object' || typeof raw.code !== 'string') continue;
@@ -1254,6 +1316,9 @@ function onNativeGamepadRecording(data: { session?: unknown; codes?: unknown; in
   if (!Array.isArray(data?.inputs)) for (const code of Array.isArray(data?.codes) ? data.codes : []) {
     if (typeof code === 'string' && controllerCodes.has(code as ControllerButtonCode)) inputs.push({ source: 'controller', code });
   }
+  // Never turn a partially decoded combination into a different, shorter
+  // shortcut. Reject before changing the active session or release timer.
+  if (inputs.length !== packet.length) return;
   if (data.rogSourceKey !== undefined) {
     const key = data.rogSourceKey;
     if (key === 'VolumeDown' || key === 'SharedVolumeDown') {

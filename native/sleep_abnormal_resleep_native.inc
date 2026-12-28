@@ -147,33 +147,20 @@ static void sgAbnormalTick(bool evidenceEvent=false) {
     g_sgAbnormalDispatchStage=decision.stage;g_sgAbnormalDispatchOrigin=g_sgAbnormalEpisode.origin;
     g_sgAbnormalDispatchVetoLogged=false;
     const auto origin=g_sgAbnormalEpisode.origin;
-    const auto humanIntent=g_sgAbnormalEpisode.originalHumanIntent;
-    const bool ownedRetry=g_sgAbnormalOwnedRetry;
+
+
     // The event callback high-water mark is checked again at the final boundary.
     if(!context||!sgAbnormalPermitted()){sgAbnormalStop("dispatch-canceled");return;}
     if(!sgAbnormalDispatchReady()){sgAbnormalStop("final-source-or-human-veto");return;}
-    if(decision.action==Action::PowerOff) {
-        // Keep the success witness alive during privilege preparation, then end
-        // the episode before the API. Every denial/veto/failure is terminal.
-        SgSystemSleepRequestResult privilege;
-        const bool prepared=sgPrepareSleepPrivilege(privilege);
-        const bool finalSourceAndIntent=sgAbnormalDispatchReady();
+    if(decision.action==Action::Retire) {
+        // Terminal observation only. No privilege preparation, no power API,
+        // no additional request budget, even if a previous S4 was rejected.
         const auto terminalEvidence=g_sgAbnormalEpisode;
-        sgAbnormalStop("normal-poweroff-attempt");
-        const auto terminalDecision=terminalEvidence.dispatch(decision.stage,GetTickCount64(),sgNowFileTime());
-        const auto terminalPhase=g_powerLifecycle.load(std::memory_order_acquire);
-        bool accepted=false;DWORD error=ERROR_SUCCESS;
-        if(!prepared)error=privilege.shutdownPrivilegeError;
-        else if(!finalSourceAndIntent||terminalDecision.action!=Action::PowerOff||
-            terminalEvidence.generation!=currentPowerGeneration()||!g_sgAbnormalDisplayOff||sgSleepRetryActive()||
-            (terminalPhase!=PowerLifecycle::Suspending&&terminalPhase!=PowerLifecycle::Suspended)||
-            g_sgLastPowerButtonWakeEventFileTime.load(std::memory_order_acquire)>=humanIntent||
-            g_sgAbnormalSuccessOrigin.load(std::memory_order_acquire)==origin||
-            g_sgAbnormalDropped.load(std::memory_order_acquire)||!g_guardEnabled||!g_sgRetryEntryFailure||
-            (ownedRetry&&!g_sgResleepEnabled)||g_exitRequested.load())error=ERROR_CANCELLED;
-        else {SetLastError(ERROR_SUCCESS);accepted=ExitWindowsEx(EWX_POWEROFF,0)!=FALSE;error=accepted?ERROR_SUCCESS:GetLastError();}
-        sgRecordFact("abnormal-sleep-poweroff-result",{{"accepted",accepted},{"error",error},{"force",false},{"terminal",true},
-            {"finalReason",terminalDecision.reason},{"evidence",sgAbnormalEvidenceSummary(terminalEvidence,sgNowFileTime())}});
+        sgAbnormalStop("terminal-observation");
+        const auto finalCheck=terminalEvidence.dispatch(decision.stage,GetTickCount64(),sgNowFileTime());
+        sgRecordFact("abnormal-sleep-terminal",{{"apiCalled",false},{"terminal",true},
+            {"reason","no-further-power-action"},{"finalReason",finalCheck.reason},
+            {"evidence",sgAbnormalEvidenceSummary(terminalEvidence,sgNowFileTime())}});
         return;
     }
     if(!g_sgAutomaticSleepBudget.consume()) {sgAbnormalStop("shared-budget-exhausted");return;}

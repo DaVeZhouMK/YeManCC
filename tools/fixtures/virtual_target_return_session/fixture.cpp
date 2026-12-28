@@ -78,7 +78,7 @@ const std::string pathA="HID\\VID_0DB0&PID_1901&IG_02\\PHYSICAL_A";
 const std::string pathB="HID\\VID_0B05&PID_1B4C&IG_00\\PHYSICAL_B";
 const tr::ReservationProof pathProof{true,true,true};
 const tr::TargetCreationProof targetProof{true,true};
-unsigned assertions=0,childCount=0,terminatedChildren=0;
+unsigned assertions=0,childCount=0,terminalChildren=0,terminatedChildren=0;
 J cases=J::array(),failures=J::array(),childRuns=J::array(),creationCrashReports=J::array();std::string active;
 void check(bool condition,const std::string& label){++assertions;if(!condition)failures.push_back({{"case",active},{"assertion",label}});}
 void need(bool condition,const std::string& label){check(condition,label);if(!condition)throw std::runtime_error("required fixture setup: "+label);}
@@ -96,11 +96,31 @@ J readJson(const std::wstring& p){return J::parse(readRaw(p));}
 void jsonFile(const std::wstring& p,const J& j){raw(p,j.dump(2)+"\n");}
 std::wstring executable(){std::wstring p(32768,L'\0');const DWORD n=GetModuleFileNameW(nullptr,p.data(),DWORD(p.size()));if(!n||n==p.size())throw std::runtime_error("fixture exe path unavailable");p.resize(n);return p;}
 std::wstring quote(const std::wstring& s){if(s.find(L'"')!=std::wstring::npos||(!s.empty()&&s.back()==L'\\'))throw std::runtime_error("invalid controlled child argument");return L"\""+s+L"\"";}
+struct ChildExit { DWORD pid=0,code=0; ULONGLONG birth=0; bool confirmed=false,cleanup=false; };
+ChildExit exits[64]{};
 struct Child {
+ unsigned ordinal=0;
  PROCESS_INFORMATION pi{};bool started=false;
- explicit Child(const std::vector<std::wstring>& args){auto cmd=quote(executable());for(const auto& a:args)cmd+=L" "+quote(a);STARTUPINFOW si{};si.cb=sizeof(si);started=CreateProcessW(nullptr,cmd.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&si,&pi)!=FALSE;if(started)++childCount;}
+ explicit Child(const std::vector<std::wstring>& args){auto cmd=quote(executable());for(const auto& a:args)cmd+=L" "+quote(a);STARTUPINFOW si{};si.cb=sizeof(si);started=CreateProcessW(nullptr,cmd.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&si,&pi)!=FALSE;if(started)ordinal=++childCount;}
  Child(const Child&)=delete;Child&operator=(const Child&)=delete;
- ~Child(){if(started){DWORD code=0;if(GetExitCodeProcess(pi.hProcess,&code)&&code==STILL_ACTIVE){TerminateProcess(pi.hProcess,97);WaitForSingleObject(pi.hProcess,3000);}CloseHandle(pi.hThread);CloseHandle(pi.hProcess);}}
+ ~Child(){
+  if(!started)return;
+  bool cleanup=false;
+  if(WaitForSingleObject(pi.hProcess,0)==WAIT_TIMEOUT){
+   cleanup=TerminateProcess(pi.hProcess,97)!=FALSE;
+   WaitForSingleObject(pi.hProcess,3000);
+  }
+  DWORD code=0;
+  // Query only the original CreateProcess handle, never reopen by recycled PID.
+  FILETIME created{},ended{},kernel{},user{};
+  if(WaitForSingleObject(pi.hProcess,0)==WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess,&code) &&
+     GetProcessId(pi.hProcess)==pi.dwProcessId && GetProcessTimes(pi.hProcess,&created,&ended,&kernel,&user)){
+   const auto birth=(ULONGLONG(created.dwHighDateTime)<<32)|created.dwLowDateTime;
+   ++terminalChildren;
+   if(ordinal && ordinal<=64)exits[ordinal-1]={pi.dwProcessId,code,birth,true,cleanup};
+  }
+  CloseHandle(pi.hThread);CloseHandle(pi.hProcess);
+ }
  DWORD wait(){if(!started||WaitForSingleObject(pi.hProcess,5000)!=WAIT_OBJECT_0)throw std::runtime_error("owned fixture child failed to exit");DWORD code=0;if(!GetExitCodeProcess(pi.hProcess,&code))throw std::runtime_error("child exit unavailable");return code;}
  bool crash(){if(!started)return false;const bool ok=TerminateProcess(pi.hProcess,83)!=FALSE;if(ok)++terminatedChildren;return ok;}
 };
@@ -130,7 +150,12 @@ void ownerCreationCrashCases(const std::wstring& directory){
  });
 }
 int finish(const std::wstring& resultPath){
- const J result={{"pass",failures.empty()},{"caseCount",cases.size()},{"assertions",assertions},{"cases",cases},{"failures",failures},{"childRuns",childRuns},{"creationCrashReports",creationCrashReports},{"ownedFixtureProcesses",childCount},{"abnormallyTerminatedOwnedFixtureProcesses",terminatedChildren},{"realMultiProcessLock",true},{"deviceApiCalls",0},{"productOrHostLaunched",false},{"runtimeIntegrated",false}};jsonFile(resultPath,result);std::cout<<J({{"pass",failures.empty()},{"cases",cases.size()},{"assertions",assertions},{"failures",failures}}).dump()<<"\n";return failures.empty()?0:1;
+ J terminalRows=J::array();
+ for(unsigned i=0;i<childCount && i<64;++i){
+  const auto& row=exits[i];
+  if(row.confirmed)terminalRows.push_back({{"ordinal",i+1},{"pid",row.pid},{"birth100ns",std::to_string(row.birth)},{"exitCode",row.code},{"forcedCleanup",row.cleanup}});
+ }
+ const J result={{"fixturePid",GetCurrentProcessId()},{"terminalRows",terminalRows},{"pass",failures.empty()},{"caseCount",cases.size()},{"assertions",assertions},{"cases",cases},{"failures",failures},{"childRuns",childRuns},{"creationCrashReports",creationCrashReports},{"ownedFixtureProcesses",childCount},{"terminalFixtureProcesses",terminalChildren},{"abnormallyTerminatedOwnedFixtureProcesses",terminatedChildren},{"realMultiProcessLock",true},{"deviceApiCalls",0},{"productOrHostLaunched",false},{"runtimeIntegrated",false}};jsonFile(resultPath,result);std::cout<<J({{"pass",failures.empty()},{"cases",cases.size()},{"assertions",assertions},{"failures",failures}}).dump()<<"\n";return failures.empty()?0:1;
 }
 }
 int wmain(int argc,wchar_t** argv){

@@ -13,6 +13,16 @@ export async function withBrowserFixtureOutput(requested, run) {
   if (running) throw Error('FIXTURE_STORAGE_BUSY: browser fixture');
   const target = requested == null ? null : fixtureOutputDirectory(requested);
   const execute = async limits => {
+    // Standalone policy admission can precede a browser launch by several
+    // builds. Recheck actual free space without crediting visible profile bytes.
+    const beforeLaunch=()=>{
+      if(!limits)return; // managed runs use the outer reservation
+      const {bavail,bsize}=fs.statfsSync(limits.root,{bigint:true});
+      const floor=BigInt(limits.minimumFreeBytes);
+      const needed=BigInt(limits.runBytes)+BigInt(limits.runEntries)*(bsize-1n);
+      if(bsize<=0n||bavail*bsize<floor+needed)throw Error('FIXTURE_STORAGE_FREE_SPACE');
+    };
+    beforeLaunch();
     const scratch = target ? null : createBootFileScratch();
     let work,settled=false;
     if (scratch) {
@@ -41,22 +51,38 @@ export async function withBrowserFixtureOutput(requested, run) {
         if (bavail*bsize < BigInt(limits.minimumFreeBytes)) throw Error('FIXTURE_STORAGE_FREE_SPACE');
       }
     }
+    function verifyRetirement(){
+      try { verifyOutput(); }
+      catch (error) {
+        if (!scratch || !limits) throw error;
+        // Low space is reported only after a complete bounded walk. It
+        // must block new writes, not cleanup of a confirmed closed profile.
+        if (error.message==='FIXTURE_STORAGE_FREE_SPACE') return error;
+        if (error.message!=='FIXTURE_STORAGE_RUN_BYTES') throw error;
+        try {
+          checkContents(owner,{...limits,runBytes:Number.MAX_SAFE_INTEGER});
+        } catch (unsafe) {
+          throw new AggregateError([error,unsafe],'Oversized browser profile could not be verified',{cause:error});
+        }
+        return error;
+      }
+    }
     try {
       for (const key of keys) process.env[key] = out;
       let result;
       try {
         const invoke=()=>run(out.split(path.sep).join('/'));
-        result = await withBootBrowserScratch(out,verifyOutput,invoke,()=>{settled=true;});
+        result = await withBootBrowserScratch(out,verifyOutput,invoke,()=>{settled=true;},beforeLaunch,verifyRetirement);
         if (process.exitCode) throw Error('Browser fixture exit code: ' + process.exitCode);
       } catch (failure) {
         try {
-          verifyOutput();
+          const breach=scratch&&settled?verifyRetirement():verifyOutput();
           // Retain unsettled sessions. Archive only verified, completed assertion failures.
           if (scratch && settled) {
             if (!fs.readdirSync(out).length) {
               fs.rmdirSync(out);
               fs.rmdirSync(owner);
-            } else if (limits && failure?.code==='ERR_ASSERTION') {
+            } else if (!breach && limits && failure?.code==='ERR_ASSERTION') {
               const usage=checkContents(owner,limits);
               const {bavail,bsize}=fs.statfsSync(owner,{bigint:true});
               const reserve=16*1024*1024;
@@ -72,16 +98,18 @@ export async function withBrowserFixtureOutput(requested, run) {
               }
             }
           }
+          if (breach && breach.message!==failure?.message) throw breach;
         } catch (error) {
           throw new AggregateError([failure,error],'Browser fixture and output verification failed',{cause:failure});
         }
         throw failure;
       }
-      verifyOutput();
+      const breach=verifyRetirement();
       if (scratch) {
         work.remove();
         fs.rmdirSync(owner);
       }
+      if(breach)throw breach;
       return result;
     } catch (error) {
       if (fs.existsSync(owner)) console.error('Browser fixture retained for inspection: ' + owner);
@@ -96,6 +124,19 @@ export async function withBrowserFixtureOutput(requested, run) {
   running = true;
   try {
     const writer=target?withStandaloneOutputWriter:withBrowserScratchWriter;
-    return await (process.env.YMCC_SIM_MANAGED_RUN ? execute() : writer(execute));
+    if(process.env.YMCC_SIM_MANAGED_RUN)return await execute();
+    if(target||process.env.YMCC_DECKY_DAILY_WAIT!=='1')return await writer(execute);
+    // Retry only exclusive creation conflicts, never an admitted producer.
+    const deadline=performance.now()+30000;
+    let admitted=false;
+    for(;;){
+      try{return await writer(limits=>{admitted=true;return execute(limits);});}
+      catch(error){
+        const left=deadline-performance.now();
+        if(admitted||left<=0||error.message!=='FIXTURE_STORAGE_BUSY: standalone monitor writer'||
+           error.cause?.code!=='EEXIST')throw error;
+        await new Promise(resolve=>setTimeout(resolve,Math.min(250,left)));
+      }
+    }
   } finally { running = false; }
 }

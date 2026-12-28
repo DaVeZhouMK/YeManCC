@@ -13,16 +13,14 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const require = createRequire(path.join(root, 'package.json'));
 const { build } = require('esbuild'), ts = require('typescript');
 const { parse, compileScript, compileStyle } = require('vue/compiler-sfc');
-const runtime = process.env.YMCC_UI_BROWSER_MODULE_DIR || 'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
-const browserRequire = createRequire(path.join(runtime, '_task-view-menu.cjs'));
-const { chromium } = browserRequire('playwright');
+import {withWorkspaceBrowser} from './fixtures/fan_browser_output.mjs';
 const evidenceRoot = path.resolve(root, '../../../Build/Validation/TaskView-Api-20261015/menu-browser');
 const baseline = path.join(evidenceRoot, 'baseline-before-focus-fix');
 const args=process.argv.slice(2);const option=name=>args.includes(name)?args[args.indexOf(name)+1]:undefined;
 const quickGameOnly=args.includes('--quick-game-only');
 const height=Number(option('--height')||720);assert([720,800].includes(height));
-const out = path.resolve(option('--out')||path.join(evidenceRoot, 'system-touch-' + height + '-' + new Date().toISOString().replaceAll(':', '-').replaceAll('.', '-')));
-fs.mkdirSync(out, { recursive: true });
+if(args.includes('--out'))assert(option('--out')&&!option('--out').startsWith('-'),'output directory required');
+await withWorkspaceBrowser(root,option('--out'),async(out,chromium,executablePath,browserRequire)=>{
 const sha = value => createHash('sha256').update(value).digest('hex');
 const sources = new Map();
 function read(file) {
@@ -46,7 +44,12 @@ mocks['@/bridge/gameQuickSession'] += 'export const captureAndLockGameTarget=()=
 mocks['@/bridge/gameTrainer'] += 'export const openCheatEngine=()=>{throw Error("Unexpected Cheat Engine action in TaskView test")};';
 
 // The unchanged sibling features expose memory-only read ports in this suite.
-mocks['@/bridge/settingsRepository']+='export const getSettingsGeneration=()=>1;';
+mocks['@/bridge/uiSettings']+='export const refreshUiScopedSwitch=async()=>false,setUiScopedSwitch=()=>{throw Error("unexpected UI write")};';
+mocks['@/bridge/quickapp']+='export const lsFileChoices=()=>[],losslessVersionLabel=()=>"",captureLsFileChoice=()=>null;';
+mocks['@/bridge/performanceSchedule']+='export const allowsGameCustomAutoMemory=()=>false;';
+mocks['@/bridge/speedhack']+='export const captureSpeedActionAdmission=()=>null,onGameSpeedStateChanged=()=>()=>{};';
+
+
 mocks['@/bridge/performanceSchedule']+='export const onGameCustomConfigChanged=()=>()=>{};export const isGameCustomAutoMemoryExcluded=()=>false;export const createGameCustomProfile=()=>{throw Error("Unexpected profile write")};export const removeGameCustomProfile=createGameCustomProfile,restorePerformanceScheduleIfConfigured=createGameCustomProfile,setGameCustomAutoMemory=createGameCustomProfile;';
 mocks['@/bridge/gameRules']+='export const editGameRule=()=>{throw Error("Unexpected rule edit")};';
 mocks['@/bridge/quickapp']+='export const removeLosslessGameProfile=()=>{throw Error("Unexpected lossless action")};export const onLosslessScalingChanged=()=>()=>{};';
@@ -55,15 +58,17 @@ const engine = read('src/gamepad/engine.ts');
 const ast = ts.createSourceFile('engine.ts', engine, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
 const functions = new Map(ast.statements.filter(ts.isFunctionDeclaration).map(node => [node.name?.text, node]));
 const activate = functions.has('activateCurrent') ? 'activateCurrent' : 'activate';
-const extractedNames = ['focusFirst', 'isRangeInput', 'offerPageCommand', 'resetSliderCadence', activate, 'handleGamepadEditGame','handleGamepadBack','cancelPerformanceSliderEdit'];
+const extractedNames = ['focusFirst', 'isRangeInput', 'offerPageCommand', 'resetSliderCadence', activate, 'handleGamepadEditGame','handleGamepadBack','keepFanNodeEditorIn','keepSliderEditIn','cancelPerformanceSliderEdit'];
 const focusBlock=engine.slice(functions.get('focusables').getStart(ast),functions.get('isRangeInput').getStart(ast));
 const extracted = focusBlock+'\n'+extractedNames.map(name => { assert(functions.has(name), `Missing production ${name}`); return functions.get(name).getText(ast); }).join('\n');
 const focusable = ast.statements.find(node => ts.isVariableStatement(node) && node.declarationList.declarations.some(d => d.name.getText(ast) === 'FOCUSABLE'));
 assert(focusable, 'Missing production FOCUSABLE selector');
 Object.assign(mocks, {
   '@/gamepad/engine': `import {focusGamepadElement,setGamepadFocused,recoverGamepadFocus} from './src/gamepad/focus.ts';import {performancePanelTarget} from './src/gamepad/performanceNavigation.ts';import {spatialNavigationTarget,createSpatialMeasurements,type SpatialMeasurements} from './src/gamepad/spatial.ts';const activeFanNodeEditor=()=>null;
+    import {GAMEPAD_DROPDOWN_MENU,gamepadTargetInCurrentLayer,isGamepadFocusCandidate,openGamepadDropdown,topGamepadModal} from './src/gamepad/controlScope.ts';
+    import {captureKeyFeedbackPower,feedbackOnGamepadFocusMove,sendKeyFeedback} from './src/bridge/keyFeedback.ts';
     import {withGamepadActivation} from './src/gamepad/activationEvidence.ts';
-    ${focusable.getText(ast)} let sliderEditMode=false,sliderRepeatInput=null,sliderRepeatDirection=0,sliderAccelStart=0,sliderLastApply=0;const log=()=>{};
+    ${focusable.getText(ast)} ${ast.statements.find(node=>ts.isVariableStatement(node)&&node.declarationList.declarations.some(d=>d.name.getText(ast)==='CONFIRMABLE')).getText(ast)} let sliderEditMode=false,sliderRepeatInput=null,sliderRepeatDirection=0,sliderAccelStart=0,sliderLastApply=0;const log=()=>{};
     const commitSlider=()=>{throw Error('Unexpected slider activation in TaskView test')};
     ${extracted}
     export const isMouseModeSuppressed=()=>false;
@@ -72,7 +77,7 @@ Object.assign(mocks, {
   '@/gamepad/focus': `import {focusGamepadElement as actualFocus} from './src/gamepad/focus.ts';
     export * from './src/gamepad/focus.ts';
     export function focusGamepadElement(el){window.__fixture.trace('focus-helper',{control:el?.getAttribute('data-gp-game-control'),connected:!!el?.isConnected});return actualFocus(el)};`,
-  '@/bridge/api': `import {shell as realShell,windowApi as realWindow} from './src/bridge/api.ts';
+  '@/bridge/api': `export const powerLifecycle={get:async()=>({known:false})};import {shell as realShell,windowApi as realWindow} from './src/bridge/api.ts';
     const unexpected=()=>{throw Error('Unexpected non-TaskView API')};
     const observe=(name,evidence,run)=>{const f=window.__fixture;f.trace('api-call',{name,evidence:structuredClone(evidence)});
       return run().then(value=>{f.trace('api-resolve',{name,value});return value},error=>{f.trace('api-reject',{name,error:error.message});throw error})};
@@ -98,10 +103,12 @@ if(quickGameOnly){
   mocks['@/bridge/api']+=`export const fs={async exists(path){return path.endsWith('quickapp_suspended.json')&&window.__fixture.pauseRecord!==null},
     async readTextFile(path){if(!await this.exists(path))throw Error('Fixture file not found');return window.__fixture.pauseRecord}};`;
   mocks['@/bridge/gamedetect']=mocks['@/bridge/gamedetect'].replace('target===f().game','!!target&&target.pid===f().game?.pid&&target.processCreated===f().game?.processCreated');
-  mocks['@/bridge/powerLifecycleState']=`const power={generation:1,suspendSerial:0,observedNotificationSequence:0};
+}
+// The menu fixture has a single simulated Ready interval, not a live power source.
+mocks['@/bridge/powerLifecycleState']=`export const beginSharedPowerLifecycleReadback=()=>()=>{},confirmSharedPowerPublication=async()=>false;
+    const power={known:true,phase:'ready',publicationRevision:1,hardwareWritesAllowed:true,notificationPending:false,generation:1,suspendSerial:0,observedNotificationSequence:0};
     export const getSharedPowerLifecycle=()=>power,isSharedPowerLifecycleAdmitted=()=>true,sharedPowerOperationKey=()=>"fixture-power",sharedPowerWriteScope=()=>[1,0,0],onSharedPowerLifecycle=()=>()=>{};
     export const captureSharedPowerPublicationPermit=()=>({wire:{powerScope:[1,0,0],powerPublicationRevision:1},current:()=>true});`;
-}
 
 // Runs before any product module: no native bridge, OS input or hardware query.
 function memoryFixture(quickGameOnly) {
@@ -131,21 +138,38 @@ function memoryFixture(quickGameOnly) {
     addEventListener(type, cb) { if (type !== 'message') throw Error('Unexpected event'); receivers.add(cb); },
     postMessage(message) {
       const r = structuredClone(message); r.at = performance.now(); f.requests.push(r); f.trace('ipc-request', r);
+      // Current menu also reads passive presentation state. Keep the reads
+      // visible in the trace and refuse edits, including level changes.
+      const args=r.args??{};
+      const passive=(r.cmd==='power.lifecycle'||r.cmd==='settings.location')&&!Object.keys(args).length
+        || (r.cmd==='power.lifecycle'&&args.includeHibernate===false&&Object.keys(args).length===1)
+        || r.cmd==='customSteamLibrary.gameLogo'||r.cmd==='gameMedia.resolve'
+        || (r.cmd==='game.menuTools'&&(args.kind==='capture'?args.op==='recordState':['wifi','bt'].includes(args.kind)&&args.op==='state'))
+        || (r.cmd==='game.menuLevel'&&['system.volume','display.brightness'].includes(args.action)
+          &&Object.keys(args).every(k=>['action','powerScope','powerPublicationRevision'].includes(k)));
+      if(passive){
+        r.passiveRead=true;
+        queueMicrotask(()=>f.replyId(r.id,r.cmd==='power.lifecycle'?{known:true,phase:'ready',generation:1,suspendSerial:0,observedNotificationSequence:0,publicationRevision:1,notificationPending:false,hardwareWritesAllowed:true}:r.cmd==='settings.location'?{directory:'',file:'',backup:''}:null));
+        return;
+      }
       if(quickGameOnly&&r.cmd==='game.suspend'){
         const {pid,processCreated}=r.args;
         const state={root:pid,pids:[pid],processes:[{pid,processCreated}]};
+        f.nativePauseOwner={pid,processCreated};
         f.pauseRecord=JSON.stringify(state);
         queueMicrotask(()=>f.replyId(r.id,{...state,paused:true,okCount:1,failCount:0}));return;
       }
       if(quickGameOnly&&r.cmd==='game.resume'){
-        const state=JSON.parse(f.pauseRecord);
-        const markerOnly=!state&&r.args.pids.length===0&&!!f.nativePauseOwner;
-        const matches=markerOnly||(state&&JSON.stringify(r.args.pids)===JSON.stringify(state.processes));
-        if(markerOnly)f.nativePauseOwner=null;
+        // Global quick-menu resume asks Native to enumerate manual markers.
+        // JSON is a settlement cache only; never use it to choose an owner.
+        const matches=r.args.quickMenu===true&&Array.isArray(r.args.pids)&&!r.args.pids.length&&!!f.nativePauseOwner;
+        if(matches){f.lastRecovered=f.nativePauseOwner;f.nativePauseOwner=null;}
         queueMicrotask(()=>f.replyId(r.id,{resumed:Number(!!matches),failedPids:matches?[]:[101],stalePids:[]}));return;
       }
       if(quickGameOnly&&r.cmd==='game.pauseRecord.active'){
-        queueMicrotask(()=>f.replyId(r.id,!!f.nativePauseOwner));return;
+        const owner=f.nativePauseOwner;
+        const reply={schema:1,active:!!owner,busy:false,firstMarkerPid:owner?.pid??null,firstMarkerKind:owner?'marker':null};
+        queueMicrotask(()=>f.replyId(r.id,r.args.markerObservationV1?reply:!!owner));return;
       }
       if(quickGameOnly&&r.cmd==='game.pauseRecord.settle'){
         const matches=f.pauseRecord===r.args.expected||f.pauseRecord===r.args.raw;
@@ -176,7 +200,7 @@ const entry = `import {createApp} from 'vue';import Menu from './src/components/
   const app=createApp(Menu);window.__semanticY=()=>testControllerY({});window.__semanticA=()=>testActivateCurrent({});window.__move=(dx,dy)=>testMoveFocus(dx,dy);window.__back=()=>testControllerBack({});
   window.__unmount=()=>app.unmount();app.mount('#app');window.__ready=true;`;
 const result = await build({ stdin: { contents: entry, resolveDir: root, loader: 'ts' }, bundle: true,
-  loader:{'.svg':'dataurl','.png':'dataurl'},write: false, format: 'iife', platform: 'browser', metafile: true, alias: { '@': path.join(root, 'src') },
+  loader:{'.svg':'dataurl','.png':'dataurl','.jpg':'dataurl'},write: false, format: 'iife', platform: 'browser', metafile: true, alias: { '@': path.join(root, 'src') },
   define: { 'process.env.NODE_ENV': '"production"' }, plugins: [{ name: 'task-view-memory-fixture', setup(builder) {
     builder.onResolve({ filter: /.*/ }, args => {
       const key=quickGameOnly&&/[\\/]gameproc\.ts$/.test(args.importer)&&['./api','./gamedetect','./powerLifecycleState'].includes(args.path)
@@ -200,8 +224,8 @@ const html = '<!doctype html><meta charset="utf-8"><title>TaskView isolated sema
   '\nbody{margin:0;padding:20px;background:var(--bg-solid);color:var(--text);font-family:system-ui}#app{max-width:700px}</style>' +
   '<button id="outside">Fixture background sentinel</button><main id="app"></main><script>(' + memoryFixture.toString() +
   ')('+JSON.stringify(quickGameOnly)+')</script><script src="/fixture.js"></script>';
-fs.writeFileSync(path.join(out, 'fixture.js'), result.outputFiles[0].text);
-fs.writeFileSync(path.join(out, 'fixture.html'), html);
+if(out)fs.writeFileSync(path.join(out, 'fixture.js'), result.outputFiles[0].text);
+if(out)fs.writeFileSync(path.join(out, 'fixture.html'), html);
 const server = createServer((req, res) => {
   if (req.url === '/fixture.js') { res.setHeader('Content-Type', 'text/javascript'); res.end(result.outputFiles[0].text); }
   else if (req.url === '/') { res.setHeader('Content-Type', 'text/html; charset=utf-8'); res.end(html); }
@@ -214,26 +238,27 @@ const check = (name, detail = {}) => cases.push({ name, ...detail });
 try {
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
   const origin = 'http://127.0.0.1:' + server.address().port;
-  const edge = 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
-  browser = await chromium.launch({ headless: true, ...(process.env.YMCC_UI_BROWSER_EXECUTABLE ? { executablePath: process.env.YMCC_UI_BROWSER_EXECUTABLE } : fs.existsSync(edge) ? { executablePath: edge } : {}) });
+  browser = await chromium.launch({ headless: true, executablePath });
   browserVersion = browser.version();
   const context = await browser.newContext({ viewport: { width:1280,height },hasTouch:true, serviceWorkers: 'block' });
   await context.route('**/*', route => {
     if ([origin + '/', origin + '/fixture.js', origin + '/favicon.ico'].includes(route.request().url())) return route.continue();
+    if(route.request().url()==='https://steam-grid.localhost/client_login_bg_grid.jpg'&&route.request().resourceType()==='image')
+      return route.fulfill({contentType:'image/jpeg',body:fs.readFileSync(path.join(root,'src/assets/steam-library-grid.jpg'))});
     blockedRequests.push(route.request().url()); return route.abort();
   });
   page = await context.newPage(); page.on('pageerror', error => errors.push(error.message));
   page.on('console', message => { if (message.type() === 'error' && !message.text().includes('404')) errors.push(message.text()); });
-  await page.goto(origin); await page.bringToFront(); await page.waitForFunction(() => window.__ready);
+  await page.goto(origin); await page.bringToFront(); await page.waitForFunction(() => window.__ready,null,{timeout:4000}).catch(e=>{throw Error(errors.join('; ')||e.message)});
   page.setDefaultTimeout(2500);
   const button = page.locator('[data-gp-game-control="switch-program"]');
   const counts = () => page.evaluate(() => ({ task: window.__fixture.requests.filter(r => r.cmd === 'shell.taskView').length, min: window.__fixture.requests.filter(r => r.cmd === 'window.minimize').length }));
   const observeFocus = async stage => focus.push(await page.evaluate(stage => ({ stage, tag: document.activeElement?.tagName, control: document.activeElement?.getAttribute('data-gp-game-control'), visualFocus: document.querySelector('[data-gp-game-control="switch-program"]')?.classList.contains('focused'), hasFocus: document.hasFocus(), visible: document.visibilityState }), stage));
-  const screenshot = async name => { const file = path.join(out, name + '.png'); await page.screenshot({ path: file, fullPage: true }); images.push(file); };
+  const screenshot = async name => { const png=await page.screenshot({fullPage:true});assert.equal(png.toString('ascii',1,4),'PNG');if(out){const file=path.join(out,name+'.png');fs.writeFileSync(file,png);images.push(file);} };
   const mode = (task, min = 'accept') => page.evaluate(({ task, min }) => { window.__fixture.taskMode = task; window.__fixture.minimizeMode = min; }, { task, min });
   const reply = (cmd, error) => page.evaluate(({cmd,error}) => window.__fixture.reply(cmd, true, error), {cmd,error});
   const frames = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-  const settle = async text => { await page.waitForFunction(() => document.querySelector('[data-gp-game-control="switch-program"]')?.disabled === false, {}, {timeout:1500}); if (text) await page.locator('.game-recognition-message').filter({ hasText: text }).waitFor(); await frames(); };
+  const settle = async text => { await page.waitForFunction(() => document.querySelector('[data-gp-game-control="switch-program"]')?.disabled === false, {}, {timeout:1500}); if (text) await page.locator('.game-banner-feedback').filter({ hasText: text }).waitFor(); await frames(); };
   const deliverTouch=async()=>{
     const pending=await page.evaluate(()=>{const f=window.__fixture,r=f.requests.findLast(r=>r.cmd==='window.touchTaskViewButton'&&!r.args.prepareTouch&&!r.fired);if(!r)return null;r.fired=true;return {r,mode:f.touchMode}});
     if(!pending)return;
@@ -277,23 +302,24 @@ try {
     for(const next of [null,
       {pid:202,processCreated:'2002',identityGeneration:2,path:'R:/memory/b.exe',name:'Different game'},
       {pid:101,processCreated:'3003',identityGeneration:3,path:'R:/memory/c.exe',name:'Reused PID'}]){
-      await page.evaluate(next=>{const f=window.__fixture;f.game=next;f.pauseRecord=JSON.stringify({root:101,pids:[101],processes:[{pid:101,processCreated:'1001'}]});},next);
+      await page.evaluate(next=>{const f=window.__fixture;f.game=next;f.nativePauseOwner={pid:101,processCreated:'1001'};f.pauseRecord=JSON.stringify({root:101,pids:[101],processes:[{pid:101,processCreated:'1001'}]});},next);
       await freshMenu();assert.equal((await pause.innerText()).trim(),'继续游戏');
       await screenshot(!next?'resume-on-desktop':next.pid===101?'resume-with-reused-pid':'resume-with-other-game');
       await activatePause('继续游戏');
       await page.waitForFunction(()=>window.__fixture.pauseRecord===null);
+      assert.deepEqual(await page.evaluate(()=>window.__fixture.lastRecovered),{pid:101,processCreated:'1001'});
       const {pids,quickMenu,requestId}=await page.evaluate(()=>window.__fixture.requests.findLast(r=>r.cmd==='game.resume').args);
-      assert.deepEqual(pids,[{pid:101,processCreated:'1001'}]);assert.equal(quickMenu,true);assert.ok(requestId);
+      assert.deepEqual(pids,[]);assert.equal(quickMenu,true);assert.ok(requestId);
       check(!next?'Desktop can reach and resume the paused owner':next.pid===101
         ?'Reused PID cannot replace the recorded creation time':'Different foreground game cannot change the paused owner');
     }
-    await page.evaluate(()=>{const f=window.__fixture;f.recognitionReady=false;f.game=null;
+    await page.evaluate(()=>{const f=window.__fixture;f.recognitionReady=false;f.game=null;f.nativePauseOwner={pid:101,processCreated:'1001'};
       f.pauseRecord=JSON.stringify({root:101,pids:[101],processes:[{pid:101,processCreated:'1001'}]});});
     await freshMenu();
     await activatePause('继续游戏');
     await page.waitForFunction(()=>window.__fixture.pauseRecord===null);
     assert.deepEqual(await page.evaluate(()=>window.__fixture.requests.findLast(r=>r.cmd==='game.resume').args.pids),
-      [{pid:101,processCreated:'1001'}]);
+      []);
     check('Recovery remains reachable while foreground recognition is unready');
     await freshMenu();
     assert.equal(await pause.isDisabled(),true);
@@ -304,11 +330,31 @@ try {
     await page.waitForFunction(()=>window.__fixture.nativePauseOwner===null);
     assert.deepEqual(await page.evaluate(()=>window.__fixture.requests.findLast(r=>r.cmd==='game.resume').args.pids),[]);
     check('Missing menu record can recover from native markers without borrowing a foreground PID');
+    const stale=JSON.stringify({root:101,pids:[101],processes:[{pid:101,processCreated:'1001'}]});
+    const resumeCount=()=>page.evaluate(()=>window.__fixture.requests.filter(r=>r.cmd==='game.resume').length);
+    const prior=await resumeCount();
+    await page.evaluate(raw=>{window.__fixture.pauseRecord=raw},stale);
+    await freshMenu();
+    assert.equal((await pause.innerText()).trim(),'暂停游戏');
+    assert(await pause.isDisabled());
+    assert.equal(await resumeCount(),prior);
+    assert.equal(await page.evaluate(()=>window.__fixture.pauseRecord),stale);
+    check('Stale JSON without a native marker does not authorize recovery');
+    await page.evaluate(()=>{window.__fixture.nativePauseOwner={pid:202,processCreated:'2002'}});
+    await freshMenu();
+    await activatePause('继续游戏');
+    await page.waitForFunction(()=>window.__fixture.pauseRecord===null);
+    assert.equal(await resumeCount(),prior+1);
+    assert.deepEqual(await page.evaluate(()=>window.__fixture.lastRecovered),{pid:202,processCreated:'2002'});
+    assert.deepEqual(await page.evaluate(()=>window.__fixture.requests.findLast(r=>r.cmd==='game.resume').args.pids),[]);
+    assert.deepEqual(await page.evaluate(()=>window.__fixture.requests.findLast(r=>r.cmd==='game.pauseRecord.settle').args),{expected:stale,raw:null});
+    assert(await page.evaluate(()=>window.__fixture.requests.some(r=>r.cmd==='game.pauseRecord.active'&&r.args.markerObservationV1===true)));
+    check('Conflicting JSON is used only for exact settlement, never as a resume target');
     assert.deepEqual(await counts(),{task:0,min:0});
     assert.deepEqual(blockedRequests,[]);assert.deepEqual(errors,[]);
   }else{
   assert.equal((await move(-1,0)).control,'switch-program');assert.equal((await move(1,0)).control,'return-desktop');assert.equal((await move(-1,0)).control,'switch-program');
-  assert.equal((await move(0,1)).row,'custom-entry');assert.equal((await move(1,0)).text,'手动添加');assert.equal((await move(1,0)).text,'手动添加');await move(-1,0);
+  assert.equal((await move(0,1)).row,'custom-entry');assert.equal((await move(1,0)).text,'全局模式');assert.equal((await move(1,0)).text,'手动添加专属');assert.equal((await move(1,0)).text,'手动添加专属');await move(-1,0);
   assert.equal((await move(0,-1)).row,'controls');await move(-1,0);assert.equal((await move(-1,0)).control,'switch-program');
   await page.evaluate(()=>window.__back());await button.waitFor({state:'detached'});await freshMenu();check('Actual engine directional navigation obeys row order and edges; B closes and Y restores focus');
   await screenshot('semantic-Y-focus'); check('Semantic Y opens real Vue menu and gives 切换程序 DOM/visual focus without IPC');
@@ -347,7 +393,7 @@ try {
   for(const touchMode of ['no-delivery','no-event']){
     await freshMenu();await mode('accept');await page.evaluate(mode=>{window.__fixture.touchMode=mode},touchMode);
     const before=await counts();await semanticA();
-    await page.locator('.game-recognition-message').filter({hasText:touchMode==='no-delivery'?'Windows 未接受触控切换':'Windows 触控切换未收到按钮响应'}).waitFor();
+    await page.locator('.game-banner-feedback').filter({hasText:touchMode==='no-delivery'?'Windows 未接受触控切换':'Windows 触控切换未收到按钮响应'}).waitFor();
     assert.deepEqual(await counts(),before);assert.equal(await button.isDisabled(),false);
     if(touchMode==='no-event'){const r=await button.boundingBox();await page.touchscreen.tap(r.x+r.width/2,r.y+r.height/2);await frames();assert.deepEqual(await counts(),before,'Late contact must be consumed without switching')}
     await page.evaluate(()=>{window.__fixture.touchMode='tap'});await semanticA();await settle('已请求切换程序');
@@ -361,7 +407,7 @@ try {
   check('Held TaskView rejection restores focus after busy; exactly one subsequent semantic A requests again');
 
   await freshMenu();await mode('timeout');const timedOut=await once('before-timeout');
-  await page.locator('.game-recognition-message').filter({hasText:'IPC command timed out: shell.taskView'}).waitFor({timeout:9000});await settle();
+  await page.locator('.game-banner-feedback').filter({hasText:'IPC command timed out: shell.taskView'}).waitFor({timeout:9000});await settle();
   const elapsed=await page.evaluate(at=>performance.now()-at,timedOut.request.at);assert(elapsed>=5900&&elapsed<9000);
   assert.deepEqual(await counts(),{task:timedOut.before.task+1,min:timedOut.before.min});await requireFocus('after-timeout');await screenshot('task-timeout-one-A-retry');
   await mode('hold');await once('one-A-after-timeout');await page.evaluate(id=>window.__fixture.replyId(id),timedOut.request.id);await frames();
@@ -372,7 +418,7 @@ try {
   for(const min of ['false','reject','timeout']) {
     await freshMenu();await mode('accept',min);const failed=await once('before-minimize-'+min);
     const detail=min==='false'?'窗口未接受收起请求':min==='reject'?'fixture API rejected: window.minimize':'IPC command timed out: window.minimize';
-    await page.locator('.game-recognition-message').filter({hasText:'已请求切换程序，但 YMCC 未能收起：'+detail}).waitFor({timeout:4000});await settle();
+    await page.locator('.game-banner-feedback').filter({hasText:'已请求切换程序，但 YMCC 未能收起：'+detail}).waitFor({timeout:4000});await settle();
     assert.deepEqual(await counts(),{task:failed.before.task+1,min:failed.before.min+1});await requireFocus('after-minimize-'+min);
     if(min==='timeout')await screenshot('minimize-timeout-one-A-retry');
     await mode('accept');await once('one-A-after-minimize-'+min);await settle('已请求切换程序');
@@ -420,13 +466,13 @@ try {
   assert.equal(await button.count(), 0); assert.deepEqual(await counts(), unmountBefore);
   assert.equal(await page.evaluate(() => window.__fixture.gameSubscriptions), 0);
   assert.deepEqual(await page.evaluate(() => window.__fixture.hardwareQueries), []);
-  assert.equal(await page.evaluate(() => window.__fixture.requests.every(r => ['window.touchTaskViewButton','shell.taskView', 'window.minimize'].includes(r.cmd))), true);
+  assert.deepEqual(await page.evaluate(() => [...new Set(window.__fixture.requests.filter(r => !r.passiveRead && !['window.touchTaskViewButton','shell.taskView', 'window.minimize'].includes(r.cmd)).map(r=>r.cmd))]), []);
   assert.deepEqual(blockedRequests, []); assert.deepEqual(errors, []);
   check('Correlation IDs are unique across requests; unmount removes menu subscription and Y listener');
   check('No browser errors, hardware queries, unexpected native IPC or external network requests');
   }
 } catch (error) {
-  failure = error.stack || String(error); if (page) { try { await page.screenshot({ path: path.join(out, 'failure.png'), fullPage: true }); } catch {} }
+  failure = error.stack || String(error); if (page && out) { try { await page.screenshot({ path: path.join(out, 'failure.png'), fullPage: true }); } catch {} }
 } finally {
   let fixture;
   if (page && !page.isClosed()) fixture = await page.evaluate(() => ({ requests: window.__fixture?.requests, trace: window.__fixture?.traceRows, hardwareQueries: window.__fixture?.hardwareQueries })).catch(() => null);
@@ -437,15 +483,15 @@ try {
     scope: 'Real GameRecognitionControl/GameQuickActions + production Y/activate/focus + production API/IPC deadlines. All native IPC goes to in-memory chrome.webview. No physical MSI/ROG/controller, actual Shell API/helper, foreground handover or consumer acceptance tested.',
     viewport:{width:1280,height},startedAt, finishedAt: new Date().toISOString(), browserVersion, nodeVersion: process.version, playwrightVersion: browserRequire('playwright/package.json').version,
     engineFunctions: extractedNames, sourceHashes, mockModules: Object.keys(mocks), fixture, serverClosed: !server.listening, browserClosed: !browser?.isConnected(),
-    boundaryResults, skipped, baseline: {directory:baseline,resultsSha256:sha(fs.readFileSync(path.join(baseline,'results.json'))),toolSha256:sha(fs.readFileSync(path.join(baseline,'task_view_menu_browser_selftest.mjs')))},
+    boundaryResults, skipped, baseline: !fs.existsSync(baseline)?null:{directory:baseline,resultsSha256:sha(fs.readFileSync(path.join(baseline,'results.json'))),toolSha256:sha(fs.readFileSync(path.join(baseline,'task_view_menu_browser_selftest.mjs')))},
     findings: focus.filter(f => /^after-(timeout|rejection|minimize-)/.test(f.stage) && f.control !== 'switch-program').map(f => ({ kind:'focus-not-restored',...f })),
     hashes: { fixtureJs: sha(result.outputFiles[0].text), fixtureHtml: sha(html) } };
-  fs.writeFileSync(path.join(out, 'results.json'), JSON.stringify(report, null, 2) + '\n');
+  if(out)fs.writeFileSync(path.join(out, 'results.json'), JSON.stringify(report, null, 2) + '\n');
   const toolHash = sourceHashes.find(s => s.path === 'tools/task_view_menu_browser_selftest.mjs').sha256;
   const summary = [
     '**TaskView 局部焦点修复 — 隔离浏览器验证（2026-10-15）**','',
     '运行：node tools/task_view_menu_browser_selftest.mjs；结果 '+(report.ok?'PASS':'FAIL')+'，'+cases.length+' 项检查通过。','',
-    '旧 run 完整保留于 ../baseline-before-focus-fix，包括旧工具、results、报告、截图与证据哈希；其中失败后第一次 A 仅选中、第二次 A 才请求的旧现象未覆盖。本轮使用独立时间戳输出目录。','',
+    report.baseline?'历史基线仅作只读比对。':'无历史基线，仅验证本轮行为。','',
     '真实 GameRecognitionControl + GameQuickActions、生产 handleGamepadEditGame/'+activate+'/focus、真实 API/IPC 6000/1500ms 定时器，native 传输完全内存 mock。focusGamepadElement 仅透明记录后调用原实现，不修改产品源码。','',
     '失败后断言：TaskView 拒绝、长 6000ms 超时，minimize false/reject/1500ms 超时，解除 busy 后 DOM/视觉焦点须自动回到原 switch-program；下一次语义 A 必须立即增加一次请求。没有预热 A 或强制 focus。迟到旧回执不影响重试。','',
     '边界：已选另一真实 control、菜单关闭并卸载原 button、原视觉高亮撤销时均不得调用该 button 的 focus helper。实际文档失焦边界结果见 boundaryResults；若 headless 不能产生真实失焦则明确记 skipped，不伪造 hasFocus。API 接受且 minimize=true 时即使焦点落 body 且高亮保留，也不得主动重聚焦。','',
@@ -455,9 +501,10 @@ try {
     '详见 results.json、截图和 SHA256SUMS.txt；源码快照 SHA 在 results.json.sourceHashes。本工具 SHA256：'+toolHash+'。',
     failure?'\n失败：'+failure:'',
   ].join('\n');
-  fs.writeFileSync(path.join(out, 'REPORT.md'), summary + '\n');
+  if(out)fs.writeFileSync(path.join(out, 'REPORT.md'), summary + '\n');
   const artifactNames = ['results.json', 'REPORT.md', 'fixture.js', 'fixture.html', ...images.map(f => path.basename(f))];
-  fs.writeFileSync(path.join(out, 'SHA256SUMS.txt'), artifactNames.map(name => sha(fs.readFileSync(path.join(out, name))) + '  ' + name).join('\n') + '\n');
+  if(out)fs.writeFileSync(path.join(out, 'SHA256SUMS.txt'), artifactNames.map(name => sha(fs.readFileSync(path.join(out, name))) + '  ' + name).join('\n') + '\n');
   console.log(JSON.stringify({ ok: report.ok, passed: report.passed, cases, focus, findings: report.findings, failure, scriptSha256: toolHash, evidence: out }, null, 2));
 }
 if (failure) process.exitCode = 1;
+},process.env.YMCC_UI_BROWSER_EXECUTABLE);

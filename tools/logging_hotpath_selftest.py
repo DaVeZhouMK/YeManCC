@@ -9,7 +9,7 @@ import argparse, datetime, hashlib, json, pathlib, subprocess
 from log_frequency_selftest import ROOT, extract
 
 SIGNATURES = [
-    'static void inputCaptureCommonFrameEvidence(const json& hostFrame,bool semanticNeutral) noexcept {',
+    'static void inputCaptureCommonFrameEvidence(const json& hostFrame,bool semanticNeutral',
     'static bool nativeLifecycleEventIsBase(const char* event) {',
     'static bool nativeLifecycleRecordIsStreaming(const char* event, const json& detail) {',
 ]
@@ -154,8 +154,8 @@ template<class Emit> static std::vector<json> exercise(Emit emit,bool includeNeu
     return rows;
 }
 int main() {
-    auto oldRows=exercise(before::inputCaptureCommonFrameEvidence,false);
-    auto newRows=exercise(after::inputCaptureCommonFrameEvidence);
+    auto oldRows=exercise([](const json& frame,bool neutral){before::inputCaptureCommonFrameEvidence(frame,neutral);},false);
+    auto newRows=exercise([](const json& frame,bool neutral){after::inputCaptureCommonFrameEvidence(frame,neutral);});
     bool baselineLabelsMatch=oldRows.size()==newRows.size();
     for(size_t i=0;i<oldRows.size()&&i<newRows.size();++i){
         // Old baselines may predate snapshotReason; current baselines carry it.

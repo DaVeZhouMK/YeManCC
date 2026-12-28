@@ -36,12 +36,12 @@ $ErrorActionPreference = 'Stop'
 # Recompute-and-refill after any change, never hand-edit.
 $expected = [ordered]@{
   'YeManFanHost.exe' = 'AE22A21E83F3199D36BFF67CFDC1656A866F31E219B039A8EBB70C30C2453526'
-  'YeManFanHost.dll' = '8B60842B3B3ED80EDA826796FA877AD96EA9449A4AE495675F3E7784712FDE57'
+  'YeManFanHost.dll' = '973058BEEB5C05BBFC2D593FFBB9A2F68E4769BA08F5EEFE295BADEE3B8DBF65'
 }
 # Keep this file pure ASCII: PS 5.1 misdecodes non-ASCII scripts without BOM
 # and drops the next statement (verified 2026-09-11); additionally the
 # build-workspace pre-gate auto-verifies this chain.
-$expectedManifestSha256 = '155d4b3c3a804ce4512f9adbdc4b36c1c6804b36eee22e5b0d29f9de14efc5cc'
+$expectedManifestSha256 = '5c449194bec6174598eef39dcd23a6b7f86ab1886096f06a11df1a9b81dec00b'
 # Installed artifact98/d8: exact fixed fan-batch C# inputs and two projects; broader39-source archive is independently pinned.
 $compiledSourcePins = [ordered]@{
   'capabilities/AsusFanCapabilitySession.cs' = '305b947ba9d2f24748459e2ceba48ab6e762b50f766fac02a457ef267f8bc549'
@@ -82,7 +82,7 @@ $compiledSourcePins = [ordered]@{
   'FanLab/real-host/PinnedSourceFanSelection.cs' = '475eed3996dae6cbfb0b26a20cc4a1a616e03a44f2ad9263c664dab1e8f06886'
   'FanLab/real-host/PinnedSourceFanTransports.cs' = '119c09c24493edb32f9f10ff1b672e8f1588a118dce77cd1af9bb460604b5c7a'
   'FanLab/real-host/PinnedUmaEcFanTransport.cs' = '1f2f32091472402ccd97afffcb9541f3b05d9eefcd51e5c39e9494aff7bc81ba'
-  'FanLab/real-host/Program.cs' = 'dd5d78fa4abc5d7643936cd076db506ed6c9b4b67aec6a437485cbab3d618cbc'
+  'FanLab/real-host/Program.cs' = '6e9d196ce56cc0ea2d9b595a7216c113b6fed90f48e4546180b86db03a4725dd'
   'FanLab/real-host/Section18CandidateFakes.cs' = 'ef35d49c85f1ff17a3be2452e7227fa5c4a13096d0afc2ff7463d313647bd7c6'
   'FanLab/real-host/Section18CandidateLifecycle.cs' = '10d8841234bebe348d5b3d4c7d98a50ea2c869b51828077d9cc287fad7a556ca'
   'FanLab/real-host/Section19CandidateLifecycle.cs' = '4715f9d7722d8b73c9f95cd7a5ee46c136e5d3265e5e4ba5d05efab99e453272'
@@ -113,9 +113,9 @@ function Get-Sha256([string]$Path) {
 
 # Select exact approved component sources independently of unfinished live development.
 $liveProjectRoot = [IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot)).TrimEnd('\')
-$componentSourceBundleRelative = 'deps/fan-host-source/candidate-op3-gate-20261224'
-$componentSourceBundleManifestSha256 = '5d7e6d6a9e378f19248d7605c87751008b771165aa2a2c27f7515a4a666038e6'
-$componentBackendSha256 = '9fc949ee9e9d7783dbda53c5e1fa96f0e970c69dec70aca4c08ed8388dd6f9ad'
+$componentSourceBundleRelative = 'deps/fan-host-source/candidate-fan-thermal-20261227'
+$componentSourceBundleManifestSha256 = '9ed6886de3b5422244f5a1ed31b34cf61d279674883d802637253a64ae9d3dad'
+$componentBackendSha256 = '5c910254b043ca14dcbd2097cfc672820dcb7b93ae402105362eb3f506b7f962'
 $selectedSourceRoot = if ([string]::IsNullOrWhiteSpace($SourceRoot)) { Join-Path $liveProjectRoot ($componentSourceBundleRelative + '/source') } else { $SourceRoot }
 $sourceBundleVerifier = Join-Path $PSScriptRoot 'hc-device-runtime/verify-host-source-bundle.ps1'
 if (-not (Test-Path -LiteralPath $sourceBundleVerifier -PathType Leaf)) { throw 'FAN_HOST_SOURCE_BUNDLE_VERIFIER_UNAVAILABLE' }

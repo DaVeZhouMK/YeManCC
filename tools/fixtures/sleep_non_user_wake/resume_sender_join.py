@@ -76,6 +76,8 @@ def run(c, prepared):
     if selected=='archived-field-orders':selected='from:'+archive_names[0]
     exact = selected[5:] if selected and selected.startswith('from:') else selected
     if archived:choices.extend(archive_names)
+    study=selected=='display-handoff-study'
+    if study:choices.append(selected)
     if selected is not None and (not exact or exact not in choices):raise RuntimeError('unknown or empty joined selector')
     out = args.output.resolve()
     def write_owned(name, data):
@@ -213,8 +215,29 @@ static BOOLEAN WINAPI joinSuspend(BOOLEAN hibernate,BOOLEAN force,BOOLEAN disabl
 static JoinEndpointHook joinRetryBeforePreparationHook=nullptr;
 void revokeSharedPowerMirrors(){joinRunHook(joinRetryBeforePreparationHook);} // Registry effects are covered elsewhere.
 static std::function<void()> joinKernelDuringSharedPublication;
-void publishSharedPowerLifecycle(const char* source){
+namespace joinMedia {
+static unsigned downloads=0,servers=0,publications=0,battery=0,overlay=0,projections=0;
+struct Server {void sleepChanged(){++servers;}};
+static Server server;
+static std::atomic<Server*> g_sharedGameMediaServer{&server};
+static void notifySharedMediaDownloadsPower(){++downloads;}
+static void queueSharedPowerPublication(HWND){++projections;}
+static void steamOverlayStartupIdentityPublished(){++overlay;}
+static void sharedPowerProjectionConsumerFailed(const char*){throw std::runtime_error("publication failed");}
+namespace ymcc::batterycharge {static void notifySystemPower(){++battery;}}
+struct Mirror {void advancePublication(std::atomic<uint64_t>& revision){++revision;++publications;}};
+static Mirror g_recoveryPowerBoundary;
+static std::atomic<uint64_t> g_sharedPowerPublicationRevision{0};
+static void publishSharedPowerLifecycle(const char*,bool=false);
+'''+function('notifySharedMediaSleepPower',noexcept=True)+'\n'+function('publishSharedPowerLifecycle')+'''
+}
+static unsigned joinMediaEntryHints=0,joinMediaQuietEntries=0;
+void publishSharedPowerLifecycle(const char* source,bool suppressDownloadWake=false){
  ++softwareReadyNotices;
+ joinMedia::publishSharedPowerLifecycle(source,suppressDownloadWake);
+ if(std::string_view(source)=="native-kernel-wake-fact"){
+  if(suppressDownloadWake)++joinMediaQuietEntries;else ++joinMediaEntryHints;
+ }
  if(std::string_view(source)=="native-kernel-wake-fact"){
   auto hook=std::exchange(joinKernelDuringSharedPublication,{});if(hook)hook();
  }
@@ -227,7 +250,7 @@ void publishSharedPowerLifecycle(const char* source){
     fake_start = p.index('SgSystemSleepRequestResult sgRequestSystemSleep(')
     fake_end = p.index('} // mockSleepSenderEnd', fake_start)+len('} // mockSleepSenderEnd')
     fake = p[fake_start:fake_end]
-    p = replace_once(p, fake, ports)
+    p = replace_once(p, fake, '#define YMCC_JOINED_SOURCE_RECEIPT 1\n'+ports)
 
     # Bind only the actual header admission prefix, not PID/recovery IO below it.
     header_path=args.source.parent/'wake_game_recovery.h'
@@ -314,6 +337,24 @@ void publishSharedPowerLifecycle(const char* source){
     main = checks.index('int main(int argc,char** argv){try{')
     extra=Path(__file__).with_name('timeout_observation_cases.inc').read_text(encoding='utf-8')
     checks = checks[:main]+extra+'\n'+admission_probe+'\n'+Path(__file__).with_suffix('.inc').read_text(encoding='utf-8')
+    if study:
+        # Only the research selector contains this mock handoff, never the
+        # default suite, archived runs, or the shipping retry dispatcher.
+        study_body=Path(__file__).with_name('display_handoff_study.inc').read_text(encoding='utf-8')
+        entry='int main(int argc,char** argv){try{'
+        signature='static void sgDispatchSameModeRetry() {'
+        dispatch=f.index(signature)
+        before_charge=f.index('// Charge before the OS call, including rejected requests.',dispatch)
+        prefix=f[dispatch:before_charge]
+        assert prefix.count(signature)==1 and 'sgRequestSystemSleep(' not in prefix
+        assert 'sgSleepTimeoutDispatchPermitted()' in prefix and 'sgExternalDeviceWakeIntentAgeAt(' in prefix
+        trial=prefix.replace(signature,'static void studyDispatchPrefix() {',1)+'studySubmit(kind,retryHumanIntent,retryEntryAtDispatch,retryNotificationAtDispatch);\n}\n'
+        study_body=replace_once(study_body,'// STUDY_DISPATCH',trial)
+        checks=replace_once(checks,entry,study_body+'\n'+entry)
+        anchor=' run("retry-timer-failure",joinRetryTimerFailure);'
+        checks=replace_once(checks,anchor,' run("display-handoff-study",joinDisplayHandoffStudy);\n'+anchor)
+        binding['displayHandoffStudy']={'modelOnly':True,'productionDispatcherExecuted':False,'admissionPrefixSha256':hashlib.sha256(prefix.encode()).hexdigest(),
+           'realSystemSleep':False,'sha256':hashlib.sha256(study_body.encode()).hexdigest()}
     if archived:
         replay=Path(__file__).with_name('archived_wake_join.inc').read_text(encoding='utf-8')
         declarations=[]; results=[]; registrations=[]
@@ -382,7 +423,7 @@ static void joinKernelPublishConfirmedWake(std::atomic<ULONGLONG>& marker,ULONGL
 }
 }
 
-static std::atomic<int> g_sgLastKernel507Reason{-1};
+
 static unsigned joinKernelProjectionPosts=0;
 static void queueSharedPowerPublication(HWND window){
  if(window!=g_hwnd)throw std::runtime_error("foreign projection target");
@@ -532,7 +573,20 @@ static bool joinKernelAcceptIngress(PVOID replay, unsigned long long generation,
     scope_proof='static_assert(WM_TIMER < 0xC000);' if leading_guard else ''
     prefix_port='static constexpr bool joinDeferredPrefixSupported='+('true' if supported else 'false')+';\nstatic void joinActualDeferredWndProcPrefix(){'+scope_proof+prefix+'}\n'
     binding['deferredOriginalWndProcPrefix']={'signature':prefix_signature,'actualFirstStatement':leading_guard or first_statement,'actualDeferredCall':deferred,'supported':supported,'onlyAddedWrapperName':not leading_guard,'priorGuardExcludedForMessage':'WM_TIMER' if leading_guard else None,'remainingWndProcExecuted':False}
+    checks=replace_once(checks,'reset(pid);sgResetKernelPowerIntervalObservations();',
+        'reset(pid);g_sgDisplayRetryOrigin=sgDisplaySent=sgDisplayGeneration=sgDisplayIntent=0;sgDisplayObservation={};g_sgLastKernel507Reason=-1;fixtureDisplayDue=fixtureDisplayCalls=0;sgResetKernelPowerIntervalObservations();')
+    p=replace_once(p,'static LRESULT fixtureDisplayOnly(', 'static void(*joinDisplayReturnHook)()=nullptr;\nstatic LRESULT fixtureDisplayOnly(')
+    p=replace_once(p,'++fixtureDisplayCalls;if(fixtureDuringHint)fixtureDuringHint();return 0;', '++fixtureDisplayCalls;if(fixtureDuringHint)fixtureDuringHint();auto returnHook=joinDisplayReturnHook;joinDisplayReturnHook=nullptr;if(returnHook)returnHook();return 0;')
+    f=replace_once(f,'#define DefWindowProcW fixtureDisplayOnly','''static void(*joinDisplayPolicyHook)()=nullptr;
+static SgSleepMode joinReadDisplayPolicy(){
+ auto hook=joinDisplayPolicyHook;joinDisplayPolicyHook=nullptr;if(hook)hook();
+ return sgPowerButtonSleepMode();
+}
+#define sgPowerButtonSleepMode joinReadDisplayPolicy
+#define DefWindowProcW fixtureDisplayOnly''')
+    f=replace_once(f,'#undef DefWindowProcW','#undef DefWindowProcW\n#undef sgPowerButtonSleepMode')
     checks=prefix_port+checks
+    p+='\nstatic std::atomic<int> g_sgLastKernel507Reason{-1};\nstatic std::atomic<ULONGLONG> g_sgDisplayRetryOrigin{0};\n'
     cpp = p+'\n'+f+'\n'+h+'\n'+kernel+'\n'+checks
     encoded=cpp.encode('utf-8')
     if len(encoded)>16*1024*1024:

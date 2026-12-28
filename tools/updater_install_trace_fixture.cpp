@@ -27,6 +27,42 @@ int wmain(int argc, wchar_t** argv) {
         check(exportInstallTrace(readCase(L"timeout"), journal).at("errorKind") == "handshake-timeout", "timeout projection");
         check(exportInstallTrace(readCase(L"commit"), journal).at("outcome") == "committed", "commit projection");
         const auto commit = readCase(L"commit");
+        // The same program/trace can commit with or without component repair.
+        // Only the effective protected journal can report the pending bit.
+        auto committed=journal;
+        committed["phase"]="committed";
+        const Json writable={{"phase","completed"},{"stage","install"},{"version","0.0.41"},
+                             {"repairPending",true},{"repairPendingV1",true}};
+        const auto clean=exportEvidence(writable,Json::object(),committed);
+        check(clean.at("protectedJournal").value("repairPendingV1",true)==false &&
+              !clean.at("progress").contains("repairPendingV1"),"clean protected commit distinct from writable hints");
+        committed["repairPending"]=true;
+        const auto pending=exportEvidence(writable,Json::object(),committed);
+        check(pending.at("protectedJournal").value("repairPendingV1",false) &&
+              pending.at("protectedJournal").at("phase")=="committed" &&
+              pending.dump().find("private-operation")==std::string::npos,"pending repair survives a stale completed display");
+        committed["repairPending"]=false;
+        check(!exportEvidence({}, {},committed).at("protectedJournal").at("repairPendingV1").get<bool>(),
+              "explicit false repair marker");
+        committed["repairPending"]="private";
+        check(!exportEvidence({}, {},committed).at("protectedJournal").contains("repairPendingV1"),
+              "malformed marker cannot be reported as a clean commit");
+        committed["phase"]="applying";committed["repairPending"]=true;
+        check(!exportEvidence({}, {},committed).at("protectedJournal").contains("repairPendingV1") &&
+              !exportEvidence(writable,writable,Json::object()).at("protectedJournal").contains("repairPendingV1"),
+              "no committed repair claim for incomplete or missing journal");
+        auto warnings=commit;
+        const Json known={{"verify-core",1},{"maintenance-refresh",2},{"recover-tdp-intent",3},
+            {"clear-directory-intent",4},{"restore-retired-directory",5},{"invalid-rename-intent",6},
+            {"recover-forward-directory",7},{"recover-reverse-file",8},{"tdp-cleanup-backup",1}};
+        warnings.value["issues"]=known;
+        warnings.value["issues"]["private-token"]=1;
+        warnings.value["issues"]["apply-input"]=1000001;
+        const auto classified=exportInstallTrace(warnings,journal);
+        check(classified.at("issues")==known && classified.at("outcome")=="committed" &&
+            classified.dump().find("private")==std::string::npos,"post-commit issue counts need fixed names and bounds");
+        auto previous=journal;previous["authorizedAt"]=999;
+        check(exportInstallTrace(warnings,previous)==Json{{"status","superseded"}},"old retry warnings cannot attach to a new run");
         const auto hint = exportInstallTrace(commit,journal).at("upgradeV1");
         check(hint == Json{{"sourceVersion","0.0.40"},{"sourceBuild","0123456789ab"},
               {"reader","unicode"},{"reason","extract-fallback"},{"archiveMs",321}}, "actual upgrade receipt");

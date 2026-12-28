@@ -5,7 +5,7 @@ HERE=Path(__file__).resolve().parent
 PROJECT=HERE.parent.parent
 WORKSPACE=PROJECT.parents[2]
 p=argparse.ArgumentParser()
-p.add_argument('--before',required=True,help='Saved InputHost Program.cs inside the workspace')
+p.add_argument('--before',default=HERE/'LegacyFunctions.cs',help='Saved InputHost Program.cs inside the workspace')
 p.add_argument('--output',help='Retain evidence in a new workspace directory (default: self-cleaning scratch)')
 args=p.parse_args()
 if os.name!='nt' or (WORKSPACE/'Mainline/YeManCC-source/YeManCC')!=PROJECT or WORKSPACE!=Path(r'G:\YeManCC-Work'):
@@ -29,9 +29,10 @@ if args.output is None:
  raise SystemExit(status)
 OUT=scope['reserve_output'](p,WORKSPACE,args.output)
 beforeBytes=BEFORE.read_bytes();source=beforeBytes.decode('utf-8-sig');helperPath=PROJECT/'InputHost/CanonicalFrameFingerprintMemo.cs';helperBytes=helperPath.read_bytes();helper=helperBytes.decode('utf-8-sig')
-def extract(name):
- match=re.search(r'^    private static (?:string|void) '+name+r'\([^\n]*\)',source,re.M)
- if not match:raise ValueError('missing exact before function '+name)
+def extract(name,source=source):
+ matches=list(re.finditer(r'^    private static (?:string|void) '+name+r'\([^\n]*\)',source,re.M))
+ if len(matches)!=1:raise ValueError('expected one exact function '+name)
+ match=matches[0]
  start=match.start();op=source.index('{',match.end());depth=1;i=op+1
  while depth:
   if source[i]=='{':depth+=1
@@ -39,25 +40,43 @@ def extract(name):
   i+=1
  return source[start:i]
 legacy=extract('CanonicalFrameHash');append=extract('AppendFrameHashBits')
+# Only the two reviewed, LF-normalized functions may reach the compiler.
+baseline=(legacy+'\n\n'+append+'\n').replace('\r\n','\n').encode()
+if hashlib.sha256(baseline).hexdigest()!='8a5736e7619287541b669697cc9288cffb26983d1349eae5502b236f04f0a48f':
+ p.error('unreviewed legacy function bytes')
 shaBlock=re.compile(r'        Span<byte> hash = stackalloc byte\[32\];\r?\n        SHA256.HashData\(canonical\[\.\.count\], hash\);\r?\n        return Convert.ToHexStringLower\(hash\);')
 assert len(shaBlock.findall(legacy))==1
 memo=shaBlock.sub('        return CanonicalFrameFingerprintMemo.GetOrCompute(canonical[..count]);',legacy)
-legacyPublic=legacy.replace('private static string CanonicalFrameHash','internal static string Compute',1);memoPublic=memo.replace('private static string CanonicalFrameHash','internal static string Compute',1)
-code='using System;\nusing System.Security.Cryptography;\n\ninternal static class LegacyCanonical\n{\n'+legacyPublic+'\n'+append+'\n}\n\ninternal static class MemoizedCanonical\n{\n'+memoPublic+'\n'+append+'\n}\n'
+currentPath=PROJECT/'InputHost/Program.cs'
+currentBytes=currentPath.read_bytes()
+currentProgram=currentBytes.decode('utf-8-sig')
+actual=extract('CanonicalFrameHash',currentProgram)
+actualAppend=extract('AppendFrameHashBits',currentProgram)
+def lf(value):return value.replace('\r\n','\n')
+expected=memo.replace('Only the returned 64-character hash is allocated.','Byte-identical frames reuse only a successful hash.')
+if lf(actual)!=lf(expected):raise ValueError('integrated function differs from measured candidate')
+fastZero='''        // Only positive zero has all bits clear. Preserve the sign bit of negative zero.
+        if (bits == 0)
+        {
+            "00000000"u8.CopyTo(destination[count..]);
+            count += 8;
+            return;
+        }
+'''
+loop='        for (var shift = 28; shift >= 0; shift -= 4)'
+if lf(append).count(loop)!=1 or lf(actualAppend) not in (lf(append),lf(append).replace(loop,fastZero+loop)):
+ raise ValueError('unreviewed append-bits change')
+legacyPublic=legacy.replace('private static string CanonicalFrameHash','internal static string Compute',1);memoPublic=actual.replace('private static string CanonicalFrameHash','internal static string Compute',1)
+code='using System;\nusing System.Security.Cryptography;\n\ninternal static class LegacyCanonical\n{\n'+legacyPublic+'\n'+append+'\n}\n\ninternal static class MemoizedCanonical\n{\n'+memoPublic+'\n'+actualAppend+'\n}\n'
 (OUT/'GeneratedCanonical.cs').write_text(code,'utf-8')
 assert helper.count('SHA256.HashData(canonical, hash);')==1
 fault=helper.replace('internal static class CanonicalFrameFingerprintMemo','internal static class CanonicalFrameFingerprintMemoFaultFixture',1).replace('SHA256.HashData(canonical, hash);','FingerprintFaultInjection.HashData(canonical, hash);',1)
 (OUT/'GeneratedFaultMemo.cs').write_text(fault,'utf-8')
 sha=lambda x:hashlib.sha256(x).hexdigest()
 manifest={'schema':1,'createdAt':datetime.datetime.now(datetime.timezone.utc).isoformat(),'beforePath':str(BEFORE),'beforeProgramSha256':sha(beforeBytes),'beforeCanonicalFunctionSha256':sha(legacy.encode()),'beforeAppendBitsFunctionSha256':sha(append.encode()),'helperPath':str(helperPath),'helperSha256':sha(helperBytes),'generatedCanonicalSha256':sha(code.encode()),'faultFixtureSha256':sha(fault.encode()),'faultFixtureTransformation':'exact helper source; only class name and SHA target replaced','productOrHardwareAccess':False,'productionProgramEditedByRunner':False}
-currentProgram=(PROJECT/'InputHost/Program.cs').read_bytes().decode('utf-8-sig')
-currentMatch=re.search(r'^    private static string CanonicalFrameHash\([^\n]*\)\r?\n    \{.*?\r?\n    \}',currentProgram,re.M|re.S)
-if currentMatch and 'CanonicalFrameFingerprintMemo.GetOrCompute' in currentMatch.group():
- expected=memo.replace('Only the returned 64-character hash is allocated.','Byte-identical frames reuse only a successful hash.')
- assert currentMatch.group()==expected,'integrated function differs from measured candidate'
- manifest['actualIntegratedFunctionMatchesCandidate']=True
- manifest['actualIntegratedFunctionSha256']=sha(currentMatch.group().encode())
-else: manifest['actualIntegratedFunctionMatchesCandidate']=False
+manifest.update(legacyFunctionsSha256=sha(baseline),actualIntegratedFunctionMatchesCandidate=True,actualIntegratedFunctionSha256=sha(actual.encode()),
+ actualAppendSha256=sha(actualAppend.encode()),actualProgramSha256=sha(currentBytes),
+ appendFastZeroAdded=lf(append)!=lf(actualAppend))
 manifest['toolFiles']=[{'path':str(x),'sha256':sha(x.read_bytes())} for x in [HERE/'Program.cs',HERE/'CanonicalFrameFingerprintSelfTest.csproj',Path(__file__)]]
 (OUT/'input-source-manifest.json').write_text(json.dumps(manifest,indent=2)+'\n','utf-8')
 env=os.environ.copy()
@@ -77,12 +96,13 @@ if result.returncode:
  print((OUT/'build.log').read_text('utf-8'));sys.exit(result.returncode)
 binary=OUT/'bin/CanonicalFrameFingerprintSelfTest.dll'
 with (OUT/'run.log').open('w',encoding='utf-8') as f:result=subprocess.run([str(dotnet),str(binary),str(OUT)],stdout=f,stderr=subprocess.STDOUT,env=env)
+manifest['actualProgramStable']=currentPath.read_bytes()==currentBytes
 manifest['binarySha256']=sha(binary.read_bytes());manifest['exitCode']=result.returncode;manifest['helperUnchangedDuringRun']=helperBytes==helperPath.read_bytes();manifest['beforeUnchangedDuringRun']=beforeBytes==BEFORE.read_bytes();(OUT/'run-binding.json').write_text(json.dumps(manifest,indent=2)+'\n','utf-8')
 if result.returncode:
  print((OUT/'run.log').read_text('utf-8'));sys.exit(result.returncode)
-if not manifest['helperUnchangedDuringRun'] or not manifest['beforeUnchangedDuringRun']:
+if not manifest['actualProgramStable'] or not manifest['helperUnchangedDuringRun'] or not manifest['beforeUnchangedDuringRun']:
  raise RuntimeError('fixture inputs changed during replay')
 r=json.loads((OUT/'results.json').read_text('utf-8'));print('CORRECTNESS',r['correctness']);print('DYNAMIC_GATE',r['benchmarks']['dynamicGatePassed'])
 for x in r['benchmarks']['cases']:print(x['name'],'old_ns',round(x['oldMedianNs'],2),'new_ns',round(x['newMedianNs'],2),'ratio',round(x['ratio'],3),'old_bytes',x['oldBytesPerCall'],'new_bytes',x['newBytesPerCall'])
-print('SOURCE_BINDING',json.dumps({key:manifest.get(key) for key in ('beforeProgramSha256','helperSha256','actualIntegratedFunctionMatchesCandidate','binarySha256')}))
+print('SOURCE_BINDING',json.dumps({key:manifest.get(key) for key in ('beforeProgramSha256','legacyFunctionsSha256','helperSha256','actualIntegratedFunctionMatchesCandidate','actualProgramStable','appendFastZeroAdded','binarySha256')}))
 if os.environ.get('YMCC_FINGERPRINT_EPHEMERAL')!='1':print('EVIDENCE',OUT)

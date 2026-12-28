@@ -18,9 +18,19 @@ namespace neptune_source {
 // share the same deadline without acquiring the device cache lock.
 inline std::atomic<std::uint64_t> publishedRevision{0};
 inline constexpr std::uint64_t maxAgeMs = 50;
+// Preserve the short-circuit clock checks. A rejected selection can
+// describe this exact acquire, never a second read of the publication.
+inline const char* reportRefusal(std::uint64_t owner, std::uint64_t tick, std::uint64_t now) noexcept {
+    if (!owner) return "report-no-owner";
+    if (!tick) return "report-zero-tick";
+    if (now<tick) return "report-future";
+    if (now-tick>maxAgeMs) return "report-expired";
+    const auto published=publishedRevision.load(std::memory_order_acquire);
+    if (!published) return "report-unpublished";
+    return owner==published ? nullptr : "report-revision";
+}
 inline bool currentReport(std::uint64_t owner, std::uint64_t tick, std::uint64_t now) noexcept {
-    return owner && tick && now >= tick && now - tick <= maxAgeMs &&
-        owner == publishedRevision.load(std::memory_order_acquire);
+    return reportRefusal(owner,tick,now)==nullptr;
 }
 }
 // Three-state readback of the actual transaction targets, not every diagnostic container.

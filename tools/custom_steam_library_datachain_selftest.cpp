@@ -3602,6 +3602,24 @@ int wmain(int argc,wchar_t** argv) {
             const auto repaired=steamNativeGameInfoForDirectory(common/L"Owned Game");
             check(has(observe(),778801)&&repaired&&repaired->appId==778801,"Removing the conflicting manifest did not restore identity");
         });
+        run("discovery-producer-scan-frontend-bundle",[&](const fs::path& p){
+            DiscoveryProducerFixture f(p);
+            auto config=defaultLibraryConfig();
+            const auto dir=p/L"Pegasus G", exe=dir/L"天马G 极速版.exe";
+            textFile(exe,"inert");
+            for(int i=0;i<104;++i) {
+                const auto name=L"Arcade"+std::to_wstring(i);
+                textFile(dir/L"Emulators"/name/(name+L".exe"),"inert");
+            }
+            const auto game=scanOneGameDirectory(dir,5,config,{});
+            check(game["executableCount"]==105&&game["status"]=="unrecognized-tool"&&game["primaryExecutable"].is_null()&&
+                !independentCollectionGames(dir,game,5,config,{}),"Frontend bundle leaked an embedded game");
+            config["manualPrimary"][canonicalPathKey(dir)]={{"exe",toUtf8(exe.wstring())}};
+            check(scanOneGameDirectory(dir,5,config,{})["primaryExecutable"]==toUtf8(exe.wstring()),"Lost manual frontend");
+            const auto other=p/L"Pegasus";
+            textFile(other/L"Pegasus.exe",std::string(653824,'x'));
+            check(scanOneGameDirectory(other,5,config,{})["status"]=="ready","Ordinary Pegasus title excluded");
+        });
         run("discovery-producer-scan-native-unity",[&](const fs::path& p){
             DiscoveryProducerFixture f(p);
             const auto dir=f.steam/L"steamapps"/L"common"/L"残秽的我们", exe=dir/L"game.exe";
@@ -3642,7 +3660,9 @@ int wmain(int argc,wchar_t** argv) {
             const auto resolved=observe();
             check(resolved["primaryExecutable"]==toUtf8(world.wstring()),"Embedded helpers displaced WorldApart");
             for(const auto* name:{L"ffmpeg",L"ffprobe",L"cefsubprocess",L"CrashUploader.Publish",L"parfait_crash_handler",
-                    L"bootstrapperCrashHandler",L"A1HangCaptureWorker",L"CrashLogsGenerator",L"codCrashHandler"}) {
+                    L"bootstrapperCrashHandler",L"A1HangCaptureWorker",L"CrashLogsGenerator",L"codCrashHandler",
+                    L"steam_cloud_register_cli",L"UEPrereqSetup_x64",L"UEPrereqSetup_x86",L"QtWebEngineProcess",
+                    L"protoc",L"fifaconfig",L"旷野之息 存档编辑器离线版",L"天空5.21辅助"}) {
                 const auto folder=p/L"utilities"/name, utility=folder/(std::wstring(name)+L".exe");
                 textFile(utility,std::string(653824,'x'));
                 const auto only=scanOneGameDirectory(folder,1,config,{});

@@ -71,3 +71,35 @@ assert.equal(receipts.nativeHeld, true); assert.equal(receipts.cancellations.len
 receipts.onNativeRecordingStopped({ session: 'fresh', reason: 'owner-changed' });
 assert.equal(receipts.nativeRecorded.size, 1); assert.equal(receipts.cancellations.length, 1);
 console.log('PASS: four recording-start interleavings, old/new event identity, and Vue SFC compile');
+
+// Run the editor's actual pointer handlers and final recorder decision in memory.
+const fragment=(from,to)=>{
+  const a=editor.indexOf('function '+from+'('),b=editor.indexOf('function '+to+'(',a+1);
+  assert.ok(a>=0&&b>a);return editor.slice(a,b);
+};
+const guard=read('bridge/controllerShortcutRules.ts');
+const safety=guard.slice(guard.indexOf('export const standaloneLeftHint'),guard.indexOf('export function protectMouseShortcuts')).replaceAll('export ','');
+const pointers=transformSync([safety,fragment('finishRecording','cancelRecording'),
+  fragment('desktopInputFromMouse','armDesktopRelease'),fragment('onCapturePointerdown','onCaptureContextMenu')].join('\n'),{loader:'ts'}).code;
+const rec=vm.createContext({
+  recording:{value:true},recordingAdmitted:()=>true,dialogEl:{value:{}},Element:class {},
+  desktopHeld:new Set(),desktopRecorded:new Map(),nativeRecorded:new Map(),recordingInputs:{value:[]},
+  inputIdentity:x=>x.code,uniqueInputs:x=>x,formatInputs:x=>x.map(i=>i.code).join('+'),hasUnavailableOemInput:()=>false,
+  CONTROLLER_SHORTCUT_MAX_INPUTS:4,CONTROLLER_SHORTCUT_MIN_INPUTS:1,recordingStatus:{},
+  activeRule:{value:null},props:{inputFlowVariant:'confirm'},recordingPermit:{},recordedRogSource:'',
+  stageCombination:x=>{rec.accepted=x},cancelRecording:reason=>{rec.reason=reason},
+  clearDesktopRecording:()=>{},stopNativeRecording:()=>{},armDesktopRelease:()=>{rec.releases++},releases:0,
+});
+vm.runInContext(pointers,rec);
+const pointer=(pointerType,button=0)=>({pointerType,button,composedPath:()=>[rec.dialogEl.value],
+  preventDefault(){this.prevented=true},stopImmediatePropagation(){}});
+for(const kind of ['touch','pen','',undefined]){
+  const p=pointer(kind);rec.onCapturePointerdown(p);rec.onCapturePointerup(p);
+  assert.equal(p.prevented,undefined);assert.equal(rec.desktopRecorded.size,0);assert.equal(rec.releases,0);
+}
+rec.onCapturePointerdown(pointer('mouse'));rec.onCapturePointerup(pointer('touch'));
+assert.equal(rec.desktopHeld.size,1);rec.onCapturePointerup(pointer('mouse'));assert.equal(rec.releases,1);
+rec.finishRecording(rec.recordingInputs.value);assert.match(rec.reason,/鼠标左键/);assert.equal(rec.accepted,undefined);
+rec.onCapturePointerdown(pointer('mouse',4));rec.finishRecording(rec.recordingInputs.value);
+assert.equal(rec.accepted.map(x=>x.code).join('+'),'MouseLeft+MouseForward');
+console.log('PASS: mouse-only pointer recording, lone-left rejection, valid combination');

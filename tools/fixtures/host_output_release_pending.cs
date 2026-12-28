@@ -17,7 +17,7 @@ internal static partial class Program
     private sealed record CommandEnvelope(string Command,string RequestId,ulong Sequence,string RunId,ulong Epoch,
         ulong PowerGeneration,string TargetId,string OwnerIdentity,string Persona,string ProfileIdentity,string StartupNonce,
         ulong ConfigRevision,string ConfigHash)
-    { public bool MsiSteamDeckReleaseFence {get;init;} }
+    { public string? FrameReplyBinding {get;init;} public bool MsiSteamDeckReleaseFence {get;init;} }
     private const int VirtualEndpointRemovalTimeoutMs=3500,VirtualEndpointPollIntervalMs=50,SwitchReconcileFamilyWaitMs=2500,MaxMessageBytes=16384;
     private const string LockedCoreSha256="fixture-core",LockedCoreMvid="fixture-mvid";
     private static bool _screenPadOwnsReport;
@@ -72,7 +72,7 @@ internal static partial class Program
         internal void Finish()=>Fixture.Timing.Add("finish");
     }
     private sealed class Lifetime
-    {internal void ReleaseAttempt()=>Fixture.Actions.Add("lifetime.release");internal int BeginAttempt()=>1;internal void Created(int ticket,object? c){}internal void Failure(int ticket){} }
+    {internal object Capture()=>this;internal void ReleaseAttempt()=>Fixture.Actions.Add("lifetime.release");internal int BeginAttempt()=>1;internal void Created(int ticket,object? c){}internal void Failure(int ticket){} }
     private sealed class Cost {internal void InvalidateController(){} }
     private sealed class StageEvidence {internal void Decode(params object[] values){} }
     private static class MsiPnpCensusDiagnostic
@@ -100,17 +100,18 @@ internal static partial class Program
         internal bool CompleteRelease(VirtualEndpointObservation a,VirtualEndpointObservation b,List<string> errors,out string detail){detail=string.Join(';',errors);return errors.Count==0;}
         internal bool TryPin(VirtualEndpointObservation a,VirtualEndpointObservation b,out string detail){detail="";return true;}
     }
-    private static VirtualEndpointObservation Absent()=>new(true,0,0,0,0,0,true,"fixture-absent");
+    private static string[] fixturePresent=Array.Empty<string>();
+    private static VirtualEndpointObservation Absent()=>new(true,0,0,0,0,0,true,"fixture-absent"){PresentInstanceIds=fixturePresent};
     private static VirtualEndpointObservation ObserveVirtualEndpoint(string? persona=null,bool requireInstanceIds=false){Fixture.Actions.Add("observe");return Absent();}
     private static VirtualEndpointObservation WaitForEndpointFamilyRemoval(int timeoutMs,bool requireInstanceIds=false)=>Absent();
     private static VirtualEndpointObservation WaitForVirtualEndpointArrival(string persona,bool requireInstanceIds=false)=>Fixture.ArrivalFails?Absent():persona=="steamdeck"?new(true,0,0,0,1,1,true,"fixture-started"):new(true,1,persona=="xbox360"?1:0,1,0,0,true,"fixture-started");
     private static HMProfile? ApplySonyAxisDeclarationSwap(HMProfile? p)=>p;
-    private static bool TryEnsureDriverInstalled(HMContext context,out string detail,bool requireUsbip){detail="fixture-backend";return true;}
+    private static bool TryEnsureDriverInstalled(HMContext context,out string detail,bool requireUsbip,object? usbipDiagnostics=null){detail="fixture-backend";return true;}
     private static T CreateTargetWithBackendWarning<T>(Func<(bool Ready,string Detail)> prepare,Func<T> create,out string receipt){receipt=prepare().Detail;return create();}
     private static string DescribeEndpointCounts(VirtualEndpointObservation o)=>o.Detail;
     private static string DescribePrepareException(Exception e)=>";fixture-exception";
     private static void NoteCommand(string command){}
-    private static bool TryParseEnvelope(string message,out CommandEnvelope? envelope,out string error){try{envelope=JsonSerializer.Deserialize<CommandEnvelope>(message);error="";return envelope is not null;}catch{envelope=null;error="fixture-parse";return false;}}
+    private static bool TryParseEnvelope(string message,out CommandEnvelope? envelope,out string error,CommandEnvelope? tuple,string? binding,ReadOnlyMemory<byte>? bytes){try{envelope=JsonSerializer.Deserialize<CommandEnvelope>(message);error="";return envelope is not null;}catch{envelope=null;error="fixture-parse";return false;}}
     @@WAIT@@
     private sealed partial class HostSession
     {
@@ -136,6 +137,53 @@ internal static partial class Program
         private MsiNonSdReleaseDiagnostic? _msiNonSdReleaseDiagnostic=new("dualsense-edge");
         private CommandEnvelope? _msiNonSdReleaseDiagnosticBinding;
         private MsiSteamDeckReleaseFence1726? _msiSteamDeckReleaseFence1726;
+        // Offline boundaries: no power lease, close-refresh worker, or live device.
+        private string _sdkDisposeFailure="";
+        private bool HasCloseRefreshPending()=>false;
+        private bool TryCancelCloseRefresh(bool terminal,out string detail){detail="";return true;}
+        private sealed class PowerBindings {internal void RetireAll(){} internal bool HasUnreturnedLocalOwnership=>false;}
+        private PowerBindings? _powerBindings;
+        private void ReapCommandPower(){}
+        private bool CommandHardwareCurrent=>true;
+        private sealed class CompactFrames {
+            internal void Revoke(){}
+            internal bool TryGetToken(HMController? controller,out string? token){token=null;return false;}
+            internal bool Matches(HMController? controller,string token)=>false;
+        }
+        private void BindCompactFrameRepliesSafely(){}
+        private bool BeginCommandPower(CommandEnvelope e)=>CommandHardwareCurrent;
+        private string _commandPowerFailure=>"fixture-power";
+        private sealed class ExitMarker {internal void Begin(){}}
+        private ExitMarker? _terminalProcessExit;
+        private readonly CompactFrames _compactFrameReplies=new();
+        private sealed record Pin(bool Complete,string SdkRootInstanceId,string[] HidInstanceIds);
+        private sealed class PsEndpointOwnership {
+            internal ulong BindingGeneration=>0;internal const string Persona="dualsense-edge";
+            internal Pin ReleasePinForBinding(CommandEnvelope tuple)=>new(true,"fixture-root",new[]{"fixture-child"});
+            internal void Invalidate(string reason){}
+            internal void ClearReleasePin(){}
+            internal void BeginCreate(CommandEnvelope tuple){}
+            internal void Created(HMController? controller){}
+        }
+        private readonly PsEndpointOwnership _psEndpointOwnership=new();
+        private (Pin? Pin,string? Failure)? _orderedPsRelease;
+        private CommandEnvelope PsOwnershipBinding(CommandEnvelope tuple)=>tuple;
+        private string DetachGameOutputObservation()=>"";
+        private void BindGameOutputObservation(CommandEnvelope envelope){}
+        private void CapturePsEndpointOwnership(){}
+        private void ResetVirtualSignalEvidenceSafely(){}
+        private HMController? _sonyRawReportOwner;
+        private sealed class HostSdkFirstWitness {internal void BindLifetime(HMController? controller,object? lifetime){}}
+        private HostSdkFirstWitness? _sdkFirstWitness;
+        private sealed class UsbipSetupEvidence:IDisposable {
+            internal static UsbipSetupEvidence? TryBegin(params object?[] args)=>null;
+            internal void Stage(params object?[] args){}
+            public void Dispose(){}
+        }
+        private static class YeManInputHost {internal static class UsbipMaintenanceGate {
+            internal static IDisposable TryEnter(bool deck)=>new UsbipSetupEvidence();
+        }}
+        private static class YeManCC {internal static class UsbipMaintenanceState {internal static bool Pending=>false;}}
         @@PENDING_PROPERTY@@
         internal HostSession(string persona="dualsense-edge",Phase phase=Phase.Active,bool objects=true)
         {
@@ -168,7 +216,7 @@ internal static partial class Program
         private string Ack(CommandEnvelope e,string status,string? detail=null,bool? firstFrame=null,string? releaseDisposition=null)=>JsonSerializer.Serialize(new{ok=true,status,detail,releaseDisposition,firstFrame});
         private string Error(CommandEnvelope? e,string status,string detail,string? releaseDisposition=null)=>JsonSerializer.Serialize(new{ok=false,status,detail,releaseDisposition});
         @@LIFECYCLE_METHODS@@
-        private string HandleLocked(string message,out bool shutdown)
+        private string HandleLocked(string message,out bool shutdown,ReadOnlyMemory<byte>? utf8Message=null)
         {
             @@DISPATCH_PROLOGUE@@
             @@DISPATCH_VALIDATION@@
@@ -215,6 +263,17 @@ internal static partial class Program
     }
     public static int Main()
     {
+        foreach(var retained in new[]{"fixture-root","FIXTURE-CHILD"})
+        Test("ordered-release-refuses-still-present-"+retained,()=>{
+            var s=new HostSession();
+            fixturePresent=new[]{retained};
+            try{
+                var response=s.Send(s.Request("RELEASE_TARGET","still-present"),out var shutdown);
+                Check(!View(response).GetProperty("ok").GetBoolean()&&!shutdown,"retained endpoint accepted");
+                var retry=s.Send(s.Request("RELEASE_TARGET","retry-present"),out _);
+                Check(!View(retry).GetProperty("ok").GetBoolean(),"lost unresolved release on retry");
+            }finally{fixturePresent=Array.Empty<string>();}
+        });
         Test("release-stop-false-retains-objects-no-dispose-sweep-or-create",()=>{
             var s=new HostSession();var c=s.Controller;var x=s.Context;Fixture.StopOk=false;var response=s.Send(s.Request("RELEASE_TARGET","r1"),out var shutdown);
             Check(!View(response).GetProperty("ok").GetBoolean()&&!shutdown&&Status(response)=="release-local-dispose-failed");Retained(s,c,x);Check(Fixture.DiagnosticComplete==false&&Fixture.GuardCalls==1);Ordered("neutral","output.stop:False","diagnostic.complete:False");TimingBalanced();

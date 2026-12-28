@@ -927,6 +927,16 @@ def late_hide_stage_defaults_projection(value):
 COMMON_FRAME_COPIES_MARKER = 'frameCopiesV1'
 
 
+def deck_frame_motion_label(proof):
+    # Closed vocabulary; never echo an arbitrary producer label in summaries.
+    if 'motionPairProofId' not in proof:
+        return 'unreported'
+    motion = proof['motionPairProofId']
+    if not isinstance(motion, str) or not motion:
+        return 'invalid'
+    return motion if motion in ('pair-unproven-safe-zero', 'hc-controller-neptune-hid-v1') else 'other'
+
+
 def common_frame_copies_projection(value):
     marker = COMMON_FRAME_COPIES_MARKER
     if not isinstance(value, dict) or value.get('event') != 'input-host-frame-evidence' or marker not in value:
@@ -956,6 +966,53 @@ def common_frame_copies_projection(value):
             return {'state': 'conflicting-inline-fields'}
         restored['frameProof'] = {'hostReceipt': {'sampleSequence': proof['sampleSequence']}}
     return {'state': 'restorable', 'restoredFields': restored}
+
+
+def native_frame_activity(row):
+    if 'inactiveFrameDefaultsV1' in row and inactive_frame_defaults_projection(row)['state']!='restorable':
+        return 'unqualified-marker'
+    return _native_frame_activity_fields(row)
+
+
+def _native_frame_activity_fields(row):
+    source=row.get('source')
+    if not isinstance(source,dict) or 'inactiveWithoutSource' not in source:
+        return 'unreported'
+    if source['inactiveWithoutSource'] is False:
+        return 'not-marked-inactive'
+    projection=common_frame_copies_projection(row)
+    def positive(v):
+        return type(v) is int and 0<v<1<<64
+    if (source['inactiveWithoutSource'] is not True or source.get('snapshotKnown') is not True or
+            source.get('live') is not False or source.get('readContextStable') is not True or
+            source.get('inputSource')!='none' or type(source.get('admittedMask')) is not int or
+            source['admittedMask']!=0 or not positive(source.get('powerGeneration')) or
+            not positive(source.get('topologyGeneration')) or row.get('hostActive') is not False or
+            row.get('hostSubmission')!='publication-suppressed' or row.get('frameProof')!={} or
+            row.get('publicationReason')!='virtual-target-disabled' or
+            any(k in source for k in ('physicalReader','hidReport','neptuneReadV1')) or
+            (projection is not None and projection['state']!='restorable') or
+            ('inactiveTopologySample' in source and
+             (source['inactiveTopologySample'] is not True or not dedicated_periodic_frame(row))) or
+            frame_snapshot_kind(row) not in ('periodic','state-change','recovery-reoffer','topology-only')):
+        return 'unqualified-marker'
+    return 'inactive-topology' if 'inactiveTopologySample' in source else 'inactive-without-source'
+
+
+def inactive_frame_defaults_projection(row):
+    if not isinstance(row,dict) or 'inactiveFrameDefaultsV1' not in row:
+        return None
+    if (type(row['inactiveFrameDefaultsV1']) is not int or row['inactiveFrameDefaultsV1']!=1 or
+            not dedicated_periodic_frame(row) or row.get('frameCopiesV1')!=1 or
+            'ok' in row or 'success' in row or row.get('steamConsumptionProven') is not False or
+            'physicalIdentityCache' not in row or row['physicalIdentityCache'] is not None or
+            _native_frame_activity_fields(row)!='inactive-without-source'):
+        return dict(state='invalid-envelope')
+    if ('physicalIdentitySampleBindingProven' in row or 'hardwarePacketAgeKnown' in row['source'] or
+            'steamConsumptionProven' in row['source']):
+        return dict(state='conflicting-inline-fields')
+    return dict(state='restorable',restoredFields=dict(physicalIdentitySampleBindingProven=False,
+        source=dict(hardwarePacketAgeKnown=False,steamConsumptionProven=False)))
 
 
 def gyro_calibration_storage_projection(value):
@@ -2883,10 +2940,854 @@ def _queue_domain_clock(queue,wrapper,op):
     return dict(view,state='later-domain-tick' if gap else 'same-tick',gapMs=gap)
 
 
+def _domain_gate_applied(data,bound,requests):
+    if not bound:
+        return dict(state='unverified')
+    if not isinstance(data,dict) or set(data)!={'enable','disable'}:
+        return dict(state='invalid')
+    result=dict(state='reported',scope='Last published explicit outcome per direction. Counters sampled separately. '
+                'Not a click, current state, settings durability, host acknowledgement or renderer delivery.')
+    for side,cell in data.items():
+        if cell is None:
+            continue
+        if (not isinstance(cell,dict) or set(cell)-{'settingsLockTimeoutV1'}!={'ordinal','save','hostIssue'} or
+                ('settingsLockTimeoutV1' in cell and (cell['settingsLockTimeoutV1'] is not True or cell['save']!='threw')) or
+                type(cell['ordinal']) is not int or not 0<cell['ordinal']<1<<53 or
+                cell['save'] not in ('returnedTrue','returnedFalse','threw') or
+                cell['hostIssue'] not in ('none','fan','input','both')):
+            return dict(state='invalid')
+        relation='unverified'
+        if requests['state']=='reported':
+            count=requests[side]['applied']
+            relation='equal' if count==cell['ordinal'] else 'ahead' if cell['ordinal']>count else 'behind'
+        result[side]=dict(cell,vsApplied=relation)
+    return result
+
+
+def _domain_gate_counters(availability,bound,field,scope,keys):
+    if not bound:
+        return dict(state='unverified')
+    if field not in availability:
+        return dict(state='not-reported')
+    data=availability[field]
+    if (not isinstance(data,dict) or set(data)!={'scope','enable','disable'}
+            or data['scope']!=scope):
+        return dict(state='invalid')
+    result=dict(state='reported',scope=scope)
+    for direction in ('enable','disable'):
+        cell=data[direction]
+        if (not isinstance(cell,dict) or set(cell)!=set(keys)
+                or not all(type(n) is int and 0<=n<1<<64 for n in cell.values())):
+            return dict(state='invalid')
+        result[direction]={k:cell[k] for k in keys}
+    return result
+
+
+def _renderer_gate_stages(availability,bound):
+    if not bound:
+        return dict(state='unverified')
+    if 'rendererGateStagesV1' not in availability:
+        return dict(state='not-reported')
+    row=availability['rendererGateStagesV1']
+    if row=={'state':'not-reported'}:
+        return dict(state='not-reported')
+    scope='renderer-module-only-not-native-write-proof'
+    if (not isinstance(row,dict) or set(row)!={'state','scope','enable','disable'} or
+            row['state']!='reported' or row['scope']!=scope):
+        return dict(state='invalid')
+    keys=('noPermit','invoked','retried','powerRejected','otherRejected','opposite','replyUnknown','confirmed')
+    result=dict(state='reported',scope=scope)
+    for direction in ('enable','disable'):
+        counts=row[direction]
+        if (not isinstance(counts,dict) or set(counts)!=set(keys)
+                or not all(type(n) is int and 0<=n<1<<53 for n in counts.values())):
+            return dict(state='invalid')
+        # Pending operations can leave fewer replies than invocations.
+        if counts['invoked']<2**53-1 and (sum(counts[k] for k in keys[3:])>counts['invoked']
+                or counts['retried']>counts['powerRejected'] or counts['retried']*2>counts['invoked']):
+            return dict(state='inconsistent')
+        result[direction]={k:counts[k] for k in keys}
+    return result
+
+
+def renderer_fan_sender(availability,bound):
+    if not bound:
+        return dict(state='unverified')
+    gate=availability.get('rendererFanGateV1',dict(state='not-reported'))
+    if gate==dict(state='not-reported'):
+        return dict(state='not-reported')
+    if (isinstance(gate,dict) and set(gate)=={'state','enabled','observed'} and
+            gate['state']=='reported' and type(gate['enabled']) is bool and type(gate['observed']) is bool):
+        return dict(gate)
+    return dict(state='invalid')
+
+
+def fan_detail_close(availability,bound):
+    return _fan_close(availability,bound,lifecycle=False)
+
+
+def fan_lifecycle_close(availability,bound):
+    return _fan_close(availability,bound,lifecycle=True)
+
+
+def _fan_close(availability,bound,*,lifecycle):
+    field='fanLifecycleLogFailureEvidence' if lifecycle else 'fanDetailLogFailureEvidence'
+    key='closeAfterFlushV1' if lifecycle else 'closeAfterWriteV1'
+    scope='current-Native-Fan-lifecycle-failure-observations' if lifecycle else 'current-Native-Fan-api-detail-failure-observations'
+    receipt=availability.get(field) if isinstance(availability,dict) else None
+    stats=receipt.get('stats') if isinstance(receipt,dict) else None
+    if not isinstance(stats,dict) or key not in stats:
+        return None
+    operation=export_operation_record(availability)
+    writer=operation['reported']
+    if (not bound or operation['state']!='reported-process-operation' or
+            type(receipt.get('writerPid')) is not int or receipt['writerPid']!=writer['writerPid'] or
+            receipt.get('writerProcessCreation100ns')!=writer['writerProcessCreation100ns']):
+        return dict(state='unverified')
+    values=stats[key]
+    limit=2**64-1
+    if (type(stats.get('schemaVersion')) is not int or stats['schemaVersion']!=1 or
+            stats.get('scope')!=scope or
+            type(stats.get('counterLimit')) is not int or stats['counterLimit']!=limit or
+            (not lifecycle and (stats.get('explicitFlushPerformed') is not False or
+                                stats.get('openBoundaryRepairPerformed') is not False)) or
+            not isinstance(values,dict) or set(values)!={'failed','threw'} or
+            not all(type(n) is int and 0<=n<=limit for n in values.values())):
+        return dict(state='invalid')
+    return dict(state='reported',**values,saturated=limit in values.values(),
+                scope='Native fan-lifecycle close after good insertion and explicit flush only. Not proof of loss or durability.'
+                      if lifecycle else 'Native fan-api close after good buffered insertion only. Not a flush counter, '
+                      'renderer outcome, unique loss count or durability proof.')
+
+
+def _renderer_fan_writes(row,bound):
+    if not bound:
+        return dict(state='unverified')
+    if not isinstance(row,dict) or set(row)!={'state','detail','lifecycle'} or row['state']!='reported':
+        return dict(state='invalid')
+    limit=2**53-1
+    outcomes=('returnedTrue','returnedFalse','otherReply','timeout','error')
+    result=dict(state='reported',scope='Renderer module entry points, not Native files. '
+                'Boolean replies do not prove disk writes. Timeout is not proof of loss.')
+    for lane in ('detail','lifecycle'):
+        counts=row[lane]
+        if (not isinstance(counts,dict) or set(counts)!={'invoked','prepareFailed',*outcomes}
+                or not all(type(v) is int and 0<=v<=limit for v in counts.values())):
+            return dict(state='invalid')
+        settled=sum(counts[k] for k in outcomes)
+        invoked=counts['invoked']
+        if invoked<limit and settled>invoked:
+            return dict(state='invalid')
+        result[lane]=dict(counts,unsettled=None if invoked==limit else invoked-settled,
+                          saturated=limit in counts.values())
+    return result
+
+
+def _renderer_fan_read(availability,bound):
+    if not bound:
+        return dict(state='unverified')
+    read=availability['rendererFanGateReadV1']
+    if (not isinstance(read,dict) or set(read)!={'state','outcome'} or read['state']!='reported'
+            or read['outcome'] not in ('not-observed','pending','on','off','invalid','rejected','timeout','error','gate-busy')):
+        return dict(state='invalid')
+    return dict(state='reported',outcome=read['outcome'],sender=renderer_fan_sender(availability,bound),
+                scope='Last optional Fan query vs separate local sender at export. Not proof of adoption, '
+                      'Native persistence, Fan Host state or delivery.')
+
+
+def _renderer_runtime_only(row,bound,stages):
+    if not bound:
+        return dict(state='unverified')
+    if (stages['state']!='reported' or not isinstance(row,dict) or
+            set(row)!={'state','enable','disable'} or row['state']!='reported' or
+            any(type(row[k]) is not int or not 0<=row[k]<=stages[k]['otherRejected']
+                for k in ('enable','disable'))):
+        return dict(state='invalid')
+    return dict(row)
+
+
+def _renderer_gate_recheck(row,bound,gates):
+    if not bound:
+        return dict(state='unverified')
+    if row in (dict(state='invalid'),dict(state='inconsistent'),dict(state='unverified')):
+        return dict(row)
+    if (not isinstance(row,dict) or set(row)-{'readback'}!={'state','direction','reason','reply'}
+            or ('readback' in row and row['readback'] not in ('pending','skipped','retired','on','off','invalid',
+                'conflict','pair-incomplete','gate-busy','timeout','error','retired-timeout','retired-error'))
+            or row['state']!='reported' or row['direction'] not in ('enable','disable')
+            or row['reason'] not in ('split','read-opposes-reply')
+            or row['reply'] not in ('confirmed','opposite','runtime-only')):
+        return dict(state='invalid')
+    runtime=row['reply']=='runtime-only'
+    stages=gates.get('rendererGateRuntimeOnlyV1' if runtime else 'rendererGateStagesV1',{})
+    if stages.get('state')!='reported':
+        return dict(state='unverified')
+    counts=stages[row['direction']]
+    if not (counts if runtime else counts[row['reply']]):
+        return dict(state='inconsistent')
+    return dict(row,scope='Last recheck and optional direct readback, not current state, Native order or save result.')
+
+
+def _renderer_gate_read(availability,bound):
+    if not bound:
+        return dict(state='unverified')
+    r=availability.get('rendererGateReadV1',dict(state='not-reported'))
+    if r==dict(state='not-reported'):
+        return r
+    if (not isinstance(r,dict) or set(r)-{'manualRefreshV1'}!={'state','lastRead','display','needsPair'}
+            or ('manualRefreshV1' in r and (r['manualRefreshV1'] is not True or r['lastRead']=='not-observed'))
+            or r['state']!='reported' or type(r['needsPair']) is not bool
+            or (r['lastRead']=='pair-incomplete' and not r['needsPair'])
+            or (r['lastRead']=='manual-ready-retired' and r.get('manualRefreshV1') is not True)
+            or r['lastRead'] not in ('manual-ready-retired','pair-incomplete','blocked-rejected-proof','manual-ready-pending','manual-ready-deadline','manual-ready-mismatch',
+                                     'not-observed','pending','no-permit','retired','retired-timeout','retired-error','invalid',
+                                     'conflict','gate-busy','timeout','error','on','off')
+            or r['display'] not in ('unconfirmed','on','off')
+            or ((r['needsPair'] or r['lastRead']=='blocked-rejected-proof' or
+                 r['lastRead'].startswith('manual-ready-')) and r['display']!='unconfirmed')):
+        return dict(state='invalid')
+    return dict(r,scope='Last renderer read and separate displayed state at export request. '
+                        'Not a Native gate reading, write receipt, persistence or proof of sleep.')
+
+
+def _renderer_gate_display(row,bound,read):
+    if not bound:
+        return dict(state='unverified')
+    if row in (dict(state='invalid'),dict(state='inconsistent'),dict(state='unverified')):
+        return dict(row)
+    if (not isinstance(row,dict) or set(row)!={'state','source'} or row['state']!='reported'
+            or row['source'] not in ('read-single','read-pair','write-confirmed','write-opposite',
+                                     'runtime-only','unconfirmed')):
+        return dict(state='invalid')
+    if read['state']!='reported':
+        return dict(state='unverified')
+    source=row['source']
+    if ((source=='unconfirmed')!=(read['display']=='unconfirmed') or
+            (source in ('read-single','read-pair') and read['display']!=read['lastRead']) or
+            (read['display']!='unconfirmed' and read['lastRead']=='pending')):
+        return dict(state='inconsistent')
+    return dict(row,scope='Source of displayed value at export request, not a Native gate or persistence receipt.')
+
+
+def _gate_action_budget_exceeded(counts,side,power,recovery,display=None):
+    # Each explicit start spends one retry pair or one standalone invocation.
+    if counts['invoked']==2**53-1:
+        return False
+    actions={}
+    if display is not None:
+        actions[display['initialInvocation']]=display['initialInvocation']!=display['invocation']
+    if (recovery.get('state')=='reported' and recovery['direction']==side
+            and 'initialInvocation' in recovery):
+        first=recovery['initialInvocation']
+        actions[first]=first!=recovery['invocation']
+    if power.get('state')=='reported' and power['direction']==side:
+        actions[power['invocation']]=power['decision'] in ('retried','rejected-again')
+    pairs=sum(actions.values())
+    return pairs>counts['retried'] or len(actions)-pairs>counts['invoked']-2*counts['retried']
+
+
+def _renderer_display_write(row,bound,gates):
+    if not bound:
+        return dict(state='unverified')
+    if row in (dict(state='invalid'),dict(state='inconsistent'),dict(state='unverified')):
+        return dict(row)
+    fields={'state','direction','invocation'}
+    if (not isinstance(row,dict) or set(row) not in (fields,fields|{'initialInvocation'}) or row['state']!='reported'
+            or row['direction'] not in ('enable','disable') or type(row['invocation']) is not int
+            or not 0<row['invocation']<2**53-1):
+        return dict(state='invalid')
+    initial=row.get('initialInvocation',row['invocation'])
+    if type(initial) is not int or not 0<initial<=row['invocation']:
+        return dict(state='invalid')
+    origin=gates.get('rendererGateDisplayV1',{})
+    stages=gates['rendererGateStagesV1']
+    if origin.get('state')!='reported' or stages['state']!='reported':
+        return dict(state='unverified')
+    source=origin['source']
+    side,n=row['direction'],row['invocation']
+    retry=initial!=n
+    counts=stages[side]
+    if 'initialInvocation' in row and (not counts['retried'] if retry else 2*counts['retried']==counts['invoked']):
+        return dict(state='inconsistent')
+    shown=gates['rendererGateReadV1']['display']=='on'
+    opposite=source=='write-opposite'
+    if (source not in ('runtime-only','write-confirmed','write-opposite')
+            or ((side=='enable')!=shown)!=opposite or n>stages[side]['invoked']):
+        return dict(state='inconsistent')
+    if source=='runtime-only':
+        runtime=gates.get('rendererGateRuntimeOnlyV1',{})
+        if runtime.get('state')!='reported':
+            return dict(state='unverified')
+        count=runtime[side]
+    else:
+        count=stages[side]['opposite' if opposite else 'confirmed']
+    if not count:
+        return dict(state='inconsistent')
+    for key in ('rendererGatePowerV1','rendererGateRecoveryV1','rendererGateRefusalV1'):
+        other=gates.get(key,{})
+        if other.get('state')!='reported' or other['direction']!=side:
+            continue
+        if (n==other['invocation'] or other.get('retryInvocation') in (initial,n)
+                or other.get('initialInvocation') in (initial,n)):
+            return dict(state='inconsistent')
+        if retry and initial==other['invocation'] and (key=='rendererGateRecoveryV1' or
+                key=='rendererGatePowerV1' and other['decision']!='retried'):
+            return dict(state='inconsistent')
+    if 'initialInvocation' in row and _gate_action_budget_exceeded(counts,side,
+            gates.get('rendererGatePowerV1',{}),gates.get('rendererGateRecoveryV1',{}),row):
+        return dict(state='inconsistent')
+    attempt=('retry' if retry else 'initial') if 'initialInvocation' in row else 'unreported'
+    return dict(row,attempt=attempt,scope='Renderer display source only. Not a Native transaction or persistence receipt.')
+
+
+def _renderer_applied_ordinal(row,bound,gates):
+    if not bound:
+        return dict(state='unverified')
+    if row in (dict(state='invalid'),dict(state='inconsistent'),dict(state='unverified')):
+        return dict(row)
+    if (not isinstance(row,dict) or set(row)!={'state','ordinal'} or row['state']!='reported' or
+            type(row['ordinal']) is not int or not 0<row['ordinal']<1<<53):
+        return dict(state='invalid')
+    binding=gates.get('rendererGateDisplayWriteV1',{})
+    if binding.get('state')!='reported' or 'initialInvocation' not in binding:
+        return dict(state='unverified')
+    side=binding['direction']
+    source=gates['rendererGateDisplayV1']['source']
+    if source not in ('runtime-only','write-confirmed'):
+        return dict(state='inconsistent')
+    link=dict(direction=side,ordinal=row['ordinal'],invocation=binding['invocation'])
+    applied=gates.get('domainGateAppliedV1',{})
+    if applied.get('state')!='reported' or side not in applied:
+        return dict(link,state='no-outcome')
+    latest=applied[side]
+    if latest['ordinal']!=row['ordinal']:
+        return dict(link,state='superseded' if latest['ordinal']>row['ordinal'] else 'ordinal-conflict')
+    if (source=='write-confirmed')!=(latest['save']=='returnedTrue'):
+        return dict(link,state='save-conflict')
+    return dict(link,state='same-outcome',save=latest['save'],hostIssue=latest['hostIssue'])
+
+
+def _renderer_gate_counter_floor(link,gates):
+    # The display receipt was captured before requesting this export. A later
+    # outcome may race the counter snapshots, so use only the displayed ordinal.
+    side,n=link['direction'],link['ordinal']
+    requests,saves=gates['domainGateRequestsV1'],gates['domainGateSaveV1']
+    issues=[]
+    if requests['state']=='reported' and requests[side]['applied']<n:
+        issues.append('applied-below-reply')
+    if saves['state']=='reported':
+        counts=saves[side]
+        if sum(counts.values())<n:
+            issues.append('saves-below-reply')
+        if gates['rendererGateDisplayV1']['source']=='write-confirmed':
+            observed=counts['returnedTrue']
+        elif link.get('save') in ('returnedFalse','threw'):
+            observed=counts[link['save']]
+        else:
+            observed=counts['returnedFalse']+counts['threw']
+        if not observed:
+            issues.append('reply-save-not-counted')
+    complete=requests['state']==saves['state']=='reported'
+    return dict(state='conflict' if issues else 'compatible' if complete else 'unverified',
+                direction=side,issues=issues,scope='Same direction, assuming no wrap. Counter floors only, '
+                'not a paired write, durable save or current display proof.')
+
+
+def _domain_gate_at_read(row,bound,virtual,gyro,gates):
+    if not bound:
+        return dict(state='unverified')
+    if (not isinstance(row,dict) or set(row)!={'direction','ordinal'} or
+            row['direction'] not in ('enable','disable') or type(row['ordinal']) is not int or
+            not 0<row['ordinal']<1<<53):
+        return dict(state='invalid')
+    if virtual not in ('on','off') or gyro not in ('on','off'):
+        return dict(state='inconsistent')
+    side,n=row['direction'],row['ordinal']
+    domains=('split' if virtual!=gyro else
+             'agrees' if (side=='enable')==(virtual=='on') else 'disagrees')
+    link=gates.get('rendererGateAppliedOrdinalV1',{})
+    relation='unverified'
+    if link.get('state') in ('same-outcome','superseded','no-outcome'):
+        # Ordinals from different directions have independent counters.
+        relation=('opposite-direction' if link['direction']!=side else
+                  'same-key' if link['ordinal']==n else
+                  'newer-key' if link['ordinal']<n else 'ordinal-conflict')
+    applied=gates.get('domainGateAppliedV1',{}).get(side)
+    outcome=('unverified' if not applied else 'same-key' if applied['ordinal']==n else
+             'advanced' if applied['ordinal']>n else 'ordinal-conflict')
+    # Native publishes under the gate mutex, after save classification
+    # and the applied increment. Export reads that mutex-protected key
+    # before requests, then saves, then outcome. Later writes can raise
+    # the totals; an outcome newer than the key need not be in them.
+    requests=gates['domainGateRequestsV1']
+    saves=gates['domainGateSaveV1']
+    floor=n
+    issues=[]
+    if requests['state']=='reported':
+        count=requests[side]['applied']
+        if count<n:
+            issues.append('applied-below-key')
+        floor=max(n,count)
+    if saves['state']=='reported':
+        if sum(saves[side].values())<floor:
+            issues.append('saves-below-applied-floor')
+        if outcome=='same-key' and not saves[side][applied['save']]:
+            issues.append('same-key-save-not-counted')
+    complete=requests['state']==saves['state']=='reported'
+    counters=dict(state='conflict' if issues else 'compatible' if complete else 'unverified',
+                  issues=issues,scope='Same direction only, assuming no counter wrap. '
+                  'Lower bounds, not an atomic snapshot or persistence proof.')
+    return dict(state='reported',direction=side,ordinal=n,vsDomains=domains,vsDisplayKey=relation,
+                counterFloorV1=counters,
+                vsLaterOutcome=outcome,scope='Last published domain write at availability gate read. '
+                'Not the cause of current values, an invocation count, or proof of persistence.')
+
+
+def _gate_read_relations(read,virtual,gyro):
+    def relation(a,b):
+        if a not in ('on','off') or b not in ('on','off'):
+            return 'unverified'
+        return 'agrees' if a==b else 'disagrees'
+    display=read.get('display')
+    return dict(lastReadVsDisplay=relation(read.get('lastRead'),display),
+                displayVsVirtual=relation(display,virtual['availability']),
+                displayVsGyro=relation(display,gyro['availability']),
+                virtualVsGyro=relation(virtual['availability'],gyro['availability']),
+                scope='Separate observations. Native values are operation-bound availability fields, '
+                      'not manifest fallbacks. A difference does not establish a failed write or save.')
+
+
+_GATE_ADMISSION_CAUSES=('snapshot-unavailable','generation','suspend-serial','notification',
+    'publication','registration','recheck-unavailable','recheck-scope','recheck-publication','final-check')
+
+
+_GATE_RETIREMENT_CAUSES=('missing-binding','snapshot-unavailable','scope-changed','publication-changed','revoked')
+
+
+def _renderer_gate_cause(row,bound,pair,*,retirement=False):
+    labels=_GATE_RETIREMENT_CAUSES if retirement else _GATE_ADMISSION_CAUSES
+    stage='retired-before-write' if retirement else 'admission-rejected'
+    if not bound:
+        return dict(state='unverified')
+    if row==dict(state='inconsistent'):
+        return dict(state='inconsistent')
+    if not pair or pair['state']!='reported':
+        return dict(state='unverified')
+    if not isinstance(row,dict) or row.get('state')!='reported':
+        return dict(state='invalid')
+    fields={'state','direction','invocation'}
+    if 'initial' in row:
+        fields.add('initial')
+    if 'retry' in row:
+        fields.update(('retry','retryInvocation'))
+    if (set(row)!=fields or not {'initial','retry'} & fields or
+            any(type(row[k]) is not int for k in ('invocation','retryInvocation') if k in fields) or
+            any(row[k] not in labels for k in ('initial','retry') if k in fields)):
+        return dict(state='invalid')
+    if (any(row[k]!=pair.get(k) for k in ('direction','invocation','retryInvocation') if k in fields)
+            or any(pair.get(k)!=stage for k in ('initial','retry') if k in fields)):
+        return dict(state='inconsistent')
+    return dict(row,scope='Same renderer refusal only. No association with process totals or later settings.')
+
+
+def _domain_gate_retirement(row,bound):
+    if not bound:
+        return dict(state='unverified')
+    labels=('not-observed',*_GATE_RETIREMENT_CAUSES)
+    if (not isinstance(row,dict) or set(row)!={'enable','disable'} or
+            any(value not in labels for value in row.values())):
+        return dict(state='invalid')
+    return dict(state='reported',**row,
+                scope='Last failed post-admission publication check per direction. '
+                      'Independent process snapshots, not a click, sleep event or save failure.')
+
+
+def _domain_gate_admission(row,bound):
+    if not bound:
+        return dict(state='unverified')
+    labels=('not-observed','unspecified',*_GATE_ADMISSION_CAUSES)
+    if (not isinstance(row,dict) or set(row)!={'enable','disable'} or
+            any(value not in labels for value in row.values())):
+        return dict(state='invalid')
+    return dict(state='reported',**row,
+                scope='Last Native admission rejection per direction in this process, first failed '
+                      'predicate only. Separate snapshots, not a renderer pairing or sleep proof.')
+
+
+def _renderer_gate_power(availability,bound,stages):
+    if not bound:
+        return dict(state='unverified')
+    if 'rendererGatePowerV1' not in availability:
+        return dict(state='not-reported')
+    r=availability['rendererGatePowerV1']
+    if (not isinstance(r,dict) or set(r)!={'state','direction','invocation','decision'}
+            or r['state']!='reported' or r['direction'] not in ('enable','disable')
+            or type(r['invocation']) is not int or not 0<r['invocation']<1<<53
+            or r['decision'] not in ('pending','exiting','missing-proof','scope-unavailable','inactive','unconfirmed','scope-changed',
+                                     'confirmation-deadline','confirmation-mismatch',
+                                     'revision-not-newer','revoked','retried','rejected-again')):
+        return dict(state='invalid')
+    if stages['state']!='reported':
+        return dict(state='unverified')
+    counts=stages[r['direction']]
+    retry=r['decision'] in ('retried','rejected-again')
+    # A retry needs a distinct initial power refusal. A non-retried
+    # decision also occupies an invocation outside all the retry pairs.
+    retries=counts['retried']
+    if counts['invoked']<2**53-1 and (
+            counts['invoked']<2*retries+int(not retry) or
+            counts['powerRejected']<retries+int(r['decision']!='retried')):
+        return dict(state='inconsistent')
+    if (counts['powerRejected']<(2 if r['decision']=='rejected-again' else 1)
+            or r['invocation']>counts['invoked']
+            or retry and (not counts['retried'] or r['invocation']==counts['invoked'])):
+        return dict(state='inconsistent')
+    return dict(r,scope='Last initial power refusal in this renderer only. Not sleep, write or save proof.')
+
+
+def _renderer_gate_refusal(row,bound,stages,power):
+    if not bound:
+        return dict(state='unverified')
+    if row=={'state':'inconsistent'}:
+        return dict(state='inconsistent')
+    labels=('exiting','missing-proof','admission-rejected','retired-before-write','unspecified')
+    if (not isinstance(row,dict) or row.get('state')!='reported' or row.get('initial') not in labels or
+            type(row.get('invocation')) is not int or row.get('direction') not in ('enable','disable')):
+        return dict(state='invalid')
+    if power['state']!='reported' or stages['state']!='reported':
+        return dict(state='unverified')
+    first=row['initial']
+    decision=power['decision']
+    if (row['direction']!=power['direction'] or row['invocation']!=power['invocation'] or
+            row['invocation']>=2**53-1 or (first=='exiting')!=(decision=='exiting') or
+            (first=='missing-proof')!=(decision=='missing-proof')):
+        return dict(state='inconsistent')
+    fields={'state','direction','invocation','initial'}
+    if decision=='rejected-again':
+        retry=row.get('retryInvocation')
+        if (set(row)!=fields|{'retry','retryInvocation'} or type(retry) is not int or
+                row['retry'] not in labels or first==row['retry']=='unspecified'):
+            return dict(state='invalid')
+        if not row['invocation']<retry<2**53-1 or retry>stages[row['direction']]['invoked']:
+            return dict(state='inconsistent')
+    elif set(row)!=fields or first=='unspecified':
+        return dict(state='invalid')
+    return dict(row,scope='Same renderer action only. Not a Native ID, sleep or persistence proof.')
+
+
+def _renderer_gate_recovery(availability,bound,stages):
+    if not bound:
+        return dict(state='unverified')
+    if 'rendererGateRecoveryV1' not in availability:
+        return dict(state='not-reported')
+    r=availability['rendererGateRecoveryV1']
+    fields={'state','direction','invocation','cause','readback'}
+    if (not isinstance(r,dict) or set(r) not in (fields,fields|{'initialInvocation'})
+            or r['state']!='reported' or r['direction'] not in ('enable','disable')
+            or type(r['invocation']) is not int or not 0<r['invocation']<1<<53
+            or r['cause'] not in ('timeout','native-error','post-failed','invoke-error','invalid-reply')
+            or r['readback'] not in ('timeout','pending','skipped','unconfirmed','on','off')):
+        return dict(state='invalid')
+    if stages['state']!='reported':
+        return dict(state='unverified')
+    counts=stages[r['direction']]
+    if not counts['replyUnknown'] or r['invocation']>counts['invoked']:
+        return dict(state='inconsistent')
+    if 'initialInvocation' in r:
+        first=r['initialInvocation']
+        if type(first) is not int or not 0<first<=r['invocation']<2**53-1:
+            return dict(state='invalid')
+        retry=first!=r['invocation']
+        if (not counts['retried'] if retry else 2*counts['retried']==counts['invoked']):
+            return dict(state='inconsistent')
+        r=dict(r,attempt='retry' if retry else 'initial')
+    return dict(r,scope='Last unknown response in this renderer only. Readback is neither a save receipt '
+                        'nor evidence of the current or final gate. Ordinal is per direction, not a Native key.')
+
+
+def gate_counter_delta(previous_sha,old,new):
+    # Compare only after checking process lifetime, operation clocks and
+    # marker conflicts. Native reads are independent, not a transaction.
+    view=dict(previousZipSha256=previous_sha,
+              scope='Per-counter differences between process snapshots, not clicks, retries, persistence or final state.')
+    for state in ('invalid','unverified','not-reported'):
+        if state in (old['state'],new['state']):
+            return dict(view,state=state)
+    changes={}
+    regressed={}
+    for direction in ('enable','disable'):
+        diff={k:value-old[direction][k] for k,value in new[direction].items()}
+        lower=[k for k,n in diff.items() if n<0]
+        if lower:
+            regressed[direction]=lower
+        changes[direction]=diff
+    if regressed:
+        # Report all affected validated fields, but never salvage selected
+        # positive differences from an incomparable counter family.
+        return dict(view,state='counter-regression',regressedFieldsV1=regressed)
+    return dict(view,state='reported',**changes)
+
+
+GATE_MANIFEST_VALUES = ('detailedLogging','domainLogsVirtual','domainLogsGyro','fanDiagnosticEnabled')
+
+
+def gate_manifest_read(lines):
+    """Qualify only this observation. Never shift physical timeline locations."""
+    markers = [line for line in lines if line.partition('=')[0]=='domainGateReadV1']
+    if not markers:
+        return None, lines
+    filtered = list(lines)
+    conflict = False
+    for i,line in enumerate(filtered):
+        if line.partition('=')[0] in GATE_MANIFEST_VALUES:
+            filtered[i] = ''
+            conflict = True
+    state = ('ambiguous' if len(markers)!=1 else
+             'invalid' if markers[0]!='domainGateReadV1=gate-busy' or conflict else 'gate-busy')
+    return state, filtered
+
+
+def gate_availability_state(availability,bound,key):
+    if bound and 'domainGateReadV1' in availability:
+        if availability['domainGateReadV1']!='gate-busy' or any(
+                k in availability for k in ('detailEnabled','gyroDetailEnabled','fanDiagnosticEnabled')):
+            return 'invalid'
+        return 'missing'
+    value=availability.get(key)
+    return ('unverified' if not bound else 'missing' if key not in availability else
+            'on' if value is True else 'off' if value is False else 'invalid')
+
+
+def _input_host_cost_flag(availability,bound,virtual):
+    if not bound:
+        return dict(state='unverified')
+    if 'inputHostCostFlagV1' not in availability:
+        return dict(state='not-reported')
+    token=availability['inputHostCostFlagV1']
+    if token not in ('enabled-token','legacy-one','missing','empty','unsupported-file',
+                     'unreadable','unrecognized','over-limit'):
+        return dict(state='invalid')
+    expected={'enabled-token':'on','legacy-one':'on','empty':'off','missing':'off'}.get(token)
+    relation=('unverified' if not expected or virtual not in ('on','off') else
+              'agrees' if virtual==expected else 'disagrees')
+    return dict(state='reported',token=token,tokenVsVirtual=relation,
+                scope='separate-export-observations-not-host-read-or-activity')
+
+
+def _host_flag_sync(value,bound):
+    if not bound:
+        return dict(state='unverified')
+    if value=='not-observed':
+        return dict(state='not-observed')
+    enabled=('open-failed','unsupported-file','truncate-failed','write-failed','close-failed',
+             'write-or-close-failed','write-returned','enable-exception')
+    if value not in enabled+('delete-failed','delete-returned','already-absent','disable-exception'):
+        return dict(state='invalid')
+    return dict(state='reported',attempt='enable' if value in enabled else 'disable',outcome=value,
+                scope='Last Native flag attempt only; not a settings save, current file or Host read.')
+
+
+def _domain_gate_startup(value,bound):
+    if not bound:
+        return dict(state='unverified')
+    if value=='not-observed':
+        return dict(state='not-observed')
+    if value not in ('primary-on','primary-off','primary-key-absent','primary-key-invalid',
+                     'fallback-on-ignored','primary-unconfirmed'):
+        return dict(state='invalid')
+    return dict(state='reported',origin=value,decision='on' if value=='primary-on' else 'off',
+                scope='Startup only. Not a save receipt, current gate or cause of a missing primary read.')
+
+
+def detail_gate_receipts(availability,bound,*,manifest_read=None):
+    """Whitelist separate observations, never associate clicks by counter equality."""
+    read_states={}
+    if manifest_read in ('gate-busy','ambiguous','invalid'):
+        read_states['manifest']=manifest_read
+    if isinstance(availability,dict) and 'domainGateReadV1' in availability:
+        read_states['availability']=('unverified' if not bound else
+            'gate-busy' if gate_availability_state(availability,bound,'detailEnabled')=='missing' else 'invalid')
+    virtual=dict(availability=gate_availability_state(availability,bound,'detailEnabled'))
+    gyro_gate=dict(availability=gate_availability_state(availability,bound,'gyroDetailEnabled'))
+    stages=_renderer_gate_stages(availability,bound)
+    read=_renderer_gate_read(availability,bound)
+    power=_renderer_gate_power(availability,bound,stages)
+    recovery=_renderer_gate_recovery(availability,bound,stages)
+    # The same renderer invocation cannot return an explicit power refusal
+    # and an unknown reply. Directions have separate counters; a saturated
+    # ordinal is reusable. Never infer that adjacent ordinals are a retry.
+    if (bound and stages['state']=='reported' and
+            availability.get('rendererGatePowerV1')==availability.get('rendererGateRecoveryV1')==dict(state='inconsistent')):
+        # New exports suppress both conflicting details at source.
+        power,recovery=dict(state='inconsistent'),dict(state='inconsistent')
+    elif (power['state']==recovery['state']=='reported' and power['direction']==recovery['direction']
+            and power['invocation']<2**53-1 and (power['invocation']==recovery['invocation']
+            or power['invocation']==recovery.get('initialInvocation') and power['decision']!='retried'
+            or _gate_action_budget_exceeded(stages[power['direction']],power['direction'],power,recovery))):
+        power,recovery=dict(state='inconsistent'),dict(state='inconsistent')
+    refusal=None
+    if 'rendererGateRefusalV1' in availability:
+        refusal=_renderer_gate_refusal(availability['rendererGateRefusalV1'],bound,stages,power)
+        if (refusal['state']=='reported' and recovery['state']=='reported' and
+                refusal['direction']==recovery['direction'] and
+                'retryInvocation' in refusal and
+                refusal['retryInvocation'] in (recovery['invocation'],recovery.get('initialInvocation'))):
+            # Pre-sanitization receipts can still contain the explicit pair.
+            power,recovery,refusal=(dict(state='inconsistent') for _ in range(3))
+    result=dict(
+        **({'domainGateReadV1':read_states} if read_states else {}),
+        inputHostCostFlagV1=_input_host_cost_flag(availability,bound,virtual['availability']),
+        **({'fanDetailCloseV1':close} if (close:=fan_detail_close(availability,bound)) else {}),
+        **({'fanLifecycleCloseV1':close} if (close:=fan_lifecycle_close(availability,bound)) else {}),
+        **({'rendererFanWritesV1':_renderer_fan_writes(availability['rendererFanWritesV1'],bound)}
+           if 'rendererFanWritesV1' in availability else {}),
+        **({'rendererFanGateReadV1':_renderer_fan_read(availability,bound)}
+           if 'rendererFanGateReadV1' in availability else {}),
+        rendererGateStagesV1=stages,
+        **({'rendererGateRuntimeOnlyV1':_renderer_runtime_only(availability['rendererGateRuntimeOnlyV1'],bound,stages)}
+           if 'rendererGateRuntimeOnlyV1' in availability else {}),
+        **({'rendererGateDisplayV1':_renderer_gate_display(availability['rendererGateDisplayV1'],bound,read)}
+           if 'rendererGateDisplayV1' in availability else {}),
+        rendererGateReadV1=read,rendererGateRelationsV1=_gate_read_relations(read,virtual,gyro_gate),
+        rendererGatePowerV1=power,rendererGateRecoveryV1=recovery,
+        **({'rendererGateRefusalV1':refusal} if refusal is not None else {}),
+        **({'rendererGateRetirementV1':_renderer_gate_cause(availability['rendererGateRetirementV1'],bound,refusal,retirement=True)}
+           if 'rendererGateRetirementV1' in availability else {}),
+        **({'rendererGateAdmissionV1':_renderer_gate_cause(availability['rendererGateAdmissionV1'],bound,refusal)}
+           if 'rendererGateAdmissionV1' in availability else {}),
+        **{key:_host_flag_sync(availability[key],bound) for key in ('fanHostFlagSyncV1','inputHostFlagSyncV1')
+           if key in availability},
+        **({'domainGateStartupV1':_domain_gate_startup(availability['domainGateStartupV1'],bound)}
+           if 'domainGateStartupV1' in availability else {}),
+        **({'domainGateRetirementV1':_domain_gate_retirement(availability['domainGateRetirementV1'],bound)}
+           if 'domainGateRetirementV1' in availability else {}),
+        **({'domainGateAdmissionV1':_domain_gate_admission(availability['domainGateAdmissionV1'],bound)}
+           if 'domainGateAdmissionV1' in availability else {}),
+        domainGateRequestsV1=_domain_gate_counters(availability,bound,'domainGateRequestsV1',
+            'process-domain-set-requests-nonatomic-not-clicks-or-persistence',
+            ('missingProof','admissionRejected','exiting','retired','applied')),
+        domainGateSaveV1=_domain_gate_counters(availability,bound,'domainGateSaveV1',
+            'process-domain-set-settings-call-nonatomic-not-restart-proof',
+            ('returnedTrue','returnedFalse','threw')))
+    if 'domainGateObserverFaultsV1' in availability:
+        mask=availability['domainGateObserverFaultsV1']
+        result['domainGateObserverFaultsV1']=(
+            dict(state='unverified') if not bound else
+            dict(state='invalid') if type(mask) is not int or not 0<=mask<=31 else
+            dict(state='reported',caught=[name for bit,name in
+                 ((1,'timeline'),(2,'monitor'),(4,'flush'),(8,'lifecycle'),(16,'fan-event')) if mask & bit],
+                 scope='Process-wide caught exceptions across gate sources. Not counts, write outcome or delivery.'))
+    if 'domainGateAppliedV1' in availability:
+        result['domainGateAppliedV1']=_domain_gate_applied(availability['domainGateAppliedV1'],bound,
+                                                         result['domainGateRequestsV1'])
+    if 'rendererGateRecheckV1' in availability:
+        result['rendererGateRecheckV1']=_renderer_gate_recheck(availability['rendererGateRecheckV1'],bound,result)
+    if 'rendererGateDisplayWriteV1' in availability:
+        result['rendererGateDisplayWriteV1']=_renderer_display_write(availability['rendererGateDisplayWriteV1'],bound,result)
+    if 'rendererGateAppliedOrdinalV1' in availability:
+        result['rendererGateAppliedOrdinalV1']=_renderer_applied_ordinal(
+            availability['rendererGateAppliedOrdinalV1'],bound,result)
+        link=result['rendererGateAppliedOrdinalV1']
+        if link['state'] in ('same-outcome','superseded','no-outcome'):
+            result['rendererGateCounterFloorV1']=_renderer_gate_counter_floor(link,result)
+    if 'domainGateAtReadV1' in availability:
+        result['domainGateAtReadV1']=_domain_gate_at_read(availability['domainGateAtReadV1'],bound,
+            virtual['availability'],gyro_gate['availability'],result)
+    return result
+
+
+def capture_maintenance_evidence(value, limit):
+    def _control_uint(value):
+        return type(value) is int and 0<=value<2**64
+    bad = dict(state='unqualified')
+    if not isinstance(value,dict) or set(value) != {
+            'resets','resetFailures','lastReset','lastResetFailure','lastClear'}:
+        return bad
+    total, failures = value['resets'],value['resetFailures']
+    if type(total) is not int or type(failures) is not int or not 0 <= failures <= total <= limit:
+        return bad
+    last, failed, clear = value['lastReset'],value['lastResetFailure'],value['lastClear']
+    reset_state = 'no-reset-observed'
+    if total:
+        if (not isinstance(last,dict) or set(last) != {'tickMs','ok'} or
+                not _control_uint(last['tickMs']) or type(last['ok']) is not bool or
+                (not last['ok'] and not failures) or (last['ok'] and total == failures < limit)):
+            return bad
+        reset_state = ('last-reset-failed' if not last['ok'] else
+                       'reset-after-failure' if failures else 'reset-observed')
+    elif last is not None:
+        return bad
+    if failures:
+        if (not isinstance(failed,dict) or set(failed) != {'tickMs','observedBytes'} or
+                not _control_uint(failed['tickMs']) or failed['tickMs'] > last['tickMs'] or
+                (not last['ok'] and failed['tickMs'] != last['tickMs']) or
+                (failed['observedBytes'] is not None and not _control_uint(failed['observedBytes']))):
+            return bad
+    elif failed is not None:
+        return bad
+    clear_state = 'no-admitted-clear-observed'
+    if clear is not None:
+        keys = {'tickMs','closeFailed','active','previous'}
+        if (not isinstance(clear,dict) or set(clear) not in (keys,keys|{'queueBoundaryApplied'}) or
+                not _control_uint(clear['tickMs']) or type(clear['closeFailed']) is not bool):
+            return bad
+        pair = clear['active'],clear['previous']
+        if (any(item not in ('not-attempted','skipped','error','deleted','missing') for item in pair) or
+                (pair[0]=='not-attempted' and pair[1]!='not-attempted') or
+                (clear['closeFailed'] and pair != ('not-attempted','not-attempted'))):
+            return bad
+        cleared = sum(item in ('deleted','missing') for item in pair)
+        if 'queueBoundaryApplied' in clear and (type(clear['queueBoundaryApplied']) is not bool or
+                                               (clear['queueBoundaryApplied'] and cleared!=2)):
+            return bad
+        clear_state = ('close-failed' if clear['closeFailed'] else 'both-cleared-or-missing' if cleared==2
+                       else 'partial-clear' if cleared else 'neither-cleared')
+    return dict(state='recognized',reported=value,resetState=reset_state,clearState=clear_state,
+                **({'queueBoundaryApplied':clear['queueBoundaryApplied']} if clear and 'queueBoundaryApplied' in clear else {}),
+                countersCapped=total==limit,
+                scope='Latest admitted file clear only; no queue drain, lasting absence or device state inferred.')
+
+
+def queue_file_reset(bound_queue,io,clock):
+    # Startup takes the queue lock first, then the IO lock. Export observes
+    # IO first, then the queue. Never infer a missing attempt from a lead.
+    limit=2**53-1
+    result=dict(state='unverified',scope='Latest file attempt versus later queue snapshot. '
+                'Separate locks. A queue lead does not establish a failed or skipped file reset.')
+    if clock.get('state') not in ('same-tick','later-queue-tick'):
+        return result
+    queue=bound_queue.get('queueStartupResetV1')
+    if not valid_queue_startup_reset(queue):
+        return result
+    observed=capture_maintenance_evidence(io.get('maintenanceV1'),limit)
+    if observed['state']!='recognized':
+        return dict(result,state='invalid-maintenance')
+    m=observed['reported']
+    attempts,failures,total=m['resets'],m['resetFailures'],queue['resets']
+    ordinal=io.get('startupQueueOrdinalV1')
+    if 'startupQueueOrdinalV1' in io and (type(ordinal) is not int or not 0<ordinal<=limit or not attempts):
+        return dict(result,state='invalid-ordinal')
+    result.update(queueResets=total,fileAttempts=attempts,fileFailures=failures,
+                  ioTick=io['snapshotTickMs'],queueTick=bound_queue['snapshotTickMs'])
+    if max(total,attempts)==limit or ordinal==limit:
+        return dict(result,state='saturated')
+    if attempts>total or (ordinal is not None and ordinal>total):
+        return dict(result,state='counter-conflict')
+    if not attempts:
+        return dict(result,state='queue-only' if total else 'no-resets')
+    result['lastFileOk']=m['lastReset']['ok']
+    if ordinal is None:
+        return dict(result,state='legacy-counts-only')
+    return dict(result,state='same-reset' if total==ordinal else 'later-queue-reset',
+                fileQueueOrdinal=ordinal,queueResetsAfterLinked=total-ordinal)
+
+
 def capture_detail_gates(bound_queue, availability):
     # Only compare validated queue data and its own export operation.
     gates = {}
     def flag(doc,key):
+        if doc is availability and 'domainGateReadV1' in doc:
+            return 'unreported' if gate_availability_state(doc,True,key)=='missing' else 'invalid'
         if key not in doc:
             return 'unreported'
         if type(doc[key]) is not bool:
@@ -2912,6 +3813,9 @@ def capture_detail_gates(bound_queue, availability):
                 clock['state']='queue-before-io'
             else:
                 clock.update(state='later-queue-tick' if gap else 'same-tick',gapMs=gap)
+        if ('startupQueueOrdinalV1' in io or
+                ('queueStartupResetV1' in bound_queue and 'maintenanceV1' in io)):
+            gates['queueFileResetV1']=queue_file_reset(bound_queue,io,clock)
     wrapper=availability.get('bufferedNativeLogEvidence')
     if isinstance(wrapper,dict) and 'domainSnapshotTickMs' in wrapper:
         gates['queueDomainClockV1']=_queue_domain_clock(bound_queue,wrapper,availability['exportOperation'])
@@ -2929,22 +3833,6 @@ SAMPLE_CONTEXT_SCOPE = ('Export-writer samples through export start. Prefix coun
                         'No backfill across files, setting-change or delivery inference.')
 
 
-def _full_sample_recipe(recipe):
-    # Native can leave an unbound ID or digest empty. Validate structure
-    # without equating provider family, provider ID or physical binding.
-    if not isinstance(recipe,dict) or recipe.get('admissionIndependent') is not True or 'accelSharedRecipeSchema' in recipe:
-        return False
-    for key in ('gyro','accel'):
-        axis=recipe.get(key)
-        if not isinstance(axis,dict) or type(axis.get('legacyFieldOverride')) is not bool:
-            return False
-        if any(not isinstance(axis.get(k),str) for k in ('id','provider','sourceSha256','sourceScope','validationScope')):
-            return False
-        if any(k in axis and not isinstance(axis[k],str) for k in ('sourcePath','sourceBundle')):
-            return False
-    return True
-
-
 def sample_recipe_state(row):
     # A rotated-away delta need not erase the per-row recipe. Expand only
     # the current matrix; never substitute an earlier/later selector.
@@ -2954,21 +3842,15 @@ def sample_recipe_state(row):
     if (not isinstance(matrix,dict) or type(matrix.get('resolved')) is not bool or
             matrix.get('providerBindingProven') is not False):
         return 'invalidMatrix'
-    from input_capture_recipe import expand_recipe_receipt
+    from input_capture_recipe import expand_recipe_receipt,deck_empty_recipe,recipe_binding_state
     receipt=matrix.get('recipeReceipt')
-    expanded=expand_recipe_receipt(receipt)
-    if not _full_sample_recipe(expanded):
-        return 'invalidMatrix'
-    if 'hcSelectorCandidate' not in row:
-        return 'matrixOnlyCompact' if 'accelSharedRecipeSchema' in receipt else 'matrixOnlyFull'
-    selector=row['hcSelectorCandidate']
-    full=selector.get('effectiveRecipeReceipt') if isinstance(selector,dict) else None
-    if (not _full_sample_recipe(full) or type(selector.get('resolved')) is not bool or
-            selector.get('providerBindingProven') is not False):
-        return 'invalidSelector'
-    if matrix['resolved'] is not selector['resolved']:
-        return 'matrixMismatch'
-    return 'selectorMatch' if json.dumps(full,sort_keys=True)==json.dumps(expanded,sort_keys=True) else 'recipeMismatch'
+    # Only V2 depends on the surrounding Deck sample to decode. Preserve
+    # distinct selector, matrix and recipe errors on ordinary V1 rows.
+    if isinstance(receipt,dict) and receipt.get('accelSharedRecipeSchema')==2:
+        _,expanded=deck_empty_recipe(row)
+    else:
+        expanded=expand_recipe_receipt(receipt)
+    return recipe_binding_state(row,expanded)
 
 
 _CONFIG_FLAGS=('enabled','motionRuntimeEnabled','virtualTargetEnabled','targetGyroEnabled','motionActionEnabled','motionEnabled')
@@ -3205,6 +4087,42 @@ def deck_observation_state(row):
     return 'BothTrue' if motion['sampleObserved'] else 'BothFalse'
 
 
+def deck_sample_processor(row):
+    motion=row.get('controllerMotion')
+    if (isinstance(motion,dict) and motion.get('sampleObserved') is True and
+            _deck_rejection_evidence(motion)):
+        return 'conflict'
+    if not isinstance(motion,dict) or 'processorV1' not in motion:
+        return 'unreported' if isinstance(motion,dict) and motion.get('sampleObserved') is True else 'not-applicable'
+    path=motion['processorV1']
+    success=path in ('processed','reused')
+    if not success and path not in ('session-reset','submission-check-rejected','replay-expired',
+                                     'session-select-failed','calibration-mode-failed','empty-result'):
+        return 'invalid'
+    if (row.get('kind')!='sample' or row.get('inputSource')!='neptune-hid' or
+            motion.get('calibrationOwner')!='neptune-session' or motion.get('sampleObserved') is not True or
+            motion.get('processed') is not success or deck_observation_state(row) in ('Conflict','Invalid') or
+            _neptune_sample_flags(motion) in ('conflict','invalid-flags','incomplete')):
+        return 'conflict'
+    # This marker was introduced after seqV1. Unlike an unmarked legacy
+    # sample, it cannot represent a selection without the full report key.
+    seq=motion.get('seqV1')
+    tick=row.get('t')
+    if (type(seq) is not int or not 0<=seq<2**32 or type(tick) is not int or not 0<=tick<2**64 or
+            any(type(motion.get(k)) is not int or not 0<motion[k]<2**64 for k in
+                ('powerGeneration','rawGeneration','captureEpoch')) or
+            type(motion.get('capturedAt')) is not int or not 0<=motion['capturedAt']<=tick):
+        return 'invalid'
+    if motion.get('physicalIdentity')!='neptune-hid':
+        return 'conflict'
+    return path
+
+
+def _deck_rejection_evidence(motion):
+    # All three belong exclusively to the unselected submission rejection branch.
+    return ('submissionGuardV1' in motion or 'submissionClockV1' in motion or 'rejectedReportV1' in motion)
+
+
 def deck_observation_fault(row):
     # Same-row evidence only. Carry the fault into both duplicate fingerprints
     # so a clean copy cannot hide a conflicting copy from another rotation.
@@ -3213,7 +4131,123 @@ def deck_observation_fault(row):
         return 'invalid-flags'
     if state=='Conflict':
         return 'conflict'
+    motion=row.get('controllerMotion')
+    if (isinstance(motion,dict) and _deck_rejection_evidence(motion) and
+            (motion.get('missingSelectionV1')!='submission-check-rejected' or
+             motion.get('sampleObserved') is not False)):
+        return 'conflict'
+    path=deck_sample_processor(row)
+    if path in ('invalid','conflict'):
+        return 'invalid-flags' if path=='invalid' else 'conflict'
     return None
+
+
+def deck_submission_clock(row,reason):
+    # Only the report clock is stable here. Never substitute a status read
+    # or infer which live generation/admission check rejected the report.
+    motion=row.get('controllerMotion')
+    if not isinstance(motion,dict) or 'submissionClockV1' not in motion:
+        return 'unreported' if reason=='submission-check-rejected' else 'not-applicable'
+    if reason!='submission-check-rejected':
+        return 'conflict'
+    pair=motion['submissionClockV1']
+    tick=row.get('t')
+    if (not isinstance(pair,list) or len(pair)!=2 or
+            any(type(n) is not int or not 0<=n<2**64 for n in (tick,*pair)) or not pair[1]):
+        return 'invalid'
+    report,limit=pair
+    return ('zero-tick' if not report else 'future' if report>tick else
+            'over-limit' if tick-report>limit else 'within-window')
+
+
+_DECK_REPORT_CLOCK = {
+    'report-zero-tick':'zero-tick', 'report-future':'future', 'report-expired':'over-limit',
+    'report-unpublished':'within-window', 'report-revision':'within-window',
+}
+
+
+def deck_submission_guard(record,reason,*,status=False,clock=None):
+    key='neptuneSubmissionGuardV1' if status else 'submissionGuardV1'
+    if not isinstance(record,dict) or key not in record:
+        return None
+    if reason!='submission-check-rejected':
+        return 'conflict'
+    value=record[key]
+    if not isinstance(value,str):
+        return 'invalid'
+    if value in ('family','provider','epoch','report'):
+        return value
+    if value not in _DECK_REPORT_CLOCK and value not in (
+            'source-age','power','raw','topology','identity','stopping','lifecycle'):
+        return 'invalid'
+    if status:
+        return value
+    identity=deck_rejected_identity({'controllerMotion':record},reason)
+    return deck_guard_witness_issue(value,clock,identity,own_guard=True) or value
+
+
+def deck_guard_witness_issue(value,clock,identity,*,own_guard=False):
+    """Compare a decoded guard to prerequisites from the same BUS sample."""
+    if value in _DECK_REPORT_CLOCK:
+        # New detailed report guards require their own clock. A periodic
+        # guard cannot require a legacy detail row to have recorded one.
+        if clock in (None,'unreported'):
+            return 'invalid' if own_guard else None
+        if clock=='invalid':
+            return 'invalid'
+        return None if clock==_DECK_REPORT_CLOCK[value] else 'conflict'
+    if value in ('family','provider','epoch','report'):
+        return None
+    # These guards follow reportRefusal. Nonzero IDs need not be current.
+    if clock in ('zero-tick','future','over-limit'):
+        return 'conflict'
+    if clock not in (None,'unreported','within-window'):
+        return 'invalid'
+    if value not in ('source-age','power') and identity!='unreported':
+        if not isinstance(identity,tuple):
+            return 'invalid'
+        power,raw=identity[:2]
+        if not power or (value!='raw' and not raw):
+            return 'conflict'
+    return None
+
+
+def deck_rejected_identity(row,reason):
+    motion=row.get('controllerMotion')
+    if not isinstance(motion,dict) or 'rejectedReportV1' not in motion:
+        return 'unreported' if reason=='submission-check-rejected' else 'not-applicable'
+    if reason!='submission-check-rejected':
+        return 'conflict'
+    values=motion['rejectedReportV1']
+    if (not isinstance(values,list) or len(values)!=4 or
+            not all(type(n) is int and 0<=n<2**64 for n in values) or
+            not values[2] or values[3]>=2**32):
+        return 'invalid'
+    return tuple(values)
+
+
+def deck_rejection_conditions(identity,clock):
+    # Only fixed labels. A nonzero generation need not be current.
+    if isinstance(identity,tuple):
+        power,raw=identity[:2]
+        generations=('nonzero' if power and raw else 'raw-zero' if power else
+                     'power-zero' if raw else 'both-zero')
+    else:
+        generations=identity
+    return clock+':'+generations
+
+
+def deck_rejected_report(row,reason,clock,identity=None):
+    if identity is None:
+        identity=deck_rejected_identity(row,reason)
+    if not isinstance(identity,tuple):
+        return identity
+    power,raw,revision,seq=identity
+    if not power or not raw:
+        return 'zero-generation'
+    if clock not in ('within-window','over-limit'):
+        return 'unusable-clock'
+    return power,raw,row['controllerMotion']['submissionClockV1'][0],revision,seq
 
 
 def deck_missing_selection(row):
@@ -3221,8 +4255,9 @@ def deck_missing_selection(row):
     if not isinstance(motion,dict):
         return None
     if 'missingSelectionV1' not in motion:
-        return ('unreported' if motion.get('calibrationOwner')=='neptune-session'
-                and motion.get('sampleObserved') is False else None)
+        if motion.get('calibrationOwner')=='neptune-session' and motion.get('sampleObserved') is False:
+            return 'conflict' if _deck_rejection_evidence(motion) else 'unreported'
+        return None
     reason=motion['missingSelectionV1']
     if reason not in NEPTUNE_NO_SNAPSHOT_REASONS:
         return 'invalid'
@@ -3237,14 +4272,29 @@ def observe_sample_context(counts,row,recipe_state=None):
     counts['samples']+=1
     matrix=row.get('hcMatrixCandidate')
     cap=matrix.get('motionCapability') if isinstance(matrix,dict) else None
-    if isinstance(cap,dict) and 'deckTextV1' in cap:
-        from input_capture_recipe import expand_sample_capability
-        counts['deckTextRows' if expand_sample_capability(row) is not None else 'invalidDeckTextRows']+=1
+    if isinstance(cap,dict) and ('deckTextV1' in cap or 'deckImplV1' in cap):
+        from input_capture_recipe import deck_capability_states
+        text,impl=deck_capability_states(row,cap)
+        if text!='unmarked':
+            counts['deckTextRows' if text=='reported' else 'invalidDeckTextRows']+=1
+        if impl!='unmarked':
+            counts['deckImplRows' if impl=='reported' else 'invalidDeckImplRows']+=1
     if row.get('inputSource')=='neptune-hid':
         counts['deckObservation'+deck_observation_state(row)]+=1
         reason=deck_missing_selection(row)
         if reason is not None:
             counts['deckMissingSelection:'+reason]+=1
+    if isinstance(row.get('testLane'),dict) and 'deckLaneV1' in row['testLane']:
+        from input_capture_recipe import expand_sample_lane
+        counts['deckLaneRows' if expand_sample_lane(row) is not None else 'invalidDeckLaneRows']+=1
+    if isinstance(matrix,dict) and 'deckZeroCandidateV1' in matrix:
+        from input_capture_recipe import deck_zero_candidate
+        state,_=deck_zero_candidate(row)
+        counts['deckZeroCandidateRows' if state=='reported' else 'invalidDeckZeroCandidateRows']+=1
+    if 'deckZeroSpacesV1' in row:
+        from input_capture_recipe import deck_zero_spaces
+        state,_=deck_zero_spaces(row)
+        counts['deckZeroSpacesRows' if state=='reported' else 'invalidDeckZeroSpacesRows']+=1
     if isinstance(row.get('event'),dict) and 'deckZeroAxesV1' in row['event']:
         from input_capture_recipe import expand_sample_event
         counts['deckZeroAxesRows' if expand_sample_event(row) is not None else 'invalidDeckZeroAxesRows']+=1
@@ -3253,6 +4303,19 @@ def observe_sample_context(counts,row,recipe_state=None):
             counts[field]+=1
         elif not counts[field]:
             counts[field+'MissingPrefix']+=1
+    state=_sample_refresh_state(row,recipe_state)
+    if state is None:
+        return None
+    reason=row.get('deckRefreshReasonV1')
+    counts[state]+=1
+    if state!='refreshRows':
+        counts['invalidRefreshRows']+=1
+    elif reason is not None:
+        counts[_DECK_REFRESH_REASONS[reason]]+=1
+    return state
+
+
+def _sample_refresh_state(row,recipe_state=None):
     if 'deckContextRefreshV1' not in row and 'deckRefreshReasonV1' not in row:
         return None
     config=row.get('testLaneConfig')
@@ -3274,16 +4337,23 @@ def observe_sample_context(counts,row,recipe_state=None):
             state=('matrixMismatch' if not isinstance(matrix,dict) or type(matrix.get('resolved')) is not bool
                    or matrix.get('providerBindingProven') is not False else 'recipeMismatch')
             selector=row.get('hcSelectorCandidate')
+            from input_capture_recipe import _full_sample_recipe
             if not isinstance(selector,dict) or not _full_sample_recipe(selector.get('effectiveRecipeReceipt')):
                 state='invalidSelector'
         else:
             state=recipe
-    counts[state]+=1
-    if state!='refreshRows':
-        counts['invalidRefreshRows']+=1
-    elif reason is not None:
-        counts[_DECK_REFRESH_REASONS[reason]]+=1
     return state
+
+
+def deck_row_projection(row):
+    from input_capture_recipe import deck_sample_defaults
+    patch=deck_sample_defaults(row)
+    if patch['state']!='not-deck-sample':
+        state=_sample_refresh_state(row)
+        if state is not None:
+            # This validates explicit context only, independently of other markers.
+            patch['contextRefreshV1']=row.get('deckRefreshReasonV1','unreported') if state=='refreshRows' else state
+    return patch
 
 
 class NeptuneAxisClocks:
@@ -3312,6 +4382,24 @@ class NeptuneAxisClocks:
         if match is None:
             return 'otherReadTickOnly'
         return 'sameReadLogLater' if match[0]>tick else 'sameReadAndLogTick'
+
+    def record_timing(self,bucket,key,tick,n=1):
+        # Call only for an exact, axis-consistent key. A different read of
+        # that report is not evidence of the age at this sample.
+        match=self.refs.get((key,tick))
+        if self.capped or match is None:
+            return
+        if 'sameReadTimingV1' not in bucket:
+            bucket['sameReadTimingV1']=dict(rows=0,reportAgeMs={},imuLogOffsetMs={},
+                scope='Same read tick and exact consistent report only. Age = sample t minus capturedAt. '
+                      'Offset = earliest retained matching IMU t minus sample t. Separate histograms, '
+                      'not write latency, physical sensor age, fresh computation or delivery.')
+        summary=bucket['sameReadTimingV1']
+        summary['rows']+=n
+        for field,value in (('reportAgeMs',tick-key[-3]),('imuLogOffsetMs',match[0]-tick)):
+            histogram=summary[field]
+            label=str(value) if value<=32 else '33+'
+            histogram[label]=histogram.get(label,0)+n
 
     @staticmethod
     def summary(counts):
@@ -3418,12 +4506,225 @@ def neptune_frame_omission(row):
     return 'omitted:'+value
 
 
+def deck_bus_power(motion):
+    if not isinstance(motion,dict) or 'busPowerV1' not in motion:
+        return 'unreported',None
+    value=motion['busPowerV1']
+    if (motion.get('calibrationOwner')!='neptune-session' or
+            type(value) is not int or not 0<=value<2**64):
+        return 'invalid',None
+    return ('reported',value) if value else ('unknown',None)
+
+
+def deck_bus_relation(row,reason,processor,rejected,guard):
+    # Compare only identities on this physical row. The current BUS
+    # observation is not the power at the time of a selected or refused read.
+    motion=row.get('controllerMotion')
+    state,power=deck_bus_power(motion)
+    if row.get('connected') is not True:
+        return ('not-applicable' if state=='unreported' else 'conflict'),'unavailable'
+    if state!='reported':
+        return ('absent' if state=='unreported' else state),'unavailable'
+    if (any(type(row.get(k)) is not int or not 0<=row[k]<2**64 for k in ('t','busTick'))
+            or reason in ('conflict','invalid') or processor in ('invalid','conflict')
+            or guard in ('invalid','conflict') or deck_observation_fault(row)):
+        return state,'unqualified'
+    if reason=='submission-check-rejected':
+        if not isinstance(rejected,tuple):
+            return state,'unqualified'
+        return state,'rejected-same' if rejected[0]==power else 'rejected-different'
+    if _neptune_sample_flags(motion)=='no-snapshot':
+        return state,'no-selection'
+    if processor not in ('unreported','not-applicable') and motion.get('sampleObserved') is True:
+        # deck_sample_processor already verified the complete report identity.
+        return state,'selected-same' if motion['powerGeneration']==power else 'selected-different'
+    return state,'unqualified'
+
+
+class DeckSampleEdges:
+    # Temporary per-member locations only. Never keep a view of a capture
+    # member in the cross-member index, or hash every increasing sample.
+    def __init__(self):
+        self.low=self.high=None
+
+    def observe(self,tick,line,offset,raw,motion):
+        if self.low is None or tick<self.low[0]:
+            self.low=tick,line,offset,raw,motion
+        if self.high is None or tick>self.high[0]:
+            self.high=tick,line,offset,raw,motion
+
+    def merge(self,owner,name):
+        if self.low is None:
+            return
+        lo,hi=owner.sample_range or (self.low[0],self.high[0])
+        for side,loc in (('before',self.low),('after',self.high)):
+            tick,line,offset,raw,motion=loc
+            if side in owner.sample_edges and (tick>=lo if side=='before' else tick<=hi):
+                continue
+            # No fallback to selected-report power, another tied sample or
+            # the latest selector receipt. Only the physical endpoint counts.
+            state,power=deck_bus_power(motion)
+            ref=dict(member=name,line=line,byteOffset=offset,byteLength=len(raw),
+                     rawLineSha256=hashlib.sha256(raw).hexdigest())
+            owner.sample_edges[side]=ref,power,state
+        owner.sample_range=min(lo,self.low[0]),max(hi,self.high[0])
+        self.low=self.high=None
+
+
+class DeckFrameRetention:
+    """Scope unmatched physical frames using keyed capture times, never log times."""
+    limit=8192
+
+    def __init__(self):
+        self.spans=None
+        self.sample_range=None
+        self.sample_edges={}
+        self.nearest_outside={}
+        self.window_rows={}
+        self.window_first={}
+        self.rotation_ticks=()
+        self.rotation_rows={}
+        self.rotation_first={}
+        self.rows={}
+        self.first={}
+        self.overflow=False
+
+    def observe(self,key,retained,locate,*,observed_tick=None):
+        if self.spans is None:
+            self.spans={}
+            for power,raw,tick,*_ in retained():
+                if not power or not raw:
+                    continue
+                group=(power,raw)
+                if group not in self.spans and len(self.spans)>=self.limit:
+                    self.spans.clear()
+                    self.overflow=True
+                    return
+                lo,hi=self.spans.get(group,(tick,tick))
+                self.spans[group]=(min(lo,tick),max(hi,tick))
+        if self.overflow:
+            return
+        span=self.spans.get(key[:2])
+        tick=key[2]
+        state=('no-generation' if not span else 'before' if tick<span[0] else
+               'after' if tick>span[1] else 'within')
+        self.rows[state]=self.rows.get(state,0)+1
+        ref=None
+        if self.sample_range is not None and observed_tick is not None:
+            low,high=self.sample_range
+            period='before' if observed_tick<low else 'after' if observed_tick>high else 'within'
+            self.window_rows[period]=self.window_rows.get(period,0)+1
+            if period not in self.window_first:
+                ref=locate()
+                self.window_first[period]=dict(observedTick=observed_tick,frame=ref)
+            if period!='within':
+                gap=low-observed_tick if period=='before' else observed_tick-high
+                prior=self.nearest_outside.get(period)
+                if prior is None or gap<prior['gapMs']:
+                    ref=ref or locate()
+                    edge=dict(observedTick=observed_tick,gapMs=gap,tiedRows=1,frame=ref)
+                    if period in self.sample_edges:
+                        edge['sample'],power,power_state=self.sample_edges[period]
+                        comparison=dict(framePower=key[0],state=power_state)
+                        if power is not None:
+                            comparison.update(sampleBusPower=power,state='same' if power==key[0] else 'different')
+                        edge['powerComparisonV1']=comparison
+                    self.nearest_outside[period]=edge
+                elif gap==prior['gapMs']:
+                    prior['tiedRows']+=1
+        if self.rotation_ticks and observed_tick is not None:
+            starts=self.rotation_ticks
+            period=('before' if observed_tick<starts[0] else 'after' if observed_tick>starts[-1] else
+                    'tied-both' if len(starts)==2 and starts[0]==starts[-1] else
+                    'tied-latest' if observed_tick==starts[-1] else
+                    'tied-earlier' if observed_tick==starts[0] else 'between')
+            self.rotation_rows[period]=self.rotation_rows.get(period,0)+1
+            if period not in self.rotation_first:
+                ref=ref or locate()
+                self.rotation_first[period]=dict(observedTick=observed_tick,frame=ref)
+        if state not in self.first:
+            example=self.first[state]=dict(reportTick=tick,frame=ref or locate())
+            if span:
+                example['retainedRange']=list(span)
+
+    def fields(self,partial):
+        if self.spans is None:
+            return {}
+        view=(dict(state='partial') if partial else dict(state='index-limit') if self.overflow else
+              dict(state='counted',rows=self.rows,firstByState=self.first,
+                   scope='Subset of noRetainedKey frame rows, including rotations. Report tick versus '
+                         'inclusive retained keyed IMU report extrema for this writer, power and raw generation '
+                         'through export start. Not continuous coverage, rotation cause or loss.'))
+        if view['state']=='counted' and self.window_rows:
+            view['sampleWindowV1']=dict(sampleRange=list(self.sample_range),rows=self.window_rows,
+                firstByState=self.window_first,
+                scope='Same unmatched rows by frame observation tick versus connected Deck sample t '
+                      'extrema for this writer through start, across generations. Not a read join, '
+                      'continuous recording, measured latency or proof of rotation.')
+            if self.nearest_outside:
+                view['sampleWindowV1']['nearestOutsideV1']=self.nearest_outside
+        if view['state']=='counted' and self.rotation_rows:
+            view['rotationWindowV1']=dict(ticks=list(self.rotation_ticks),rows=self.rotation_rows,
+                firstByState=self.rotation_first,
+                scope='Same unmatched physical frame rows by observedTick vs successful replacement '
+                      'attempt starts. Not completion, file membership, overwrite or loss.')
+        return dict(unmatchedReportRangeV1=view)
+
+
+class DeckFrameTailCapture:
+    """Separate exact-key overlap from the ordinary selected motion lane."""
+    def __init__(self):
+        self.rows={}
+        self.first={}
+
+    def observe(self,state,frame,locations):
+        label='axes' if state=='matchedWithAxes' else state
+        self.rows[label]=self.rows.get(label,0)+1
+        if label not in self.first:
+            self.first[label]=dict(frame=frame(),**locations(state))
+
+    def fields(self,partial,carrier='present'):
+        if not self.rows:
+            return {}
+        view=(dict(state='partial') if partial else
+              dict(state=carrier+'-carrier') if carrier in ('missing','empty') else
+              dict(state='index-limit') if 'indexUnavailable' in self.rows else
+              dict(state='counted',rows=self.rows,firstByState=self.first,
+                   scope='Valid unobserved frame tails through start, physical rows including rotations. '
+                         'Exact writer, power, raw, report tick, revision, sequence. An overlapping IMU '
+                         'claim warrants review; not motion selection, sensor health, loss or delivery.'))
+        return dict(unobservedTailCaptureV1=view)
+
+
+def neptune_frame_tail(row):
+    # Caller binds the writer and stable BUS read. Same tuple order as
+    # neptune_zero_tail after decoding; never feed it to an IMU index.
+    source=row.get('source')
+    if not isinstance(source,dict) or 'neptuneUnobservedTailV1' not in source:
+        return None
+    if neptune_frame_omission(row)!='omitted:motion-unobserved':
+        return 'conflict'
+    tail=source['neptuneUnobservedTailV1']
+    tick=row.get('observedTick')
+    power=source.get('powerGeneration')
+    if (not isinstance(tail,list) or len(tail)!=4 or
+            any(type(n) is not int or not 0<=n<2**64 for n in (*tail,tick,power)) or
+            not power or not tail[1] or tail[2]>=2**32 or not tail[3]):
+        return 'invalid'
+    raw,revision,seq,captured=tail
+    if not raw:
+        return 'zero-generation'
+    if captured>tick:
+        return 'clock-conflict'
+    return power,raw,captured,revision,seq
+
+
 def neptune_frame_read_key(row):
     # Read-side candidate only. Caller verifies the Domain writer and lane.
     source=row.get('source')
     if not isinstance(source,dict):
         return None
-    if 'neptuneReadOmissionV1' in source:
+    if 'neptuneReadOmissionV1' in source or 'neptuneUnobservedTailV1' in source:
         return None
     values=source.get('neptuneReadV1')
     if not isinstance(values,list) or len(values)!=4:
@@ -3472,7 +4773,21 @@ def neptune_read_clock(row):
     return 'restored' if restored else 'inline'
 
 
-def neptune_status_read_clock(row,clock,status_tick,bus=None):
+def neptune_frame_capture_clock(row,identity):
+    # Caller supplies a validated read key or an unobserved tail in
+    # normalized (power, raw, captured, revision, sequence) order.
+    # Neither an age nor a missing legacy stamp authorizes an equal-clock copy.
+    clock=neptune_read_clock(row)
+    if clock=='unreported':
+        return 'clock-unreported'
+    if clock not in ('inline','restored','ageUnreported'):
+        return 'clock-invalid'
+    source=row['source']
+    begin=source['readStartedTick']
+    return neptune_stamp_relation(begin,source.get('readCompletedTick',begin),identity[2])
+
+
+def neptune_status_read_clock(row,clock,status_tick,bus=None,*,status_tail=None):
     # Only after matching the selected BUS identity. The status observes an
     # existing snapshot; its later frame can be logged after the status.
     # Keep standalone frame clocks independent of status availability.
@@ -3488,6 +4803,18 @@ def neptune_status_read_clock(row,clock,status_tick,bus=None):
     if bus is not None and bus['state']=='reported' and (
             source['readStartedTick']!=bus['readStartedTick'] or end!=bus['readCompletedTick']):
         return 'readClockConflict'
+    # A matched unselected status can retain the capture tick even if
+    # the frame did not emit a tail. Check both claims independently.
+    if isinstance(status_tail,tuple) and neptune_stamp_relation(
+            source['readStartedTick'],end,status_tail[2])!='both-equal-capture':
+        return 'captureClockConflict'
+    # Agreement between BUS and frame clocks is insufficient: when the
+    # frame also carries a Deck tuple the producer copies the same tick
+    # into that tuple. Preserve standalone key equality independently.
+    identity=neptune_frame_read_key(row) or neptune_frame_tail(row)
+    if isinstance(identity,tuple) and neptune_stamp_relation(
+            source['readStartedTick'],end,identity[2])!='both-equal-capture':
+        return 'captureClockConflict'
     return clock
 
 
@@ -3509,6 +4836,204 @@ def neptune_no_sample_key(row):
             all(type(v) is int and 0<v<1<<64 for v in key)):
         return tuple(key)
     return None
+
+
+def neptune_detail_window(row):
+    # The producer compares two steady-clock frame starts, not the status
+    # timestamp and the last retained sample. Null is the zero-prior sentinel.
+    if 'neptuneDetailWindowV1' in row or 'neptuneDetailElapsedMsV1' in row:
+        bus=row.get('neptuneMissingBusV1')
+        tick=row.get('sampleTickMs')
+        if (not isinstance(bus,list) or len(bus)!=2 or
+                any(type(n) is not int or not 0<=n<2**64 for n in (tick,*bus))):
+            return 'invalid','invalid'
+        if bus[0]>tick:
+            return 'conflict','conflict'
+    flag=row.get('neptuneDetailWindowV1')
+    window=('unreported' if 'neptuneDetailWindowV1' not in row else
+            'invalid' if type(flag) is not bool else 'open' if flag else 'not-open')
+    if 'neptuneDetailElapsedMsV1' not in row:
+        return window,'unreported'
+    value=row['neptuneDetailElapsedMsV1']
+    if window=='invalid' or (value is not None and (type(value) is not int or not -(1<<63)<=value<1<<63)):
+        return 'invalid','invalid'
+    if flag is not (value is None or value>=50):
+        return 'conflict','conflict'
+    return window,('no-prior' if value is None else 'clock-regression' if value<0 else
+                   'below-threshold' if value<50 else 'threshold' if value==50 else 'above-threshold')
+
+
+# Native emits these status fields only on the unselected Deck branch.
+# The separate no-sample read key has its own cross-selection conflict
+# replay; preserve that witness even when the same row claims selection.
+_DECK_UNSELECTED_STATUS_FIELDS=frozenset((
+    'neptuneMissingBusV1','neptuneBusPowerV1','neptuneDetailWindowV1','neptuneDetailElapsedMsV1',
+    'neptuneSubmissionGuardV1','neptuneZeroTailV1','neptuneZeroBatchV1','neptuneZeroClockV1'))
+
+
+def neptune_exit_carrier(row):
+    # A non-Deck status may carry the immediately prior Deck decision only.
+    # Do not allow it to also claim a Deck read or a Deck sampling window.
+    family=row.get('sourceFamily')
+    return (row.get('priorDeckExitV1') is True and isinstance(family,str) and family!='neptune-hid'
+            and row.get('neptuneSampleCurrent') is False and 'neptuneReceiptV1' in row
+            and row['neptuneReceiptV1'] is None
+            and row.get('sequenceScopeV1','windows-counters-only')=='windows-counters-only'
+            and all(row.get(k)=='other-route' for k in
+                    ('neptuneSelectionV1','neptuneProcessorPathV1','neptunePairGateV1'))
+            and 'neptuneNoSampleReadV1' not in row and _DECK_UNSELECTED_STATUS_FIELDS.isdisjoint(row.keys()))
+
+
+def neptune_prior_decision(row):
+    if 'priorDeckExitV1' in row and not neptune_exit_carrier(row):
+        return 'invalid'
+    n=row.get('gyroStatusAdmissionV1')
+    if 'priorDetailDecisionV1' not in row:
+        return 'absent'
+    pair=row['priorDetailDecisionV1']
+    if (type(n) is not int or not 1<n<(1<<53)-1 or not isinstance(pair,list) or len(pair)!=2
+            or type(pair[0]) is not int or pair[0]!=n-1 or pair[1] not in ('build','gate-off','window-closed')):
+        return 'invalid'
+    return pair[1]
+
+
+def neptune_prior_frame_quiet(row):
+    # A valid carrier is not proof that the preceding status was retained.
+    if 'priorDeckFrameQuietV1' not in row:
+        return 'absent'
+    prior=row['priorDeckFrameQuietV1']
+    if type(prior) is not int or not 0<prior<(1<<53)-1:
+        return 'invalid'
+    if (neptune_prior_decision(row) not in ('build','gate-off','window-closed') or
+            prior!=row['gyroStatusAdmissionV1']-1):
+        return 'conflict'
+    if neptune_exit_carrier(row):
+        return 'reported'
+    if (row.get('sourceFamily')!='neptune-hid' or
+            neptune_status_shape(row) not in ('current-with-receipt','no-current-sample') or
+            neptune_pair_gate(row) in ('invalid','conflict','unqualified') or
+            neptune_processor_path(row) in ('invalid','conflict','unqualified')):
+        return 'conflict'
+    return 'reported'
+
+
+def neptune_prior_progress(row):
+    if 'priorDetailProgressV1' not in row:
+        return 'absent',None,None
+    if neptune_prior_decision(row)!='build':
+        return 'conflict',None,None
+    data=row['priorDetailProgressV1']
+    due=row['gyroStatusAdmissionV1']
+    if (not isinstance(data,list) or len(data)!=3 or type(data[0]) is not int or data[0]!=due-1
+            or type(data[1]) is not bool or (data[2]!='unobserved' and not valid_gyro_detail_append(
+                [data[0],data[2]],row['priorDetailDecisionV1'],due))):
+        return 'invalid',None,None
+    return 'reported',data[1],data[2]
+
+
+def neptune_selected_frame(row,shape):
+    receipt=row.get('neptuneReceiptV1')
+    if not isinstance(receipt,dict) or 'detailFrameV1' not in receipt:
+        return 'absent',None
+    if shape!='current-with-receipt' or 'neptuneMissingBusV1' in row:
+        return 'conflict',None
+    frame=receipt['detailFrameV1']
+    if not isinstance(frame,list) or len(frame)!=4:
+        return 'invalid',None
+    tick,bus,flag,elapsed=frame
+    # Share the unselected branch's signed elapsed / zero-prior semantics.
+    state,_=neptune_detail_window(dict(neptuneMissingBusV1=[tick,bus],sampleTickMs=row['sampleTickMs'],
+        neptuneDetailWindowV1=flag,neptuneDetailElapsedMsV1=elapsed))
+    if state in ('invalid','conflict'):
+        return state,None
+    if tick<receipt['capturedTickMs']:
+        return 'conflict',None
+    return ('open' if flag else 'closed'),(tick,bus)
+
+
+def neptune_periodic_power(row,gate,path):
+    # Physical status only. A BUS observation and a source read are
+    # different clocks; never promote this comparison to a detail join.
+    eligible=gate=='no-snapshot' and path in ('no-snapshot','session-reset')
+    if 'neptuneBusPowerV1' not in row:
+        return 'absent' if eligible else None
+    if 'gyroBusPowerV1' in row:
+        return 'conflict'
+    if not eligible:
+        return 'conflict'
+    power=row['neptuneBusPowerV1']
+    bus=row.get('neptuneMissingBusV1')
+    tick=row.get('sampleTickMs')
+    if (not isinstance(bus,list) or len(bus)!=2 or
+            any(type(n) is not int or not 0<=n<2**64 for n in (power,tick,*bus))):
+        return 'invalid'
+    if bus[0]>tick:
+        return 'conflict'
+    read=neptune_no_sample_key(row)
+    if 'neptuneNoSampleReadV1' in row:
+        if not read:
+            return 'invalid'
+        if row.get('neptuneSelectionV1') not in ('motion-unobserved','revision-unavailable','submission-check-rejected'):
+            return 'conflict'
+    if not power:
+        return 'unknown'
+    return 'no-read' if not read else 'same' if power==read[0] else 'different'
+
+
+def neptune_zero_tail(row):
+    """Validate a periodic zero-axis tail. It is not a selected motion receipt."""
+    if 'neptuneZeroTailV1' not in row:
+        return None
+    if (row.get('neptuneSelectionV1')!='motion-unobserved' or
+            neptune_pair_gate(row)!='no-snapshot' or
+            neptune_processor_path(row) not in ('no-snapshot','session-reset') or
+            'neptuneSubmissionGuardV1' in row or 'neptuneReceiptV1' not in row):
+        return 'conflict'
+    read=neptune_no_sample_key(row)
+    tail=row['neptuneZeroTailV1']
+    bus=row.get('neptuneMissingBusV1')
+    if (not read or not isinstance(tail,list) or len(tail)!=4 or
+            not isinstance(bus,list) or len(bus)!=2 or
+            any(type(n) is not int or not 0<=n<2**64 for n in (*tail,*bus)) or
+            not tail[1] or tail[2]>=2**32 or not tail[3]):
+        return 'invalid'
+    raw,revision,sequence,tick=tail
+    if not raw:
+        return 'zero-generation'
+    if max(tick,bus[0])>row['sampleTickMs']:
+        return 'clock-conflict'
+    return read[0],raw,tick,revision,sequence
+
+
+def neptune_zero_clock(row,tail):
+    # An optional status-side receipt, not a replacement for a missing
+    # frame. The compact form requires an independently validated tail.
+    if 'neptuneZeroClockV1' not in row:
+        return 'unreported'
+    if not isinstance(tail,tuple):
+        return 'unbound'
+    clock=row['neptuneZeroClockV1']
+    if type(clock) is int and clock==1:
+        return 'equal-tail'
+    if (not isinstance(clock,list) or len(clock)!=2 or
+            any(type(t) is not int or not 0<t<1<<64 for t in clock)):
+        return 'invalid'
+    start,end=clock
+    if not start<=end<=row['sampleTickMs']:
+        return 'out-of-order'
+    relation=neptune_stamp_relation(start,end,tail[2])
+    return 'noncanonical' if relation=='both-equal-capture' else relation
+
+
+def neptune_zero_batch(row,tail):
+    if 'neptuneZeroBatchV1' not in row:
+        return None
+    if not isinstance(tail,tuple):
+        return 'conflict'
+    value=row['neptuneZeroBatchV1']
+    if value in ('single','earlier-zero','earlier-motion','earlier-invalid','earlier-motion-invalid'):
+        return value
+    return 'invalid'
 
 
 def selected_frame_read(receipt):
@@ -3625,6 +5150,12 @@ NEPTUNE_NO_SNAPSHOT_REASONS = (
 
 
 def gyro_route_conflict(row):
+    # Even null is a branch claim (elapsed time uses null as a sentinel).
+    if not _DECK_UNSELECTED_STATUS_FIELDS.isdisjoint(row.keys()) and (
+            row.get('neptuneSampleCurrent') is True or row.get('neptuneReceiptV1') is not None or
+            row.get('neptuneSelectionV1') in ('current','other-route') or row.get('windowsView') is not None or
+            ('sourceFamily' in row and row['sourceFamily']!='neptune-hid')):
+        return True
     # Native emits a non-null Windows view only outside controller routes.
     # Windows sequence counters and ages alone are shared with Neptune.
     return row.get('windowsView') is not None and (
@@ -3646,6 +5177,8 @@ def neptune_status_shape(row):
     if ('sequenceScopeV1' in row and
             row['sequenceScopeV1']!='windows-counters-only;neptuneReceiptV1-for-selected-sample'):
         return 'invalid-scope'
+    if 'neptuneSubmissionGuardV1' in row and (current is not False or label!='submission-check-rejected'):
+        return 'invalid-selection'
     if type(current) is not bool:
         return 'unreported' if 'neptuneSampleCurrent' not in row and receipt is None else 'invalid-selection'
     if not current:
@@ -3887,6 +5420,401 @@ def capture_io_identity(io,operation):
     return dict(writerLifetimeKnown=birth is not None,writerProcessCreation100ns=birth,snapshotTickMs=tick)
 
 
+def project_rotation_starts(result,io,operation):
+    _project_rotation_starts(result,io,operation)
+    field='detailUnrotatedV1'
+    if field not in io:
+        return
+    view=result[field]=dict(state='unverified')
+    if (export_operation_record({'exportOperation':operation})['state']!='reported-process-operation'
+            or result.get('binding',result.get('status'))!='writer-bound'
+            or result.get('writerProcessCreation100ns')!=operation.get('writerProcessCreation100ns')
+            or type(result.get('snapshotTickMs')) is not int
+            or type(result.get('rotation',{}).get('replaced')) is not int):
+        return
+    starts=result.get('rotationStartsV1',{})
+    order=starts.get('detailRotationOrderV1',{})
+    if ('rotationStartsV1' in io and starts.get('state')!='reported' or
+            'detailRotationOrderV1' in io and order.get('state')!='reported'):
+        return
+    keys=io[field]
+    if (not isinstance(keys,list) or not 1<=len(keys)<=32 or
+            not all(type(n) is int and 0<n<(1<<53)-1 for n in keys)):
+        view['state']='invalid'
+        return
+    rotated=order.get('entries',())
+    # Both subsets are partitioned from one ring while the writer lock is held.
+    if len(keys)+len(rotated)>32 or set(keys).intersection(n for n,_ in rotated):
+        view['state']='inconsistent'
+        starts['detailRotationOrderV1']=dict(state='inconsistent')
+        return
+    view.update(state='reported',ordinals=keys,snapshotTickMs=result['snapshotTickMs'],
+                scope='No later successful replacement at writer snapshot. Not file membership or durability.')
+
+
+def _project_rotation_starts(result,io,operation):
+    field='rotationStartsV1'
+    if field not in io:
+        return
+    rotation=result.get('rotation',{})
+    result[field]=dict(state='unverified')
+    if (export_operation_record({'exportOperation':operation})['state']!='reported-process-operation'
+            or result.get('binding',result.get('status'))!='writer-bound'
+            or type(rotation.get('replaced')) is not int or rotation.get('state')=='failure-witness-unreported'
+            or result.get('writerProcessCreation100ns')!=operation.get('writerProcessCreation100ns')):
+        return
+    starts=io[field]
+    result[field]=dict(state='invalid')
+    if (not isinstance(starts,list) or len(starts) not in (1,2) or
+            not all(type(t) is int and 0<=t<=result['snapshotTickMs'] for t in starts)):
+        return
+    result[field]=dict(state='inconsistent')
+    if starts[0]>starts[-1] or rotation['replaced']<len(starts):
+        return
+    failure=rotation.get('lastFailure')
+    if failure and (starts[-1]>failure['tickMs'] if rotation['lastAttemptFailed'] else
+                    starts[-1]<failure['tickMs']):
+        return
+    maintenance=io.get('maintenanceV1')
+    if isinstance(maintenance,dict):
+        for key in ('lastReset','lastClear'):
+            edge=maintenance.get(key)
+            if isinstance(edge,dict) and (key=='lastReset' or edge.get('queueBoundaryApplied') is True):
+                tick=edge.get('tickMs')
+                if type(tick) is int and starts[0]<tick:
+                    return
+    # Both records come from the same writer lock. The latest failure
+    # series has no intervening success. A successful retry may predate
+    # the entire retained suffix, but cannot be skipped inside it.
+    retry=result.get('rotationRetryV1',{})
+    if retry.get('state') in ('awaiting-success','subsequent-success'):
+        first=retry['reported']['firstFailureTickMs']
+        end=retry['reported']['successStartTickMs']
+        if end is None:
+            conflict=starts[-1]>first
+        else:
+            conflict=(starts[-1]<end or any(first<t<end for t in starts)
+                      or starts[0]<end<starts[-1]
+                      or (end<starts[0] and rotation['replaced']<=len(starts)))
+        if conflict:
+            # Neither supplied time series can resolve the discrepancy.
+            # Leave the independent last failure and counters available.
+            result['rotationRetryV1']=dict(state='inconsistent')
+            return
+    start=int(operation['startedTickMs'])
+    result[field]=dict(state='reported',ticks=list(starts),
+        writerPid=operation['writerPid'],exportStartTickMs=start,
+        vsExportStart=['before' if t<start else 'after' if t>start else 'tied' for t in starts],
+        scope='Successful replacement attempt starts in writer order since reset attempt or committed clear. '
+              'Not completion, file contents, retention duration or loss.')
+    if 'detailRotationOrderV1' in io:
+        order=io['detailRotationOrderV1']
+        view=result[field]['detailRotationOrderV1']=dict(state='invalid')
+        if not isinstance(order,list) or not 1<=len(order)<=32:
+            return
+        previous=len(starts)
+        for entry in order:
+            if (not isinstance(entry,list) or len(entry)!=2 or
+                    type(entry[0]) is not int or not 0<entry[0]<(1<<53)-1 or
+                    type(entry[1]) is not int or not 1<=entry[1]<=previous):
+                return
+            previous=entry[1]
+        view.update(state='reported',entries=order,
+            scope='Writer acceptance order, not ordinal order. Later successful rotations capped at two. '
+                  'Rotated subset of last 32 marked acceptances only. Not file membership or durability.')
+
+
+def project_deck_append_failure(result,io,operation):
+    field='lastDeckAppendFailureV1'
+    if field not in io:
+        return
+    # Caller has already validated the IO receipt and its operation. A PID
+    # alone cannot associate a sample key with this export writer.
+    if (result.get('writerLifetimeKnown') is not True or not isinstance(operation,dict)
+            or operation.get('writerProcessCreation100ns')!=result.get('writerProcessCreation100ns')):
+        result[field]=dict(state='unverified')
+        return
+    row=io[field]
+    result[field]=dict(state='invalid')
+    if (not isinstance(row,dict) or set(row)!={'stage','tickMs','sampleTick','busTick'} or
+            row['stage'] not in ('stream-open-or-tail','stream-not-ready','stream-write','stream-flush') or
+            any(type(row[k]) is not int or not 0<=row[k]<2**64 for k in ('tickMs','sampleTick','busTick'))):
+        return
+    ends=result['failureWitnessesV1']
+    stage,tick=row['stage'],row['tickMs']
+    if (ends['state']!='reported' or not result['countsByStage'][stage] or
+            not row['sampleTick']<=tick<=result['snapshotTickMs'] or
+            not ends['first']['tickMs']<=tick<=ends['last']['tickMs']):
+        return
+    # If both endpoint slots exhaust this stage, the sample observation
+    # must be one of those endpoints. Equal ticks alone cannot order rows.
+    ticks=[ends[k]['tickMs'] for k in ('first','last') if ends[k]['stage']==stage]
+    if result['countsByStage'][stage]<=len(ticks) and tick not in ticks:
+        return
+    start=int(operation['startedTickMs'])
+    def period(t):
+        return 'before' if t<start else 'tied' if t==start else 'after'
+    result[field]=dict(state='reported',**row,sampleVsStart=period(row['sampleTick']),
+                       failureVsStart=period(tick),
+                       scope='Latest recorded Deck sample IO failure in this process. Flush may cover other rows. '
+                             'Not a loss, rotation, durable delivery or hardware verdict.')
+
+
+    if 'deckAppendObservationV1' in io:
+        n=io['deckAppendObservationV1']
+        total=result['failureObservations']
+        endpoint=dict(stage=stage,tickMs=tick)
+        if (type(n) is not int or not 0<n<=total or
+                (n==1 and endpoint!=ends['first']) or
+                (n==total and not result['counterSaturated'] and endpoint!=ends['last']) or
+                (1<n<total and result['countsByStage'][stage]<=len(ticks))):
+            result[field]['ordinalState']='invalid'
+        elif result['counterSaturated']:
+            result[field]['ordinalState']='saturated'
+        else:
+            result[field].update(ordinalState='reported',observationOrdinal=n)
+
+
+def project_deck_rotation_sample(result,io,operation):
+    field='lastRotationDeckSampleV1'
+    if field not in io:
+        return
+    if (result.get('writerLifetimeKnown') is not True or not isinstance(operation,dict)
+            or operation.get('writerProcessCreation100ns')!=result.get('writerProcessCreation100ns')):
+        result[field]=dict(state='unverified')
+        return
+    row=io[field]
+    last=result.get('rotation',{}).get('lastFailure')
+    result[field]=dict(state='invalid')
+    if (not last or not isinstance(row,dict) or set(row)!={'sampleTick','busTick','failureTickMs'}
+            or any(type(v) is not int or not 0<=v<2**64 for v in row.values())
+            or row['failureTickMs']!=last['tickMs'] or row['sampleTick']>row['failureTickMs']):
+        return
+    start=int(operation['startedTickMs'])
+    def period(t):
+        return 'before' if t<start else 'tied' if t==start else 'after'
+    result[field]=dict(state='reported',**row,stage=last['stage'],
+        sampleVsStart=period(row['sampleTick']),failureVsStart=period(row['failureTickMs']),
+        scope='Sample triggering the last failed rotation. Not an append failure or evidence of row loss.')
+
+
+def project_deck_clear_boundary(result,io):
+    # The writer serializes failures and committed clears under the same lock.
+    # The most recent clear attempt may itself have failed after an earlier commit.
+    field='deckClearBoundaryV1'
+    maintenance=io.get('maintenanceV1')
+    clear=maintenance.get('lastClear') if isinstance(maintenance,dict) else None
+    explicit=field in io
+    has_cut='deckClearObservationV1' in io
+    if not explicit and not has_cut and not (isinstance(clear,dict) and clear.get('queueBoundaryApplied') is True):
+        return
+    marker=io.get(field)
+    state='invalid'
+    before=None
+    start=None
+    last=result.get('rotation',{}).get('lastFailure')
+    if result.get('writerLifetimeKnown') is not True:
+        state='unverified'
+    elif (isinstance(clear,dict) and type(clear.get('tickMs')) is int
+            and 0<=clear['tickMs']<=result['snapshotTickMs']
+            and type(clear.get('queueBoundaryApplied')) is bool):
+        applied=clear['queueBoundaryApplied']
+        complete=(clear.get('closeFailed') is False and
+                  all(clear.get(k) in ('deleted','missing') for k in ('active','previous')))
+        if not explicit and complete:
+            start=clear['tickMs']
+            state='legacy-clock-only'
+            before=bool(last and last['tickMs']<=start)
+        elif (isinstance(marker,dict) and set(marker)=={'startTickMs','rotationFailureBeforeClear'}
+              and type(marker['startTickMs']) is int and 0<=marker['startTickMs']<=clear['tickMs']
+              and type(marker['rotationFailureBeforeClear']) is bool
+              and (not applied or (complete and marker['startTickMs']==clear['tickMs']))):
+            start=marker['startTickMs']
+            before=marker['rotationFailureBeforeClear']
+            if ((before and last and last['tickMs']<=start) or
+                    (not before and (not last or last['tickMs']>=start))):
+                state='reported'
+    view=result[field]=dict(state=state)
+    if state in ('reported','legacy-clock-only'):
+        view.update(startTickMs=start,rotationBoundaryWithheld=before)
+    cut=None
+    if has_cut:
+        value=io['deckClearObservationV1']
+        total=result.get('failureObservations')
+        ends=result.get('failureWitnessesV1',{})
+        if (state!='reported' or type(value) is not int or type(total) is not int or
+                not 0<=value<=total<2**53 or
+                (total and (ends.get('state')!='reported' or
+                 (value and ends['first']['tickMs']>start) or
+                 (value<total and ends['last']['tickMs']<start) or
+                 (value==total<2**53-1 and ends['last']['tickMs']>start)))):
+            view['observationState']='invalid'
+        elif value==2**53-1:
+            view['observationState']='saturated'
+        else:
+            cut=value
+            view.update(observationState='reported',failureObservationsAtClear=cut)
+    for key,clock in (('lastDeckAppendFailureV1','tickMs'),('lastRotationDeckSampleV1','failureTickMs')):
+        witness=result.get(key)
+        if not witness or witness.get('state')!='reported':
+            continue
+        if state not in ('reported','legacy-clock-only'):
+            result[key]=dict(state='unverified-clear')
+        elif witness[clock]<start or (key=='lastRotationDeckSampleV1' and before and explicit):
+            result[key]=dict(state='before-clear')
+        elif witness[clock]==start and not explicit:
+            result[key]=dict(state='clear-order-unknown')
+        elif key=='lastDeckAppendFailureV1' and has_cut:
+            n=witness.get('observationOrdinal')
+            if cut is None or witness.get('ordinalState') in ('invalid','saturated'):
+                result[key]=dict(state='unverified-clear')
+            elif n is not None and n<=cut:
+                result[key]=dict(state='before-clear' if witness[clock]==start else 'clear-order-conflict')
+            elif n is None and (witness[clock]==start or cut==total):
+                result[key]=dict(state='clear-order-unknown')
+
+
+def project_deck_reset_order(result,io):
+    field='deckResetOrderV1'
+    maintenance=io.get('maintenanceV1')
+    reset=maintenance.get('lastReset') if isinstance(maintenance,dict) else None
+    append=result.get('lastDeckAppendFailureV1',{})
+    rotation=result.get('rotation',{}).get('lastFailure')
+    explicit=field in io
+    if not explicit and (not reset or not (rotation or append)):
+        return
+    view=result[field]=dict(state='unverified',rotationBoundaryWithheld=True)
+    if result.get('writerLifetimeKnown') is not True:
+        return
+    view['state']='invalid'
+    if (not isinstance(reset,dict) or type(reset.get('ok')) is not bool
+            or type(reset.get('tickMs')) is not int or not 0<=reset['tickMs']<=result['snapshotTickMs']
+            or type(maintenance.get('resets')) is not int or not 0<maintenance['resets']<2**53
+            or type(maintenance.get('resetFailures')) is not int
+            or not 0<=maintenance['resetFailures']<=maintenance['resets']
+            or (not reset['ok'] and not maintenance['resetFailures'])):
+        return
+    tick=reset['tickMs']
+    marker=io.get(field)
+    if explicit and (not isinstance(marker,dict) or
+            set(marker)!={'resetTickMs','appendBeforeReset','rotationBeforeReset'} or
+            type(marker['resetTickMs']) is not int or marker['resetTickMs']!=tick or
+            any(type(marker[k]) is not bool for k in ('appendBeforeReset','rotationBeforeReset'))):
+        return
+    orders={}
+    for kind,observed in (('append',append.get('tickMs') if append.get('state')=='reported' else None),
+                          ('rotation',rotation['tickMs'] if rotation else None)):
+        before=marker[kind+'BeforeReset'] if explicit else None
+        if observed is None:
+            if before:
+                return
+            continue
+        if explicit and ((before and observed>tick) or (not before and observed<tick)):
+            return
+        orders[kind]=('unknown-tie' if not explicit and observed==tick else
+                      'before-reset' if before or observed<tick else 'after-reset')
+    view.update(state='reported' if explicit else 'legacy-clock-only',resetTickMs=tick,
+                resetOk=reset['ok'],byFailure=orders,
+                rotationBoundaryWithheld=orders.get('rotation')=='before-reset' or
+                                         orders.get('rotation')=='unknown-tie',
+                scope='Writer failure versus latest startup reset attempt, not sample time, file movement or loss.')
+    for key,kind in (('lastDeckAppendFailureV1','append'),('lastRotationDeckSampleV1','rotation')):
+        if result.get(key,{}).get('state')=='reported':
+            result[key]['resetOrder']=orders[kind]
+
+
+def project_deck_failure_batches(result,io,queue):
+    # The IO snapshot precedes the queue snapshot. Only use this after the
+    # caller has verified both writer tuples against the same export.
+    limit=2**53-1
+    for field,witness in (('deckAppendBatchV1','lastDeckAppendFailureV1'),
+                          ('deckRotationBatchV1','lastRotationDeckSampleV1')):
+        if field not in io:
+            continue
+        result[field]=dict(state='unverified')
+        row=result.get(witness,{})
+        if (row.get('state')!='reported' or not queue or not result.get('writerLifetimeKnown')
+                or queue.get('writerPid')!=io.get('writerPid')
+                or queue.get('writerProcessCreation100ns')!=result.get('writerProcessCreation100ns')
+                or queue['snapshotTickMs']<result['snapshotTickMs']):
+            continue
+        values=io[field]
+        if (not isinstance(values,list) or len(values)!=3 or
+                not all(type(v) is int and 0<=v<=limit for v in values) or not values[0]):
+            result[field]=dict(state='invalid')
+            continue
+        batch,detach,file_reset=values
+        pair=queue_file_reset(queue,io,dict(state='same-tick' if
+            queue['snapshotTickMs']==result['snapshotTickMs'] else 'later-queue-tick'))
+        if pair['state']=='saturated' or limit in values or queue['drainBatchesStarted']==limit:
+            result[field]=dict(state='saturated')
+            continue
+        if pair['state'] not in ('same-reset','later-queue-reset','queue-only','no-resets'):
+            continue
+        total=pair['queueResets']
+        linked=pair.get('fileQueueOrdinal',0)
+        order=row.get('resetOrder')
+        if linked and order not in ('before-reset','after-reset'):
+            continue
+        if (batch>queue['drainBatchesStarted'] or detach>total or file_reset>linked or
+                (order=='before-reset' and file_reset>=linked) or
+                (order=='after-reset' and file_reset!=linked)):
+            result[field]=dict(state='counter-conflict')
+            continue
+        at=queue.get('resetDrainV1')
+        if at and total:
+            before=batch<=at['lastResetStarted']
+            if (before!=(detach<total) or
+                    (detach<total==file_reset and not at['lastResetActive'])):
+                result[field]=dict(state='detach-conflict')
+                continue
+        relation=('detached-before-file-reset' if detach<file_reset else
+                  'queue-ahead-at-failure' if detach>file_reset else
+                  'same-reset' if detach else 'no-reset')
+        result[field]=dict(state='reported',batchOrdinal=batch,queueResetAtDetach=detach,
+            fileQueueOrdinalAtFailure=file_reset,relation=relation,
+            scope='Detached batch versus file reset attempt at failure, not sample generation, loss or delivery.')
+
+
+    if 'deckFaultRowsV1' in io or ('deckAppendBatchV1' in io and 'deckRotationBatchV1' in io):
+        result['deckFaultPairV1']=_deck_fault_pair(result,io,queue)
+
+
+def _deck_fault_pair(result,io,queue):
+    # Same BUS keys can be enqueued twice. A batch ordinal alone cannot
+    # distinguish those rows, even if both failures share a clock tick.
+    rot=result.get('deckRotationBatchV1',{})
+    app=result.get('deckAppendBatchV1',{})
+    if not queue or any(v.get('state')!='reported' for v in (rot,app)):
+        return dict(state='unverified')
+    if rot['batchOrdinal']!=app['batchOrdinal']:
+        return dict(state='conflict' if 'deckFaultRowsV1' in io else 'different-batches')
+    if rot['queueResetAtDetach']!=app['queueResetAtDetach']:
+        return dict(state='conflict')
+    if 'deckFaultRowsV1' not in io:
+        return dict(state='same-batch-rows-unreported')
+    slots=io['deckFaultRowsV1']
+    if (not isinstance(slots,list) or len(slots)!=3 or
+            not all(type(n) is int and 0<n<=min(queue['capacityRows'],queue['rowsTakenByDrains']) for n in slots)):
+        return dict(state='invalid')
+    total,left,right=slots
+    if max(left,right)>total:
+        return dict(state='invalid')
+    r=result['lastRotationDeckSampleV1']
+    a=result['lastDeckAppendFailureV1']
+    same_key=(r['sampleTick'],r['busTick'])==(a['sampleTick'],a['busTick'])
+    if ((left<=right and r['failureTickMs']>a['tickMs']) or
+            (left>right and r['failureTickMs']<a['tickMs']) or
+            (left==right and (not same_key or rot['fileQueueOrdinalAtFailure']!=app['fileQueueOrdinalAtFailure']
+                              or r.get('resetOrder')!=a.get('resetOrder')))):
+        return dict(state='conflict')
+    return dict(state='same-append-attempt' if left==right else 'different-batch-rows',
+                batchOrdinal=rot['batchOrdinal'],batchRows=total,rotationRow=left,appendRow=right,
+                sameSampleKey=same_key,
+                scope='Latest two stage witnesses only. One-based detached row positions, excluding the '
+                      'notice. A shared attempt is not two lost rows or proof of a common cause.')
+
+
 def capture_rotation_timing(io_view,started):
     # Legacy receipts are PID-only. Compare reported boot ticks with the
     # operation start, not ownership of a file handle or an export failure.
@@ -3908,6 +5836,10 @@ def capture_rotation_timing(io_view,started):
 def capture_rotation_boundary(io_view,left,right):
     # Row timestamps need not be write timestamps. Even a pair spanning
     # the successful retry cannot identify which replacement moved a file.
+    for field in ('deckClearBoundaryV1','deckResetOrderV1'):
+        boundary=io_view.get(field)
+        if boundary is not None and boundary.get('rotationBoundaryWithheld') is not False:
+            return None
     failure=io_view.get('rotation',{}).get('lastFailure')
     if not failure or failure['stage']!='replace' or not left or not right:
         return None
@@ -3963,6 +5895,26 @@ def gyro_queue_regression(left,right):
     return None
 
 
+def _gyro_bus_power(row):
+    if 'gyroBusPowerV1' in row:
+        if ('neptuneBusPowerV1' in row or 'neptuneMissingBusV1' in row or
+                row.get('neptunePairGateV1')=='no-snapshot' or gyro_route_conflict(row) or
+                (row.get('sourceFamily')=='neptune-hid' and
+                 (row.get('neptuneSampleCurrent') is False or row.get('neptunePairGateV1')=='other-route'))):
+            return 'conflict'
+        value=row['gyroBusPowerV1']
+        if type(value) is not int or not 0<=value<1<<64:
+            return 'invalid'
+    elif 'neptuneBusPowerV1' in row:
+        state=neptune_periodic_power(row,neptune_pair_gate(row),neptune_processor_path(row))
+        if state in ('invalid','conflict'):
+            return state
+        value=row['neptuneBusPowerV1']
+    else:
+        return 'unreported'
+    return value if value else 'unknown'
+
+
 class GyroAdmissionWindow:
     """Only status admissions of this writer, not sensor or drain sequence numbers."""
     limit = 65536
@@ -3978,7 +5930,7 @@ class GyroAdmissionWindow:
 
     @staticmethod
     def _locator(n,entry):
-        digest,tick,name,line,offset,size=entry
+        digest,tick,name,line,offset,size=entry[:6]
         return dict(ordinal=n,sampleTickMs=tick,member=name,line=line,byteOffset=offset,
                     byteLength=size,rawLineSha256=digest.hex())
 
@@ -4003,6 +5955,9 @@ class GyroAdmissionWindow:
                 or summary['uniqueThroughStart']<2):
             return None
         counts=collections.Counter()
+        power_counts={}
+        first={}
+        marked=False
         longest=None
         previous=None
         for n in sorted(self.index):
@@ -4014,15 +5969,40 @@ class GyroAdmissionWindow:
                     counts['ordinalGap']+=1
                 else:
                     delta=tick-self.index[previous][1]
-                    counts['under1s' if delta<1000 else '1toUnder2s' if delta<2000 else 'atLeast2s']+=1
-                    if longest is None or delta>longest['deltaMs']:
-                        longest=dict(deltaMs=delta,before=self._locator(previous,self.index[previous]),
-                                     after=self._locator(n,self.index[n]))
+                    cadence='under1s' if delta<1000 else '1toUnder2s' if delta<2000 else 'atLeast2s'
+                    counts[cadence]+=1
+                    left,right=self.index[previous],self.index[n]
+                    explicit=len(left)>6 or len(right)>6
+                    marked |= explicit
+                    a=left[6] if len(left)>6 else 'unreported'
+                    b=right[6] if len(right)>6 else 'unreported'
+                    if type(a) is int and type(b) is int:
+                        state='same' if a==b else 'different'
+                    elif not explicit:
+                        state='unreported'
+                    else:
+                        state=next(s for s in ('conflict','invalid','unknown','unreported') if s in (a,b))
+                    if cadence not in power_counts:
+                        power_counts[cadence]=collections.Counter()
+                    power_counts[cadence][state]+=1
+                    replace=longest is None or delta>longest['deltaMs']
+                    if replace or state not in first:
+                        pair=dict(deltaMs=delta,before=self._locator(previous,left),after=self._locator(n,right))
+                        if explicit:
+                            pair['busPowerV1']=dict(before=str(a),after=str(b),state=state)
+                        first.setdefault(state,pair)
+                        if replace:
+                            longest=pair
             previous=n
         result=dict(counts=dict(counts),scope='Distinct retained writer ordinals through export start. '
                     'Gap brackets are not measured as consecutive intervals. Not IMU rate or delivery.')
         if longest is not None:
             result['longestConsecutive']=longest
+        if marked:
+            result['busPowerIntervalsV1']=dict(byCadence=power_counts,first=first,
+                scope='Consecutive retained ordinals through export start, first pair per state in ordinal order. '
+                      'Each pair compares BUS generation endpoints only. Adjacent pairs share rows. '
+                      'No sleep duration, reset count, source identity, or unobserved transitions inferred.')
         return result
 
     def queue_boundary(self,summary,queue,end):
@@ -4055,6 +6035,36 @@ class GyroAdmissionWindow:
             groups[label]['ordinals']+=1
         conflict='counted-after-tick-conflict' in groups
         extra={}
+        if not conflict and 'gyroDetailDecisionV1' in queue:
+            decision=queue['gyroDetailDecisionV1']
+            if not valid_gyro_detail_decision(decision,due):
+                return dict(state='unqualified-snapshot')
+            ordinal,label=decision
+            view=extra['detailDecisionV1']=dict(ordinal=ordinal,decision=label,state='not-retained',
+                scope='Last published periodic virtual detail decision at queue observation. '
+                      'Build precedes construction. Not a setting, queue admission or delivery receipt.')
+            if ordinal in self.index:
+                view.update(state='retained',row=self._locator(ordinal,self.index[ordinal]))
+        if not conflict and 'gyroLastDetailQueuedV1' in queue:
+            queued=queue['gyroLastDetailQueuedV1']
+            decision=queue.get('gyroDetailDecisionV1')
+            if not valid_gyro_detail_queued(queued,decision,due):
+                return dict(state='unqualified-snapshot')
+            view=extra['lastDetailQueuedV1']=dict(ordinal=queued,sameDecision=queued==decision[0],
+                state='not-retained',scope='Periodic full-sample queue call returned. Row is the status '
+                    'with this ordinal, not the detail sample. No pending, drain or file delivery claim.')
+            if queued in self.index:
+                view.update(state='retained',row=self._locator(queued,self.index[queued]))
+        if not conflict and 'gyroDetailAppendV1' in queue:
+            append=queue['gyroDetailAppendV1']
+            if not valid_gyro_detail_append(append,queue.get('gyroDetailDecisionV1'),due):
+                return dict(state='unqualified-snapshot')
+            ordinal,stage=append
+            view=extra['detailAppendV1']=dict(ordinal=ordinal,result=stage,state='not-retained',
+                scope='Highest observed periodic detail append outcome. Row is the periodic status. '
+                      'Stream acceptance is not a flush or durability receipt.')
+            if ordinal in self.index:
+                view.update(state='retained',row=self._locator(ordinal,self.index[ordinal]))
         if not conflict and 'gyroLastGateOffOrdinalV1' in queue:
             off=queue['gyroLastGateOffOrdinalV1']
             if type(off) is not int or not 0<=off<=due:
@@ -4111,6 +6121,8 @@ class GyroAdmissionWindow:
             return
         digest = hashlib.sha256(raw).digest()
         entry=(digest,tick,name,line,offset,len(raw))
+        if 'gyroBusPowerV1' in row or 'neptuneBusPowerV1' in row:
+            entry+=(_gyro_bus_power(row),)
         previous = self.index.get(ordinal)
         extra=previous is not None and previous[0]!=digest
         new_variant=extra and (ordinal,digest) not in self.extra_digests
@@ -4202,10 +6214,14 @@ class CaptureNoticeWindow:
         self.disputed=set()
         self.ordinal_refs={}
         self.subsets={}
+        self.deck_drops={}
+        self.paired_loss={}
+        self.deck_drop_seen=False
         self._complete_only=None
 
     def _batch(self,row,period,name,number,offset,raw):
         ordinal=row.get('evictionBatchV1')
+        self.deck_drop_seen |= 'firstDeckSampleDropV1' in row
         limit=2**53-1
         ceiling=self.snapshot.get('evictionBatchesV1',{}).get('affected')
         if 'evictionBatchV1' not in row:
@@ -4229,6 +6245,8 @@ class CaptureNoticeWindow:
             elif ordinal in self.batches:
                 state='conflict'
                 self.disputed.add(ordinal)
+                if 'firstDeckSampleDropV1' in row:
+                    self.deck_drops[ordinal]=None
             else:
                 if ceiling is None:
                     state='noSnapshotOrdinal'
@@ -4239,7 +6257,33 @@ class CaptureNoticeWindow:
                 else:
                     state='noticeLater' if row['t']>self.tick else 'throughSnapshot'
                 self.batches[ordinal]=(digest,state,row['dropped'])
+                if 'firstDeckSampleDropV1' in row:
+                    pair=row['firstDeckSampleDropV1']
+                    slots=row.get('neptuneSlotsDroppedV1')
+                    copies=row.get('neptuneExtraCopiesDroppedV1')
+                    context=row.get('contextSlotsDroppedV1')
+                    # The ordinary sample occupies a separate slot from packed IMU offers.
+                    if (isinstance(pair,list) and len(pair)==2 and
+                            all(type(v) is int and 0<=v<2**64 for v in pair) and pair[0]<=row['t'] and
+                            type(slots) is int and 0<=slots<row['dropped'] and
+                            type(copies) is int and 0<=copies<=15*slots and
+                            type(context) is int and 0<=context<=row['dropped']-slots):
+                        self.deck_drops[ordinal]=tuple(pair)
+                    else:
+                        self.deck_drops[ordinal]=None
                 if state in ('throughSnapshot','noticeLater'):
+                    if 'neptuneSlotsDroppedV1' in row and 'neptuneExtraCopiesDroppedV1' in row:
+                        slots=row['neptuneSlotsDroppedV1']
+                        extra=row['neptuneExtraCopiesDroppedV1']
+                        context=row.get('contextSlotsDroppedV1',0)
+                        if any(type(x) is not int or not 0<=x<=limit for x in (slots,extra,context)):
+                            self.paired_loss[ordinal]='invalidNotice'
+                        elif limit in (slots,extra,context):
+                            self.paired_loss[ordinal]='saturated'
+                        elif slots+context>row['dropped'] or extra>15*slots:
+                            self.paired_loss[ordinal]='inconsistent'
+                        else:
+                            self.paired_loss[ordinal]=(slots,extra)
                     # Only a first, indexed drain contributes. Never count a
                     # repeated volume, pending slots or a later detach.
                     for field,factor in (('neptuneExtraCopiesDroppedV1',15),('contextSlotsDroppedV1',1),
@@ -4278,6 +6322,31 @@ class CaptureNoticeWindow:
             if state in ('throughSnapshot','noticeLater'):
                 self.ordinal_refs[ordinal]=ref
             self.batch_refs.setdefault(state,ref)
+
+    def deck_drop_index(self):
+        # Resolve only after reading every rotation. Never range-fill from one witness.
+        if not self.deck_drop_seen or self.batch_rows['indexLimit']:
+            return {},{}
+        counts=collections.Counter()
+        index={}
+        for ordinal,pair in self.deck_drops.items():
+            digest,state,_=self.batches[ordinal]
+            ref=self.variants[ordinal,digest]
+            if ordinal in self.disputed:
+                counts['disputed']+=1
+            elif pair is None:
+                counts['invalid']+=1
+            elif ref['tick']>self.end:
+                counts['afterStart']+=1
+            elif state not in ('throughSnapshot','noSnapshotOrdinal'):
+                counts['unverified']+=1
+            elif pair in index:
+                index[pair]=None
+            else:
+                index[pair]=dict(ref,evictionBatchV1=ordinal)
+        for ref in index.values():
+            counts['multipleBatches' if ref is None else 'unique']+=1
+        return index,dict(counts)
 
     def _ordinal_gaps(self,affected):
         # Never iterate the counter range: a single retained batch can be
@@ -4335,6 +6404,29 @@ class CaptureNoticeWindow:
                     return dict(result,state='inconsistent',conflictV1='insufficient-neptune-slots')
         return dict(result,state='partial' if unknown else 'matched' if counts['batches'] else 'noAffectedBatches',
                     uncoveredSlots=unknown)
+
+    def _paired_loss_summary(self,result,affected):
+        # Combine fields on the same physical notice only. Keep the original
+        # slot and fold coverage checks independent, even for legacy subsets.
+        marks=self.paired_loss
+        slots=result['neptuneSlotNoticesV1']['state']
+        subsets=result['drainedSubsetsV1']
+        states={slots,subsets['extraCopies']['state'],subsets['contextSlots']['state']}
+        states.update(v for v in marks.values() if isinstance(v,str))
+        for state in ('invalidNotice','saturated','inconsistent'):
+            if state in states:
+                return dict(state=state)
+        n=min(marks,key=lambda k:(-sum(marks[k]),k))
+        physical,folds=marks[n]
+        ref=self.variants[n,self.batches[n][0]]
+        total=sum(v[0] for v in marks.values())
+        extra=sum(v[1] for v in marks.values())
+        return dict(state='covered' if len(marks)==affected else 'partial',
+                    batches=len(marks),slots=total,extraCopies=extra,offers=total+extra,
+                    peak=dict(ordinal=n,slots=physical,extraCopies=folds,offers=physical+folds,notice=ref),
+                    scope='Distinct snapshot-bound notices reporting both counts. Offers are evicted '
+                          'Neptune slots plus their folds, not unique reports or device loss. '
+                          'Peak is among observed pairs; lowest ordinal breaks ties.')
 
     def _neptune_slot_summary(self):
         c=self.subsets.get('neptuneSlotsDroppedV1',{})
@@ -4476,6 +6568,8 @@ class CaptureNoticeWindow:
             contextSlots=self._subset_check('contextSlotsDroppedV1','contextEvictionsV1','drainedSlots',1),
             scope='Unique known affected batches at snapshot. Context slots are included in physical slots. '
                   'Extra copies count folded offers only. Coverage and consistency are separate for each field.')
+        if self.paired_loss:
+            result['neptunePairedLossV1']=self._paired_loss_summary(result,shape['affected'])
         return dict(result,state='partial' if counts['unreported'] or counts['saturated'] or
                     self.snapshot['drainCounterSaturated'] or len(slots)<shape['affected'] else 'allOrdinalsObserved',
                     distinctThroughSnapshot=len(slots),slotsThroughSnapshot=sum(slots))
@@ -4520,6 +6614,13 @@ class CaptureNoticeWindow:
         else:
             state='below' if through<drained else 'above' if through>drained else 'equal'
         projection={}
+        if self.deck_drop_seen:
+            _,coverage=self.deck_drop_index()
+            projection['firstDeckSampleDropV1']=dict(
+                state='index-limit' if self.batch_rows['indexLimit'] else 'indexed',
+                coverage=coverage,scope='First identifiable ordinary Deck sample per marked batch. '
+                    'Unique/multipleBatches count BUS keys, exclusions count indexed ordinals. '
+                    'Not a full eviction list or device loss.')
         if self._complete_only is not None:
             projection['completeLinesOnlyV1']=(self._complete_only.summary() if self._complete_only.rows
                                                 else dict(state='no-complete-notice'))
@@ -4530,6 +6631,30 @@ class CaptureNoticeWindow:
                     scope='Same writer. Notice tick, not eviction time. beforeSnapshot starts strictly after '
                           'export start. Equal ticks do not establish order. Physical rows may overlap across '
                           'rotations. Compare only; never add or infer missing records or device loss.')
+
+
+def valid_reset_drain(value):
+    return (isinstance(value,dict) and set(value)=={'resetsWithActive','lastResetStarted','lastResetActive'}
+            and all(type(n) is int and 0<=n<2**53 for n in value.values()))
+
+
+def reset_drain_bounds(snapshot):
+    # Starts share the queue lock. Between reset and snapshot, some or all
+    # previously active batches can finish and new batches can start.
+    reset=snapshot['queueStartupResetV1']['resets']
+    obs=snapshot['resetDrainV1']
+    started=snapshot['drainBatchesStarted']
+    prior=obs['lastResetActive']
+    if not reset:
+        return dict(state='no-reset')
+    if max(reset,started)==2**53-1:
+        return dict(state='saturated')
+    active=snapshot['activeDrainBatches']
+    new=started-obs['lastResetStarted']
+    return dict(state='observed',activeAtReset=prior,startsSinceReset=new,
+                stillActiveMin=max(0,active-new),stillActiveMax=min(active,prior),
+                scope='Batch lifetimes only at the latest startup queue reset and export snapshot. '
+                      'Not outstanding rows, file reset order, accepted writes or durable delivery.')
 
 
 def valid_queue_startup_reset(value):
@@ -4560,6 +6685,23 @@ def capture_outcome_problems(fields, *, require_failures=True):
     clear=fields.get('queueClearV1')
     failures=fields.get('drainFailuresV1')
     rows,starts=fields['rowsTakenByDrains'],fields['drainBatchesStarted']
+    # The writer acquires the packed result before sampling failure counters.
+    # A clear publishes the current skip before retiring the detached suffix.
+    append=fields.get('gyroDetailAppendV1')
+    if valid_gyro_detail_append(append,fields.get('gyroDetailDecisionV1'),fields.get('gyroStatusDueV1')):
+        stage=append[1]
+        if stage=='not-attempted':
+            if ((clear is not None and not clear['clears']) or
+                    (not fields['activeDrainBatches'] and
+                     ((failures is not None and not failures[stage]) or
+                      (clear is not None and not clear['takenRowsSkipped'])))):
+                problems.append('detail-clear-skip-conflict')
+        elif failures is not None:
+            if stage=='accepted':
+                if rows<fields['drainCounterLimit'] and sum(failures.values())>=rows:
+                    problems.append('detail-accepted-without-available-row')
+            elif not failures[stage]:
+                problems.append('detail-append-failure-not-counted')
     limit=fields['drainCounterLimit']
     if clear is not None:
         clears,skipped=clear['clears'],clear['takenRowsSkipped']
@@ -4583,16 +6725,58 @@ def capture_outcome_problems(fields, *, require_failures=True):
     return problems
 
 
+def valid_gyro_detail_decision(value,due):
+    return (type(due) is int and isinstance(value,list) and len(value)==2 and
+            type(value[0]) is int and 0<value[0]<=due<(1<<53)-1 and
+            value[1] in ('gate-off','window-closed','build'))
+
+
+def valid_gyro_detail_queued(value,decision,due):
+    return (valid_gyro_detail_decision(decision,due) and type(value) is int
+            and 0<value<=decision[0] and (value!=decision[0] or decision[1]=='build'))
+
+
+def valid_gyro_detail_append(value,decision,due):
+    # Draining may finish before the producer publishes queue return.
+    # The earlier decision, not the queue-return ordinal, bounds append.
+    return (isinstance(value,list) and len(value)==2 and
+            valid_gyro_detail_queued(value[0],decision,due) and
+            value[1] in ('accepted','no-path','stream-open-or-tail','stream-not-ready',
+                         'stream-write','stream-flush','append-threw','not-attempted'))
+
+
 def capture_drain_problems(fields):
     # Numeric types and the fixed counter limit are checked by both readers.
     limit = fields['drainCounterLimit']
     active, started = fields['activeDrainBatches'], fields['drainBatchesStarted']
     rows, evicted = fields['rowsTakenByDrains'], fields['evictionsTakenByDrains']
     problems = []
+    if 'gyroDetailDecisionV1' in fields and not valid_gyro_detail_decision(
+            fields['gyroDetailDecisionV1'],fields.get('gyroStatusDueV1')):
+        problems.append('invalid-gyro-detail-decision')
+    if 'gyroLastDetailQueuedV1' in fields and not valid_gyro_detail_queued(
+            fields['gyroLastDetailQueuedV1'],fields.get('gyroDetailDecisionV1'),fields.get('gyroStatusDueV1')):
+        problems.append('invalid-gyro-detail-queue-ordinal')
+    if 'gyroDetailAppendV1' in fields and (not rows or not valid_gyro_detail_append(
+            fields['gyroDetailAppendV1'],fields.get('gyroDetailDecisionV1'),fields.get('gyroStatusDueV1'))):
+        problems.append('invalid-gyro-detail-append')
     if 'gyroLastGateOffOrdinalV1' in fields:
         off,due=fields['gyroLastGateOffOrdinalV1'],fields.get('gyroStatusDueV1')
         if type(off) is not int or type(due) is not int or not 0<=off<=due<=limit:
             problems.append('invalid-gyro-gate-off-ordinal')
+    if 'resetDrainV1' in fields:
+        obs=fields['resetDrainV1']
+        resets=fields.get('queueStartupResetV1')
+        if not valid_reset_drain(obs) or not valid_queue_startup_reset(resets):
+            problems.append('invalid-reset-drain')
+        else:
+            total=resets['resets']
+            affected,prior,base=obs['resetsWithActive'],obs['lastResetActive'],obs['lastResetStarted']
+            if (affected>total or prior>base or base>started or (not total and base)
+                    or (affected and not base) or (prior and not affected)
+                    or (not prior and affected==total and 0<total<limit)
+                    or (total and started<limit and active>prior+started-base)):
+                problems.append('inconsistent-reset-drain')
     if 'queueStartupResetV1' in fields:
         reset=fields['queueStartupResetV1']
         if not valid_queue_startup_reset(reset):
@@ -4682,6 +6866,42 @@ def capture_drain_problems(fields):
     return problems
 
 
+def neptune_drain_tails(bins,queue):
+    # Caller must separately bind PID, birth and snapshot. Never
+    # infer a detach from adjacent file rows or count an active tail twice.
+    limit=(1<<53)-1
+    if (not isinstance(bins,list) or len(bins)!=16 or
+            any(type(v) is not int or not 0<=v<=limit for v in bins)):
+        return dict(state='invalid')
+    packing=queue.get('neptunePackingV1')
+    if not packing:
+        return dict(state='unverified')
+    slots,folds=packing['queuedSlots'],packing['foldedOffers']
+    if limit in (slots,folds,queue['drainBatchesStarted'],queue['rowsTakenByDrains']):
+        return dict(state='saturated')
+    tails=sum(bins)
+    folded=sum(i*n for i,n in enumerate(bins))
+    pending=queue.get('neptuneTailCopiesV1',0)
+    used=tails+int(pending>0)
+    known=folded+max(0,pending-1)
+    # Evicted slots cannot also be the last row of a detached batch.
+    # Include all prior eviction dispositions and the still-pending bucket.
+    if 'neptuneSlotsEvictedV1' in queue:
+        losses=queue.get('neptuneEvictedFoldsV1')
+        dropped=queue.get('neptuneExtraCopiesDroppedV1')
+        if losses is None or dropped is None:
+            return dict(state='unverified')
+        used+=queue['neptuneSlotsEvictedV1']
+        known+=sum(losses.values())+dropped
+    if (tails>min(queue['drainBatchesStarted'],queue['rowsTakenByDrains']) or
+            used>slots or known>folds or folds-known>15*(slots-used)):
+        return dict(state='inconsistent')
+    return dict(state='reported',tails=tails,offers=tails+folded,singletons=bins[0],full=bins[-1],
+                byCopies={str(i+1):v for i,v in enumerate(bins) if v},
+                scope='Process totals for last Neptune slots at nonempty drain detach only. '
+                      'Not all slots, queue completion, missed fold opportunities or file delivery.')
+
+
 def valid_neptune_tail(fields):
     # Only called after validating the process counters. The pending tail
     # and already evicted extra copies are disjoint parts of foldedOffers.
@@ -4744,10 +6964,14 @@ def capture_queue_snapshot_fields(fields):
     # omit entire groups: a missing counter is not an observed zero.
     keys=('snapshotTickMs','queuedRows','capacityRows','pendingSignal','activeDrainBatches',
           'evictionsSinceLastDrainOrReset','neptuneExtraCopiesDroppedV1','drainBatchesStarted',
-          'neptuneTailCopiesV1','sensorDetailEnabledV1','gyroStatusDueV1','gyroLastGateOffOrdinalV1','contextEvictionsV1','contextEvictionsClearedV1',
+          'neptuneTailCopiesV1','sensorDetailEnabledV1','captureRuntimeV1','gyroStatusDueV1','gyroLastGateOffOrdinalV1','gyroDetailDecisionV1','gyroLastDetailQueuedV1','gyroDetailAppendV1','contextEvictionsV1','contextEvictionsClearedV1',
           'rowsTakenByDrains','evictionsTakenByDrains','drainCounterLimit','drainCounterSaturated',
-          'queueClearV1','drainFailuresV1','neptunePackingV1','evictionBatchesV1','neptuneEvictedFoldsV1','queueStartupResetV1','neptuneSlotsEvictedV1','evictionNoticeFailuresV1')
-    return {k:fields[k] for k in keys if k in fields}
+          'queueClearV1','drainFailuresV1','neptunePackingV1','evictionBatchesV1','neptuneEvictedFoldsV1','queueStartupResetV1','resetDrainV1','neptuneSlotsEvictedV1','evictionNoticeFailuresV1')
+    result={k:fields[k] for k in keys if k in fields}
+    bins=fields.get('neptuneDrainTailsV1')
+    if bins is not None and neptune_drain_tails(bins,fields)['state']=='reported':
+        result['neptuneDrainTailsV1']=list(bins)
+    return result
 
 
 def _eviction_batch_interval(before,current):
@@ -4892,6 +7116,41 @@ def _capture_slot_balance(snapshot,key,ordinal,tick,seen,update,progress):
         split.update(comparison='later',previousOrdinal=start,elapsedMs=tick-at,delta=delta)
     split['totals']=parts
     update[source_key]=(ordinal,tick,parts.copy())
+    # Snapshot bounds only. Do not subtract bounds across exports: a pending
+    # tail may fill or leave, and an older slot may be evicted in between.
+    if current['foldedOffers']<2**53-1:
+        window['neptuneFoldBoundsV1']=_neptune_fold_bounds(snapshot,deck,extra)
+
+
+def _neptune_slot_bounds(slots,low,high,tail=0):
+    # A slot accepts 0..15 folds. Reserve the known last slot before
+    # bounding the rest. At most 14 folds fit without filling a slot.
+    available=slots-int(tail>0)
+    low-=max(0,tail-1)
+    high-=max(0,tail-1)
+    packed=int(tail>1)
+    full=int(tail==16)
+    return dict(packedSlots=dict(minimum=packed+(low+14)//15,maximum=packed+min(available,high)),
+                fullSlots=dict(minimum=full+max(0,low-14*available),maximum=full+high//15))
+
+
+def _neptune_fold_bounds(snapshot,evicted,extra):
+    def bound(slots,folds,tail=0):
+        return dict(slots=slots,folds=folds,**_neptune_slot_bounds(slots,folds,folds,tail))
+    packing=snapshot['neptunePackingV1']
+    lost=bound(evicted,extra)
+    # The four disjoint eviction groups cannot share a slot.
+    split=(*snapshot['neptuneEvictedFoldsV1'].values(),snapshot['neptuneExtraCopiesDroppedV1'])
+    lost['packedSlots']['minimum']=sum((n+14)//15 for n in split)
+    lost['fullSlots']['maximum']=sum(n//15 for n in split)
+    rest=bound(packing['queuedSlots']-evicted,packing['foldedOffers']-extra,snapshot['neptuneTailCopiesV1'])
+    result=dict(evicted=lost,notEvicted=rest,
+                scope='Process snapshot, conservative inclusive bounds. Packed is at least two offers, '
+                      'full is exactly sixteen. Full is a subset of packed. Non-evicted includes cleared, '
+                      'reset, pending and drained slots; not retention, a blocked fold or device frequency.')
+    for field in ('packedSlots','fullSlots'):
+        result[field]={k:lost[field][k]+rest[field][k] for k in ('minimum','maximum')}
+    return result
 
 
 def _settled_notice_progress(snapshot,key,ordinal,tick,seen,update,progress):
@@ -4998,6 +7257,12 @@ def _rotation_progress(snapshot,ordinal,writer,seen):
     if r.get('saturatedFields') or (old and old[2] is None):
         return dict(comparison='saturated',delta=None),{key:(ordinal,tick,None,None,None)}
     update={key:(ordinal,tick,totals,failed,witness)}
+    # A separate, ordinal-bound watermark: never compare a stale pair
+    # across an archive where start evidence was absent or inconsistent.
+    starts=snapshot.get('rotationStartsV1')
+    start_key=(*writer,'capture-rotation-starts')
+    if starts and starts.get('state')=='reported':
+        update[start_key]=(ordinal,tuple(starts['ticks']))
     if not old:
         return dict(comparison='initial',delta=None),update
     prior,at,before,was_failed,previous=old
@@ -5018,10 +7283,128 @@ def _rotation_progress(snapshot,ordinal,writer,seen):
                'historical-failure-only' if previous else 'no-failure')
     if conflict:
         return dict(comparison='witness-conflict',delta=None),{}
+    extra={}
+    if starts and starts.get('state') in ('invalid','inconsistent','unverified'):
+        extra['startWindowV1']=dict(state=starts['state'])
+    elif start_key in update:
+        ticks=update[start_key][1]
+        # Slice by the replacement delta, not tick comparison. Successes
+        # can share a millisecond with each other or the earlier snapshot.
+        kept=min(len(ticks),replacements)
+        split=len(ticks)-kept
+        carried,new=ticks[:split],ticks[split:]
+        baseline=seen.get(start_key)
+        prior_ticks=baseline[1] if baseline and baseline[0]==prior else ()
+        if ((new and new[0]<at) or (carried and carried[-1]>at) or
+                (prior_ticks and not replacements and ticks!=prior_ticks) or
+                (prior_ticks and carried and carried!=prior_ticks[-len(carried):])):
+            extra['startWindowV1']=dict(state='inconsistent')
+            update.pop(start_key)
+        else:
+            extra['startWindowV1']=dict(state='reported',newTicks=list(new),
+                untimedReplacements=replacements-kept,
+                scope='Counted replacements since previous writer snapshot. Only retained new starts; '
+                      'not file contents, completed write times or sample loss.')
     return dict(comparison='later',previousOrdinal=prior,elapsedMs=tick-at,delta=delta,
-                additionalFailures=failures,transition=state,
+                additionalFailures=failures,additionalReplacements=replacements,transition=state,**extra,
                 scope='Rotation attempts only. Latest error is not a cause for all failures. '
                       'Success does not prove file retention or device recovery.'),update
+
+
+def _deck_fault_history(snapshot,ordinal,writer,seen,view,update):
+    # Compare only immutable witness data. Export-relative labels, file
+    # retention and latest reset order can change without another failure.
+    history={}
+    clear_key=(*writer,'deck-fault-clear')
+    previous_cut=seen.get(clear_key)
+    boundary=snapshot.get('deckClearBoundaryV1',{})
+    cut=previous_cut
+    inconsistent=False
+    if boundary.get('observationState')=='reported':
+        current=(boundary['startTickMs'],boundary['failureObservationsAtClear'])
+        inconsistent=bool(previous_cut and (current[0]<previous_cut[0] or current[1]<previous_cut[1]))
+        if inconsistent:
+            history['clearState']='counter-regression'
+        elif view['comparison']=='later':
+            # Clear and snapshot share the writer lock; equal ticks do not order them.
+            at=snapshot['snapshotTickMs']-view['elapsedMs']
+            before=snapshot['failureObservations']-view['additionalObservations']
+            inconsistent=((current[0]<at and current[1]>before) or
+                          (current[0]>at and current[1]<before))
+            if inconsistent:
+                history['clearState']='snapshot-conflict'
+        if not inconsistent:
+            cut=update[clear_key]=current
+    for kind,field in (('append','lastDeckAppendFailureV1'),('rotation','lastRotationDeckSampleV1')):
+        row=snapshot.get(field)
+        if not row:
+            continue
+        progress=view if kind=='append' else view.get('rotationProgressV1',{})
+        comparison=progress.get('comparison')
+        cell=history[kind]=dict(state='unverified')
+        if row.get('state')!='reported' or comparison not in ('initial','later'):
+            continue
+        key=(*writer,'deck-fault',kind)
+        prior=seen.get(key)
+        tick=row['tickMs' if kind=='append' else 'failureTickMs']
+        identity=(row['stage'],tick,row['sampleTick'],row['busTick'])
+        n=row.get('observationOrdinal')
+        if row.get('ordinalState') in ('invalid','saturated'):
+            cell['state']='invalid-ordinal' if row['ordinalState']=='invalid' else 'saturated'
+            continue
+        if kind=='append' and (cut or inconsistent):
+            if inconsistent:
+                cell['state']='unverified-clear'
+                continue
+            if tick<cut[0] or (n is not None and n<=cut[1]):
+                cell['state']='before-clear' if tick<=cut[0] else 'clear-order-conflict'
+                continue
+            if n is None and tick==cut[0]:
+                cell['state']='clear-order-unknown'
+                continue
+        # The adjacent identity can be legacy. Keep the last verified
+        # ordinal separately so a gap cannot erase or rebind its identity.
+        watermark=(*writer,'deck-append-watermark')
+        known=seen.get(watermark)
+        if known and kind=='append' and n is not None:
+            if n<known[0] or (n==known[0] and identity!=known[1]):
+                cell['state']='witness-conflict'
+                continue
+        if comparison=='initial':
+            cell['state']='initial'
+        else:
+            cell['previousOrdinal']=progress['previousOrdinal']
+            same=prior and prior[0]==progress['previousOrdinal'] and prior[2]==identity
+            if kind=='rotation':
+                added=progress['additionalFailures']
+                state='new-witness' if added else 'historical'
+                if not added and prior and prior[0]==progress['previousOrdinal'] and not same:
+                    state='witness-conflict'
+            else:
+                before=snapshot['failureObservations']-progress['additionalObservations']
+                at=snapshot['snapshotTickMs']-progress['elapsedMs']
+                advanced=progress['delta'][row['stage']]
+                if n is not None:
+                    state='new-witness' if n>before else 'historical'
+                    if ((n>before and (tick<at or not advanced)) or (n<=before and tick>at)
+                            or (n<=before and prior and prior[0]==progress['previousOrdinal'] and
+                                (not same or prior[1] not in (None,n)))):
+                        state='witness-conflict'
+                elif not advanced or tick<at:
+                    state='historical' if tick<=at and (not prior or prior[0]!=progress['previousOrdinal'] or same) else 'witness-conflict'
+                elif tick>at:
+                    state='new-witness'
+                else:
+                    state='unknown-tie'
+            cell['state']=state
+        if cell['state']!='witness-conflict':
+            update[key]=(ordinal,n,identity)
+            if kind=='append' and n is not None:
+                update[watermark]=(n,identity)
+    if history:
+        history['scope']=('Latest Deck witnesses, not counts of Deck incidents. Historical means already '
+                          'within the previous counter cut. Rotation and append may share an attempt.')
+        view['deckFaultHistoryV1']=history
 
 
 def capture_io_progress(snapshot,ordinal,writer,seen):
@@ -5071,6 +7454,7 @@ def capture_io_progress(snapshot,ordinal,writer,seen):
     if 'rotation' in snapshot:
         view['rotationProgressV1'],rotation_update=_rotation_progress(snapshot,ordinal,writer,seen)
         update.update(rotation_update)
+    _deck_fault_history(snapshot,ordinal,writer,seen,view,update)
     return view,update
 
 
@@ -5090,13 +7474,222 @@ def gyro_gate_observation(previous,due,off):
                 'previously-counted' if off<=prior else 'higher-than-previous-due')
 
 
-def capture_queue_progress(snapshot, ordinal, writer, seen):
+def _reset_drain_interval(previous,current):
+    # Both endpoints are queue-lock observations. Starts serialize with resets;
+    # retirement can occur at any time. The same batch can span multiple resets.
+    old_resets,old_hits,old_base,old_at,old_started,old_active=previous
+    resets,hits,base,at,started,active=current
+    count,affected,new=resets-old_resets,hits-old_hits,started-old_started
+    if min(count,affected,new)<0:
+        return dict(comparison='counter-regression')
+    if active>old_active+new:
+        return dict(comparison='active-without-start')
+    if not count:
+        if (hits,base,at)!=(old_hits,old_base,old_at):
+            return dict(comparison='changed-without-reset')
+    else:
+        available=base-old_started
+        if (affected>count or available<0 or at>old_active+available or
+                (at and not affected) or (not at and affected==count) or
+                (affected and not old_active+available) or
+                (affected<count and at>available)):
+            return dict(comparison='inconsistent-reset-bound')
+    # Any reset that saw no active batch cuts all continuity with the old
+    # snapshot, even if the last reset saw newly started batches.
+    maximum=0 if affected<count else min(old_active,active)
+    if count:
+        maximum=min(maximum,at)
+    minimum=max(0,active-new)
+    if minimum>maximum:
+        return dict(comparison='inconsistent-retirement-bound')
+    return dict(comparison='later',delta=dict(resets=count,resetsWithActive=affected,
+                batchesStarted=new,batchesRetired=old_active+new-active),
+                priorStillActiveMin=minimum,priorStillActiveMax=maximum)
+
+
+def _reset_drain_progress(snapshot,key,ordinal,tick,seen,update,progress):
+    group=(*key,'resetDrainV1')
+    previous=seen.get(group)
+    obs=snapshot['resetDrainV1']
+    current=(snapshot['queueStartupResetV1']['resets'],obs['resetsWithActive'],
+             obs['lastResetStarted'],obs['lastResetActive'],snapshot['drainBatchesStarted'],
+             snapshot['activeDrainBatches'])
+    parent=progress['queueStartupResetV1']['comparison']
+    if parent not in ('initial','later') or progress['comparison']=='saturated':
+        window=dict(comparison='saturated' if progress['comparison']=='saturated' else parent)
+    elif previous is None:
+        window=dict(comparison='initial')
+    else:
+        start,at,baseline=previous
+        window=_reset_drain_interval(baseline,current)
+        window.update(previousOrdinal=start,elapsedMs=tick-at)
+    if window['comparison'] in ('initial','later'):
+        update[group]=(ordinal,tick,current)
+    window.setdefault('delta',None)
+    window['scope']=('Same writer, last accepted reset/drain pair. Bounds refer to batches active at the '
+                     'previous snapshot. Retired is not a count of successful writes or completed rows.')
+    progress['resetDrainIntervalV1']=window
+
+
+def _queue_file_interval(pair,key,ordinal,seen,update,progress):
+    if pair.get('state') not in ('same-reset','later-queue-reset','queue-only','no-resets'):
+        return
+    marker=(*key,'queueFileResetV1')
+    prev=seen.get(marker)
+    view=progress['queueFileResetIntervalV1']=dict(comparison='initial',delta=None,
+        scope='Same writer, IO-to-IO and queue-to-queue separately. A queue lead is not a lost reset.')
+    current=(pair['ioTick'],pair['queueTick'],pair['queueResets'],pair['fileAttempts'],
+             pair['fileFailures'],pair.get('fileQueueOrdinal',0),pair.get('lastFileOk'))
+    if prev:
+        prior,(at,cut,queues,attempts,failed,linked,ok)=prev
+        view['previousOrdinal']=prior
+        io_tick,queue_tick,q,n,f,k,last_ok=current
+        if io_tick<=at or queue_tick<=cut:
+            view['comparison']='clock-not-advancing'
+            return
+        if q<queues or n<attempts or f<failed or k<linked:
+            view['comparison']='counter-regression'
+            return
+        if ((n==attempts and (k!=linked or last_ok!=ok or f!=failed)) or
+                (n>attempts and (k==linked or f-failed>n-attempts or
+                 (last_ok and f-failed==n-attempts) or (not last_ok and f==failed)))):
+            view['comparison']='inconsistent-file-outcome'
+            return
+        view.update(comparison='later',ioGapMs=io_tick-at,queueGapMs=queue_tick-cut,
+                    delta=dict(queueResets=q-queues,fileAttempts=n-attempts,fileFailures=f-failed))
+    update[marker]=(ordinal,current)
+
+
+def _detail_progress(snapshot,key,ordinal,tick,seen,update):
+    # Three independently published high-water marks. A queue or append
+    # can catch up without a new admission. Never subtract their ordinals.
+    result={}
+    for label,field in (('decision','gyroDetailDecisionV1'),('queued','gyroLastDetailQueuedV1'),
+                        ('append','gyroDetailAppendV1')):
+        if field not in snapshot:
+            continue
+        value=snapshot[field]
+        n,outcome=(value,None) if label=='queued' else value
+        marker=(*key,field)
+        prior=seen.get(marker)
+        cell=result[label]=dict(comparison='initial',admission=n)
+        if outcome is not None:
+            cell['outcome']=outcome
+        if prior is not None:
+            prev,at,old,old_outcome=prior
+            cell.update(previousOrdinal=prev,previousAdmission=old,elapsedMs=tick-at)
+            if old_outcome is not None:
+                cell['previousOutcome']=old_outcome
+            if n<old:
+                cell['comparison']='ordinal-regression'
+                continue
+            if n==old and outcome!=old_outcome:
+                cell['comparison']='changed-outcome'
+                continue
+            cell['comparison']='advanced' if n>old else 'unchanged'
+        update[marker]=ordinal,tick,n,outcome
+    return result
+
+
+def _drain_tail_interval(before,after,progress,left,right):
+    # Caller verified the same PID and birth and increasing export order.
+    packing=progress.get('neptunePackingV1',{})
+    if (progress.get('comparison')!='later' or packing.get('comparison')!='later' or
+            any('neptuneTailCopiesV1' not in q for q in (before,after)) or
+            any(v.get('state')!='reported' for v in (left,right))):
+        return None
+    bins={str(n):right['byCopies'].get(str(n),0)-left['byCopies'].get(str(n),0)
+          for n in range(1,17)}
+    if min(bins.values())<0:
+        return dict(comparison='counter-regression')
+    tails=sum(bins.values())
+    offers=sum(int(k)*v for k,v in bins.items())
+    if tails>min(progress['delta']['drainBatchesStarted'],progress['delta']['rowsTakenByDrains']):
+        return dict(comparison='inconsistent')
+    if tails:
+        slots=packing['delta']['queuedSlots']
+        prior=before['neptuneTailCopiesV1']
+        current=after['neptuneTailCopiesV1']
+        bounds=packing['foldOriginsV1']
+        # At most one newly detached tail may predate the first snapshot.
+        # A final resident slot after a drain must itself be a new slot.
+        def fits(carried):
+            count=tails-int(bool(carried))+int(bool(current))
+            folds=offers-tails-max(0,carried-1)+max(0,current-1)
+            low,high=bounds['newSlotsMin'],bounds['newSlotsMax']
+            if carried:
+                if not prior or not bounds['priorTailMin']<=carried-prior<=bounds['priorTailMax']:
+                    return False
+                low=high=packing['delta']['foldedOffers']-(carried-prior)
+            return count<=slots and folds<=high and folds+15*(slots-count)>=low
+        if not fits(0) and not any(fits(int(k)) for k,v in bins.items() if v):
+            return dict(comparison='inconsistent')
+    return dict(comparison='later',elapsedMs=progress['elapsedMs'],tails=tails,offers=offers,
+                byCopies={k:v for k,v in bins.items() if v},
+                scope='Only final Neptune slots of batches detached between queue snapshots. '
+                      'Offers include prior tail copies, not new offers, file writes or device samples.')
+
+
+def _single_row_bounds(starts,rows,notice_limit,capacity):
+    # A zero-row start requires at least one transferred eviction. For N
+    # nonempty batches, each non-singleton absorbs 1..capacity-1 extra rows.
+    low=max(starts-notice_limit,(rows+capacity-1)//capacity)
+    high=min(starts,rows)
+    if low>high:
+        return dict(state='inconsistent')
+    multi=0 if capacity==1 else (rows-high+capacity-2)//(capacity-1)
+    return dict(state='bounded',minimum=max(0,2*low-rows),maximum=high-multi)
+
+
+def _drain_row_mix(before,snapshot,progress):
+    prior=progress['previousOrdinal']
+    def aligned(group):
+        return (group.get('comparison')=='later' and group.get('previousOrdinal')==prior
+                and group.get('elapsedMs')==progress['elapsedMs'])
+    delta=progress['delta']
+    starts,rows=delta['drainBatchesStarted'],delta['rowsTakenByDrains']
+    batches=progress.get('evictionBatchesV1',{})
+    affected=aligned(batches)
+    limit=batches['delta']['affected'] if affected else delta['evictionsTakenByDrains']
+    result=_single_row_bounds(starts,rows,limit,snapshot['capacityRows'])
+    result.update(noticeBoundSource='affected-batches' if affected else 'evicted-slots',
+                  rowsTaken=rows,scope='Bounds on starts taking one physical row, including any '
+                  'notice. Not one offer, file write, device sample or completion.')
+    balance=progress.get('slotBalanceV1',{})
+    sources=balance.get('evictionSourcesV1',{})
+    if result['state']!='bounded' or not all(aligned(g) for g in (balance,sources,
+            progress.get('neptunePackingV1',{}),progress.get('queueClearV1',{}),
+            progress.get('queueStartupResetV1',{}))):
+        return result
+    # Unclassified prior slots could drain; current slots and evictions
+    # cannot. Count a known tail only once, even with multiple packed offers.
+    def available(deck):
+        key='neptuneSlots' if deck else 'otherSlots'
+        def known(q,kind):
+            tail=q.get('neptuneTailCopiesV1')
+            return int(q['queuedRows']>0 and tail is not None and bool(tail)==kind)
+        return (before['queuedRows']-known(before,not deck)+balance['delta'][key]
+                -sources['delta'][key]-known(snapshot,deck))
+    deck,other=available(True),available(False)
+    if min(deck,other)<0 or deck+other<rows:
+        result['neptuneV1']=dict(state='inconsistent')
+    else:
+        result['neptuneV1']=dict(state='bounded',minimum=max(0,result['minimum']-other),
+            maximum=min(result['maximum'],deck),rowsMin=max(0,rows-other),rowsMax=min(rows,deck),
+            scope='Neptune capture slots only; assumes no pending eviction counter wrap. '
+                  'Other slots can include Deck diagnostics.')
+    return result
+
+
+def capture_queue_progress(snapshot, ordinal, writer, seen, *, gates=None):
     # Inputs have passed the caller's writer, operation, tick and counter checks.
     # Shared drain transfers are neither Neptune offers nor delivered rows.
     key = (*writer, 'capture-queue')
     tick = snapshot['snapshotTickMs']
     totals = {k:snapshot[k] for k in ('drainBatchesStarted','rowsTakenByDrains','evictionsTakenByDrains')}
     progress = dict(comparison='initial', ordinal=ordinal, delta=None)
+    if 'resetDrainV1' in snapshot:
+        progress['resetDrainBoundsV1']=reset_drain_bounds(snapshot)
     old = seen.get(key)
     # Saturating native totals never reset within a writer lifetime. An
     # out-of-order packet must not poison the newest accepted watermark.
@@ -5111,11 +7704,34 @@ def capture_queue_progress(snapshot, ordinal, writer, seen):
         if any(totals[k] < before[k] for k in totals):
             progress['comparison'] = 'counter-regression'
         else:
-            progress.update(comparison='later', previousOrdinal=prior, elapsedMs=tick-at,
-                            delta={k:v-before[k] for k,v in totals.items()})
+            delta={k:v-before[k] for k,v in totals.items()}
+            batches=delta['drainBatchesStarted']
+            rows,evictions=delta['rowsTakenByDrains'],delta['evictionsTakenByDrains']
+            # Batch.start records all three under the same queue lock. A
+            # notice-only batch is legal, but a start with no transfer isn't.
+            # Lifetime slack must not hide an impossible interval.
+            if (rows>batches*snapshot['capacityRows'] or (not batches and evictions)
+                    or batches>rows+evictions):
+                progress['comparison']='inconsistent-drain-bound'
+            elif snapshot['activeDrainBatches']>before['activeDrainBatches']+batches:
+                progress['comparison']='active-without-start'
+            else:
+                progress.update(comparison='later',previousOrdinal=prior,elapsedMs=tick-at,delta=delta)
+                # Unlike starts, active is a gauge. Its decrease need not
+                # coincide with a new detach or a successful file write.
+                previous,current=before['activeDrainBatches'],snapshot['activeDrainBatches']
+                progress['drainRetirementV1']=dict(previousOrdinal=prior,elapsedMs=tick-at,
+                    previousActive=previous,currentActive=current,batchesStarted=batches,
+                    batchesRetired=previous+batches-current,
+                    scope='Between queue snapshots, including previously active batches. '
+                          'Not successful writes, delivered rows or reset attribution.')
     update = {}
     if progress['comparison'] in ('initial','later','saturated'):
-        update[key] = (ordinal,tick,None if progress['comparison']=='saturated' else totals)
+        update[key] = (ordinal,tick,None if progress['comparison']=='saturated' else
+                       dict(totals,activeDrainBatches=snapshot['activeDrainBatches'],
+                            queuedRows=snapshot['queuedRows'],neptuneTailCopiesV1=snapshot.get('neptuneTailCopiesV1')))
+    if update and progress['comparison']!='saturated' and gates:
+        _queue_file_interval(gates.get('queueFileResetV1',{}),key,ordinal,seen,update,progress)
     # Optional group counters have independent saturation and can lag drain
     # start (a detached batch may finish after the next export). Never merge
     # their deltas with device input, eviction counts or stream failures.
@@ -5165,6 +7781,11 @@ def capture_queue_progress(snapshot, ordinal, writer, seen):
                             window['comparison'] = 'inconsistent-tail-bound'
                             continue
                         window['foldOriginsV1'] = origins
+                        # When no slot was pushed even a newly full tail is old.
+                        slots = delta['queuedSlots']
+                        tail = (snapshot.get('neptuneTailCopiesV1') or 0) if slots else 0
+                        window['newSlotBoundsV1'] = _neptune_slot_bounds(
+                            slots,origins['newSlotsMin'],origins['newSlotsMax'],tail)
                     window.update(comparison='later',previousOrdinal=start,elapsedMs=tick-start_tick,
                                   delta=delta)
             if window['comparison'] in ('initial','later'):
@@ -5172,6 +7793,11 @@ def capture_queue_progress(snapshot, ordinal, writer, seen):
                 if group == 'neptunePackingV1':
                     tail = snapshot.get('neptuneTailCopiesV1') if snapshot['queuedRows'] and values['queuedSlots'] else 0
                     update[group_key] += (tail,_neptune_tail_context(snapshot))
+        if ('gyroDetailDecisionV1' in snapshot and progress['comparison']!='saturated'
+                and progress['gyroStatusDueV1']['comparison'] in ('initial','later')):
+            progress['detailProgressV1']=_detail_progress(snapshot,key,ordinal,tick,seen,update)
+        if 'resetDrainV1' in snapshot:
+            _reset_drain_progress(snapshot,key,ordinal,tick,seen,update,progress)
         if ('gyroLastGateOffOrdinalV1' in snapshot and
                 progress['gyroStatusDueV1']['comparison'] in ('initial','later','saturated')):
             marker=(*key,'gyroGateObservationV1')
@@ -5215,6 +7841,14 @@ def capture_queue_progress(snapshot, ordinal, writer, seen):
         _capture_slot_balance(snapshot,key,ordinal,tick,seen,update,progress)
     if update and 'neptuneEvictedFoldsV1' in snapshot:
         _evicted_fold_progress(snapshot,key,ordinal,tick,seen,update,progress)
+    # Keep the independent fold-transfer verdict above, including conflicts.
+    if update:
+        # Individually plausible packing counters can still claim more new
+        # Neptune slots than physical pushes. Do not publish their bounds or
+        # advance the packing watermark through that contradiction.
+        if progress.get('slotBalanceV1',{}).get('comparison')=='inconsistent-slot-balance':
+            progress['neptunePackingV1']=dict(comparison='inconsistent-slot-balance',delta=None)
+            update.pop((*key,'neptunePackingV1'),None)
     if update and 'evictionBatchesV1' in snapshot:
         group_key=(*key,'evictionBatchesV1')
         previous=seen.get(group_key)
@@ -5251,6 +7885,24 @@ def capture_queue_progress(snapshot, ordinal, writer, seen):
                'Previously evicted configuration slots removed by clear, a subset of queuedEvictionsRemoved. '
                'Not rows still queued at clear, drain transfers or device loss.',
                progress['queueClearV1']['comparison'])
+    # Both parent counters must refer to the exact previous observation.
+    # Never bridge a missing histogram using a shorter packing interval.
+    if update and 'neptuneDrainTailsV1' in snapshot and 'neptuneTailCopiesV1' in snapshot:
+        packing=progress.get('neptunePackingV1',{})
+        group_key=(*key,'neptuneDrainTailsV1')
+        previous=seen.get(group_key)
+        right=neptune_drain_tails(snapshot['neptuneDrainTailsV1'],snapshot)
+        if right['state']=='reported' and packing.get('comparison') in ('initial','later'):
+            interval=None
+            if (previous and previous[0]==progress.get('previousOrdinal')==packing.get('previousOrdinal')
+                    and progress.get('elapsedMs')==packing.get('elapsedMs')):
+                interval=_drain_tail_interval(previous[1],snapshot,progress,previous[2],right)
+                if interval:
+                    progress['neptuneDrainIntervalV1']=dict(interval,previousOrdinal=previous[0])
+            if not interval or interval['comparison']=='later':
+                update[group_key]=(ordinal,dict(neptuneTailCopiesV1=snapshot['neptuneTailCopiesV1']),right)
+    if progress['comparison']=='later':
+        progress['drainSingleRowV1']=_drain_row_mix(before,snapshot,progress)
     return progress, update
 
 
@@ -6461,14 +9113,158 @@ def _windows_pair_notice(row):
     return reason,'consistent' if first==reason else 'conflict'
 
 
+def _capture_period(tick,owner,end):
+    return ('unbound' if owner!='export-writer' or end is None else
+            'invalid-or-missing' if type(tick) is not int or not 0<=tick<1<<64 else
+            'before' if tick<end else 'after' if tick>end else 'tied')
+
+
+BUS_RATE_EVENTS=('input-capture-bus-rate-sample','input-capture-bus-rate','input-capture-bus-rate-boundary')
+
+
+def bus_reference_state(row):
+    if 'busRefV1' not in row:
+        return 'unreported'
+    ref=row['busRefV1']
+    if type(ref) is not int or ref not in (1,2):
+        return 'invalid'
+    return 'refresh' if ref==1 else 'owner-stored'
+
+
+def bus_low_tick_state(row):
+    # Check only the low-count bit, never the wall-time rate or device model.
+    if 'lowTickThreshold' not in row:
+        return 'unreported'
+    threshold,ticks,flags=(row.get(k) for k in ('lowTickThreshold','tickCount','rateFlags'))
+    if (type(threshold) is not int or threshold not in (105,225) or
+            type(ticks) is not int or not 0<=ticks<1<<63):
+        return 'invalid'
+    if 'busRateSampleScope' in row:
+        version=row['busRateSampleScope']
+        if row.get('event')!=BUS_RATE_EVENTS[0] or type(version) is not int or not 1<=version<=5:
+            return 'invalid'
+        if version>=2:
+            projection=bus_rate_sample_derived_projection(row)
+            if not projection or projection['state']!='restored':
+                return 'invalid'
+            flags=projection['fields'].get('rateFlags',flags)
+    if type(flags) is not int or not 0<=flags<=7:
+        return 'invalid'
+    agrees=bool(flags&2)==(0<ticks<threshold)
+    return str(threshold)+('-consistent' if agrees else '-conflict')
+
+
+def native_bus_rate_scope_supported(row, is_sample):
+    if 'busRateSampleScope' not in row:
+        return row.get('dispatch') == 'direct-timer-callback'
+    if not is_sample or type(row['busRateSampleScope']) is not int or row['busRateSampleScope'] not in (1, 2, 3, 4, 5):
+        return False
+    return all(key not in row or type(row[key]) is type(value) and row[key] == value for key, value in (
+        ('dispatch', 'direct-timer-callback'), ('highRateThresholdMultiplier', 2)))
+
+
+def bus_window_projection(row):
+    # Shared shape checks before interpreting a BUS interruption. Neither
+    # writer/lane admission nor the later transition-state checks belong here.
+    def uint(value, maximum=(1 << 64) - 1):
+        return type(value) is int and 0 <= value <= maximum
+
+    is_sample=row.get('event')==BUS_RATE_EVENTS[0]
+    is_boundary=row.get('event')==BUS_RATE_EVENTS[2]
+    flags = row.get('rateFlags')
+    required = ('tickCount', 'busySkips', 'windowMs', 'expectedPublishHz')
+    version = row.get('busRateSampleScope') if is_sample else None
+    zero_flags = type(version) is int and version == 5
+    omitted = (() if type(version) is not int else ('busySkips', 'expectedPublishHz') if version in (4, 5)
+               else ('busySkips',) if version == 3 else ())
+    if (not zero_flags and not uint(flags, 7)) or not all(uint(row.get(key)) for key in required if key not in omitted):
+        return 'missing-or-invalid-window-fields', None, None
+    if not native_bus_rate_scope_supported(row, is_sample) or not row['windowMs']:
+        return 'unsupported-window-scope', None, None
+    if type(version) is int and version in (2, 3, 4, 5):
+        projection = bus_rate_sample_derived_projection(row)
+        if projection is None or projection['state'] != 'restored':
+            return 'unsupported-window-scope', None, None
+        row = {**row, **projection['fields']}
+        flags = row['rateFlags']
+    if not row['expectedPublishHz']:
+        return 'unsupported-window-scope', None, None
+    if (row.get('excessiveCallbackRate') is not bool(flags & 4) or bool(row['busySkips']) != bool(flags & 1)
+            or (flags & 2 and not row['tickCount'])):
+        return 'inconsistent-rate-flags', None, None
+    reason = row.get('windowInterruption')
+    previous_reason = row.get('previousWindowInterruption')
+    if 'previousWindowInterruption' in row and (not is_boundary or previous_reason == reason or
+            previous_reason not in ('power-context-changed', 'window-too-long')):
+        return 'invalid-previous-window-interruption', None, None
+    if is_boundary or 'windowInterruption' in row:
+        if ((not is_boundary and not is_sample) or reason not in ('power-context-changed', 'window-too-long')
+                or (reason == 'window-too-long' and row['windowMs'] <= 2000)):
+            return 'invalid-window-interruption', None, None
+        if is_boundary:
+            start, end = row.get('startReadyPowerGeneration'), row.get('endReadyPowerGeneration')
+            if (not uint(start) or not uint(end) or not uint(row.get('previousRateFlags'), 7)
+                    or 'state' in row or (reason == 'power-context-changed' and start and start == end)
+                    or (reason == 'window-too-long' and (not start or start != end))):
+                return 'invalid-window-interruption', None, None
+    elif row.get('powerLifecycle') in ('suspending', 'suspended', 'resuming'):
+        reason = 'legacy-power-not-ready'
+    elif row['windowMs'] > 2000:
+        reason = 'legacy-window-too-long'
+    return None, row, reason
+
+
+def observe_bus_interruption(group,row,locate):
+    # Only the explicit current marker. A previous reason, a long span or a
+    # low tick bit alone cannot establish the current interruption reason.
+    if 'windowInterruption' not in row:
+        if row.get('event')==BUS_RATE_EVENTS[2]:
+            reason='missing-current'
+        elif 'previousWindowInterruption' in row:
+            reason='orphan-previous'
+        else:
+            return
+    else:
+        error,_,reason=bus_window_projection(row)
+        if error:
+            reason='invalid'
+    view=group.setdefault('interruptionEvidenceV1',dict(counts={},first={}))
+    counts=view['counts']
+    counts[reason]=counts.get(reason,0)+1
+    if reason not in view['first']:
+        view['first'][reason]=locate()
+    else:
+        # A continuing interruption can span multiple detail samples while
+        # only the first boundary is resident. Last is physical, not causal.
+        view.setdefault('last',{})[reason]=locate()
+
+
+def observe_bus_after_start(group,delta,locate):
+    # Only for a writer-bound 'after' record. Preserve the first scanned
+    # witness for equal ticks, without assuming scan order is clock order.
+    bounds=group.get('afterStartRangeV1')
+    if bounds is None:
+        first=dict(locate(),deltaMs=delta)
+        group['afterStartRangeV1']=dict(min=first,max=first)
+    elif delta<bounds['min']['deltaMs']:
+        bounds['min']=dict(locate(),deltaMs=delta)
+    elif delta>bounds['max']['deltaMs']:
+        bounds['max']=dict(locate(),deltaMs=delta)
+
+
+def bus_rate_period(row,owner,end):
+    period=_capture_period(row.get('busRateTickV1'),owner,end)
+    if period=='invalid-or-missing':
+        return 'invalid' if 'busRateTickV1' in row else 'unreported'
+    return period
+
+
 def capture_volume_key(row,owner,end):
     kind=row.get('kind')
     if not isinstance(kind,str) or kind not in _CAPTURE_VOLUME_KINDS:
         kind='other'
     tick=row.get('t')
-    relation=('unbound' if owner!='export-writer' or end is None else
-              'invalid-or-missing' if type(tick) is not int or not 0<=tick<1<<64 else
-              'before' if tick<end else 'after' if tick>end else 'tied')
+    relation=_capture_period(tick,owner,end)
     if kind=='controller-family-imu':
         identity=_capture_imu_identity(row)
         # Keep multiplicity in the bounded grouping key so that prefix
@@ -6958,6 +9754,408 @@ MSI_COST_RECORD_MAX = 16 * 1024
 MSI_COST_BOUNDARY_FIELDS = ('queueSnapshotAtomic', 'controllerWrites', 'pipeWrites')
 
 
+MSI_COST_DEFERRED_ROOT_IDENTITY = ('hostInstanceId', 'epoch', 'powerGeneration')
+
+
+def msi_cost_deferred_window_identity(row):
+    """Read a same-row identity projection without changing its source row."""
+    deferred = row.get('msiCostWindowDeferred')
+    if not isinstance(deferred, dict) or type(deferred.get('version')) is not int or deferred['version'] not in (3, 4):
+        return None
+    if any(key in deferred for key in MSI_COST_DEFERRED_ROOT_IDENTITY):
+        return {'state': 'mixed-inline-identity', 'reported': None}
+    if (deferred.get('logBudgetPolicy') != MSI_COST_BUDGET_POLICY or
+            type(deferred.get('recordMaxBytes')) is not int or deferred['recordMaxBytes'] != MSI_COST_RECORD_MAX or
+            'kind' in row or 'event' in row or not isinstance(row.get('hostInstanceId'), str) or
+            any(type(row.get(key)) is not int or not 0 <= row[key] < 1 << 64 for key in MSI_COST_DEFERRED_ROOT_IDENTITY[1:]) or
+            'runId' not in deferred or (deferred['runId'] is not None and not isinstance(deferred['runId'], str)) or
+            row.get('runId') != (deferred['runId'] if deferred['runId'] is not None else '')):
+        return {'state': 'invalid-window-identity', 'reported': None}
+    return {'state': 'reported-same-row-identity', 'reported': {key: row[key] for key in MSI_COST_DEFERRED_ROOT_IDENTITY}}
+
+
+def msi_pad_cost_payload(row):
+    # Count physical windows, never infer a producer decision from a null
+    # legacy field, nor treat a retained summary as a complete snapshot.
+    record = row.get('steamDeckPadSubmissions')
+    selection = row.get('padSelectionV1', 'legacy')
+    if 'padSelectionV1' in row and selection not in ('captured','gate-off','other-persona','no-persona','unknown'):
+        return 'invalid-selection'
+    if 'padSelectionV1' in row:
+        if (type(row.get('writerPid')) is not int or not 0 < row['writerPid'] < 2**32 or
+                type(row.get('t')) is not int or type(row.get('windowMs')) is not int or row['windowMs'] <= 0):
+            return 'invalid-window'
+        if row.get('kind') in ('cost-window-failed','cost-window-summary'):
+            if 'diagnosticBudget' not in row or 'event' in row or 'msiCostWindowDeferred' in row:
+                return 'invalid-window'
+        else:
+            identity = msi_cost_deferred_window_identity(row)
+            boundary = msi_cost_window_boundary_projection(row)
+            if (not identity or identity['state']!='reported-same-row-identity' or
+                    not boundary or boundary['state']!='restored' or
+                    type(row.get('frames')) is not int or not 0 <= row['frames'] < 2**63):
+                return 'invalid-window'
+    budget = row.get('diagnosticBudget')
+    if 'diagnosticBudget' in row:
+        if not isinstance(budget,dict) or budget.get('completePayloadRetained') is not False or record is not None:
+            return 'unverified-budget'
+        state = budget.get('state')
+        if (type(budget.get('schemaVersion')) is not int or
+                budget.get('policy') != MSI_COST_BUDGET_POLICY):
+            return 'unverified-budget'
+        size = budget.get('originalRecordBytes')
+        if (type(budget.get('recordMaxBytes')) is not int or budget['recordMaxBytes']!=MSI_COST_RECORD_MAX
+                or 'originalRecordBytes' not in budget or
+                (size is not None if state=='cost-window-failed' else not (type(size) is int and MSI_COST_RECORD_MAX<size<2**31))):
+            return 'unverified-budget'
+        if (budget['schemaVersion']==1 and state in ('cost-window-summary','cost-window-failed')
+                and row.get('kind')==state and budget.get('identityTextMayBeTruncated') is True
+                and type(row.get('capturedFrames')) is int and 0 <= row['capturedFrames'] < 2**63
+                and (state=='cost-window-failed' or budget.get('reason')=='non-bulk-metadata-over-budget')):
+            return state
+        if (budget['schemaVersion'] not in (1,2) or state!='bulk-evidence-omitted' or
+                'usbipTransport' not in row or row['usbipTransport'] is not None or
+                budget.get('omittedFields')!=['steamDeckPadSubmissions','usbipTransport'] or
+                'steamDeckPadSubmissions' not in row):
+            return 'unverified-budget'
+        if isinstance(row.get('steamDeckPadSubmissionSummary'),dict):
+            return 'budget-summary' if selection in ('legacy','captured') else 'selection-conflict'
+        if selection=='captured':
+            return 'selection-conflict'
+        if selection in ('legacy','unknown'):
+            return 'budget-null-unknown'
+    if 'steamDeckPadSubmissions' not in row:
+        return 'absent' if selection in ('legacy','unknown') else 'selection-conflict'
+    if record is None:
+        if selection=='captured':
+            return 'selection-conflict'
+        return 'null-unknown' if selection in ('legacy','unknown') else selection
+    if not isinstance(record,dict):
+        return 'invalid-payload'
+    return 'object' if selection in ('legacy','captured') else 'selection-conflict'
+
+
+def deck_pad_masks(bits):
+    """Decoded Steam Deck report, not expected input or an SDK delivery receipt."""
+    return (bits >> 19) & 3, (bits >> 17) & 3
+
+
+def msi_compact_pad_witnesses(row):
+    """Two independent observations. Never join by packet counter or infer delivery."""
+    if 'steamDeckPadSubmissionSummary' not in row and 'usbipTransportSummary' not in row:
+        return None
+    submitted = row.get('steamDeckPadSubmissionSummary')
+    transport = row.get('usbipTransportSummary')
+    snapshot = transport.get('snapshot') if isinstance(transport, dict) else None
+    sources = (('submitted', submitted, 'SubmittedPadWitness'), ('cached', snapshot, 'CachedPadWitness'))
+    if not any(isinstance(owner, dict) and field in owner for _, owner, field in sources):
+        return None
+    def unsigned(n, bits):
+        return type(n) is int and 0 <= n < 1 << bits
+    budget = row.get('diagnosticBudget')
+    identity = msi_cost_deferred_window_identity(row)
+    valid = (isinstance(budget, dict) and budget.get('schemaVersion') == 2 and
+             msi_pad_cost_payload(row) in ('budget-summary', 'budget-null-unknown', 'gate-off') and
+             identity and identity['state'] == 'reported-same-row-identity' and
+             (msi_cost_window_boundary_projection(row) or {}).get('state') == 'restored' and
+             unsigned(row.get('writerPid'), 32) and row['writerPid'] and unsigned(row.get('frames'), 63) and
+             unsigned(row.get('windowMs'), 63) and row['windowMs'] and unsigned(row.get('t'), 63))
+    result = {}
+    for side, owner, field in sources:
+        if not isinstance(owner, dict) or field not in owner:
+            continue
+        value = owner[field]
+        if not valid:
+            result[side] = dict(state='unverified-window')
+            continue
+        if side == 'cached' and not (
+                type(transport.get('version')) is int and transport['version'] == 3 and
+                transport.get('completePayloadRetained') is False and transport.get('omission') is None and
+                transport.get('controllerGenerationCurrentBefore') is True and
+                transport.get('controllerGenerationCurrentAfter') is True):
+            result[side] = dict(state='unverified-cache')
+            continue
+        if value is None:
+            result[side] = dict(state='unavailable')
+            continue
+        if not (isinstance(value, dict) and unsigned(value.get('PacketCounter'), 32) and
+                unsigned(value.get('TouchMask'), 2) and unsigned(value.get('ClickMask'), 2)):
+            result[side] = dict(state='invalid')
+            continue
+        item = dict(state='reported', packetCounter=value['PacketCounter'],
+                    touchMask=value['TouchMask'], clickMask=value['ClickMask'])
+        if side == 'submitted':
+            if not (unsigned(value.get('SourceTick'), 64) and unsigned(value.get('SampleSequence'), 64)
+                    and type(value.get('NeutralCommand')) is bool):
+                result[side] = dict(state='invalid')
+                continue
+            # Preserve the exact uint64 values for JS consumers.
+            item.update(sourceTick=str(value['SourceTick']), sampleSequence=str(value['SampleSequence']),
+                        neutralCommand=value['NeutralCommand'])
+            if 'PadBitsV1' in value:
+                pad = value['PadBitsV1']
+                if not unsigned(pad, 4):
+                    item['state'] = 'invalid-bits'
+                else:
+                    item['padBitsV1'] = pad
+                    if (pad >> 2, pad & 3) != (item['touchMask'], item['clickMask']):
+                        item['state'] = 'mask-conflict'
+        else:
+            bits = value.get('ButtonBitsHex')
+            item['buttonBitsHex'] = None
+            if bits is not None:
+                if not isinstance(bits, str) or not re.fullmatch('[0-9A-F]{16}', bits):
+                    item['state'] = 'invalid-bits'
+                else:
+                    item['buttonBitsHex'] = bits
+                    if deck_pad_masks(int(bits, 16)) != (item['touchMask'], item['clickMask']):
+                        item['state'] = 'mask-conflict'
+        result[side] = item
+    return result
+
+
+class PadWitnessInventory:
+    """Bounded physical row counts; cached data never contains mutable reports."""
+    def __init__(self):
+        self.slots = {}
+        self.contexts = {}
+        self.mask_checks = {}
+
+    def freeze(self):
+        return tuple(tuple(group.items()) for group in (self.slots, self.contexts, self.mask_checks))
+
+    def restore(self, frozen):
+        self.slots, self.contexts, self.mask_checks = map(dict, frozen)
+
+    @staticmethod
+    def _record(slots, key, line):
+        count, first, _ = slots.get(key, (0, line, line))
+        slots[key] = (count + 1, first, line)
+
+    def observe(self, row, line):
+        witnesses = msi_compact_pad_witnesses(row)
+        if not witnesses:
+            return
+        for side, witness in witnesses.items():
+            state = witness['state']
+            self._record(self.slots, side + ':' + state, line)
+            # A valid legacy observation can have masks but no raw bits.
+            # Missing or invalid witnesses are not attempts to check bits.
+            if state == 'reported':
+                field = 'padBitsV1' if side == 'submitted' else 'buttonBitsHex'
+                state = 'missing-bits' if witness.get(field) is None else 'consistent'
+            if state in ('missing-bits', 'consistent', 'mask-conflict', 'invalid-bits'):
+                self._record(self.mask_checks, side + ':' + state, line)
+        # Producer selection and the later cache read are independent. Even
+        # equal packet counters cannot establish the same frame.
+        submitted = witnesses.get('submitted', {}).get('state') == 'reported'
+        cached = witnesses.get('cached', {}).get('state') == 'reported'
+        if submitted and cached:
+            self._record(self.contexts, 'both-reported', line)
+        elif cached and row.get('padSelectionV1') == 'gate-off':
+            self._record(self.contexts, 'cached-with-gate-off', line)
+        elif submitted:
+            omission = msi_pad_sdk_omission(row)
+            if omission in ('stale-before-read','reference-unavailable','skipped-before-read','retired-during-read'):
+                self._record(self.contexts, 'submitted-with-' + omission, line)
+
+    @staticmethod
+    def _counts(slots):
+        return dict(rowsByState={k:v[0] for k,v in slots.items()},
+                    firstLines={k:v[1] for k,v in slots.items()},
+                    lastLines={k:v[2] for k,v in slots.items()})
+
+    def report(self):
+        result = self._counts(self.slots)
+        if self.mask_checks:
+            result['maskChecksV1'] = dict(**self._counts(self.mask_checks),
+                scope='Subset with readable masks. Consistent means raw bits agree within that witness '
+                      'only. Missing bits are unknown, not zero. Do not sum sides or infer delivery.')
+        if self.contexts:
+            result['rowContextsV1'] = dict(**self._counts(self.contexts),
+                scope='Selected same-row subsets only. Gate-off is producer pad selection, not worker '
+                      'logging state. Do not add to witness counts or correlate packet counters.')
+        result['scope'] = ('Separate retained submit and SDK cache witnesses. Rows may overlap. '
+                           'Not paired frames, Host binding, report counts, transfer or Steam consumption.')
+        return result
+
+
+def msi_pad_sdk_omission(row):
+    """Independent of producer pad selection. Never infer success from absence."""
+    compact = 'usbipTransportSummary' in row
+    sdk = row.get('usbipTransportSummary' if compact else 'usbipTransport')
+    if not isinstance(sdk, dict):
+        return None
+    early = 'controller-generation-ended-or-reference-unavailable'
+    late = 'controller-generation-ended-during-observation'
+    reason = sdk.get('omission') if compact or 'omission' in sdk else sdk.get('reason')
+    if reason not in (early, late):
+        return None
+    identity = msi_cost_deferred_window_identity(row)
+    if (not identity or identity['state'] != 'reported-same-row-identity' or
+            type(row.get('writerPid')) is not int or not 0 < row['writerPid'] < 2**32 or
+            type(row.get('t')) is not int or type(row.get('windowMs')) is not int or row['windowMs'] <= 0 or
+            row.get('padSelectionV1') in ('other-persona','no-persona') or
+            msi_pad_cost_payload(row) not in ('object','null-unknown','gate-off','budget-summary','budget-null-unknown') or
+            sdk.get('snapshot') is not None):
+        return 'unverified'
+    if compact:
+        if (type(sdk.get('version')) is not int or sdk['version'] != 3 or
+                sdk.get('completePayloadRetained') is not False or 'snapshot' not in sdk or
+                'reason' in sdk or 'diagnosticBudget' not in row):
+            return 'unverified'
+    elif 'diagnosticBudget' in row:
+        return 'unverified'
+    elif reason == early:
+        if sdk.get('state') != 'omitted' or 'omission' in sdk or 'snapshot' in sdk:
+            return 'unverified'
+    elif (type(sdk.get('version')) is not int or sdk['version'] != 1 or 'snapshot' not in sdk or
+          sdk.get('phase') != 'cost-window-deferred' or sdk.get('persona') != 'steamdeck' or
+          type(sdk.get('hostPid')) is not int or sdk['hostPid'] != row['writerPid'] or
+          any(type(sdk.get(k)) is not type(row.get(k)) or sdk.get(k) != row.get(k)
+              for k in ('hostInstanceId','runId','epoch','powerGeneration'))):
+        return 'unverified'
+    before = sdk.get('controllerGenerationCurrentBefore')
+    if reason == late:
+        return ('retired-during-read' if before is True and sdk.get('controllerGenerationCurrentAfter') is False
+                else 'unverified')
+    if 'controllerGenerationCurrentAfter' in sdk:
+        return 'unverified'
+    if 'controllerGenerationCurrentBefore' not in sdk:
+        return 'skipped-before-read'
+    return ('stale-before-read' if before is False else
+            'reference-unavailable' if before is True else 'unverified')
+
+
+def cost_compaction_member_evidence(filename, rows, metadata, data):
+    """Pair only parsed marker IDs within one retained member,never across rotations."""
+    kinds = ('log-retention-begin', 'log-retention-end')
+    groups = {};marker_rows = invalid_ids = untracked = 0;invalid_refs = []
+    def uint(value):return type(value) is int and 0 <= value < (1 << 64)
+    def project(row, line, begin):
+        result = {'line': line, 'reported': {}, 'fieldIssues': []}
+        specs = [('retainedSourceBytes', uint), ('historyComplete', lambda v: v is False)]
+        if begin:
+            specs += [('writerPid', lambda v: type(v) is int and 0 < v < (1 << 32)),
+                ('sourceBytes', uint), ('droppedPrefixBytes', uint),
+                ('policy', lambda v: v == 'newest-lines-single-active-20MB' if isinstance(v, str) else False),
+                ('sourceEndedWithNewline', lambda v: type(v) is bool),
+                ('sourceOrder', lambda v: v == 'retained-file-order;not-process-session-proof' if isinstance(v, str) else False)]
+        else:specs += [('partialTailRetained', lambda v: type(v) is bool), ('newRowsFollow', lambda v: v is True)]
+        for key, valid in specs:
+            if key not in row:result['fieldIssues'].append(key + ':missing')
+            elif valid(row[key]):result['reported'][key] = row[key]
+            else:result['fieldIssues'].append(key + ':invalid-type-or-value')
+        return result
+    for line, row in rows:
+        event = row.get('event')
+        if event not in kinds:continue
+        marker_rows += 1;identifier = row.get('compactionId')
+        if not (isinstance(identifier, str) and len(identifier) == 32 and re.fullmatch('[0-9a-f]{32}', identifier)):
+            invalid_ids += 1
+            if len(invalid_refs) < 4:invalid_refs.append({'line': line, 'event': event, 'reason': 'invalid-compaction-id'})
+            continue
+        if identifier not in groups:
+            if len(groups) >= 16:untracked += 1;continue
+            groups[identifier] = {'compactionId': identifier, 'beginCount': 0, 'endCount': 0, 'begin': None, 'end': None}
+        item = groups[identifier];key = 'begin' if event == kinds[0] else 'end'
+        item[key + 'Count'] += 1
+        if item[key] is None:item[key] = project(row, line, key == 'begin')
+    wanted = {item[key]['line'] for item in groups.values() for key in ('begin', 'end') if item[key] is not None}
+    spans = {};offset = 0;number = 1
+    while wanted and offset < len(data):
+        newline = data.find(b'\n', offset);stop = len(data) if newline < 0 else newline + 1
+        if number in wanted:spans[number] = (offset, stop, newline >= 0);wanted.remove(number)
+        offset = stop;number += 1
+    for item in groups.values():
+        item.update(status='unverified', issues=[], writerPid=None, writerLifetimeKnown=False,
+            retainedRangeBytesConsistent=None, observedBetweenMarkerBytes=None, expectedBetweenMarkerBytes=None)
+        begin, end = item['begin'], item['end']
+        if begin and 'writerPid' in begin['reported']:item['writerPid'] = str(begin['reported']['writerPid'])
+        if item['beginCount'] > 1 or item['endCount'] > 1:item['status'] = 'ambiguous-duplicate-marker-id';continue
+        if begin is None or end is None:item['status'] = 'missing-begin-in-member' if begin is None else 'missing-end-in-member';continue
+        if begin['fieldIssues'] or end['fieldIssues']:item['status'] = 'invalid-marker-fields';continue
+        a, b = begin['reported'], end['reported'];issues = item['issues']
+        if begin['line'] >= end['line']:issues.append('end-not-after-begin')
+        if a['droppedPrefixBytes'] > a['sourceBytes'] or a['retainedSourceBytes'] != a['sourceBytes'] - a['droppedPrefixBytes']:
+            issues.append('source-prefix-retained-bytes-disagree')
+        if a['retainedSourceBytes'] != b['retainedSourceBytes']:issues.append('begin-end-retained-bytes-disagree')
+        separator = a['retainedSourceBytes'] > 0 and not a['sourceEndedWithNewline']
+        if b['partialTailRetained'] != separator:issues.append('partial-tail-flags-disagree')
+        first, last = spans.get(begin['line']), spans.get(end['line'])
+        if first is not None and last is not None and last[0] >= first[1]:
+            item['observedBetweenMarkerBytes'] = last[0] - first[1]
+            item['expectedBetweenMarkerBytes'] = a['retainedSourceBytes'] + int(separator)
+            item['retainedRangeBytesConsistent'] = item['observedBetweenMarkerBytes'] == item['expectedBetweenMarkerBytes']
+            item['endMarkerEndsWithNewline'] = last[2]
+            if (separator and item['retainedRangeBytesConsistent'] and
+                    data[last[0]-2:last[0]] == b'\n\n'):
+                issues.append('reported-partial-source-already-terminated')
+            if not item['retainedRangeBytesConsistent']:issues.append('retained-range-byte-length-disagrees')
+        else:issues.append('marker-byte-range-unavailable')
+        item['status'] = 'inconsistent-marker-evidence' if issues else 'consistent-retained-range'
+    return {'file': filename, **metadata, 'scope': 'parsed-cost-retention-markers-and-retained-byte-spans-in-this-member',
+        'markerRowsObserved': marker_rows, 'invalidIdMarkerRows': invalid_ids, 'invalidIdFirstReferences': invalid_refs,
+        'untrackedMarkerRows': untracked, 'maxTrackedCompactionIds': 16, 'selection': 'first16-valid-distinct-ids',
+        'compactions': list(groups.values()), 'historyCompleteProven': False, 'physicalInputLossInferred': False,
+        'sourceContentOrDurabilityProven': False, 'crossFilePairsMerged': False}
+
+
+def cost_append_separator(body, marker):
+    """Exact adjacent HostCostLog receipt, not a writer identity or durability claim."""
+    compact = marker.startswith(b'{"costTailV1":"')
+    if not (compact or marker.startswith(b'{"event":"cost-tail-separated",')) or not 1 < len(body) <= 65537:
+        return False
+    if not body.endswith(b'\n') or len(marker) > 128:
+        return False
+    if compact:
+        return (len(marker) == 62 and
+                marker == b'{"costTailV1":"' + base64.b64encode(hashlib.sha256(body[:-1]).digest()) + b'"}\n')
+    match = re.fullmatch(rb'\{"event":"cost-tail-separated","bodySha256":"([0-9a-f]{64})"\}\n', marker)
+    return bool(match and hashlib.sha256(body[:-1]).hexdigest().encode('ascii') == match[1])
+
+
+def cost_append_tail_lines(data):
+    if not data or (b'{"event":"cost-tail-separated",' not in data and b'{"costTailV1":"' not in data):
+        return set()
+    tails = set()
+    previous = b''
+    for number, raw in enumerate(io.BytesIO(data), 1):
+        if cost_append_separator(previous, raw):
+            tails.add(number - 1)
+        previous = raw
+    return tails
+
+
+def cost_compacted_tail_lines(data):
+    """LF added by HostCostLog compaction is not a source record terminator."""
+    if not data or b'partialTailRetained' not in data or not re.search(
+            rb'"partialTailRetained"[ \t]*:[ \t]*true', data):
+        return set()
+
+    def markers():
+        for line, raw in enumerate(io.BytesIO(data), 1):
+            if b'log-retention-' not in raw and b'\\u' not in raw:
+                continue
+            if len(raw)>1024**2:
+                continue
+            try:
+                value=evidence_json_loads(raw.decode('utf-8-sig' if line==1 else 'utf-8'))
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(value,dict) and value.get('event') in ('log-retention-begin','log-retention-end'):
+                yield line,value
+
+    evidence=cost_compaction_member_evidence('input-host-cost.log',markers(),{},data)
+    return _compaction_tail_set(evidence)
+
+
+def _compaction_tail_set(evidence):
+    return {pair['end']['line']-1 for pair in evidence['compactions']
+            if pair['status']=='consistent-retained-range' and pair['endMarkerEndsWithNewline']
+            and pair['end']['reported']['partialTailRetained'] and pair['end']['line']>pair['begin']['line']+1}
+
+
 def msi_cost_window_boundary_projection(row):
     deferred = row.get('msiCostWindowDeferred') if isinstance(row, dict) else None
     if not isinstance(deferred, dict) or type(deferred.get('version')) is not int or deferred['version'] != 4:
@@ -7000,6 +10198,8 @@ def payload_records(name, data, file_id, fmt, *, steam_export_context=None, incl
     battery_client_stream = BATTERY_CLIENT_IDENTITY_MEMBER.fullmatch(name) is not None
     msi_cost_stream = (verified_cost_volume or
                        re.fullmatch(r'input-host-cost\.log(?:\.(?:prev|previous|pending|[0-9]+))?', name) is not None)
+    compacted_tails = cost_compacted_tail_lines(data) if msi_cost_stream and fmt == 'json-lines' else set()
+    append_tails = cost_append_tail_lines(data) if msi_cost_stream and fmt == 'json-lines' else set()
     line, offset, continued = start_line, start_offset, False
     while True:
         raw = stream.readline(LINE_BYTES)
@@ -7084,10 +10284,22 @@ def payload_records(name, data, file_id, fmt, *, steam_export_context=None, incl
                         projection = battery_client_identity_projection(row['value'])
                         if projection is not None:
                             row['batteryChargeClientIdentity'] = projection
-                    if msi_cost_stream:
+                    # Keep the JSON and its physical coordinates even when the
+                    # source writer never supplied a record terminator.
+                    if line in append_tails:
+                        row['costSourceTailV1'] = 'append-separator'
+                    elif msi_cost_stream and (not terminated or line in compacted_tails):
+                        row['costSourceTailV1'] = 'unterminated' if not terminated else 'compaction-separator'
+                    elif msi_cost_stream:
                         projection = msi_cost_window_boundary_projection(row['value'])
                         if projection is not None:
                             row['msiCostWindowBoundaries'] = projection
+                        if isinstance(row['value'], dict) and 'padSelectionV1' in row['value']:
+                            row['padPayloadStateV1'] = msi_pad_cost_payload(row['value'])
+                        if isinstance(row['value'], dict) and (omission := msi_pad_sdk_omission(row['value'])):
+                            row['padSdkOmissionV1'] = omission
+                        if isinstance(row['value'], dict) and (witnesses := msi_compact_pad_witnesses(row['value'])):
+                            row['padWitnessesV1'] = witnesses
                     if gyro_storage_stream:
                         projection = gyro_calibration_storage_projection(row['value'])
                         if projection is not None:
@@ -7121,6 +10333,10 @@ def payload_records(name, data, file_id, fmt, *, steam_export_context=None, incl
                         projection = common_frame_copies_projection(row['value'])
                         if projection is not None:
                             row['commonFrameCopies'] = projection
+                        if name.startswith('native-detail.') or dedicated_frame_stream:
+                            defaults = inactive_frame_defaults_projection(row['value'])
+                            if defaults is not None:
+                                row['inactiveFrameDefaults'] = defaults
                     if native_projection_stream:
                         projection = steam_light_lease_receipt_projection(row['value'])
                         if projection is not None:
@@ -7515,7 +10731,7 @@ def _recheck_long_json_line(raw, *, initial_line):
 
 
 def iter_ai_records(path, *, index_only=False, retain_index_mismatches=False, bind_source=False,
-                    include_uu_slog_payload=False,
+                    include_uu_slog_payload=False, include_deck_sample_defaults=False,
                     include_startup_discovery=True, include_startup_candidates=True, include_startup_rejection=True,
                     include_binding_stage=True, include_invalid_json_coverage=False,
                     include_undecoded_json_coverage=False, include_long_json_recheck=False,
@@ -7771,6 +10987,15 @@ def iter_ai_records(path, *, index_only=False, retain_index_mismatches=False, bi
                 steam_export_context = _reader_manifest_export_operation(
                     archive, expected.get((EXPORT_MANIFEST_NAME, 0)), require_index_entry=bool(indexes))
             operation = steam_export_context[1]
+            deck_members=set()
+            deck_writer=deck_start=None
+            if include_deck_sample_defaults and not index_only and not index_invalid:
+                if operation is not None:
+                    deck_writer=(str(operation['writerPid']),operation['writerProcessCreation100ns'])
+                    deck_start=int(operation['startedTickMs'])
+                occurrences=collections.Counter(i.filename.casefold() for i in archive.infolist())
+                deck_members={i.filename for i in archive.infolist() if i.filename in NEPTUNE_CAPTURE_FILES
+                              and i.orig_filename==i.filename and occurrences[i.filename.casefold()]==1}
             cadence_names = collections.Counter(i.filename.casefold() for i in archive.infolist()
                                                 if not i.is_dir()) if not index_only and any(
                 'cadenceV1' in entry or entry.get('entry') in _VIRTUAL_CADENCE_FILES
@@ -7960,6 +11185,7 @@ def iter_ai_records(path, *, index_only=False, retain_index_mismatches=False, bi
                                 if not index_only and fmt == 'json-lines' and cadence_role else None)
                 member_writer = cadence_writer if cadence_rows is not None and cadence_names.get(name.casefold()) == 1 else None
                 yield begin
+                deck_groups=None
                 counts = collections.Counter()
                 invalid_member = None
                 last_undecoded_line = 0
@@ -8006,8 +11232,51 @@ def iter_ai_records(path, *, index_only=False, retain_index_mismatches=False, bi
                     switch_pad_operation = (member_context[1] if read_key_feedback and not index_only else None)
                     switch_pad_latest, switch_pad_pending = {}, {}
                     switch_pad_other_latest, switch_pad_other_pending = {}, {}
+                    deck_projection=(name in deck_members and 'container' not in metadata and not index_mismatch
+                                     and (not indexes or indexed is not None))
+                    if deck_projection:
+                        deck_groups={}
+                        deck_unparsed=0
+                        last_bad_line=None
                     for row in payload:
                         counts[row['record']] += 1
+                        if deck_projection and (row['record']!='json_record' or not isinstance(row.get('value'),dict)):
+                            # Long lines can span several chunks. Count the physical line once.
+                            if last_bad_line!=row.get('line'):
+                                deck_unparsed+=1
+                                last_bad_line=row.get('line')
+                        if deck_projection and row['record']=='json_record':
+                            sample=row['value']
+                            if (isinstance(sample,dict) and sample.get('kind')=='sample'
+                                    and sample.get('inputSource')=='neptune-hid'):
+                                # Keep the original parsed record unchanged. No carry across rows.
+                                row['deckSampleDefaultsV1']=(deck_row_projection(sample) if row['endsWithNewline']
+                                                             else dict(state='unterminated'))
+                                owner=_reported_writer_bucket(sample.get('writerPid'),
+                                                              sample.get('writerProcessCreation100ns'),deck_writer)
+                                period=_capture_period(sample.get('t'),owner,deck_start)
+                                patch=row['deckSampleDefaultsV1']
+                                state=patch['state']
+                                key=(owner,period,state)
+                                # Hash only the first physical witness per group or fault.
+                                witness=None
+                                if key not in deck_groups:
+                                    witness=_switch_input_locator(row,data,name,metadata['archiveEntryOccurrence'],digest)
+                                    deck_groups[key]=dict(reportedWriter=owner,tickVsExportStart=period,
+                                                          projection=state,rows=0,bytes=0,firstRow=witness)
+                                group=deck_groups[key]
+                                group['rows']+=1
+                                group['bytes']+=row['byteLength']
+                                labels=[('invalidMarkers',m) for m in dict.fromkeys(patch.get('invalidMarkers',()))]
+                                if 'contextRefreshV1' in patch:
+                                    labels.append(('contextRefreshV1',patch['contextRefreshV1']))
+                                for field,label in labels:
+                                    buckets=group.setdefault(field,{})
+                                    if label not in buckets:
+                                        witness=witness or _switch_input_locator(
+                                            row,data,name,metadata['archiveEntryOccurrence'],digest)
+                                        buckets[label]=dict(rows=0,firstRow=witness)
+                                    buckets[label]['rows']+=1
                         if cadence_rows is not None and row['record']=='json_record' and isinstance(row['value'],dict):
                             value = row['value']
                             relation = _reported_writer_bucket(value.get('writerPid'),
@@ -8966,6 +12235,15 @@ def iter_ai_records(path, *, index_only=False, retain_index_mismatches=False, bi
                        'records': dict(counts), 'retainedFileComplete': True, 'processSessionComplete': None,
                        'payloadIncluded': not index_only and not metadata.get('containerOnly') and not omit_slog,
                        'payloadDelegatedToNested': metadata.get('containerOnly', False)}
+                if deck_groups is not None:
+                    end['deckSampleCoverageV1']=dict(
+                        state='partial' if deck_unparsed or not end['endsWithNewline'] else 'reviewed',
+                        unparsedRows=deck_unparsed,rows=sum(v['rows'] for v in deck_groups.values()),
+                        groups=[deck_groups[k] for k in sorted(deck_groups)],
+                        scope='Physical Deck sample rows in this member only. Compare t only for matching PID and '
+                              'birth. Ties unordered. Byte counts include line endings, not restored fields. '
+                              'First rows follow file order. Invalid marker counts overlap. '
+                              'Unparsed lines are not classified as samples. No session or delivery proof.')
                 if cadence_rows is not None:
                     totals = {key:sum(group.values()) for key,group in cadence_rows.items()}
                     end['cadenceWriterRowsV1'] = dict(parsedObjectRows=sum(totals.values()),
@@ -11270,6 +14548,8 @@ def main():
                         help='with --compare-key-feedback, verify a saved JSON report against the same ordered inputs')
     parser.add_argument('--retain-index-mismatches', action='store_true',
                         help='retain readable members despite index size/SHA mismatch;coverage stays incomplete')
+    mode.add_argument('--deck-sample-defaults', action='store_true',
+                      help='full output only: attach same-row Steam Deck sample dictionary patches without changing value')
     parser.add_argument('--include-uu-slog-payload', action='store_true',
                         help='include opaque UU SLOG bytes in full AI output (default: member metadata only)')
     args = parser.parse_args()
@@ -11319,6 +14599,7 @@ def main():
     records = (iter_summary_records(args.archive, retain_index_mismatches=args.retain_index_mismatches)
                if args.summary_only else iter_ai_records(args.archive, index_only=args.index_only,
                                                         include_uu_slog_payload=args.include_uu_slog_payload,
+                                                        include_deck_sample_defaults=args.deck_sample_defaults,
                                                         retain_index_mismatches=args.retain_index_mismatches))
     try:
         with contextlib.closing(records):
@@ -11333,4 +14614,6 @@ def main():
 
 
 if __name__ == '__main__':
+    # Embedded Python omits the script directory; Deck recipes live beside this CLI.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     raise SystemExit(main())

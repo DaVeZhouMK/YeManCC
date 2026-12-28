@@ -111,6 +111,10 @@ J verifyManagedClaimedSessionOffers(){
                 remote::sameProcess(current,ticket.remote->binding().consumer)&&ticket.remote->binding().request.low==epoch;
             check(samePeerRetry,"same live peer and request epoch reach the successor after the exact blocker returns");
         }
+        remote::ProcessIdentityV1 heldPeer{};
+        need(remote::processIdentity(peer.handle(),heldPeer)&&
+             remote::sameProcess(heldPeer,ticket.remote->binding().consumer)&&
+             ticket.remote->binding().request.low==epoch,"bind managed claim to exact peer and epoch");
         const auto key=ticket.remote->binding().scope;
         raw((directory/L"offer.txt").wstring(),*header);
         raw((directory/L"offer-ready").wstring(),"ready");
@@ -129,6 +133,11 @@ J verifyManagedClaimedSessionOffers(){
         raw((directory/L"finish").wstring(),"finish");
         const auto peerExit=peer.finish();
         need(peerExit,"private managed peer did not exit zero");
+        DWORD terminalCode=STILL_ACTIVE;
+        // The same process handle remains held from the authenticated binding through finish().
+        need(GetExitCodeProcess(peer.handle(),&terminalCode)&&terminalCode==0&&
+             GetProcessId(peer.handle())==heldPeer.pid,
+             "held managed peer terminal identity mismatch");
         if(interrupted){
             (void)provider.retireExitedConsumer(key);
             remote::NativeProvider::ExitedConsumerDebt debt;
@@ -160,6 +169,8 @@ J verifyManagedClaimedSessionOffers(){
             rows.push_back({{"epoch",epoch},{"claim",claimed},{"returned",delivered},{"realPeerExit",true}});
             if(epoch==3){rows.back()["livePreWireRefusal"]=liveRefusal;rows.back()["samePeerRetry"]=samePeerRetry;}
         }
+        rows.back()["terminalPeer"]={{"pid",heldPeer.pid},{"birth100ns",std::to_string(heldPeer.birth100ns)},
+                                     {"exitCode",terminalCode},{"requestEpoch",epoch}};
     }
     offers.reset(&provider);
     transport.stop();

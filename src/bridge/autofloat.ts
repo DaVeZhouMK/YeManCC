@@ -1,5 +1,5 @@
 import { getPolicyGame } from './gamePolicyTarget';
-import { SAVING_RULES, automaticCpuControls, stepContinuousFloat, beginInvalidTdpRecovery, finishInvalidTdpRecovery, type InvalidTdpRecovery, type ContinuousSideControls, type ContinuousFloatState, type ControlSide } from './performanceControls';
+import { GUARD_CPU_TIMEOUT_MS, guardFloorRule, midFloorRoom, SAVING_RULES, automaticCpuControls, guardedCpuResponse, constrainPendingApuGuard, finishFloatProtection, floatProtectionMHz, type FloatCpuProtection, stepContinuousFloat, beginInvalidTdpRecovery, finishInvalidTdpRecovery, type InvalidTdpRecovery, type ContinuousSideControls, type ContinuousFloatState, type ControlSide } from './performanceControls';
 import { displayedFramerateForControl, type DisplayedFramerate } from './monitorControlFramerate';
 import { monitorProofFresh, monitorCpuFresh } from './monitorSnapshotSignals';
 import { observePerformanceReceipt } from './tdpStaticDiagnostics';
@@ -258,10 +258,11 @@ export async function startMonitor(): Promise<void> {
   monitorStartInFlight = (async () => {
     // Continuous control consumes Windows CPU pressure as well as FPS. Own both
     // channels instead of relying on the visibility of the topbar/HUD.
-    if (!fpsDemandRelease) fpsDemandRelease = acquireMonitorDemand('autofloat', { top: true, fps: true, fileSystem: false });
+    const fps = continuousOwner?.bank.auto.floatProtection !== true || !!continuousOwner.targetPid;
+    if (!fpsDemandRelease) fpsDemandRelease = acquireMonitorDemand('autofloat', { top: true, fps, fileSystem: false });
     // 196/197：只有 native 回执确认才算已启动；仅登记需求不得置为已拉起
     //（未确认时 tick 的失联分支按既有冷却/突发上限继续重试，不造成重启风暴）。
-    monitorLaunched = monitorDemandConfirmed().fps;
+    monitorLaunched = fps ? monitorDemandConfirmed().fps : monitorDemandConfirmed().top;
   })();
   try {
     await monitorStartInFlight;
@@ -377,6 +378,7 @@ export type CtlAction = 'down-freq' | 'down-tdp' | 'up-freq' | 'up-tdp' | 'hold'
 export interface FloatInfo {
   enabled: boolean;
   tdpOwnerCurrent: boolean; // cached lease only; enabled timer is not TDP ownership
+  protection?: { side: ControlSide; pid: number; birth: string; baseMHz: number; limitMHz: number; aggressiveness: number; returning: boolean };
   tdpControlObservedAt?: number; // last completed control observation, not timer registration
   target: FpsTarget;
   profile: FloatProfile;
@@ -452,6 +454,13 @@ export function getFloatInfo(): FloatInfo {
   return {
     enabled: timer !== null || starting,
     tdpOwnerCurrent: !!continuousOwner && !continuousOwner.revoked && continuousOwner.current.isCurrent?.() !== false,
+    protection: continuousOwner?.state.protection && !continuousOwner.protectionUnconfirmed &&
+      continuousOwner.state.protection.target === curTarget && !continuousOwner.revoked ? {
+      side: continuousOwner.side, pid: continuousOwner.targetPid, birth: continuousOwner.targetCreated || '',
+      baseMHz: continuousOwner.state.protection.baseMHz, limitMHz: continuousOwner.state.frequencyMHz,
+      aggressiveness: continuousOwner.state.aggressiveness,
+      returning: continuousOwner.state.protection.returning === true,
+    } : undefined,
     tdpControlObservedAt: currentControlObservationTime(lastControlObservation),
     target: curTarget,
     profile: curProfile,
@@ -478,7 +487,8 @@ export function getFloatSnapshot(): PowerParams | null {
 
 // 解锁后恢复联动：立即把浮动优化当前控制量写回电源方案（未开启则空操作）
 export async function reapplyFloat(): Promise<void> {
-  if (timer !== null) await applyCtl().catch(() => {});
+  // Never replay a temporary over-bias limit outside its authorized tick.
+  if (timer !== null && !continuousOwner?.state.protection && !continuousOwner?.protectionUnconfirmed) await applyCtl().catch(() => {});
 }
 
 export function onFloatUpdate(cb: (info: FloatInfo) => void): () => void {
@@ -516,11 +526,18 @@ function captureFloatWritePower(): FloatWritePower | null {
 
 // CPU batch updates change saved indices. Reload only while the same operation
 // still owns the active scheme and its original power publication.
-async function reactivateFloatPolicyAfterWrite(power: FloatWritePower, current: () => Promise<boolean>, cpuPolicyBatchId?: number): Promise<'not-requested' | 'command-ack' | 'unconfirmed'> {
-  const active = await getActiveScheme().catch(() => '');
-  if (active.toLowerCase() !== PW.YEMAN.toLowerCase() || !await current()) return 'not-requested';
+async function reactivateFloatPolicyAfterWrite(power: FloatWritePower, current: () => Promise<boolean>, cpuPolicyBatchId?: number,
+    refreshCurrentOnly = false): Promise<'not-requested' | 'command-ack' | 'unconfirmed'> {
+  // Protection uses the same verified native refresh as core policy: check
+  // the active GUID at the write and again afterwards, without a separate
+  // renderer-to-native read or a powercfg fallback on this critical path.
+  if (!refreshCurrentOnly) {
+    const active = await getActiveScheme().catch(() => '');
+    if (active.toLowerCase() !== PW.YEMAN.toLowerCase()) return 'not-requested';
+  }
+  if (!await current()) return 'not-requested';
   try {
-    await setActiveSchemeForPowerScope(PW.YEMAN, power.scope, power.publication, false, cpuPolicyBatchId);
+    await setActiveSchemeForPowerScope(PW.YEMAN, power.scope, power.publication, refreshCurrentOnly, cpuPolicyBatchId);
     return await current() ? 'command-ack' : 'unconfirmed';
   } catch { return 'unconfirmed'; }
 }
@@ -535,6 +552,11 @@ interface InterruptedFloatProbe {
   cpu: boolean;
 }
 interface ContinuousFloatOwner {
+  // A lost/partial elevated batch may have changed the plan even without an
+  // activation receipt. Only this still-current owner may settle that debt.
+  protectionUnconfirmed?: boolean;
+  protectionRetryAt?: number;
+  guardWindow?: { at: number; hot: boolean; gpu?: string }[];
   interruptedProbe?: InterruptedFloatProbe;
   controlSampleKey?: string;
   controlSource?: FloatStatus['source'];
@@ -579,6 +601,7 @@ export function invalidateFloatPowerSource(side: ControlSide): void {
   owner.current.revoke?.();
   ++floatRunId;
   ctlApplyPending = null;
+  if (owner.state.protection) notify();
 }
 
 
@@ -605,6 +628,7 @@ export async function pauseContinuousFloatForTdpEdit(nextTdp?: number): Promise<
       current,
       accept(requested, accepted) {
         if (!current()) return;
+        owner.guardWindow = undefined; // Don't transfer pressure votes across a TDP edit.
         if (!Number.isFinite(requested) || requested < floatTdpMinimum() || requested > getTdpHardwareMaximum()) {
           owner.tdpSafetyReason = 'TDP编辑目标无效，已暂停浮动并保留原设定';
           owner.tdpHealth = { writtenAt: 0, observedAt: 0, highSince: 0, retryAt: 0 };
@@ -668,20 +692,75 @@ async function restoreInterruptedFloatProbe(owner: ContinuousFloatOwner, power: 
   return true;
 }
 
+type FloatTickSample = Parameters<typeof stepContinuousFloat>[2];
+function guardAges(sample: FloatTickSample): string {
+  const age = (at?: number) => at && at > 0 && at <= sample.now ? Math.round(sample.now - at) : '-';
+  return ' ageMs(cpu/fps/gpu)=' + age(sample.coreObservedAt) + '/' +
+    age(sample.cpuOnly ? undefined : sample.observedAt) + '/' + age(sample.gpuObservedAt);
+}
+// Four unique, recent Windows deltas, scoped to this resident game and target.
+// A repeated notification must not turn one hot interval into a vote of three.
+function observeGuardPressure(owner: ContinuousFloatOwner, sample: FloatTickSample): boolean {
+  const at = sample.coreObservedAt, peak = sample.peakCpu;
+  const rule = guardFloorRule(automaticCpuControls(owner.bank).maxMHz);
+  const healthy = sample.gameSignal === 'native' && sample.fps !== null &&
+    sample.fps >= sample.target - Math.max(2, sample.target * .05);
+  if (healthy || !owner.targetPid || sample.cpuOnly || sample.gameSignal === 'foreign' || sample.gameSignal === 'other' ||
+      sample.losslessActive || sample.throttled || (sample.gpuBusy ?? 0) >= 90 || owner.state.trial ||
+      sample.now < (owner.state.protectionBlockedUntil ?? 0) || !rule || (rule.needsGpu && !midFloorRoom(sample))) {
+    owner.guardWindow = undefined;
+    return false;
+  }
+  if (peak == null || !monitorProofFresh(at, sample.now, 2000)) return false;
+  const window = owner.guardWindow ??= [];
+  if (rule.needsGpu && window.length && window[0].gpu !== sample.gpuName) window.length = 0;
+  if (window.length && at - window[window.length - 1].at < 500) return false;
+  while (window.length && (window.length >= 4 || at - window[0].at > 6000)) window.shift();
+  window.push({ at, hot: peak >= rule.hot, gpu: sample.gpuName });
+  return window.length === 4 && (!rule.needsGpu || peak >= 75) && window.reduce((n, item) => n + Number(item.hot), 0) >= 3;
+}
+
 async function tickContinuous(owner: ContinuousFloatOwner, sample: Parameters<typeof stepContinuousFloat>[2], power: FloatWritePower, source?: FloatStatus['source']): Promise<void> {
   const run = floatRunId;
   const isCurrent = () => power.current() && run === floatRunId && continuousOwner === owner && !owner.revoked;
   const current = async () => isCurrent() && await owner.current() && isCurrent();
-  if (!await current() || sample.now < (owner.retryAfter ?? 0)) return;
+  if (!await current()) return;
+  // TDP retries can be deferred for 30s. That must not extend a confirmed lift.
+  if (owner.protectionUnconfirmed) {
+    if (sample.now < (owner.protectionRetryAt ?? 0)) return;
+  } else if (!owner.state.protection && sample.now < (owner.retryAfter ?? 0)) return;
   if (owner.interruptedProbe && !owner.tdpSafetyReason) {
     if (await restoreInterruptedFloatProbe(owner, power, run, sample.now, current)) return;
     if (!isCurrent()) return;
   }
   // Never compare a pending probe's 1% low with another measurement method.
   const sourceChanged = source !== undefined && owner.controlSource !== undefined && source !== owner.controlSource;
-  const scopeChanged = sourceChanged || (owner.controlSampleKey !== undefined && owner.controlSampleKey !== power.key);
+  const powerChanged = owner.controlSampleKey !== undefined && owner.controlSampleKey !== power.key;
+  const scopeChanged = sourceChanged || powerChanged;
   const retireTrial = scopeChanged && !!owner.state.trial;
+  const guard = owner.state.protection;
+  // Loss of an auxiliary signal is not a safety event. Do not wait for
+  // slow TDP reconciliation to handle the guard's own bounded CPU timeout.
+  const revoke = guard && (powerChanged ? 'power' : owner.tdpSafetyReason || tdpLimit <= 0 ? 'tdp' :
+    guard.target !== curTarget ? 'target' : sample.gameSignal === 'foreign' ? 'identity' : undefined);
+  if (owner.protectionUnconfirmed || revoke) {
+    const cpu = automaticCpuControls(owner.bank);
+    ctl = { freq: cpu.maxMHz, aggr: cpu.aggressiveness };
+    const restored = await applyCtl({ observedCpuMHzBeforeWrite: sample.cpuClockMHz ?? null, action: 'protect-return', note: 'float-protection return=' + (revoke || 'unconfirmed') + guardAges(sample) }, power, owner, run);
+    if (!await current()) return;
+    if (!restored) {
+      owner.protectionUnconfirmed = true;
+      owner.protectionRetryAt = Date.now() + 5000;
+    } else {
+      owner.protectionUnconfirmed = false;
+      owner.protectionRetryAt = undefined;
+      owner.state = finishFloatProtection(owner.bank, owner.state, Date.now());
+      if (tdpLimit > 0) owner.state.watts = tdpLimit;
+    }
+    notify(); return;
+  }
   if (scopeChanged) {
+    owner.guardWindow = undefined;
     // Preserve the FPS dedup watermark and any acknowledged rollback target.
     owner.state = { ...owner.state, stable: 0, gpuObservedAt: undefined, gpuBusy: false, attempts: 0 };
     owner.invalidDataRecovery = undefined;
@@ -723,12 +802,23 @@ async function tickContinuous(owner: ContinuousFloatOwner, sample: Parameters<ty
     owner.state = { ...owner.state, watts: accepted, trial: null, stable: 0, recoverUntil: sample.now + 5000 };
     return;
   }
-  if (!retireTrial) {
+  const enabled = owner.bank.auto.floatProtection === true;
+  // A full guard may step down into a middle-band floor, but it cannot
+  // bypass that floor's pressure window just because the old lift was larger.
+  if (enabled && !scopeChanged && !sample.cpuOnly && (!guard || (!guard.floor && guardFloorRule(guard.baseMHz)?.needsGpu)))
+    sample.floorReady = observeGuardPressure(owner, sample);
+  // An invalid Low or missing PM packet pauses savings, not an admitted
+  // guard. Evaluate only that exception ahead of the old invalid-data path.
+  const candidate = enabled && !guard && !sample.cpuOnly && (sample.low === null || sample.fps === null)
+    ? stepContinuousFloat(owner.bank, owner.state, sample, scopeChanged) : undefined;
+  if (!guard && !candidate?.protection && !retireTrial && !sample.cpuOnly) {
     const recovery = reconcileInvalidFloatData(owner, sample, power);
     if (recovery && await recovery) return;
   }
   const prior = owner.state;
-  const next = stepContinuousFloat(owner.bank, prior, sample, retireTrial);
+  const next = candidate?.protection ? candidate : stepContinuousFloat(owner.bank, prior, sample, guard ? powerChanged : scopeChanged);
+  if (next.protection) owner.invalidDataRecovery = undefined;
+  if (next.protection?.floor || (guard && !next.protection)) owner.guardWindow = undefined;
   if (!await current()) return;
   const game = getPolicyGame();
   const probe: InterruptedFloatProbe | undefined = next.trial && next.trial !== prior.trial ? {
@@ -744,11 +834,28 @@ async function tickContinuous(owner: ContinuousFloatOwner, sample: Parameters<ty
       if (accepted <= 0) { owner.retryAfter = sample.now + 3000; return; }
       if (owner.tdpSafetyReason) return;
       next.watts = accepted;
+      if (!guard && next.protection) constrainPendingApuGuard(owner.bank, next);
     }
     if (!await current()) return;
-    if (next.frequencyMHz !== prior.frequencyMHz || next.aggressiveness !== prior.aggressiveness) {
+    // A newly identified iGPU or an accepted TDP edit may change only
+    // the minimum at the next review. Never rewrite on an unchanged lease.
+    const minChanged = next.protection && guard && (guard.apuWatts !== next.protection.apuWatts || guard.floor !== next.protection.floor) &&
+      guardedCpuResponse(owner.bank, prior.frequencyMHz, guard).minState !==
+      guardedCpuResponse(owner.bank, next.frequencyMHz, next.protection).minState;
+    if (minChanged || next.frequencyMHz !== prior.frequencyMHz || next.aggressiveness !== prior.aggressiveness) {
       ctl = { freq: next.frequencyMHz, aggr: next.aggressiveness };
-      if (!await applyCtl({ observedCpuMHzBeforeWrite: sample.cpuClockMHz ?? null, action: next.action }, power, owner, run, probe && (() => { probe.cpu = true; }))) {
+      const guarding = !!(next.protection || prior.protection);
+      const submitted = guarding ? () => { owner.protectionUnconfirmed = true; } : probe && (() => { probe.cpu = true; });
+      const shared = next.protection?.apuWatts !== undefined
+        ? ' apuW=' + next.protection.apuWatts + ' gpu=' + (sample.gpuBusy ?? '-') +
+          ' min=' + guardedCpuResponse(owner.bank, next.frequencyMHz, next.protection).minState : '';
+      const reason = !guard ? next.protection?.floor ? 'floor' : sample.cpuOnly ? 'daily' : 'deficit' :
+        next.action === 'protect-cpu' ? 'reboost' : sample.throttled ? 'thermal' : sample.losslessActive ? 'generated' :
+        sample.now - guard.lastCpuAt >= GUARD_CPU_TIMEOUT_MS ? 'cpu-timeout' :
+        next.returnReason ?? (minChanged && next.frequencyMHz === prior.frequencyMHz ? 'apu-min' : next.protection ? 'step' : 'base');
+      if (!await applyCtl({ observedCpuMHzBeforeWrite: sample.cpuClockMHz ?? null, action: next.action,
+        ...(guarding ? { note: `float-protection baseMHz=${automaticCpuControls(owner.bank).maxMHz} level=${next.protection?.level ?? 0} reason=${reason}${shared}${guardAges(sample)}` } : {})
+      }, power, owner, run, submitted, next.protection)) {
         ctl = { freq: prior.frequencyMHz, aggr: prior.aggressiveness };
         if (!await current()) return;
         if (next.action === 'probe-both' && next.watts < prior.watts) {
@@ -763,10 +870,16 @@ async function tickContinuous(owner: ContinuousFloatOwner, sample: Parameters<ty
             savingBackoff: true, probeMHz: 100, cpuBlockedUntil: sample.now + 5000,
             tdpBlockedUntil: sample.now + 5000, recoverUntil: sample.now + 5000, action: 'rollback' };
         } else owner.state = { ...prior, watts: tdpLimit > 0 ? tdpLimit : prior.watts };
-        owner.retryAfter = sample.now + 3000; notify(); return;
+        if (owner.protectionUnconfirmed) owner.protectionRetryAt = Date.now() + 5000;
+        else owner.retryAfter = guarding ? Date.now() + 5000 : sample.now + 3000;
+        notify(); return;
       }
+      // Time steps from ACK, not from an earlier sensor packet or queued request.
+      if (next.protection) next.protection.changedAt = Date.now();
+      else if (guarding) Object.assign(next, finishFloatProtection(owner.bank, next, Date.now()));
     }
     if (!await current()) return;
+    owner.protectionUnconfirmed = false;
     owner.state = next;
     owner.controlSampleKey = power.key;
     if (source) owner.controlSource = source;
@@ -858,22 +971,23 @@ export async function enableContinuousFloat(bank: ContinuousSideControls, side: 
 }
 
 
-type FloatCpuSampleEvidence = { observedCpuMHzBeforeWrite: number | null; action?: ContinuousFloatState['action'] };
+type FloatCpuSampleEvidence = { note?: string; observedCpuMHzBeforeWrite: number | null; action?: ContinuousFloatState['action'] };
 interface FloatCpuRequest {
   params: PowerParams;
   owner: ContinuousFloatOwner;
   runId: number;
   power: FloatWritePower;
   evidence?: FloatCpuSampleEvidence;
+  protection?: FloatCpuProtection;
   onSubmit?: () => void;
   applied: boolean;
 }
 
-async function applyCtl(evidence?: FloatCpuSampleEvidence, power = captureFloatWritePower(), owner = continuousOwner, runId = floatRunId, onSubmit?: () => void): Promise<boolean> {
+async function applyCtl(evidence?: FloatCpuSampleEvidence, power = captureFloatWritePower(), owner = continuousOwner, runId = floatRunId, onSubmit?: () => void, protection?: FloatCpuProtection): Promise<boolean> {
   // Every active float owner is continuous. There is no legacy profile branch
   // that can write a second CPU/TDP policy.
   if (!owner || owner.revoked || !power?.current() || runId !== floatRunId || owner !== continuousOwner) return false;
-  const cpu = automaticCpuControls(owner.bank);
+  const cpu = protection ? guardedCpuResponse(owner.bank, ctl.freq, protection) : automaticCpuControls(owner.bank);
   const side = owner.side;
   const params: PowerParams = {
     acFreq: ctl.freq,
@@ -888,7 +1002,7 @@ async function applyCtl(evidence?: FloatCpuSampleEvidence, power = captureFloatW
     restoreMaxState: false,
   };
 
-  const request: FloatCpuRequest = { params, owner, runId, power, evidence, onSubmit, applied: false };
+  const request: FloatCpuRequest = { params, owner, runId, power, evidence, onSubmit, protection, applied: false };
   // Coalesce to the latest target. Each caller reads its own result, including
   // requests replaced in the queue before dispatch.
   ctlApplyPending = request;
@@ -903,23 +1017,48 @@ async function applyCtl(evidence?: FloatCpuSampleEvidence, power = captureFloatW
 async function drainFloatCpuWrites(): Promise<void> {
   try {
     while (ctlApplyPending) {
-      const { owner, runId, params, power, evidence } = ctlApplyPending;
+      const { owner, runId, params, power, evidence, protection } = ctlApplyPending;
       const request = ctlApplyPending;
       ctlApplyPending = null;
+      const guardCurrent = () => {
+        if (!protection) return true;
+        const game = getPolicyGame();
+        const sameOwner = owner.targetPid ? game?.pid === owner.targetPid && !!owner.targetCreated &&
+          game.processCreated === owner.targetCreated : !game;
+        const expected = guardedCpuResponse(owner.bank, params.acFreq, protection);
+        return params.acAggr === expected.aggressiveness && params.dcAggr === expected.aggressiveness &&
+          params.acMinState === expected.minState && params.dcMinState === expected.minState &&
+          params.acTurbo === expected.turbo && params.dcTurbo === expected.turbo &&
+          !owner.tdpEditPaused && sameOwner && !!protection.cpuOnly === (!owner.targetPid || curTarget === 0) &&
+          curTarget === protection.target &&
+          (evidence?.action !== 'protect-cpu' || Date.now() - protection.startedAt < 2000) &&
+          floatProtectionMHz(owner.bank, protection, Date.now()) === params.acFreq && params.acFreq === params.dcFreq;
+      };
       const isCurrent = () => runId === floatRunId && (starting || timer !== null) && continuousOwner === owner && !owner.revoked &&
-        power.current() && (owner.current.isCurrent?.() ?? true);
+        power.current() && (owner.current.isCurrent?.() ?? true) && guardCurrent();
       const current = async () => isCurrent() && await owner.current().catch(() => false) && isCurrent();
       if (!await current()) continue;
+      // A slow TDP recovery or queued owner check must not turn an old
+      // pressure sample into a new lift, including a renewed upward step.
+      if (protection && evidence?.action === 'protect-cpu' && Date.now() >= protection.triggerUntil) continue;
       request.onSubmit?.();
       const trace: import('./yeman').CpuPolicyTrace = {};
-      const applied = await applyFloatPowerParams(params, { trace, maxMHz: automaticCpuControls(owner.bank).maxMHz,
+      const guardWrite = !!protection || evidence?.action === 'protect-return';
+      const started = guardWrite ? performance.now() : 0;
+      const applied = await applyFloatPowerParams(params, { trace, maxMHz: protection ? params.acFreq : automaticCpuControls(owner.bank).maxMHz,
         isCurrent, power }).catch(() => false);
-      const activationReceipt = applied && isCurrent() ? await reactivateFloatPolicyAfterWrite(power, current, trace.cpuPolicyBatchId) : 'not-requested';
-      request.applied = applied && isCurrent();
+      const batchEnd = guardWrite ? performance.now() : 0;
+      const activationReceipt = applied && isCurrent()
+        ? await reactivateFloatPolicyAfterWrite(power, current, trace.cpuPolicyBatchId, guardWrite) : 'not-requested';
+      request.applied = applied && isCurrent() && (!guardWrite || activationReceipt === 'command-ack');
       if (evidence && isCurrent()) observePerformanceReceipt('performance.float-cpu', { source: 'autofloat',
         requestedMode: owner.side, maxMHz: params.acFreq, aggressiveness: params.acAggr,
         cpuReceipt: applied ? 'batch-ack' : 'batch-unconfirmed', activationReceipt,
-        ...trace, ...evidence, policyGamePid: owner.targetPid || null, policyGameBirth: owner.targetCreated || null,
+        ...(guardWrite ? { bias: owner.bank.auto.bias } : {}),
+        ...trace, ...evidence,
+        ...(guardWrite && evidence.note ? { note: evidence.note + ' cmdMs(batch/refresh)=' +
+          Math.round(batchEnd - started) + '/' + (activationReceipt === 'not-requested' ? '-' : Math.round(performance.now() - batchEnd)) } : {}),
+        policyGamePid: owner.targetPid || null, policyGameBirth: owner.targetCreated || null,
         verificationScope: 'policy-commands-and-pre-write-monitor-sample' });
     }
   } finally {
@@ -1025,33 +1164,73 @@ async function tickOnce(published: MonitorSnapshotView | null | undefined, power
     if (!continuousOwner) {
       lastAction = 'idle'; lastTdpAction = 'idle'; notify(); return;
     }
-    if (!continuousOwner.interruptedProbe && !continuousOwner.invalidDataRecovery && await reconcileFloatTdp(continuousOwner, view, power)) {
+    // A due TDP reassertion consumes the entire tick. Never let it delay
+    // an expired CPU exception or a thermal return.
+    const activeGuard = continuousOwner.state.protection;
+    const urgentReturn = activeGuard && (floatProtectionMHz(continuousOwner.bank, activeGuard, Date.now()) === null ||
+      view?.top?.thermalThrottleFound === true && (view.top.thermalThrottleNow ?? -1) > 0);
+    if (!urgentReturn && !continuousOwner.protectionUnconfirmed && !continuousOwner.interruptedProbe &&
+        !continuousOwner.invalidDataRecovery && await reconcileFloatTdp(continuousOwner, view, power)) {
       if (readCurrent()) notify();
       return;
     }
     if (!readCurrent()) return;
-    // A live heartbeat without game rates is a missing sample. Keep the existing
-    // trial deadline running; tickContinuous still checks the current owner.
-    if (!st || st.idle) {
-      await tickContinuous(continuousOwner, {now: Date.now(), fps: null, low: null, target: curTarget, minimum: getTdpHardwareMinimum(), cpuBusy: null}, power).catch(() => {});
-      if (readCurrent()) { lastAction = 'wait'; lastTdpAction = 'wait'; notify(); }
-      return;
-    }
     const top = view?.top, now = Date.now(), game = getPolicyGame();
-    const correctCreation = !!st.processCreated && st.processCreated === game?.processCreated;
-    // A foreign/unconfirmed game is not a measured zero-FPS game.
-    if (!game || !st.game || st.pid !== continuousOwner.targetPid || !correctCreation) {
-      await tickContinuous(continuousOwner, { now, fps: null, low: null, target: curTarget, minimum: getTdpHardwareMinimum(), cpuBusy: null }, power).catch(() => {});
-      return;
-    }
+    const cpuOnly = continuousOwner.bank.auto.floatProtection === true && (curTarget === 0 || !continuousOwner.targetPid) &&
+      (continuousOwner.targetPid ? game?.pid === continuousOwner.targetPid && !!continuousOwner.targetCreated &&
+        game.processCreated === continuousOwner.targetCreated : !game);
     const cpuBusy = monitorCpuFresh(top, now, false, true) ? top!.cpuUsage : null;
     const hardwareFresh = !!top && !view?.hwDown && !top.hwDown && monitorProofFresh(top.ts, now, 6000);
     // Only the confirmed selected adapter; legacy multi-GPU maxima cannot establish ownership.
     const gpu = hardwareFresh && top!.gpuSelectionPresent === true && top!.gpuName &&
       typeof top!.gpuUsagePct === 'number' && Number.isFinite(top!.gpuUsagePct) && top!.gpuUsagePct >= 0 && top!.gpuUsagePct <= 100 ? top!.gpuUsagePct : null;
+    // Reuse the Windows per-logical-processor deltas already delivered with
+    // this snapshot. No new monitor demand, timer, logger or hardware read.
+    let peakCpu: number | null = null;
+    const gpuProofAt = view?.fps?.hardwareObservedAt ?? top?.ts;
+    if (continuousOwner.bank.auto.floatProtection === true && cpuBusy !== null && top?.coreUsage?.length &&
+        top.coreUsageTs === top.cpuUsageTs && monitorProofFresh(top.coreUsageTs, now, 2000)) {
+      for (const value of top.coreUsage) {
+        if (value === null || !Number.isFinite(value) || value < 0 || value > 100) { peakCpu = null; break; }
+        peakCpu = Math.max(peakCpu ?? 0, value);
+      }
+    }
+    // Same explicit HWiNFO class prefix as native monitor_gpu_selection.h.
+    // Do not infer UMA from AMD/Intel, TDP, a slot number or shared memory.
+    const label = continuousOwner.bank.auto.floatProtection === true && hardwareFresh &&
+      top!.gpuSelectionPresent === true ? top!.gpuName : null;
+    const integratedGpu = !label ? undefined : /^igpu /i.test(label) ? true :
+      /^[de]gpu /i.test(label) ? false : undefined;
+    const gpuObservedAt = gpu === null ? undefined :
+      peakCpu !== null && gpuProofAt !== undefined ? Math.min(gpuProofAt, top!.ts) : top!.ts;
+    if (cpuOnly) {
+      await tickContinuous(continuousOwner, { now, cpuOnly: true, fps: null, low: null, target: curTarget,
+        minimum: getTdpHardwareMinimum(), cpuBusy, peakCpu, gpuBusy: gpu, gpuObservedAt, integratedGpu, observedAt: top?.coreUsageTs,
+        coreObservedAt: top?.coreUsageTs, throttled: top?.thermalThrottleFound === true && (top.thermalThrottleNow ?? -1) > 0,
+        losslessActive: !!game && st?.losslessActive === true }, power).catch(() => {});
+      return;
+    }
+    // Keep independently stamped Windows pressure on a missing game packet.
+    // A different game, LS frames or an external origin never grants a floor.
+    const raw = top?.displayedFramerate;
+    const sameGame = !!game && game.pid === continuousOwner.targetPid && !!continuousOwner.targetCreated &&
+      game.processCreated === continuousOwner.targetCreated;
+    const foreign = continuousOwner.bank.auto.floatProtection === true &&
+      (!sameGame || !!raw && (raw.pid !== game.pid || raw.processCreated !== game.processCreated));
+    const throttled = top?.thermalThrottleFound === true && (top.thermalThrottleNow ?? -1) > 0;
+    if (!st || st.idle || !game || !st.game || !st.processCreated || foreign || st.pid !== continuousOwner.targetPid || st.processCreated !== game?.processCreated) {
+      const gap = !st || st.idle;
+      await tickContinuous(continuousOwner, { now, fps: null, low: null, target: curTarget, minimum: getTdpHardwareMinimum(),
+        gameSignal: foreign || !gap ? 'foreign' : raw && raw.source !== 'pm-game-app' ? 'other' : 'gap',
+        cpuBusy, peakCpu, coreObservedAt: top?.coreUsageTs, gpuBusy: gpu, gpuObservedAt, integratedGpu, gpuName: label || undefined, throttled,
+        losslessActive: raw?.losslessActive === true || raw?.source === 'rtss-game-frames' }, power).catch(() => {});
+      if (gap && readCurrent()) { lastAction = 'wait'; lastTdpAction = 'wait'; notify(); }
+      return;
+    }
     await tickContinuous(continuousOwner, { now, fps: st.fps, losslessActive: st.losslessActive, low: st.fps1 > 0 ? st.fps1 : null, target: curTarget,
+      peakCpu, coreObservedAt: top?.coreUsageTs, throttled, gameSignal: st.source === 'pm-game-app' ? 'native' : 'other',
       minimum: getTdpHardwareMinimum(), cpuBusy, gpuBusy: gpu, observedAt: st.observedAt ?? st.ts,
-      lowObservedAt: st.fps1ObservedAt ?? st.ts, gpuObservedAt: gpu === null ? undefined : top!.ts,
+      lowObservedAt: st.fps1ObservedAt ?? st.ts, gpuObservedAt, integratedGpu, gpuName: label || undefined,
       cpuClockMHz: hardwareFresh && top!.cpuClockValid !== false && top!.freqMhz > 0 ? top!.freqMhz : null }, power, st.source).catch(() => {});
   } finally {
     tickRunning = false;
@@ -1167,7 +1346,9 @@ async function initializeFloatPeripherals(owner: ContinuousFloatOwner, target: F
 // 唯一浮动运行入口。旧页面的 enableFloat 只保留为参数适配器，
 // 实际监控、TDP、CPU、恢复和 AC/DC 门控全部走这个连续运行时。
 async function startFloatRuntime(target: FpsTarget, owner: ContinuousFloatOwner, tdpStrategy: TdpFloatStrategy, persistLegacy: boolean, power: FloatWritePower | null): Promise<void> {
-  const rtss = (!starting && timer === null || target <= 0) && power?.current() ? beginRtssSync(power) : null;
+  // Protection alone never acquires the frame limiter.
+  const protectionOnly = owner.bank.auto.floatProtection === true && (target === 0 || tdpStrategy === 'none');
+  const rtss = !protectionOnly && (!starting && timer === null || target <= 0) && power?.current() ? beginRtssSync(power) : null;
   continuousOwner = owner;
   curTarget = target;
   curProfile = 'none';
@@ -1177,7 +1358,7 @@ async function startFloatRuntime(target: FpsTarget, owner: ContinuousFloatOwner,
     await writeConfig();
     if (floatRunId !== run || getSettingsGeneration() !== generation || continuousOwner !== owner) return;
   }
-  if (target <= 0) {
+  if (target <= 0 && owner.bank.auto.floatProtection !== true) {
     if (timer !== null || starting) await disableFloatRuntime(rtss);
     else { await syncRtssLimit(0, rtss); notify(); }
     return;
@@ -1370,6 +1551,7 @@ export async function setFloatTarget(target: FpsTarget, intent: 'preference' | '
   if (intent === 'runtime' && (!continuousOwner || continuousOwner.revoked || continuousOwner.current.isCurrent?.() === false)) return;
   if (continuousOwner) {
     curTarget = clampFpsTarget(target);
+    continuousOwner.guardWindow = undefined;
     continuousOwner.state.stable = 0;
     continuousOwner.state.recoverUntil = Date.now() + 4000;
     if (curTarget <= 0) { continuousOwner.state.trial = null; }

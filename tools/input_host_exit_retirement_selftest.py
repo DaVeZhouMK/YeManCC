@@ -3,7 +3,7 @@
 from __future__ import annotations
 import sys
 sys.dont_write_bytecode=True
-import argparse,datetime as dt,hashlib,importlib.util,json
+import argparse,os,hashlib,importlib.util,json
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location('native_parent_tools',ROOT/'tools/input_host_native_exit_parent_selftest.py')
@@ -14,12 +14,25 @@ def need(v,m):
     if not v:raise RuntimeError(m)
 def save(p,v):p.write_text(json.dumps(v,ensure_ascii=False,indent=2)+'\n',encoding='utf-8',newline='\n')
 def main():
-    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--out',type=Path,required=True)
+    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--out',help='Retain results in a new workspace directory')
     parser.add_argument('--fixed-native-build',action='store_true',help='Pin and validate actual compile/link inputs before runtime')
     parser.add_argument('--build-only',action='store_true',help='Build both profiles without running any scenario')
     args=parser.parse_args()
     if args.build_only and not args.fixed_native_build:parser.error('--build-only requires --fixed-native-build')
-    out=args.out.resolve();need(not out.exists(),'Fresh evidence required');out.mkdir(parents=True)
+    sys.path.insert(0,str(ROOT/'tools'))
+    from fixtures.sleep_residency.output_scope import checked_output,project_workspace,fixture_temporary_directory
+    if args.out is None:
+        if args.build_only:parser.error('--build-only requires --out to keep the compiled files')
+        with fixture_temporary_directory(ROOT,prefix='ymcc-host-exit-',single_slot=True) as slot:
+            return run(args,Path(slot),False)
+    out=checked_output(parser,project_workspace(ROOT),args.out)
+    out.mkdir(parents=True,exist_ok=False)
+    return run(args,out,True)
+
+def run(args,out,retain):
+    from fixtures.sleep_residency.output_scope import bind_output_environment
+    scratch=out/'temp';scratch.mkdir()
+    child_env=dict(os.environ);bind_output_environment(scratch,child_env)
     files=[Path(__file__).resolve(),ROOT/'tools/input_host_native_exit_parent_selftest.py',parent.PROCESS,parent.process.HELPER,
       ROOT/'tools/fixtures/input_host_exit_retirement/suite.cpp.in',ROOT/'native/input_host_exit_retirement.h',ROOT/'native/input_host_process_retirement.h',ROOT/'deps/json/json.hpp']
     if args.fixed_native_build:files.extend(ROOT/name for name in parent.FIXED_BUILD_FILES)
@@ -35,8 +48,9 @@ def main():
             local={source/name:sha(inputs[ROOT/name]) for name in ('native/input_host_exit_retirement.h',
                    'native/input_host_process_retirement.h','deps/json/json.hpp')}
         else:
-            compiler,env=helper.compiler_environment(out)
+            compiler,env=helper.compiler_environment(out,parent_env=child_env)
             receipt['compiler']={'path':str(compiler),'sha256':sha(compiler.read_bytes()),'vcvarsSha256':sha(helper.VCVARS.read_bytes())}
+        bind_output_environment(scratch,env)
         receipt['profiles']=[]
         fixture=source/'tools/fixtures/input_host_exit_retirement/suite.cpp.in'
         for profile,flags in [('Release',['/MT','/O2','/DNDEBUG']),('Checked',['/MTd','/Od','/D_DEBUG'])]:
@@ -49,9 +63,10 @@ def main():
                     continue
                 fixed.admit_runtime(binary)
             else:
-                save(target/'command.json',[str(v) for v in command]);built=helper.execute(command,target,env,target/'build.log',60);need(built.returncode==0,'Build failed '+str(target/'build.log'))
+                save(target/'command.json',[str(v) for v in command]);built=helper.execute(command,target,env,target/'build.log',60);need(built.returncode==0,'Build failed '+(str(target/'build.log') if retain else (built.stdout+built.stderr)[:1200]))
             ran=helper.execute([exe],target,env,target/'run.log',30);need(ran.stdout.strip(),'No execution receipt')
-            result=json.loads(ran.stdout);save(target/'result.json',result);need(ran.returncode==0 and result['failures']==0,'Header contract failed '+str(target/'result.json'))
+            result=json.loads(ran.stdout);save(target/'result.json',result);need(ran.returncode==0 and result['failures']==0,'Header contract failed '+(str(target/'result.json') if retain else str([r for r in result['rows'] if not r.get('pass')])[:1200]))
+            need(len(result['rows'])==15 and len({r['name'] for r in result['rows'] if r['pass']})==15,'Missing or duplicate exit regression')
             if fixed:fixed.check_tools()
             imported=helper.execute([compiler.parent/'dumpbin.exe','/imports',exe],target,env,target/'imports.txt',15);need(imported.returncode==0 and not any(x in imported.stdout.lower() for x in helper.FORBIDDEN),'Unexpected device/UI import')
             receipt['profiles'].append({'name':profile,'result':result,'binarySha256':sha(exe.read_bytes())})
@@ -60,5 +75,5 @@ def main():
             receipt['status']='BUILD_ONLY_NOT_RUN';save(out/'RESULT.json',receipt);return
         receipt['pass']=True;receipt['scope']='Actual exit-retirement algorithm/WindowsPort; real private process/creation-thread exit, join and checked close. Explicit force-accepted-without-exit/unknown wait/identity/failure ports remain labeled; no real Host/SDK, pipe Runtime or complete parent acceptance.'
     except Exception as exc:receipt['error']=str(exc);save(out/'RESULT.json',receipt);raise
-    save(out/'RESULT.json',receipt);print(json.dumps({'out':str(out),'pass':True,'profiles':[{'name':p['name'],'cases':len(p['result']['rows'])} for p in receipt['profiles']],'parentStatus':'INCOMPLETE'}))
+    save(out/'RESULT.json',receipt);print(json.dumps({'out':str(out) if retain else None,'pass':True,'profiles':[{'name':p['name'],'cases':len(p['result']['rows'])} for p in receipt['profiles']],'parentStatus':'INCOMPLETE'}))
 if __name__=='__main__':main()

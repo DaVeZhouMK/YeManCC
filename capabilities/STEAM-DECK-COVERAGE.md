@@ -4,7 +4,7 @@
 
 | 功能 | 实际入口 | 边界 |
 | --- | --- | --- |
-| TDP | `SteamDeckCapability.h` → Native `tdpExecutionCapability` → 原 `resolveTdpTarget` 与 AMD helper | HC `Devices/Valve/SteamDeck.cs` 声明 4–15 W。保留原保存意图，不改通用 UXTU CPU 路由；功耗目标不是实测瓦数。 |
+| TDP | `SteamDeckCapability.h` → Native `tdpExecutionCapability` → 原 `resolveTdpTarget` 与 AMD helper | HC `Devices/Valve/SteamDeck.cs` 声明 4–15 W。仅首次无配置时 AC/DC 默认选择 16 W。已有配置照常读取，使用通用调度范围（最高可选 150 W），不改 UXTU 路由；软件请求值不代表硬件支持或实际功耗。 |
 | 风扇 | `FanCapabilityCatalog.MatchSteamDeckFan` → `SelectLegacyFanFactoryAlias` → 已有 HC SteamDeck RPM 目标路线 | 补系统型号命中、大小写和厂商名首尾空格差异。仅当原厂商名无需去空格且原板号严格匹配 Jupiter 或 Galileo 时调用 HC 原工厂；不改 HC 固件表、设备打开及支持检查。手动模式、目标 RPM、真实转速和归还结果分开。 |
 | 手柄 | `neptune_source_runtime.h` → `neptune_gamepad.h` → `neptune-hid` → 原标准帧发布 | 精确 Valve 板号或系统型号、物理 USB 父链、厂商集合和完整报告。虚拟输出时默认使用内置 Neptune，不借用 XInput 槽；已确认的外接优先仍生效。启动、唤醒和输出均按物理报告的 50 ms 时效检查。物理 Deck 仍禁止虚拟成 Deck。 |
 | 游戏震动 | `inputCaptureStampFeedbackSourceLocked` → 原反馈队列 → `MotorEndpoint` | 仅向本次来源发双马达反馈与停震，不向触摸板发按压脉冲，不改桌面或触觉配置，不将触摸或压力映射为游戏震动。 |

@@ -401,13 +401,19 @@ void PMTraceConsumer::HandleDXGIEvent(EVENT_RECORD* pEventRecord)
             auto Flags        = desc[1].GetData<uint32_t>();
             auto SyncInterval = desc[2].GetData<int32_t>();
 
+            if (mHudDxgi && hdr.ProcessId == mHudPid.load(std::memory_order_relaxed))
+                mHudDxgi(mHudContext,hdr.ProcessId,hdr.ThreadId,uint64_t(hdr.TimeStamp.QuadPart),
+                    (Flags & DXGI_PRESENT_TEST) ? 0 : pSwapChain,true,0);
             RuntimePresentStart(Runtime::DXGI, hdr, pSwapChain, Flags, SyncInterval);
         }
         break;
     case Microsoft_Windows_DXGI::Present_Stop::Id:
     case Microsoft_Windows_DXGI::PresentMultiplaneOverlay_Stop::Id:
         if (IsProcessTrackedForFiltering(hdr.ProcessId)) {
-            RuntimePresentStop(Runtime::DXGI, hdr, mMetadata.GetEventData<uint32_t>(pEventRecord, L"Result"));
+            const auto result = mMetadata.GetEventData<uint32_t>(pEventRecord, L"Result");
+            if (mHudDxgi && hdr.ProcessId == mHudPid.load(std::memory_order_relaxed))
+                mHudDxgi(mHudContext,hdr.ProcessId,hdr.ThreadId,uint64_t(hdr.TimeStamp.QuadPart),0,false,result);
+            RuntimePresentStop(Runtime::DXGI, hdr, result);
         }
         break;
     case Microsoft_Windows_DXGI::SwapChain_Start::Id:
@@ -2354,6 +2360,12 @@ void PMTraceConsumer::CompletePresent(std::shared_ptr<PresentEvent> const& p)
         }
     }
 
+    // YMCC: StopTrackingPresent clears Hwnd before the completed event is
+    // enqueued. Keep this event's own game HWND, never one from another
+    // thread, window or chain. Leave PM's tracking cleanup and LS untouched.
+    if (p->ProcessId == mKernelTarget) {
+        p->YmccGameWindow = p->Hwnd;
+    }
     // Remove the present from tracking structures.
     StopTrackingPresent(p);
 

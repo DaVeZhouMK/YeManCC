@@ -26,11 +26,16 @@ all runs compare the independent live-handle oracle and process HANDLE counts
 before exit. This does not execute a real named pipe, Host or SDK, prove physical
 return, or establish bounded destruction under arbitrary OS/driver blocking.
 
-Use the existing bundled Python and captured toolchain; the runner creates fresh
-evidence below `Testing/YMCC/Evidence/VC-ClearRetire23` by default:
+Run from the product root. Default output uses one exclusive temporary slot
+`Testing/YMCC/Evidence/Build/Sim/Temp/ymcc-host-clear-slot` under the workspace.
+It is cleaned on return. Only explicit --out retains a matrix for comparison.
+If the default historical capture is absent, live-prehashed mode hashes local
+MSVC/SDK include and library inputs before compiling and checks actual dependencies
+and searched libraries. This is not a historical build. Explicit --toolchain
+always requires the requested capture.
 
 ```powershell
-& 'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B tools/input_host_clear_retirement_selftest.py
+& '../../../Environment/Toolchains/python-embed/3.13.17/python.exe' -I -B -X utf8 tools/input_host_clear_retirement_selftest.py
 ```
 
 `--out` selects a fresh absolute private directory outside source/toolchain;

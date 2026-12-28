@@ -1158,6 +1158,9 @@ static void sgWakeGameRecoveryTickUnlocked() {
                 if (removed && !ec) {
                     process.reset();
                     finishMarker(); ++confirmed;
+                    if(e.dir==SG_SLEEP_LEASE_DIR&&!e.canceledLease&&g_sgWakeRecovery.requestId.empty())
+                        sleepBatteryHistory::gameLeaseFact(g_sgWakeRecovery.wakeSuspendSerial,
+                            e.sleepOwnerGeneration,e.pid,e.created,true,true);
                     try { sgRecordFact("sleep-game-recovery-confirmed", {
                         {"generation", generation}, {"pid", e.pid}, {"processCreated", std::to_string(e.created)},
                         {"sleepOwnerGeneration", e.sleepOwnerGeneration},

@@ -170,9 +170,10 @@ static void replayArchivedWakeOrder(const char* label,const char* raw,unsigned e
    {"firstExit",firstExit},{"requests",requestCount},{"callsByKind",callsByKind},
    {"entriesClaimedByMockRequest",entriesClaimedByMockRequest},{"realSleep",false}}).dump(-1,' ',true)<<"\n";
   check(observed==eventCount&&firstExit.value("requests",1U)==0&&wakeMessages==1&&shortEntry&&
-        cutoff==87488&&entriesClaimedByMockRequest.empty()&&requestCount==1&&
-        callsByKind.value("entry-failure",0U)==1&&g_sgAutomaticSleepBudget.requests()==1,
-        "Intel first reason-5 exit did not independently reach exactly one short-entry mock request");
+        cutoff==87488&&entriesClaimedByMockRequest.empty()&&!requestCount&&
+        !fixtureDisplayCalls&&callsByKind.empty()&&!g_sgAutomaticSleepBudget.requests()&&
+        firstExit.value("retry",0ULL)==84500&&!timerDue,
+        "Intel first reason-5 exit must classify but retire without a late power action");
   return;
  }
  const bool intel=std::string_view(label)=="archived-intel-usb4-order";
@@ -187,11 +188,10 @@ static void replayArchivedWakeOrder(const char* label,const char* raw,unsigned e
     shortEntries.emplace_back(value.value("attemptFileTime100ns",0ULL),value.value("eventFileTime100ns",0ULL));
   const auto stamp=[](ULONGLONG ms){return epoch+ms*10000ULL;};
   const std::vector<std::pair<ULONGLONG,ULONGLONG>> expectedShortEntries{
-    {stamp(74000),stamp(81000)},{stamp(102000),stamp(109000)}};
-  check(observed==eventCount&&expected==0&&requestCount==2&&callsByKind.value("entry-failure",0U)==2&&
-        shortEntries==expectedShortEntries&&entriesClaimedByMockRequest.size()==1&&
-        entriesClaimedByMockRequest.at(0).value("eventAtMs",0)==89000,
-        "Intel combined replay must send only the two independently qualified short-entry repairs");
+    {stamp(74000),stamp(81000)},{stamp(89000),stamp(95000)},{stamp(102000),stamp(109000)}};
+  check(observed==eventCount&&expected==0&&!requestCount&&!fixtureDisplayCalls&&callsByKind.empty()&&
+        shortEntries==expectedShortEntries&&entriesClaimedByMockRequest.empty()&&!g_sgAutomaticSleepBudget.requests(),
+        "Intel combined replay must classify all three old exits without claiming an internal entry");
   return;
  }
  check(observed==eventCount&&requestCount==expected,"joined field replay differs from original expected requests");

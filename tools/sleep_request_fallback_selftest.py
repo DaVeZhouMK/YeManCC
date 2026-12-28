@@ -19,8 +19,10 @@ fixture_name='tools/fixtures/sleep_non_user_wake/g3e_manual_wake_dispatch_race.j
 cpp_name='tools/sleep_request_fallback_selftest.cpp'
 reader_name='tools/sleep_non_user_wake_selftest.py'
 header_name='native/sleep_request_fallback.h'
-compile_headers=['deps/json/json.hpp','native/sleep_power_observation.h','native/sleep_power_state.h','native/sleep_kernel_cycle.h','native/sleep_retry_budget.h','native/sleep_deck_s3.h']
-source_names=['native/main.cpp','native/sleep_kernel_cycle_native.inc','native/sleep_timeout_native.inc',header_name,cpp_name,reader_name,fixture_name,
+compile_headers=['deps/json/json.hpp','native/sleep_power_observation.h','native/sleep_power_state.h','native/sleep_kernel_cycle.h','native/sleep_retry_budget.h','native/sleep_deck_s3.h','native/sleep_drain_budget.h',
+    'native/monitor_battery_energy.h','native/monitor_battery_windows.h','native/sleep_pack_reader.h']
+pack_ports='tools/monitor_battery_source_only_selftest.cpp'
+source_names=[pack_ports,'native/main.cpp','native/sleep_kernel_cycle_native.inc','native/sleep_timeout_native.inc',header_name,cpp_name,reader_name,fixture_name,
     'tools/sleep_request_fallback_selftest.py','tools/fixtures/sleep_residency/output_scope.py',
     'tools/fixtures/hc_reviewed_calibration/toolchain.mjs','tools/fixtures/legion_motion_consumer/extract_main.mjs',
     'tools/lib/hc_controller_motion_fixture.mjs',*compile_headers]
@@ -28,6 +30,13 @@ source_names=['native/main.cpp','native/sleep_kernel_cycle_native.inc','native/s
 source_bytes_by_name={name:(r/name).read_bytes() for name in source_names}
 source_hashes={name:hashlib.sha256(data).hexdigest() for name,data in source_bytes_by_name.items()}
 source_inputs=[{'path':name,'sha256':sha} for name,sha in source_hashes.items()]
+# Share the monitor's simulated device ports; prohibit accidental live IO.
+ports=source_bytes_by_name[pack_ports].decode('utf-8-sig').split('int main(){',1)[0]
+for api in ('SetupDiGetClassDevsW','SetupDiEnumDeviceInterfaces','SetupDiGetDeviceInterfaceDetailW',
+            'SetupDiDestroyDeviceInfoList','CreateFileW','CloseHandle','DeviceIoControl'):
+    assert ports.count('#define '+api+' fixture::')==1,api
+assert ports.count('#include "../native/monitor_battery_windows.h"')==1
+(out/'pack_ports.inc').write_text(ports.replace('../native/monitor_battery_windows.h','monitor_battery_windows.h'),encoding='utf-8')
 for name in [cpp_name,*compile_headers]:
     (out/Path(name).name).write_bytes(source_bytes_by_name[name])
 
@@ -50,10 +59,12 @@ const kernel=fs.readFileSync('native/sleep_kernel_cycle_native.inc','utf8');
 const owners=kernel.match(/^static ymcc::sleeppower::KernelCycleObservations g_sgKernelCycles;$/gm);
 if(owners?.length!==1)throw Error('kernel observation owner changed');
 const veto=extract(kernel,'sgUnclassifiedKernelExitSupersedes');
+veto.code+='\n'+extract(kernel,'sgProvenDrainContinuation').code;
+veto.code+='\n'+extract(kernel,'sgKernelExitIdentity').code+'\n'+extract(kernel,'sgKernelSleepExit').code;
 const timeout=fs.readFileSync('native/sleep_timeout_native.inc','utf8');
 const entryFence=extract(timeout,'sgKernelPowerWakePredatesLatestEntry');
 entryFence.code=extract(timeout,'sgButtonEntryConflicted').code+'\n'+entryFence.code;
-const entries=[extract(source,'SgSystemSleepRequestResult','struct'),...['sgAutomaticClassicSleepPending','sgUserWakeCancelsSleepIntent','sgPrepareSleepPrivilege','sgRequestSystemSleep','sgInternalSleepRequestMatches506','sgSleepRetryActive','sgRetryKindName'].map(n=>extract(source,n))];process.stdout.write(JSON.stringify({entries,kernelOwner:owners[0],veto,entryFence,timeoutSha256:crypto.createHash('sha256').update(timeout).digest('hex'),kernelSha256:crypto.createHash('sha256').update(kernel).digest('hex'),sourceSha256:crypto.createHash('sha256').update(source).digest('hex')}));'''
+const entries=[extract(source,'SgSystemSleepRequestResult','struct'),...['sgAutomaticClassicSleepPending','sgUserWakeCancelsSleepIntent','sgPrepareSleepPrivilege','sgSendTerminalHibernate','sgPersistTerminalIntent','sgPersistDrainIntent','sgCompleteDrainWait','sgTryRejectedSleepTerminal','sgFailureSupplyRevision','sgFailureAfterRejection','sgRequestSystemSleep','sgInternalSleepRequestMatches506','sgSleepRetryActive','sgRetryKindName'].map(n=>extract(source,n))];process.stdout.write(JSON.stringify({entries,kernelOwner:owners[0],veto,entryFence,timeoutSha256:crypto.createHash('sha256').update(timeout).digest('hex'),kernelSha256:crypto.createHash('sha256').update(kernel).digest('hex'),sourceSha256:crypto.createHash('sha256').update(source).digest('hex')}));'''
 extracted=subprocess.run(['node','--input-type=module','-e',js],cwd=r,capture_output=True,text=True,encoding='utf-8',check=True)
 snapshot=json.loads(extracted.stdout);entries=snapshot['entries']
 assert source_hashes['native/sleep_kernel_cycle_native.inc']==snapshot['kernelSha256'],'kernel cycle owner changed during extraction'
@@ -63,7 +74,9 @@ assert source_hashes['native/sleep_timeout_native.inc']==snapshot['timeoutSha256
 # Reuse the original wake replay's brace-aware reader for the actual PBT branch.
 source_bytes=source_bytes_by_name['native/main.cpp'];assert source_hashes['native/main.cpp']==snapshot['sourceSha256'],'source changed during extraction'
 marker,=re.findall(rb'^struct SgInternalSleepRequestState \{.*?^\};',source_bytes,re.M|re.S)
-(out/'production_request_marker.inc').write_bytes(marker+b'\n')
+# Keep the final dispatch deadline bound to the same main.cpp as the sender.
+window,=re.findall(rb'^static constexpr ULONGLONG SG_S0_ENTRY_FAILURE_WINDOW_MS\s*=\s*\d+ULL;',source_bytes,re.M)
+(out/'production_request_marker.inc').write_bytes(window+b'\n'+marker+b'\n')
 reader=r/reader_name;tree=ast.parse(source_bytes_by_name[reader_name].decode('utf-8-sig'))
 reader_functions=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in ['mask_cpp','braced','unique_anchor','body_after']]
 assert len(reader_functions)==4
@@ -123,7 +136,7 @@ else:
     ok=selection_ok and t.returncode==1 and result.get('failure')==expected and expected in t.stdout
 drift=source_drift()
 ok=ok and not drift
-receipt={'status':'passed' if ok else 'failed','mutation':args.mutation,'caseFilter':args.case_filter,'compileExit':c.returncode,'runExit':t.returncode,'expectedFaultCaught':expected is not None and ok,'expectedFailure':expected,'output':t.stdout.strip(),'productionHeaderSha256':hashlib.sha256(header_bytes).hexdigest(),'functions':[{k:x[k] for k in ['symbol','sha256','startLine','endLine']} for x in entries+[confirmation_entry]],'kernelCycleVeto':{k:snapshot['veto'][k] for k in ['symbol','sha256','startLine','endLine']},'archivedFixture':{'path':fixture_name,'sha256':source_hashes[fixture_name]},'sourceInputs':source_inputs,'sourceIdentityStable':not drift,'sourceDrift':drift,'realSleepTriggered':False,'physicalSleepConfirmed':False,'osPowerApisMocked':True,'timeoutPolicyPort':'mocked; actual 240-second/shared-budget policy not executed','selectedCases':selected,'scenarios':result['scenarios'],'checks':result['checks'],'mockSuspendCalls':result['mockSuspendCalls'],'monitorCalls':result['monitorCalls'],'windowQueries':result['windowQueries'],'selectionVerified':selection_ok,'executedThisRun':True,'startedUtc':started_utc,'finishedUtc':datetime.now(timezone.utc).isoformat(),'compileSeconds':compile_seconds,'runSeconds':run_seconds,'wallSeconds':time.perf_counter()-started}
+receipt={'status':'passed' if ok else 'failed','mutation':args.mutation,'caseFilter':args.case_filter,'compileExit':c.returncode,'runExit':t.returncode,'expectedFaultCaught':expected is not None and ok,'expectedFailure':expected,'output':t.stdout.strip(),'productionHeaderSha256':hashlib.sha256(header_bytes).hexdigest(),'functions':[{k:x[k] for k in ['symbol','sha256','startLine','endLine']} for x in entries+[confirmation_entry]],'kernelCycleVeto':{k:snapshot['veto'][k] for k in ['symbol','sha256','startLine','endLine']},'archivedFixture':{'path':fixture_name,'sha256':source_hashes[fixture_name]},'sourceInputs':source_inputs,'sourceIdentityStable':not drift,'sourceDrift':drift,'realSleepTriggered':False,'physicalSleepConfirmed':False,'osPowerApisMocked':True,'timeoutPolicyPort':'mocked; actual 240-second/shared-budget policy not executed','selectedCases':selected,'scenarios':result['scenarios'],'checks':result['checks'],'mockHibernateCalls':result['mockHibernateCalls'],'mockSuspendCalls':result['mockSuspendCalls'],'monitorCalls':result['monitorCalls'],'windowQueries':result['windowQueries'],'selectionVerified':selection_ok,'executedThisRun':True,'startedUtc':started_utc,'finishedUtc':datetime.now(timezone.utc).isoformat(),'compileSeconds':compile_seconds,'runSeconds':run_seconds,'wallSeconds':time.perf_counter()-started}
 if ok:
     try:
         artifacts=output_api['retire_native_wake_build'](p,workspace,out,stem='selftest',expected_executable=linked[0])

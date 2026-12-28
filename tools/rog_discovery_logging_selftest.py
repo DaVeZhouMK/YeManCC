@@ -98,7 +98,7 @@ def main():
     (out/'result.json').write_bytes(run.stdout)
     report=json.loads(run.stdout);report.update(sourceSha256=hashlib.sha256(raw).hexdigest(),
         baselineSha256=hashlib.sha256(a.baseline.read_bytes()).hexdigest(),
-        binderStableDuringTest=extract((ROOT/'native/main.cpp').read_text(encoding='utf-8-sig'),signature)==current)
+        binderStableDuringTest=extract((ROOT/'native/main.cpp').read_bytes().decode('utf-8-sig'),signature)==current)
     (out/'report.json').write_text(json.dumps(report,indent=2),encoding='utf-8')
     print(json.dumps({'checks':len(report['checks']),'failures':report['failures'],'binderStableDuringTest':report['binderStableDuringTest']}))
     return run.returncode or (0 if report['binderStableDuringTest'] else 1)

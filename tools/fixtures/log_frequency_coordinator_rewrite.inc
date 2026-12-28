@@ -1,4 +1,17 @@
 static std::atomic<bool> g_fanLogEnabled{true};
+static int fanInterleave=0;
+static void fanBeforeLock(){
+    const int step=fanInterleave;
+    fanInterleave=0;
+    if(step==1)g_fanLogEnabled=false;
+    if(step==2){
+        g_fanLogEnabled=false;
+        ymcc::logging::replayEpoch::retireDetail();
+        g_fanLogEnabled=true;
+    }
+    if(step==3)ymcc::logging::replayEpoch::retireAll(false);
+    if(step==4)ymcc::logging::replayEpoch::retireFanDetail();
+}
 static constexpr size_t COORDINATOR_LOG_MAX_LINES=300,COORDINATOR_LOG_MAX_BYTES=256*1024;
 enum class ReadFault{none,failure,exception};
 static ReadFault readFault=ReadFault::none;
@@ -80,6 +93,13 @@ int wmain(int argc,wchar_t** argv){try{
  const std::string event="api.owned-gate";const json payload={{"accepted",false},{"pid",999},{"writerPid",888},{"writerProcessCreation100ns","subject-only"}};const auto gateBefore=ymcc::logging::coordinatorLogFailureEvidence().snapshot();const auto rotationsBefore=rotations;const auto commitGateBefore=ymcc::logging::coordinatorRewriteCommitEvidence().snapshot();const auto temporaryCreatesBeforeGate=temporaryCreateCalls;g_fanLogEnabled=false;
  ymcc::testing::allocationFault::failAfter(0);for(unsigned i=0;i<50000;++i)writeCoordinatorDiagnosticLog(event,payload);const auto arm=ymcc::testing::allocationFault::countdown.load();ymcc::testing::allocationFault::failAfter(-1);g_fanLogEnabled=true;
  check(arm==0&&temporaryCreateCalls==temporaryCreatesBeforeGate&&ymcc::logging::coordinatorRewriteCommitEvidence().snapshot()==commitGateBefore&&rotations==rotationsBefore&&read(path)==original&&ymcc::logging::coordinatorLogFailureEvidence().snapshot()==gateBefore,"50000-disabled-offers-no-allocation-file-work-or-counters");
+ for(int step:{1,2,3,4}){
+    fanInterleave=step;
+    writeCoordinatorDiagnosticLog(event,payload);
+    check(!fanInterleave && rotations==rotationsBefore && temporaryCreateCalls==temporaryCreatesBeforeGate&&read(path)==original,
+          step==1?"off-before-lock":step==2?"reopened-before-lock":step==3?"cleared-before-lock":"fan-clear-before-lock");
+    g_fanLogEnabled=true;
+ }
  writeCoordinatorDiagnosticLog("unselected.owned",payload);check(temporaryCreateCalls==temporaryCreatesBeforeGate&&ymcc::logging::coordinatorRewriteCommitEvidence().snapshot()==commitGateBefore&&rotations==rotationsBefore&&read(path)==original&&ymcc::logging::coordinatorLogFailureEvidence().snapshot()==gateBefore,"unselected-prefix-stays-outside-original-writer");
  fspath::remove(path);writeCoordinatorDiagnosticLog("lifecycle.owned-first",payload);const auto first=json::parse(read(path));check((first.size()==4||first.size()==7)&&first["event"]=="lifecycle.owned-first"&&first["details"]==payload&&first["pid"]==GetCurrentProcessId(),"observed-absent-first-file-keeps-original-four-field-row");
  check(first.size()==7&&first["writerEnvelopeSchema"]==1&&first["writerPid"]==ymcc::sleepfactlog::writerIdentity().pid&&first["writerProcessCreation100ns"]==ymcc::sleepfactlog::writerCreation100nsJson()&&first["details"]==payload,"versioned-coordinator-writer-is-cached-native-not-payload-subject");

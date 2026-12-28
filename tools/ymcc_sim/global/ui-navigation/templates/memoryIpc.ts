@@ -538,7 +538,7 @@ export async function invoke(cmd:string,args:any={}){
   if(ok)editorWidthFixture.owner=enabled?owner:'';
   editorWidthFixture.events.push({owner,enabled,ok});
   const receipt={ok,active:!!editorWidthFixture.owner,width:editorWidthFixture.owner?1160:580,baseWidth:580,maxWidth:1160};
-  if(ok&&enabled&&!editorWidthFixture.holdConsumed&&((widthHoldSeed==='parent'&&owner.startsWith('radial-editor-'))||(widthHoldSeed==='recorder'&&owner.startsWith('controller-editor-')))){
+  if(ok&&enabled&&!editorWidthFixture.holdConsumed&&((widthHoldSeed==='monitor'&&owner.startsWith('monitor-editor-'))||(widthHoldSeed==='parent'&&owner.startsWith('radial-editor-'))||(widthHoldSeed==='recorder'&&owner.startsWith('controller-editor-')))){
    editorWidthFixture.holdConsumed=true;editorWidthFixture.waiting=true;
    await new Promise<void>(resolve=>{heldWidthReply=()=>{editorWidthFixture.waiting=false;resolve();};});
   }

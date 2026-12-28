@@ -6,15 +6,14 @@ import {createServer} from 'node:http';
 import {createHash} from 'node:crypto';
 const root=process.cwd(), req=createRequire(path.join(root,'package.json'));
 const {build}=req('esbuild'), {parse,compileScript,compileStyle}=req('vue/compiler-sfc');
-const runtime=process.env.YMCC_UI_BROWSER_MODULE_DIR||'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
-const {chromium}=createRequire(path.join(runtime,'_fan-wake-chain.cjs'))('playwright');
-const out=path.resolve(process.env.YMCC_FAN_STALE_FAILURE_EVIDENCE_DIR||path.join(root,'../../../_scratch/fan-stale-read-failure-'+Date.now()));fs.mkdirSync(out,{recursive:true});
+import {withFanBrowser} from './fixtures/fan_browser_output.mjs';
+await withFanBrowser(root,process.env.YMCC_FAN_STALE_FAILURE_EVIDENCE_DIR,async(out,chromium,executablePath)=>{
 const fixture=path.join(root,'tools/fan_view_bridge_wake_fixture.ts');
 const mocks={
   '@/bridge/fanHost':`export {fanHostLifecycle,resolveFanEntryAction} from ${JSON.stringify(fixture)};`,
   '@/bridge/topmon':'export const topMonitorData={value:{tempC:55}};',
   '@/bridge/fanFeature':`import ${JSON.stringify(fixture)};export const FAN_FORCE_PREVIEW=false;export function getFanFeatureSettings(){return {configured:true,preset:'balanced',presetCurves:window.__chain.curves,nodes:structuredClone(window.__chain.curves.balanced),motionEnabled:false};}export function getFanPresetCurve(n){return structuredClone(window.__chain.curves[n]);}export async function recordFanHandshake(){}export async function saveFanPresetSelection(name){const nodes=getFanPresetCurve(name);await saveFanCurve(nodes,name);return nodes;}export async function saveFanCurve(){}export function setFanDiagnosticLoggingEnabled(){}export function setFanControlActive(v){window.__chain.lastControlActive=v;}export function setFanNavigationDuty(v){window.__chain.lastNavDuty=v;}export async function setFanMotionEnabled(){}`,
-  '@/bridge/settingsRepository':'export async function readSettingsSection(){return {};}export async function saveSettingsSection(){}',
+  '@/bridge/settingsRepository':'export async function readSettingsSection(){return {};}export async function saveSettingsSection(){}export async function saveFanBootPreference(){throw Error("unexpected boot preference write")}',
 };
 const styles=[];
 const result=await build({stdin:{resolveDir:root,loader:'ts',contents:"import {createApp} from 'vue';import Page from './src/views/FanView.vue';createApp(Page).mount('#app');"},bundle:true,write:false,format:'iife',platform:'browser',alias:{'@':path.join(root,'src')},define:{'process.env.NODE_ENV':'"production"'},plugins:[{name:'real-fan-chain-with-platform-boundaries',setup(b){
@@ -31,7 +30,7 @@ await new Promise(r=>server.listen(0,'127.0.0.1',r));
 
 const errors=[],cases=[];let browser,page;
 try {
- browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
+ browser=await chromium.launch({headless:true,executablePath});
  page=await browser.newPage();page.on('pageerror',e=>errors.push(e.message));
  await page.addInitScript(()=>{
   const original=window.setInterval.bind(window),clear=window.clearInterval.bind(window),ticks=new Map();
@@ -39,11 +38,11 @@ try {
   window.setInterval=(handler,ms,...args)=>{const id=original(handler,ms,...args);if(ms===5000&&typeof handler==='function')ticks.set(id,()=>handler(...args));return id;};
   window.clearInterval=id=>{ticks.delete(id);clear(id);};
  });
- const snapshot=()=>page.evaluate(()=>({text:document.querySelector('.fan-toggle').textContent,pressed:document.querySelector('.fan-toggle').getAttribute('aria-pressed'),disabled:document.querySelector('.fan-toggle').disabled,recoveryRequests:window.__readFailure.recoveryRequests,enableCount:window.__chain.trace.filter(t=>t.op==='enable').length,hasIntent:window.__chain.lifecycle.hasControlIntent,writes:window.__chain.boundary.writes,ui:document.body.innerText}));
+ const snapshot=()=>page.evaluate(()=>({text:document.querySelector('.fan-toggle [role=switch]').title,pressed:document.querySelector('.fan-toggle [role=switch]').getAttribute('aria-checked'),disabled:document.querySelector('.fan-toggle [role=switch]').disabled,recoveryRequests:window.__readFailure.recoveryRequests,enableCount:window.__chain.trace.filter(t=>t.op==='enable').length,hasIntent:window.__chain.lifecycle.hasControlIntent,writes:window.__chain.boundary.writes,ui:document.body.innerText}));
  for(const family of ['ROGAlly','ClawCG3EM','GPDWin5']){
   await page.goto('http://127.0.0.1:'+server.address().port+'/?family='+family);
-  await page.waitForSelector('.fan-toggle');await page.locator('.fan-toggle').click();
-  await page.waitForFunction(()=>document.querySelector('.fan-toggle').getAttribute('aria-pressed')==='true'&&!document.querySelector('.fan-toggle').disabled,null,{timeout:7000});
+  await page.waitForSelector('.fan-toggle [role=switch]');await page.locator('.fan-toggle [role=switch]').click();
+  await page.waitForFunction(()=>document.querySelector('.fan-toggle [role=switch]').getAttribute('aria-checked')==='true'&&!document.querySelector('.fan-toggle [role=switch]').disabled,null,{timeout:7000});
   await page.evaluate(()=>{
    const f=window.__chain,original=f.boundary.getState.bind(f.boundary);let hold=true;let reject;
    const state=window.__readFailure={entered:false,recoveryRequests:0,reject:null};
@@ -60,12 +59,12 @@ try {
   try {assert.equal(after.recoveryRequests,0,'obsolete GET error triggered a fresh recovery after later control committed');assert.equal(after.pressed,'true','obsolete GET error revoked confirmed UI');assert.equal(after.text,'点击关闭');assert.equal(after.enableCount,before.enableCount,'obsolete GET error replayed the curve');assert.equal(after.writes,true);assert.equal(after.hasIntent,true);}
   catch(e){ok=false;error=String(e);}
   cases.push({family,ok,error,before,after});
-  if(ok){await page.locator('.fan-toggle').click();await page.waitForFunction(()=>!window.__chain.lifecycle.hasControlIntent);}
+  if(ok){await page.locator('.fan-toggle [role=switch]').click();await page.waitForFunction(()=>!window.__chain.lifecycle.hasControlIntent);}
  }
  // A current error still belongs to this observation and must retain recovery.
  await page.goto('http://127.0.0.1:'+server.address().port+'/?family=ROGAlly');
- await page.waitForSelector('.fan-toggle');await page.locator('.fan-toggle').click();
- await page.waitForFunction(()=>document.querySelector('.fan-toggle').getAttribute('aria-pressed')==='true'&&!document.querySelector('.fan-toggle').disabled,null,{timeout:7000});
+ await page.waitForSelector('.fan-toggle [role=switch]');await page.locator('.fan-toggle [role=switch]').click();
+ await page.waitForFunction(()=>document.querySelector('.fan-toggle [role=switch]').getAttribute('aria-checked')==='true'&&!document.querySelector('.fan-toggle [role=switch]').disabled,null,{timeout:7000});
  await page.evaluate(()=>{
   const f=window.__chain,original=f.boundary.getState.bind(f.boundary);let hold=true;
   const state=window.__readFailure={entered:false,recoveryRequests:0,reject:null};
@@ -80,5 +79,6 @@ try {
  cases.push({family:'ROGAlly current-error responsibility',ok:true,after:current});
  assert.deepEqual(errors,[]);
  const final={ok:cases.every(c=>c.ok)&&errors.length===0,checks:cases.length,cases,pageErrors:errors,hardwareCalls:0,scope:'actual FanView and actual FanHostLifecycle; held old telemetry error plus newer committed control; Host/native/platform fixtures; no CPU benchmark'};
- fs.writeFileSync(path.join(out,'results.json'),JSON.stringify(final,null,2));console.log(JSON.stringify({ok:final.ok,checks:final.checks,failed:cases.filter(c=>!c.ok).map(c=>c.family+': '+c.error),evidenceRoot:out}));if(!final.ok)process.exitCode=1;
+ if(out)fs.writeFileSync(path.join(out,'results.json'),JSON.stringify(final,null,2));console.log(JSON.stringify({ok:final.ok,checks:final.checks,failed:cases.filter(c=>!c.ok).map(c=>c.family+': '+c.error),evidenceRoot:out}));if(!final.ok)process.exitCode=1;
 } finally {if(browser)await browser.close();await new Promise(r=>server.close(r));}
+});

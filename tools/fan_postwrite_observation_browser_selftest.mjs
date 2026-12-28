@@ -6,15 +6,14 @@ import {createServer} from 'node:http';
 import {createHash} from 'node:crypto';
 const root=process.cwd(), req=createRequire(path.join(root,'package.json'));
 const {build}=req('esbuild'), {parse,compileScript,compileStyle}=req('vue/compiler-sfc');
-const runtime=process.env.YMCC_UI_BROWSER_MODULE_DIR||'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
-const {chromium}=createRequire(path.join(runtime,'_fan-wake-chain.cjs'))('playwright');
-const out=path.resolve(process.env.YMCC_FAN_POSTWRITE_EVIDENCE_DIR||path.join(root,'../../../_scratch/fan-observation-cancel-'+Date.now()));fs.mkdirSync(out,{recursive:true});
+import {withFanBrowser} from './fixtures/fan_browser_output.mjs';
+await withFanBrowser(root,process.env.YMCC_FAN_POSTWRITE_EVIDENCE_DIR,async(out,chromium,executablePath)=>{
 const fixture=path.join(root,'tools/fan_view_bridge_wake_fixture.ts');
 const mocks={
   '@/bridge/fanHost':`export {fanHostLifecycle,resolveFanEntryAction} from ${JSON.stringify(fixture)};`,
   '@/bridge/topmon':'export const topMonitorData={value:{tempC:55}};',
   '@/bridge/fanFeature':`import ${JSON.stringify(fixture)};export const FAN_FORCE_PREVIEW=false;export function getFanFeatureSettings(){return {configured:true,preset:'balanced',presetCurves:window.__chain.curves,nodes:structuredClone(window.__chain.curves.balanced),motionEnabled:false};}export function getFanPresetCurve(n){return structuredClone(window.__chain.curves[n]);}export async function recordFanHandshake(){}export async function saveFanPresetSelection(name){const nodes=getFanPresetCurve(name);await saveFanCurve(nodes,name);return nodes;}export async function saveFanCurve(){}export function setFanDiagnosticLoggingEnabled(){}export function setFanControlActive(v){window.__chain.lastControlActive=v;}export function setFanNavigationDuty(v){window.__chain.lastNavDuty=v;}export async function setFanMotionEnabled(){}`,
-  '@/bridge/settingsRepository':'export async function readSettingsSection(){return {};}export async function saveSettingsSection(){}',
+  '@/bridge/settingsRepository':'export async function readSettingsSection(){return {};}export async function saveSettingsSection(){}export async function saveFanBootPreference(){throw Error("unexpected boot preference write")}',
 };
 const styles=[];
 const result=await build({stdin:{resolveDir:root,loader:'ts',contents:"import {createApp} from 'vue';import Page from './src/views/FanView.vue';createApp(Page).mount('#app');"},bundle:true,write:false,format:'iife',platform:'browser',alias:{'@':path.join(root,'src')},define:{'process.env.NODE_ENV':'"production"'},plugins:[{name:'real-fan-chain-with-platform-boundaries',setup(b){
@@ -32,23 +31,23 @@ await new Promise(r=>server.listen(0,'127.0.0.1',r));
 
 const errors=[],cases=[];let browser,page;
 try {
- browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
+ browser=await chromium.launch({headless:true,executablePath});
  page=await browser.newPage();page.on('pageerror',e=>errors.push(e.message));
  // Keep all timeout/queue logic real. The two resident 5s observations can be
  // invoked explicitly so their unrelated timing cannot hide the stale reply.
  await page.addInitScript(()=>{const old=window.setInterval.bind(window),clear=window.clearInterval.bind(window),ticks=new Map();window.__testTicks=ticks;window.setInterval=(fn,ms,...args)=>{if(ms===5000){const id=old(()=>{},600000);ticks.set(id,()=>fn(...args));return id;}return old(fn,ms,...args);};window.clearInterval=id=>{ticks.delete(id);clear(id);};});
- const snap=()=>page.evaluate(()=>({pressed:document.querySelector('.fan-toggle').getAttribute('aria-pressed'),text:document.querySelector('.fan-toggle').textContent,disabled:document.querySelector('.fan-toggle').disabled,notice:document.querySelector('.fan-status-banner')?.textContent,globalActive:window.__chain.lastControlActive,writes:window.__chain.boundary.writes,intent:window.__chain.lifecycle.hasControlIntent,recovery:window.__chain.lifecycle.recoveryActive,state:window.__chain.lifecycle.state,trace:window.__chain.trace.map(x=>x.op)}));
+ const snap=()=>page.evaluate(()=>({pressed:document.querySelector('.fan-toggle [role=switch]').getAttribute('aria-checked'),text:document.querySelector('.fan-toggle [role=switch]').title,disabled:document.querySelector('.fan-toggle [role=switch]').disabled,notice:document.querySelector('.fan-status-banner')?.textContent,globalActive:window.__chain.lastControlActive,writes:window.__chain.boundary.writes,intent:window.__chain.lifecycle.hasControlIntent,recovery:window.__chain.lifecycle.recoveryActive,state:window.__chain.lifecycle.state,trace:window.__chain.trace.map(x=>x.op)}));
  const plans=[];
  for(const family of ['ROGAlly','ClawCG3EM'])for(const shape of ['resolve','reject'])for(const action of ['heartbeat-failure','new-curve'])plans.push({family,shape,action});
  for(const shape of ['resolve','reject'])for(const action of ['unchanged','newer-read','power-with-ui','off'])plans.push({family:'ClawCG3EM',shape,action});
  for(const {family,shape,action} of plans) {
-  await page.goto('http://127.0.0.1:'+server.address().port+'/?family='+family+'&cold=1');await page.waitForFunction(()=>document.querySelector('.fan-toggle')&&!document.querySelector('.fan-toggle').disabled);
+  await page.goto('http://127.0.0.1:'+server.address().port+'/?family='+family+'&cold=1');await page.waitForFunction(()=>document.querySelector('.fan-toggle [role=switch]')&&!document.querySelector('.fan-toggle [role=switch]').disabled);
   await page.evaluate(()=>{const f=window.__chain;f.setNative(6,'ready');f.boundary.resumeGeneration=6;f.lifecycle.setPowerGeneration(6);f.lifecycle.observePowerBoundary('resume-ready',6);});
   await page.evaluate(()=>{
    const f=window.__chain,original=f.boundary.getState.bind(f.boundary),test=window.__post={entered:false,resolve:null,reject:null};let captured=false;
    f.boundary.getState=async()=>{if(!captured&&f.boundary.writes){captured=true;const snapshot=f.boundary.snapshot();test.entered=true;return new Promise((resolve,reject)=>{test.resolve=()=>resolve(snapshot);test.reject=()=>reject(new Error('fixture old postwrite state timeout'));});}return original();};
   });
-  await page.locator('.fan-toggle').click();await page.waitForFunction(()=>window.__post.entered,null,{timeout:6000});
+  await page.locator('.fan-toggle [role=switch]').click();await page.waitForFunction(()=>window.__post.entered,null,{timeout:6000});
   if(action==='heartbeat-failure')await page.evaluate(async()=>{const f=window.__chain;f.boundary.closed('Stopped');f.boundary.terminalFault=true;f.heartbeatFailure=true;window.__heartbeatOutcome=await f.lifecycle.heartbeat().then(()=> 'accepted',e=>String(e));});
   if(action==='new-curve')await page.evaluate(async()=>window.__chain.lifecycle.apply(window.__chain.curves.aggressive));
   if(action==='newer-read')await page.evaluate(()=>window.__chain.lifecycle.getState());
@@ -68,16 +67,17 @@ try {
   if(action==='power-with-ui'){check(()=>assert.equal(after.text,'正在恢复…'));check(()=>assert.equal(after.disabled,true));check(()=>assert.equal(after.trace.filter(x=>x==='enable').length,2,'one wake replay only'));}
   let reachability=null;
   if(action==='heartbeat-failure'&&shape==='resolve'){
-   const started=Date.now();await page.waitForFunction(()=>!document.querySelector('.fan-toggle').disabled,null,{timeout:4500});
+   const started=Date.now();await page.waitForFunction(()=>!document.querySelector('.fan-toggle [role=switch]').disabled,null,{timeout:4500});
    check(()=>assert(Date.now()-started<4500,'old confirmation must not extend the fixed click deadline'));
    await page.evaluate(()=>{window.__chain.heartbeatFailure=false;window.__chain.fault=false;window.__chain.boundary.terminalFault=false;});
-   await page.locator('.fan-toggle').click();
-   await page.waitForFunction(()=>window.__chain.boundary.writes&&document.querySelector('.fan-toggle').getAttribute('aria-pressed')==='true',null,{timeout:12000});
+   await page.locator('.fan-toggle [role=switch]').click();
+   await page.waitForFunction(()=>window.__chain.boundary.writes&&document.querySelector('.fan-toggle [role=switch]').getAttribute('aria-checked')==='true',null,{timeout:12000});
    reachability=await snap();check(()=>assert(reachability.trace.filter(x=>x==='launch').length-reachability.trace.filter(x=>x==='stop').length<=1,'manual retry must retain a single live owner'));
   }
   cases.push({family,shape,action,ok:failures.length===0,failures,before,after,reachability});
  }
  const result={ok:cases.every(c=>c.ok)&&errors.length===0,checks:cases.length,cases,pageErrors:errors,hardwareCalls:0,scope:'actual FanView + actual lifecycle; held adapter postwrite GET; public heartbeat/apply/OFF/state/power; inert Host/native; no device or CPU benchmark',sourceSha256:{view:createHash('sha256').update(fs.readFileSync(process.env.YMCC_FAN_VIEW_SOURCE_BEFORE||path.join(root,'src/views/FanView.vue'))).digest('hex'),bridge:createHash('sha256').update(fs.readFileSync(path.join(root,'src/bridge/fanHost.ts'))).digest('hex')}};
- fs.writeFileSync(path.join(out,'results.json'),JSON.stringify(result,null,2));
+ if(out)fs.writeFileSync(path.join(out,'results.json'),JSON.stringify(result,null,2));
  console.log(JSON.stringify({ok:result.ok,checks:result.checks,failures:cases.filter(c=>!c.ok).map(c=>({family:c.family,shape:c.shape,action:c.action,failures:c.failures})),pageErrors:errors,evidenceRoot:out}));if(!result.ok)process.exitCode=1;
 }finally{if(browser)await browser.close();await new Promise(r=>server.close(r));}
+});

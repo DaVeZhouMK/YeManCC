@@ -23,9 +23,23 @@ inline constexpr int64_t networkRecoveryCooldownMs = 5 * 60 * 1000;
 inline constexpr int64_t manualVideoAttemptMs = automaticGameMs;
 // A bound manual selection has room for a second attempt with its checkpoints.
 inline constexpr int64_t manualSelectedVideoTotalMs = 2 * manualVideoAttemptMs;
-// Only the established, numeric built-in tool ID is excluded here. Preserve
-// historical records and any still-owned activity until its owner settles it.
-inline bool excludedQueueTool(const Json& job){const auto id=job.find("appId");return id!=job.end()&&id->is_number_integer()&&custom_steam_library::builtinExcludedSteamAppId(*id);}
+// Match the program itself, not game shortcuts which share an emulator.
+// Never suppress a verified game or a manually selected clip.
+inline bool bareFrontendShortcut(const Json& job){
+  if(!job.is_object()||job.value("identityPending",Json{})!=true||job.value("verified",Json{})!=false||
+     job.value("appId",Json{})!=0||
+     job.contains("selectedVideo")||stringField(job,"catalogSource")!="steam-shortcut")return false;
+  const auto title=stringField(job,"name");
+  if(title!="pegasus-frontend"&&title!="yuzu")return false;
+  const auto exe=normalized(stringField(job,"executable"));
+  return title=="yuzu"?exe.ends_with("\\yuzu.exe"):
+      exe.ends_with("\\pegasus g\\天马g 极速版.exe")||exe.ends_with("\\pegasus-fe.exe");
+}
+inline bool excludedQueueTool(const Json& job){
+  const auto id=job.find("appId");
+  return (id!=job.end()&&id->is_number_integer()&&custom_steam_library::builtinExcludedSteamAppId(*id))||
+      bareFrontendShortcut(job);
+}
 inline bool inactiveExcludedQueueTool(const Json& state,const std::string& key,const Json& job){
   const auto active=state.find("active");return excludedQueueTool(job)&&(active==state.end()||(active->is_object()&&!active->contains(key)));
 }
@@ -864,7 +878,7 @@ class Queue {
     return true;
   }
   static bool currentSummaryPolicy(const Json& status) {
-    return status.value("summaryPolicyVersion",Json{})==Json(3);
+    return status.value("summaryPolicyVersion",Json{})==Json(4);
   }
   Json liveStatus(const Json& durable, bool invalidated = false) const {
     auto status=readStatus();
@@ -943,7 +957,7 @@ class Queue {
     return summary(summaryFields(durable),durable.at("jobs"));
   }
   static Json summary(Json j,const Json& jobs) {
-    j["summaryPolicyVersion"]=3;
+    j["summaryPolicyVersion"]=4;
     j["manualSelectedCacheOverride"]=automaticCachePause(stringField(j,"pauseReason"))&&selectedCacheScope(j,jobs);
     size_t done = 0, waiting = 0, failed = 0, unavailable = 0, stopped = 0, excluded = 0;
     std::array<size_t,5> sources{};size_t identifying=0;std::string pendingReason;
@@ -1588,7 +1602,9 @@ public:
     std::optional<Store::InventoryAliasPaths> aliasPaths;
     if (targets.size() >= 8) aliasPaths.emplace();
     for (auto target : targets) {
-      if(excludedQueueTool(target)||stringField(target,"catalogSource")=="popular")continue;
+      // Re-read local identity before filtering a formerly unverified shortcut.
+      if((target.contains("appId")&&target["appId"].is_number_integer()&&
+          custom_steam_library::builtinExcludedSteamAppId(target["appId"]))||stringField(target,"catalogSource")=="popular")continue;
       const auto exe = target.value("executable", std::string{});
       if (!exe.empty()) {
         auto identity = pendingShortcut(target)
@@ -1597,6 +1613,7 @@ public:
         if (!identity.value("verified", false)) {
           if(!pendingShortcut(target)&&!pendingLocalConsole(target))continue;
           target["appId"]=0;target["verified"]=false;target["identityPending"]=true;
+          if(bareFrontendShortcut(target))continue;
         } else {
           target["appId"] = identity.value("appId", int64_t{0});target["verified"] = true;target.erase("identityPending");
           if(pendingLocalConsole(target))target["catalogSource"]="ymcc-confirmed";

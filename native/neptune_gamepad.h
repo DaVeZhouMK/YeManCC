@@ -14,11 +14,26 @@ inline Result decodeWindowsInput(const std::uint8_t* bytes, std::size_t availabl
     return decode(bytes + 1, available - 1, received - 1, BufferKind::LogicalNCInput);
 }
 
+// Evidence only, carried with the exact decoded tail. Never used for
+// admission, motion processing, pad state or feedback.
+enum class ZeroTailBatch : std::uint8_t { Unknown, Single, EarlierZero, EarlierMotion, EarlierInvalid, EarlierMotionInvalid };
+inline const char* zeroTailBatchLabel(ZeroTailBatch batch) noexcept {
+    switch (batch) {
+    case ZeroTailBatch::Single: return "single";
+    case ZeroTailBatch::EarlierZero: return "earlier-zero";
+    case ZeroTailBatch::EarlierMotion: return "earlier-motion";
+    case ZeroTailBatch::EarlierInvalid: return "earlier-invalid";
+    case ZeroTailBatch::EarlierMotionInvalid: return "earlier-motion-invalid";
+    default: return nullptr;
+    }
+}
+
 // HC NeptuneController.UpdateInputs: body axes in degrees/s and g.
 struct Motion {
     std::array<float,3> gyro, accel;
     std::uint32_t sequence;
     bool observed;
+    ZeroTailBatch zeroTailBatch=ZeroTailBatch::Unknown;
 };
 inline Motion motion(const Input& in) noexcept {
     const auto g=in.rawGyro();

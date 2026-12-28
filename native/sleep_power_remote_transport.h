@@ -1,6 +1,7 @@
 #pragma once
 #include <windows.h>
 #include <sddl.h>
+#include "fan_return_history.h"
 #include <bcrypt.h>
 #include <array>
 #include <atomic>
@@ -212,7 +213,15 @@ class NativeRemoteTransport final {
                             response.accepted=provider_.cancel(request.scope)?1u:0u;
                         else if(request.command==WireCommand::Settle&&sameKey(request.scope,request.settlement.scope)&&
                                 sameKey(request.request,request.settlement.request))
+                        {
                             response.accepted=provider_.settle(peer.get(),request.settlement)?1u:0u;
+                            if(response.accepted&&binding.purpose==Purpose::FanWrite&&
+                               request.settlement.outcome==SettlementOutcome::Returned&&request.settlement.flags==AllReturned){
+                                FILETIME ft{};GetSystemTimeAsFileTime(&ft);
+                                fan_history::journal.returned(fan_history::identity(binding),
+                                    (std::uint64_t(ft.dwHighDateTime)<<32)|ft.dwLowDateTime);
+                            }
+                        }
                         if(response.accepted&&(request.command==WireCommand::Bind||request.command==WireCommand::Current))
                             provider_.read(request.scope,peer.get(),response.current);
                     }

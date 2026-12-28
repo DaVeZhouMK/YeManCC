@@ -170,6 +170,38 @@ Run-Case 'parent-timeout' 'parent-exit-unconfirmed' 'not-required' 'not-attempte
 Run-Case 'parent-invalid' 'parent-exit-unconfirmed' 'not-required' 'not-attempted'
 Write-Output 'PASS: 17 parent exit, startup, rollback and trace-write cases'
 
+# The backup marker precedes cleanup. Simulate both failure points with
+# inert intent/removal ports, but keep the generated writer and real trace IO.
+$cleanupStart=$source.IndexOf('    if ($tdpCommitted -and $tdpOriginalMoved -and')
+$cleanupEnd=$source.IndexOf('    foreach ($cleanupPath in @($rollbackRoot))',$cleanupStart)
+Need ($cleanupStart -ge 0 -and $cleanupEnd -gt $cleanupStart) 'TDP cleanup boundaries changed'
+$cleanupBranch=[scriptblock]::Create($source.Substring($cleanupStart,$cleanupEnd-$cleanupStart))
+function Test-BackupTrace([string]$mode) {
+    $pcDir=Join-Path $root ('cleanup-'+$mode)
+    $null=[IO.Directory]::CreateDirectory($pcDir)
+    $recoveryJournal=Join-Path $pcDir 'test-journal.json'
+    $operationId='private-operation';$version='0.0.41';$sha256='a'*64
+    $script:ymccTraceAuthorizedAt=1000;$script:ymccInstallStep='commit'
+    $script:ymccInstallIssues=[ordered]@{};$script:ymccTraceSourceV1=$null
+    $script:ymccResidentStopKind=$null;$script:journalPhase='committed'
+    $tdpCommitted=$tdpOriginalMoved=$tdpIntentOpened=$updateCommitted=$true
+    $tdpBackup=Join-Path $pcDir 'unused';$script:removeCalls=0
+    function Clear-YmccPawnioSwapIntent { if($mode -eq 'intent'){throw 'private-token'} }
+    function Remove-Item($LiteralPath,[switch]$Recurse,[switch]$Force,$ErrorAction) {
+        $script:removeCalls++
+        if ($mode -eq 'remove') { throw 'private-token' }
+    }
+    Write-YmccInstallTrace 'committed'
+    . $cleanupBranch
+    $raw=[IO.File]::ReadAllText($recoveryJournal+'.install-trace.json')
+    $receipt=$raw | ConvertFrom-Json
+    Need ($receipt.outcome -ceq 'committed' -and $updateCommitted -and $script:journalPhase -ceq 'committed') 'cleanup must not change install outcome'
+    Need ($script:removeCalls -eq [int]($mode -ne 'intent') -and $tdpIntentOpened -eq ($mode -eq 'intent')) 'cleanup order changed'
+    Need ([int]$receipt.issues.'tdp-cleanup-backup' -eq [int]($mode -ne 'ok') -and !$raw.Contains('private-token')) "missing or unsafe TDP cleanup outcome: $mode"
+}
+foreach($mode in 'ok','remove','intent'){ Test-BackupTrace $mode }
+Write-Output 'PASS: committed cleanup has distinct success and failure receipts without extra removal'
+
 & {
     foreach ($name in @('Initialize-YmccModuleJournalJson','Assert-YmccRecoveryDepth','Assert-YmccRecoveryDocument',
         'Test-YmccRecoverySharingViolation','Get-YmccRecoverySnapshot','Get-YmccRecoverySnapshotOnce',

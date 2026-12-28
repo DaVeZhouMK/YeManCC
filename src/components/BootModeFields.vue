@@ -107,7 +107,14 @@ function set(path: string, value: unknown) {
             const edited: Record<string, any> = patchContinuousBank(previous, patch, bank, powerScheme.value);
             next.controls ??= structuredClone(next.schedule?.controls ?? (props.scene ? {} : data.value.controls));
             const target = next.controls[bank] ??= {};
-            if (subkey) (target[key] ??= {})[subkey] = edited[key][subkey];
+            // Keep explicit OFF in scene patches as well as in the global bank.
+            if (key === 'auto' && subkey === 'floatProtection') {
+                const enabled = edited.auto.floatProtection === true;
+                (target.auto ??= {}).floatProtection = enabled;
+                // Global replay respects the schedule gate, unlike an independent scene.
+                if (!props.scene && enabled) next.schedule = { ...next.schedule, configured: true, enabled: true };
+            }
+            else if (subkey) (target[key] ??= {})[subkey] = edited[key][subkey];
             else target[key] = edited[key];
             if (key === 'tdpCeiling') {
                 target.tdp = edited.tdpCeiling;

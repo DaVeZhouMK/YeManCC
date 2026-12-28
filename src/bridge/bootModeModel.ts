@@ -288,7 +288,7 @@ const strings = (v: unknown) => Array.isArray(v) && v.every(item => typeof item 
 const nullableRecord = (v: unknown) => v === null || object(v);
 const core = choice('bigFirst', 'bigOnly', 'littleFirst', 'littleOnly');
 const bank = { mode: choice('auto', 'manual'), tdp: numeric, tdpCeiling: numeric,
-    auto: { bias: numeric, saving: choice('none', 'small', 'medium', 'large', 'aggressive'), coreSplit: numeric, coreLow: core, coreHigh: core },
+    auto: { bias: numeric, saving: choice('none', 'small', 'medium', 'large', 'aggressive'), floatProtection: flag, coreSplit: numeric, coreLow: core, coreHigh: core },
     manual: { frequencyMHz: numeric, unlimited: flag, aggressiveness: numeric, turbo: flag, coreMode: core } } satisfies BootShape;
 const controls: BootShape = { ac: bank, dc: bank };
 const motion: BootShape = { enabled: flag, virtualPadLink: flag, preset: choice('fps', 'racing', 'custom', 'steam'),

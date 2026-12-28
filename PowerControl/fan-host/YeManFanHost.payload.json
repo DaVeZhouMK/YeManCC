@@ -13,11 +13,11 @@
     },
     {
       "path": "YeManFanBackend.dll",
-      "sha256": "9fc949ee9e9d7783dbda53c5e1fa96f0e970c69dec70aca4c08ed8388dd6f9ad"
+      "sha256": "5c910254b043ca14dcbd2097cfc672820dcb7b93ae402105362eb3f506b7f962"
     },
     {
       "path": "YeManFanHost.authorization.md",
-      "sha256": "4a39b94b6e94e7a8e246cec6c53a2985853cc5ccd70e625846a308dcb36e2696"
+      "sha256": "8c9c75732167211285d1ecd9c36d0db8cd88ee1fd8f2522883a2d36d06870cbb"
     },
     {
       "path": "YeManFanHost.deps.json",
@@ -25,7 +25,7 @@
     },
     {
       "path": "YeManFanHost.dll",
-      "sha256": "8b60842b3b3ed80eda826796fa877ad96ea9449a4ae495675f3e7784712fde57"
+      "sha256": "973058beeb5c05bbfc2d593ffbb9a2f68e4769ba08f5eefe295badee3b8dbf65"
     },
     {
       "path": "YeManFanHost.exe",

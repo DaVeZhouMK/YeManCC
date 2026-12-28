@@ -17,9 +17,17 @@ function isChild(parent, candidate) {
 
 function checkEntry(entry, directory) {
     const info = fs.lstatSync(entry);
-    if (info.isSymbolicLink() || (directory ? !info.isDirectory() : !info.isFile() || info.nlink !== 1) ||
-        path.relative(entry, fs.realpathSync.native(entry)) !== '') {
-        throw new Error(`HWiNFO fixture refuses redirected or unexpected output: ${entry}`);
+    // Windows can report a zero-link regular file during removal. Only
+    // an actual ENOENT on a second lookup qualifies as a vanished entry.
+    // Never accept a replacement, a hard link, or a redirected path.
+    if (!directory && info.isFile() && !info.isSymbolicLink() && info.nlink === 0)
+        fs.lstatSync(entry);
+    const reason = info.isSymbolicLink() ? 'symlink'
+        : (directory ? !info.isDirectory() : !info.isFile()) ? 'kind'
+        : !directory && info.nlink !== 1 ? 'links=' + info.nlink
+        : path.relative(entry, fs.realpathSync.native(entry)) !== '' ? 'resolved-path' : '';
+    if (reason) {
+        throw new Error(`HWiNFO fixture refuses redirected or unexpected output: [${reason}] ${entry}`);
     }
     return info;
 }
@@ -36,7 +44,15 @@ export function checkContents(root, limits) {
     while (pending.length) {
         const dir = pending.pop();
         checkEntry(dir, true);
-        const handle = fs.opendirSync(dir);
+        let handle;
+        try { handle = fs.opendirSync(dir); }
+        catch (error) {
+            // Some Windows opendir failures omit error.path. Supply only
+            // the exact directory passed above so the sampler can distinguish
+            // a disappearing child from loss of its own slot.
+            if (error.code === 'ENOENT' && !error.path && path.isAbsolute(dir)) error.path = dir;
+            throw error;
+        }
         try {
             for (let entry; (entry = handle.readSync());) {
                 entries++;
@@ -620,7 +636,9 @@ function runFixture(explicit,prefix,run,logCleanup,limits,writer,retainScratch) 
         const stem=`hwinfo-${prefix}-`;
         // A stopped publisher may still have a compiler or consumer using
         // its files. Under the writer lock, refuse another slot of that kind.
-        const fixed=monitorNativeSlots.has(prefix.toLowerCase())||['cold-return','settings-monitor','native-scratch'].includes(prefix.toLowerCase());
+        // Only the two history publishers have a separate bounded rotation
+        // contract. All other transient prefixes reuse one exclusive slot.
+        const fixed=!['boot','committed-delivery'].includes(prefix.toLowerCase());
         if (retainScratch||fixed) {
             const prior=fs.readdirSync(tempRoot).find(name=>name.toLowerCase().startsWith(stem.toLowerCase()) &&
                 /^[a-z0-9]{6}$/i.test(name.slice(stem.length)));
@@ -642,20 +660,38 @@ function runFixture(explicit,prefix,run,logCleanup,limits,writer,retainScratch) 
     }
     const created = fs.lstatSync(output, {bigint:true});
     const childEnv = { ...process.env, TEMP: output, TMP: output, TMPDIR: output };
-    const finish = () => {
+    const verifyOwner = () => {
         checkDirectory(output);
         const current = fs.lstatSync(output, {bigint:true});
         if (current.ino !== created.ino || current.dev !== created.dev || current.birthtimeNs !== created.birthtimeNs ||
             (!explicit && path.relative(tempRoot, path.dirname(output)) !== '')) {
             throw new Error('HWiNFO fixture refuses replaced output: ' + output);
         }
-        checkContents(output, limits);
-        if (!explicit && retainScratch?.() === true) {
+    };
+    const finish = () => {
+        verifyOwner();
+        let breach;
+        try { checkContents(output, limits); }
+        catch (error) {
+            // Byte overflow used to abort the walk and strand the largest
+            // native files. Never retire partial scans or uncertain children.
+            if (explicit || !limits || error.message!=='FIXTURE_STORAGE_RUN_BYTES' ||
+                !retainScratch || retainScratch()!==false) throw error;
+            try {
+                checkContents(output,{...limits,runBytes:Number.MAX_SAFE_INTEGER});
+                verifyOwner();
+            } catch (unsafe) {
+                throw new AggregateError([error,unsafe],'Oversized scratch could not be verified',{cause:error});
+            }
+            breach=error;
+        }
+        if (!explicit && !breach && retainScratch?.() === true) {
             console.error('YMCC_FIXTURE_FAILURE_RETAINED: ' + output);
         } else if (!explicit) {
             fs.rmSync(output, { recursive: true });
             if (fs.existsSync(output)) throw new Error(`HWiNFO fixture scratch remains: ${output}`);
             logCleanup(`YMCC_FIXTURE_CLEANUP_OK: ${output}`);
+            if (breach) throw breach;
         } else if (limits) {
             const {bavail,bsize} = fs.statfsSync(storage,{bigint:true});
             if (bavail*bsize < BigInt(limits.minimumFreeBytes)) throw Error('FIXTURE_STORAGE_FREE_SPACE');

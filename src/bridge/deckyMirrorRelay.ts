@@ -784,6 +784,9 @@ export class ReadOnlyMirrorRelay {
         // Keep this a failed action so the client retains the notice across
         // snapshot refresh. Never forward arbitrary owner messages or paths.
         if(command==='game.setField'&&field==='losslessScaling'&&(args as Record<string,unknown>).value==='on'&&
+           (error as {code?:string})?.code==='LOSSLESS_STEAM_RESTART_CONFIRM')
+          return {type:'reply',runId:event.runId,id:request.id,ok:false,error:'Steam 小黄鸭状态不可读。确认没有其他游戏插帧后，30 秒内再按启动将重启小黄鸭并补配置'};
+        if(command==='game.setField'&&field==='losslessScaling'&&(args as Record<string,unknown>).value==='on'&&
            (error as {code?:string})?.code==='LOSSLESS_PROFILE_UNREADABLE')
           return {type:'reply',runId:event.runId,id:request.id,ok:false,error:'小黄鸭状态不可读，请退出小黄鸭后重试'};
         const sourceChanged=['GAME_MIRROR_SOURCE_CHANGED','PERFORMANCE_MIRROR_SOURCE_CHANGED','FRAME_MIRROR_SOURCE_CHANGED'].includes(String((error as {message?:unknown})?.message));

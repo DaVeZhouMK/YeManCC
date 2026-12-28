@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { prefs as appearance, uiText } from "@/locale/render";
-import { ref, computed, nextTick, onBeforeUnmount, onMounted, useId } from 'vue';
+import { ref, computed, nextTick, onBeforeUnmount, onMounted, useId, watch } from 'vue';
 import { focusGamepadElement, getGamepadPopupPlacement, getGamepadViewportSafeArea } from '@/gamepad/focus';
 import { gamepadTargetInCurrentLayer, isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
 import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, sameKeyFeedbackScope, sendKeyFeedback } from '@/bridge/keyFeedback';
@@ -307,6 +307,18 @@ function focusedOptionIndex(menu: HTMLElement): number | undefined {
   }
 }
 
+// A policy refresh can disable or remove the focused option. Before the
+// browser drops focus to body, anchor it on the listbox, not a different
+// action that a queued Enter could accidentally select.
+watch(() => open.value ? props.options.map(o => [o.value, o.disabled] as const) : null, (next, prior) => {
+  const menu = menuEl.value;
+  if (!next || !prior || !menu) return;
+  const index = focusedOptionIndex(menu);
+  if (index === undefined || !prior[index]) return;
+  const option = next.find(([value]) => value === prior[index][0]);
+  if ((!option || option[1]) && ownsMenu(menu)) menu.focus({ preventScroll: true });
+});
+
 function move(dir: 1 | -1, gamepad = false) {
   const menu = menuEl.value;
   if (!ownsMenu(menu)) return;
@@ -344,6 +356,8 @@ function onTriggerKey(e: KeyboardEvent) {
   }
   if (e.key === 'Enter' || e.key === ' ' || e.key === 'ArrowDown' || e.key === 'ArrowUp') {
     e.preventDefault();
+    // Holding activation across trigger/list focus changes is one press.
+    if (e.repeat && (e.key === 'Enter' || e.key === ' ')) return;
     openMenu(true, captureKeyFeedbackActivationPower(e));
     if (e.key === 'ArrowDown') nextTick(() => move(1));
     else if (e.key === 'ArrowUp') nextTick(() => move(-1));
@@ -364,6 +378,7 @@ function onMenuKey(e: KeyboardEvent) {
     move(-1);
   } else if (e.key === 'Enter' || e.key === ' ') {
     e.preventDefault();
+    if (e.repeat) return;
     const index = focusedOptionIndex(menu);
     if (index !== undefined) select(index, captureKeyFeedbackActivationPower(e), menu);
   }

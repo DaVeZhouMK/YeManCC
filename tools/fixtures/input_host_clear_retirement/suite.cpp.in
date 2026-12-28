@@ -137,6 +137,14 @@ static void inputHostNotePublicationStage(InputHostPublicationStage){}
 @@PIPE_WRAPPER@@
 #undef CloseHandle
 @@PRIMARY_HELPER@@
+// No Sony or Win5 reclaim worker is attached to the private pipe.
+namespace ymcc::sonydual {
+ static std::atomic<bool> host{false};static unsigned padClickHost=0;
+ namespace reader{inline void stop(){std::terminate();}}
+ namespace feedback{inline void close(){std::terminate();}}
+ inline void retire(){}
+}
+namespace ymcc::inputHost::targetReturnRuntime{inline void offerWin5PsLiveQuarantineReclaim(){}}
 @@CLEAR@@
 @@OWNED@@
 @@DISABLED@@

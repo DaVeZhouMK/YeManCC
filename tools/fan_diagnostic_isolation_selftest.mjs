@@ -39,6 +39,9 @@ function fixture({ native = true, replies = 'ack' } = {}) {
     assert.equal(message.cmd, 'fanLog.write', 'only inert diagnostic IPC is allowed');
     if (replies === 'throw') throw new Error('fixture post failure');
     if (replies === 'missing') return;
+    if (replies === 'true' || replies === 'false') {
+      queueMicrotask(() => listener({data:{id:message.id,result:replies==='true'}})); return;
+    }
     queueMicrotask(() => deliver(message.id, replies === 'reject' ? 'fixture native rejection' : undefined));
   } } };
   const context = vm.createContext({ window: win, document: Object.assign(new EventTarget(), { hidden: false, visibilityState: 'visible', createElement: () => ({ style: {}, content: {} }), querySelector: () => null }), console, Event, EventTarget,
@@ -66,7 +69,81 @@ function fixture({ native = true, replies = 'ack' } = {}) {
   return { api, calls, settled, timers, advance, flush, deliver, regexUses: () => context.__fanRegexUses, async done() { api.rejectAllPending('fixture cleanup'); await flush(); timers.clear(); } };
 }
 const results = []; const grammarObservations = [];
+await check('lifecycle caller is fixed even when details supply an alternate caller',async()=>{
+  const f=fixture();
+  try {
+    f.api.fanLifecycleEvidence('lifecycle.resume-wait-started',{caller:'wrong',generation:1});
+    await f.flush();assert.equal(f.calls[0].args.details.caller,'fanHost-lifecycle');
+  } finally {await f.done();}
+});
 async function check(name, body) { try { const evidence = await body(); results.push({ name, ok: true, ...(evidence ? { evidence } : {}) }); console.log('PASS ' + name); } catch (e) { results.push({ name, ok: false, error: String(e) }); console.log('FAIL ' + name + ': ' + e); } }
+for(const [replies,field] of [['true','returnedTrue'],['false','returnedFalse'],['ack','otherReply'],
+  ['throw','error'],['reject','error'],['missing','timeout']]) await check('bounded Fan delivery counters '+replies,async()=>{
+  const f=fixture({replies});
+  try {
+    const snapshot=()=>f.api.getRendererFanWritesEvidence();
+    f.api.fanDiagnosticLogLazy('disabled',()=>{throw Error('unexpected');});
+    f.api.fanLifecycleEvidence('lifecycle.resume-wait-started',{reason:'private-marker'});
+    f.api.adoptFanDiagnosticLoggingState(true);
+    f.api.fanDiagnosticLog('normal');
+    f.api.fanDiagnosticLogLazy('lazy',()=>({value:1}));
+    f.api.fanDiagnosticLogLazy('broken',()=>{throw Error('private');});
+    const row=snapshot();
+    assert.equal(row.detail.invoked,2);assert.equal(row.lifecycle.invoked,1);
+    assert.equal(row.detail.prepareFailed,1);assert.equal(row.lifecycle.prepareFailed,0);
+    assert.equal(row.detail[field],0);assert.equal(row.lifecycle[field],0);
+    row.detail.invoked=99;
+    await f.advance(5000);
+    for(const sent of f.calls) f.deliver(sent.id);
+    await f.flush();
+    const end=snapshot();
+    assert.equal(end.detail.invoked,2);assert.equal(end.detail[field],2);
+    assert.equal(end.lifecycle[field],1);assert.equal(f.calls.length,3);
+    assert.equal(f.timers.size,0);assert(!JSON.stringify(end).includes('private'));
+  } finally {await f.done();}
+});
+for (const replies of ['true','false','ack','missing','reject','throw']) await check(
+  'snapshot offer requires exact Native true: '+replies,async()=>{
+    const f=fixture({replies});
+    try {
+      f.api.adoptFanDiagnosticLoggingState(true);
+      const offer={acknowledged:false};
+      f.api.fanDiagnosticLogLazy('api.response',()=>({state:'Ready'}),()=>offer);
+      assert.equal(f.calls.length,1);assert.equal(offer.acknowledged,false);
+      assert.deepEqual(Object.keys(f.calls[0].args).sort(),['details','event']);
+      await f.advance(5000);
+      f.deliver(f.calls[0].id);await f.flush();
+      assert.equal(offer.acknowledged,replies==='true');
+      const counts=f.api.getRendererFanWritesEvidence().detail;
+      assert.equal(counts.invoked,1);assert.equal(counts.timeout,Number(replies==='missing'));
+      assert.equal(f.timers.size,0);
+    } finally {await f.done();}
+  });
+for (const kind of ['getter','factory','lazy-getter']) for (const reopen of [false,true]) {
+  await check('discard superseded detail before IPC: '+kind+' reopen='+reopen,async()=>{
+    const f=fixture({replies:'true'});
+    try {
+      const gate=f.api.adoptFanDiagnosticLoggingState;
+      gate(true);
+      let changes=0,staleReads=0;
+      function change() { ++changes;gate(false);if(reopen)gate(true);return 'old'; }
+      const details={get state(){return change();}};
+      if(kind==='getter') f.api.fanDiagnosticLog('old',details);
+      else if(kind==='lazy-getter') f.api.fanDiagnosticLogLazy('old',()=>details);
+      else f.api.fanDiagnosticLogLazy('old',()=>{change();return {get value(){++staleReads;return 1;}};});
+      assert.equal(changes,1);assert.equal(f.calls.length,0);assert.equal(staleReads,0);
+      assert.equal(f.timers.size,0);
+      const before=f.api.getRendererFanWritesEvidence().detail;
+      assert.equal(before.invoked,0);assert.equal(before.prepareFailed,0);
+      f.api.fanLifecycleEvidence('lifecycle.resume-wait-started',{generation:4});
+      gate(true);
+      f.api.fanDiagnosticLogLazy('fresh',()=>{gate(true);return {state:'new'};});
+      await f.flush();
+      assert.deepEqual(f.calls.map(m=>m.args.event),['lifecycle.resume-wait-started','fresh']);
+      assert.equal(f.api.getRendererFanWritesEvidence().detail.returnedTrue,1);
+    } finally {await f.done();}
+  });
+}
 await check('disabled details stay lazy; responsibility evidence remains enabled and sanitized', async () => {
   const f = fixture(); try {
     let factoryCalls = 0;
@@ -84,6 +161,7 @@ await check('preview mode constructs no lazy details and sends no evidence IPC',
 for (const [supersede, hostEvidence, expectedEvidence] of [
   [false, 'compat-route-callback-returned-no-scope', 'compat-route-callback-returned-no-scope'],
   [true, 'transported', 'transported'],
+  [false, 'partial-channel-evidence-not-success', 'partial-channel-evidence-not-success'],
   [false, undefined, 'not-observed'],
   [false, 'untrusted-host-value', 'not-observed'],
 ]) await check(`wake replay keeps current software receipt evidence (${hostEvidence}, supersede=${supersede})`, async () => {
@@ -156,6 +234,7 @@ for (const [supersede, hostEvidence, expectedEvidence] of [
     const details = JSON.parse(JSON.stringify(receipts()[0].args.details));
     assert(Number.isSafeInteger(details.intentRevision));
     assert.deepEqual(details, { caller: 'fanHost-lifecycle', state: 'ready', generation: supersede ? 3 : 2,
+      action: supersede ? 'published-wake-replay' : 'resume-replay',
       intentRevision: details.intentRevision, reason: 'current-control-write-receipt', detail: expectedEvidence, ok: true });
     return { details, hardwareCalls: 0 };
   } finally { try { await life.close(); } finally { await f.done(); } }

@@ -19,12 +19,16 @@ WARNING_KINDS = ('invalid-utf8-row', 'invalid-json-row', 'partial-or-invalid-tai
 
 
 def verify_line(path, archive_sha, member, occurrence, line, offset, length, line_sha, *,
-                member_name_sha=None, warning_kind=None):
+                member_name_sha=None, warning_kind=None, deck_defaults=False):
     digests = (archive_sha, line_sha) if member_name_sha is None else (archive_sha, line_sha, member_name_sha)
     if (not all(re.fullmatch(r'[0-9a-f]{64}', digest) for digest in digests) or
             not member or occurrence < 0 or line < 1 or offset < 0 or not 0 < length <= 16 * 1024**2 or
             offset + length > 64 * 1024**2 or (warning_kind is not None and warning_kind not in WARNING_KINDS)):
         raise ValueError('invalid locator or byte budget exceeded')
+    if deck_defaults:
+        from ai_log_reader import NEPTUNE_CAPTURE_FILES, LINE_BYTES
+        if warning_kind is not None or member not in NEPTUNE_CAPTURE_FILES or length>LINE_BYTES:
+            raise ValueError('expected one bounded root Deck capture locator without warning replay')
     with verified_zip_stream(path) as (source, digest):
         if digest != archive_sha:
             raise ValueError('ZIP SHA-256 mismatch')
@@ -39,6 +43,9 @@ def verify_line(path, archive_sha, member, occurrence, line, offset, length, lin
             if occurrence >= len(infos) or infos[occurrence].is_dir():
                 raise ValueError('member occurrence not found')
             info = infos[occurrence]
+            if deck_defaults and (info.orig_filename!=member or
+                    sum(entry.filename.casefold()==member.casefold() for entry in archive.infolist())!=1):
+                raise ValueError('ambiguous Deck capture member')
             if offset + length > info.file_size:
                 raise ValueError('range outside member')
             with archive.open(info) as stream:
@@ -65,6 +72,18 @@ def verify_line(path, archive_sha, member, occurrence, line, offset, length, lin
                 terminatedByLf=includes_lf or next_byte == b'\n')
     if member_name_sha is not None:
         result['fullMemberNameSha256'] = member_name_sha
+    if deck_defaults:
+        from ai_log_reader import evidence_json_loads, deck_row_projection
+        if not result['terminatedByLf']:
+            projection=dict(state='unterminated')
+        else:
+            try:
+                value=evidence_json_loads(raw.decode('utf-8-sig' if offset==0 else 'utf-8'))
+            except (ValueError,RecursionError,OverflowError):
+                projection=dict(state='invalid-json')
+            else:
+                projection=deck_row_projection(value)
+        result['deckSampleDefaultsV1']=projection
     if warning_kind is not None:
         from log_lane_audit import load_rows
 
@@ -89,14 +108,18 @@ def main():
     parser.add_argument('--length', required=True, type=int)
     parser.add_argument('--line-sha256', required=True)
     parser.add_argument('--warning-kind', choices=WARNING_KINDS, help='also replay the expected audit parser warning')
+    parser.add_argument('--deck-sample-defaults', action='store_true',
+                        help='show fixed same-line Deck dictionary fields only; exit 3 unless restored')
     args = parser.parse_args()
     try:
         result = verify_line(args.zip, args.archive_sha256, args.member, args.occurrence, args.line,
                              args.offset, args.length, args.line_sha256, member_name_sha=args.member_name_sha256,
-                             warning_kind=args.warning_kind)
+                             warning_kind=args.warning_kind, deck_defaults=args.deck_sample_defaults)
     except LOCATOR_ERRORS as exc:
         parser.error(str(exc))
     print(json.dumps(result, ensure_ascii=True))
+    if args.deck_sample_defaults and result['deckSampleDefaultsV1']['state']!='restored':
+        raise SystemExit(3)
 
 
 if __name__ == '__main__':

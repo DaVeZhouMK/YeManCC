@@ -1460,7 +1460,7 @@ onBeforeUnmount(() => {
 .steam-console :deep(.settings-section-tabs){gap:6px;margin-bottom:12px}
 .steam-console :deep(.settings-section-tabs button){min-height:40px;font-size:14px;padding:8px 5px}
 .steam-console :deep(.settings-section-heading){display:none}
-.steam-console :deep(.settings-section-panel){padding:14px;border-color:var(--console-line);background:var(--console-surface);backdrop-filter:blur(12px)}
+.steam-console :deep(.settings-section-panel){padding:14px;border-color:var(--console-line);background:var(--console-surface);backdrop-filter:none}
 .steam-console :deep(.settings-section-panel>.card){margin:0;padding:0;border:0;border-radius:0;background:transparent;box-shadow:none;backdrop-filter:none}
 .steam-console :deep(.settings-section-panel>.card+.card),.steam-console .steam-group+.card{padding-top:16px!important;margin-top:16px!important;border-top:1px solid var(--console-line)!important}
 .steam-console .steam-session-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:0}

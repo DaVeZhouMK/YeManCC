@@ -28,7 +28,7 @@ class InputEdgeItemProjectionTest(unittest.TestCase):
         del legacy['edgeItemScopeSchema']
         v2 = dict(sample, edgeItemScopeSchema=2, events=[dict(sample['events'][0], flags=1024)])
         data = line(ROW) + line(sample) + line(conflicting) + line(legacy) + line(v2)
-        with fixture_temporary_directory(PROJECT, prefix='ymcc-input-edge-') as folder:
+        with fixture_temporary_directory(PROJECT, prefix='ymcc-input-edge-', single_slot=True) as folder:
             archive = Path(folder) / 'fixture.zip'
             with ZipFile(archive, 'w') as z:
                 z.writestr('focus-trace.log.1', data)
@@ -130,7 +130,7 @@ class InputEdgeForegroundProjectionTest(unittest.TestCase):
         legacy = row.copy()
         del legacy['injectedGamepadForegroundDefaultsV1']
         self.assertIsNone(input_edge_foreground_projection(legacy))
-        with fixture_temporary_directory(PROJECT, prefix='ymcc-input-edge-') as folder:
+        with fixture_temporary_directory(PROJECT, prefix='ymcc-input-edge-', single_slot=True) as folder:
             archive = Path(folder) / 'fixture.zip'
             with ZipFile(archive, 'w') as z:
                 z.writestr('focus-trace.log.1', line(dict(row, padding='x' * 68000)))

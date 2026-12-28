@@ -1077,6 +1077,8 @@ export async function checkSleepTimeoutGesturePublication(source=fs.readFileSync
 }
 
 export async function runSleepTimeouts(out,args=[]){
+ const guardPorts=()=>({standbyFanLease:{value:false},deckS3Device:{value:false},deckS3Saving:{value:false},deckConfirmAt:undefined,
+  document:{activeElement:null},HTMLElement:class {}});
  const beforeDir=args.includes('--before-dir')?args[args.indexOf('--before-dir')+1]:null;
  const s4Only=args.includes('--s4-admission-only');
  assert(beforeDir||s4Only||args.includes('--publication-only'),'--before-dir is required for the historical idle-fix control');
@@ -1478,7 +1480,7 @@ export async function runSleepTimeouts(out,args=[]){
   const api=evaluate(select(hibernateView,['staticWakeReadbackKey','staticWakePreferenceScope','reconcileSleepPowerReceipts','refreshSleepPlanPreference','onSleepPowerPlanOptimization']),{
    ...powerHelpers,getSharedPowerLifecycle:()=>f.state.power,staticWakeViewActive:true,staticWakeFeedbackEpoch:0,
    sleepPlanWriting:false,sleepPlanRevision:0,sleepPlanLastReadKey:undefined,sleepPlanReadPublication:undefined,sleepPlanReadInFlight:ref(null),
-   sleepPowerPlanOptimizationEnabled:enabled,wakePasswordMixed:ref(null),sleepCapabilities:ref(null),sleepGuardReady:ref(false),sleepGuardReadbackInFlight:ref(null),
+   sleepPowerPlanOptimizationEnabled:enabled,wakePrompt:ref(null),wakePasswordMixed:ref(null),sleepCapabilities:ref(null),sleepGuardReady:ref(false),sleepGuardReadbackInFlight:ref(null),
    staticWakePreferenceObservedScope:undefined,staticWakePreferenceWriting:false,refreshStaticWakePreference:noOp,
    powerButtonActivationScope:undefined,powerButtonReadbackPending:ref(true),hibReadbackPending:ref(true),hibernateConfirmation:undefined,hibSize:ref(null),
    hibSizeReadbackInFlight:ref(null),retireHibernateSizeRead:noOp,
@@ -1603,6 +1605,7 @@ export async function runSleepTimeouts(out,args=[]){
   }});
   const script=page.match(/<script setup[^>]*>([\s\S]*?)<\/script>/)[1];
   const view=evaluate(select(script,['staticWakeReadbackKey','refreshSleepGuardConfig','reconcileSleepGuardConfig']),{
+   ...guardPorts(),
    ...api,...powerHelpers,getSharedPowerLifecycle:()=>f.state.power,staticWakeViewActive:true,
    cfg,sleepGuardReady:ready,sleepGuardReadbackPending:pending,sleepGuardReadbackInFlight:ref(false),
    sleepGuardWriting:false,sleepGuardReadRevision:0,sleepGuardConfigPowerKey:undefined,
@@ -1615,6 +1618,31 @@ export async function runSleepTimeouts(out,args=[]){
   assert.equal(ready.value,true);assert.equal(pending.value,false);assert.equal(cfg.retryOnSleepTimeout,true);assert.equal(reads,2);
   reply={enabled:true};await view.refreshSleepGuardConfig();
   assert.equal(ready.value,false);assert.equal(pending.value,true);assert.equal(cfg.retryOnSleepTimeout,true);assert.equal(reads,3);
+  assert.equal(cfg.drainBudgetPercent,undefined);
+  reply={enabled:true,pauseGameOnSleep:false,retryOnEntryFailure:false,retryOnSleepTimeout:true,retryOnNonUserWake:false};
+  assert.equal(cfg.standbyFanMinimum,undefined);
+  reply.standbyFanExecution='release-only';reply.standbyFanLease=true;
+  for(const value of [true,false,1,'true',null]){
+   reply.standbyFanMinimum=value;
+   await view.refreshSleepGuardConfig();
+   assert.equal(cfg.standbyFanMinimum,undefined); // Retired even on legacy true readback.
+  }
+  reply.standbyFanMinimum=true;reply.standbyFanExecution='unknown';
+  await view.refreshSleepGuardConfig();assert.equal(cfg.standbyFanMinimum,undefined);
+  for(const percent of [5,10,50,4,51,9.5,'10',null,true]){
+   reply.drainBudgetExecution='statistics-only';reply.drainBudgetPercent=percent;
+   await view.refreshSleepGuardConfig();
+   assert.equal(cfg.drainBudgetPercent,undefined);
+  }
+  for(const value of [false,true,'true',1,null]){
+   reply.drainBudgetExecution='s0-threshold-v1';reply.drainBudgetPercent=10;reply.drainBudgetEnabled=value;
+   await view.refreshSleepGuardConfig();
+   assert.equal(cfg.drainBudgetEnabled,undefined);
+  }
+  reply.drainBudgetEnabled=true;reply.drainBudgetExecution='statistics-only';
+  await view.refreshSleepGuardConfig();assert.equal(cfg.drainBudgetEnabled,undefined);
+  reply.drainBudgetExecution='unknown';reply.drainBudgetPercent=10;
+  await view.refreshSleepGuardConfig();assert.equal(cfg.drainBudgetPercent,undefined);
  });
  await check('Sleep protection readback cannot settle after its publication retires at completion',async()=>{
   const f=fixture(source),ref=value=>({value}),ready=ref(false),pending=ref(true);
@@ -1628,6 +1656,7 @@ export async function runSleepTimeouts(out,args=[]){
   }});
   const script=page.match(/<script setup[^>]*>([\s\S]*?)<\/script>/)[1];
   const view=evaluate(select(script,['staticWakeReadbackKey','refreshSleepGuardConfig','reconcileSleepGuardConfig']),{
+   ...guardPorts(),
    ...powerHelpers,getSharedPowerLifecycle:()=>f.state.power,staticWakeViewActive:true,
    cfg,sleepGuardReady:ready,sleepGuardReadbackPending:pending,sleepGuardReadbackInFlight:ref(null),
    sleepGuardWriting:false,sleepGuardReadRevision:0,sleepGuardConfigPowerKey:undefined,
@@ -1649,6 +1678,7 @@ export async function runSleepTimeouts(out,args=[]){
   const reads=[];
   const script=page.match(/<script setup[^>]*>([\s\S]*?)<\/script>/)[1];
   const view=evaluate(select(script,['staticWakeReadbackKey','refreshSleepGuardConfig','reconcileSleepGuardConfig']),{
+   ...guardPorts(),
    ...powerHelpers,getSharedPowerLifecycle:()=>f.state.power,staticWakeViewActive:true,
    cfg,sleepGuardReady:ready,sleepGuardReadbackPending:pending,sleepGuardReadbackInFlight:ref(null),
    sleepGuardWriting:false,sleepGuardReadRevision:0,sleepGuardConfigPowerKey:undefined,sleepGuardConfigPublication:undefined,
@@ -1677,7 +1707,7 @@ export async function runSleepTimeouts(out,args=[]){
   assert.equal(ready.value,false);
   assert.equal(pending.value,true);
   assert.equal(reads.length,3);
-  const current={...retired,pauseGameOnSleep:true,retryOnSleepTimeout:true};
+  const current={...retired,pauseGameOnSleep:true,retryOnSleepTimeout:true,sleepBluetooth:"temporary",deckS3Shelf:true};
   reads[2](current);
   await new Promise(setImmediate);
   assert.deepEqual(cfg,current);
@@ -1783,6 +1813,7 @@ export async function runSleepTimeouts(out,args=[]){
    const f=fixture(source),ref=value=>({value}),on=ref(null);let writes=0,feedback=0;
    const script=page.match(/<script setup[^>]*>([\s\S]*?)<\/script>/)[1];
    const view=evaluate(select(script,['onWakePassword','refreshSleepGuardConfig','staticWakeReadbackKey']),{
+   ...guardPorts(),
     ...powerHelpers,getSharedPowerLifecycle:()=>f.state.power,staticWakeViewActive:true,staticWakeFeedbackEpoch:0,ownsSleepProtectionFeedback:()=>true,
     busy:ref(false),msg:ref(''),wakePasswordOn:on,wakePasswordUnconfirmed:ref(null),wakePasswordApplyPending:ref(null),wakePasswordMixed:ref(null),wakePasswordRevision:0,wakePasswordWriting:false,wakePasswordPairObserved:false,
     sleepGuardWriting:false,sleepGuardReadRevision:0,sleepGuardReady:ref(false),sleepGuardConfigPowerKey:undefined,cfg:{},sleepGuardGet:async()=>({wakePasswordEnabled:false}),
@@ -1800,6 +1831,7 @@ export async function runSleepTimeouts(out,args=[]){
   const on={value:null},script=page.match(/<script setup[^>]*>([\s\S]*?)<\/script>/)[1];
   const f=fixture(source);
   const view=evaluate(select(script,['refreshSleepGuardConfig','staticWakeReadbackKey']),{
+   ...guardPorts(),
    ...powerHelpers,getSharedPowerLifecycle:()=>f.state.power,sleepGuardConfigPowerKey:undefined,
    sleepGuardGet:api.sleepGuardGet,staticWakeViewActive:true,sleepGuardWriting:false,sleepGuardReadRevision:0,sleepGuardReady:{value:false},cfg:{},
    sleepGuardReadbackPending:{value:false},wakePasswordUnconfirmed:{value:null},
@@ -1821,10 +1853,13 @@ export async function runSleepTimeouts(out,args=[]){
   let accepted=0, capabilityReads=0;
   const script=page.match(/<script setup[^>]*>([\s\S]*?)<\/script>/)[1];
   const bind='\nfunction bindGuardFixtureScope(){sleepGuardConfigPowerKey=staticWakeReadbackKey(getSharedPowerLifecycle());sleepGuardConfigPublication=getSharedPowerLifecycle().publicationRevision;}\nfunction bindFixtureCapability(){const power=getSharedPowerLifecycle();sleepCapabilities.value={key:staticWakeReadbackKey(power),publication:power.publicationRevision,modern:true,classic:false};}';
-  const view=evaluate(select(script+bind,['staticWakeReadbackKey','setSleepGuardOption','bindGuardFixtureScope','bindFixtureCapability','sleepCapabilityPending','canEnableS0Repairs']),{
+  const deck=guardPorts();
+  const canUseHibernate=ref(false);
+  const view=evaluate(select(script+bind,['staticWakeReadbackKey','setSleepGuardOption','bindGuardFixtureScope','bindFixtureCapability','sleepCapabilityPending','canEnableS0Repairs','canEnableDeckShelf','filterDeckS3Confirm','setDeckS3Repair']),{
+   ...deck,
    ...powerHelpers,getSharedPowerLifecycle:()=>f.state.power,staticWakeViewActive:true,staticWakeFeedbackEpoch:0,ownsSleepProtectionFeedback:()=>true,
    busy:ref(false),msg:ref(''),cfg,sleepGuardReady:ref(true),sleepGuardWriting:false,sleepGuardReadRevision:0,sleepGuardConfigPowerKey:undefined,
-   sleepGuardConfigPublication:undefined,hibLoading:ref(false),hibReadbackPending,sleepCapabilities,
+   sleepGuardConfigPublication:undefined,hibLoading:ref(false),hibReadbackPending,sleepCapabilities,canUseHibernate,
    observeHibernateScope:()=>{},
    reconcileHibernateState:async refresh=>{assert.equal(refresh,true);capabilityReads++;hibReadbackPending.value=true;},
    computed:get=>({get value(){return get();}}),sleepGuardReadbackPending:ref(false),reconcileSleepGuardConfig:async()=>{},sleepGuardSetConfig:async value=>writes.push({...value}),
@@ -1849,6 +1884,24 @@ export async function runSleepTimeouts(out,args=[]){
   await view.setSleepGuardOption('pauseGameOnSleep',true,()=>accepted++);
   assert.deepEqual(writes.at(-1),{mode:'custom',pauseGameOnSleep:true});
   assert.equal(accepted,7);
+  {
+   const before=writes.length,option='hibernateOnEntryRejection';
+   let feedback=0;
+   const choose=v=>view.setSleepGuardOption(option,v,()=>feedback++);
+   hibReadbackPending.value=false;view.bindFixtureCapability();
+   await choose(true);
+   cfg[option]=false;await choose(true);
+   canUseHibernate.value=true;await choose(true);
+   assert.equal(writes.length,before,'absent host option, absent full S4 or no ordinary retry cannot enable');
+   cfg.retryOnEntryFailure=true;
+   await choose(true);
+   assert.equal(cfg[option],true);
+   canUseHibernate.value=false;hibReadbackPending.value=true;
+   await choose(false);
+   assert.equal(feedback,2);
+   assert.deepEqual(writes.slice(before),[{[option]:true},{[option]:false}]);
+   cfg.retryOnEntryFailure=false;delete cfg[option];
+  }
   hibReadbackPending.value=false;
   f.state.power={...f.state.power,publicationRevision:18};
   view.bindGuardFixtureScope(); // Preference recovery finished before the capability read.
@@ -1861,6 +1914,31 @@ export async function runSleepTimeouts(out,args=[]){
   await view.setSleepGuardOption('retryOnNonUserWake',true,()=>accepted++);
   assert.deepEqual(writes.slice(count),[{mode:'custom',retryOnNonUserWake:true}]);
   assert.equal(accepted,8);
+  const baseline=writes.length,selectDeck=value=>view.setDeckS3Repair(value,()=>accepted++);
+  cfg.deckS3Shelf=false;
+  deck.deckS3Device.value=true;
+  await selectDeck(true); // S0 hardware
+  assert.equal(writes.length,baseline);
+  sleepCapabilities.value={...sleepCapabilities.value,modern:false,classic:true};
+  // 48928, 23:53:54.058 / .124 / .233: 3 synthetic confirms, one toggle.
+  const click=async (timeStamp,isTrusted=false)=>{
+   let stopped=false;
+   view.filterDeckS3Confirm({timeStamp,isTrusted,detail:0,stopPropagation(){stopped=true;}});
+   if(!stopped)await selectDeck(!cfg.deckS3Shelf);
+  };
+  await click(1000);await click(1066);await click(1175);
+  assert.equal(cfg.deckS3Shelf,true);
+  assert.equal(writes.length,baseline+1);
+  await click(1561);await click(1629);
+  assert.equal(cfg.deckS3Shelf,false);
+  await click(1640,true); // a trusted click is not controller echo
+  assert.equal(cfg.deckS3Shelf,true);
+  sleepCapabilities.value=null;
+  await selectDeck(false);
+  await selectDeck(true);
+  assert.equal(cfg.deckS3Shelf,false);
+  assert.deepEqual(writes.slice(baseline),[true,false,true,false].map(deckS3Shelf=>({mode:'custom',deckS3Shelf})));
+  assert.equal(accepted,12);assert.equal(deck.deckS3Saving.value,false);
  });
  for(const mode of ['lost-ack','retired-ack','metadata-after-bridge','game-metadata-after-bridge'])await check('Sleep protection recovery rejects a compatibility-only snapshot: '+mode,async()=>{
   const option=mode==='game-metadata-after-bridge'?'pauseGameOnSleep':'retryOnSleepTimeout';
@@ -1888,6 +1966,7 @@ export async function runSleepTimeouts(out,args=[]){
   const script=page.match(/<script setup[^>]*>([\s\S]*?)<\/script>/)[1],readState=name=>script.includes(name+'.value')?ref(false):false;
   const bind='\nfunction bindGuardFixtureScope(){sleepGuardConfigPowerKey=staticWakeReadbackKey(getSharedPowerLifecycle());sleepGuardConfigPublication=getSharedPowerLifecycle().publicationRevision;}';
   const view=evaluate(select(script+bind,['staticWakeReadbackKey','refreshSleepGuardConfig','reconcileSleepGuardConfig','setSleepGuardOption','bindGuardFixtureScope']),{
+   ...guardPorts(),
    ...api,...powerHelpers,getSharedPowerLifecycle:()=>f.state.power,staticWakeViewActive:true,staticWakeFeedbackEpoch:0,ownsSleepProtectionFeedback:()=>true,
    busy:ref(false),msg:ref(''),cfg,canEnableS0Repairs:ref(true),sleepCapabilities:ref({key:JSON.stringify([41,2,8,0]),publication:17}),sleepGuardReady:ready,sleepGuardWriting:false,sleepGuardReadRevision:0,sleepGuardConfigPowerKey:undefined,sleepGuardConfigPublication:undefined,
    wakePasswordRevision:0,wakePasswordWriting:false,wakePasswordPairObserved:false,wakePasswordOn:ref(true),wakePasswordUnconfirmed:ref(null),sleepGuardReadbackPending:readState('sleepGuardReadbackPending'),sleepGuardReadbackInFlight:readState('sleepGuardReadbackInFlight'),
@@ -2045,8 +2124,8 @@ export async function runSleepTimeouts(out,args=[]){
   const reads=[];
   const hold=()=>new Promise(resolve=>reads.push(resolve));
   const script=fs.readFileSync(viewFile,'utf8').split('<script setup lang="ts">')[1].split('</script>')[0];
-  const api=evaluate(select(script,['staticWakeReadbackKey','refreshHibernateState','reconcileHibernateState','invalidateHibernateState','reconcileHibernateSize','rememberHibernateSize']),{
-   ...powerHelpers,getSharedPowerLifecycle:()=>f.state.power,staticWakeViewActive:true,
+  const api=evaluate(select(script,['staticWakeReadbackKey','refreshHibernateState','reconcileHibernateState','retryHibernateStateRead','invalidateHibernateState','reconcileHibernateSize','rememberHibernateSize']),{
+   ...powerHelpers,getSharedPowerLifecycle:()=>f.state.power,staticWakeViewActive:true,busy:ref(false),
    hibReadbackPending:pending,hibReadbackInFlight:ref(null),hibStateWriting:false,hibStateRevision:0,hibStateReadPublication:undefined,
    hibLoading:ref(false),hibernateOn:enabled,hibernateSupported:ref(null),fullS4Available:ref(null),sleepCapabilities:caps,
    hibSizeReadbackPending:pending,hibSizeReadbackInFlight:ref(null),hibSizePending:ref(null),hibSizeRevision:0,
@@ -2073,6 +2152,12 @@ export async function runSleepTimeouts(out,args=[]){
   assert.equal(enabled.value,null);
   assert.equal(size.value,null);
   assert.equal(caps.value,null);
+  if(kind==='state'){
+   // The capability owner only follows one retired publication. No S3
+   // permission or unbounded reads until the user asks to refresh again.
+   assert.equal(reads.length,2);
+   api.retryHibernateStateRead();
+  }
   assert.equal(reads.length,3);
   reads[2](current);
   await new Promise(setImmediate);

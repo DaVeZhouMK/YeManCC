@@ -286,6 +286,7 @@ void releaseMarker(HANDLE h){assert(CloseHandle(h));}
 static bool sgReadResumeMarkerChecked(const std::wstring&,std::string&);
 static bool nativeValveValidateOwnedSuspendedTarget(const std::wstring&,DWORD,ULONGLONG);
 __FIXTURE_CURRENT_WAKE_PORTS__
+namespace sleepBatteryHistory { static void gameLeaseFact(ULONGLONG,ULONGLONG,DWORD,ULONGLONG,bool,bool) noexcept {} }
 #include "wake_game_recovery.h"
 static bool sgBeginUserSleepGameRecoveryUnlocked(unsigned long long generation,
  const std::vector<SgWakeRecoveryEntry>& entries,const std::string& requestId){

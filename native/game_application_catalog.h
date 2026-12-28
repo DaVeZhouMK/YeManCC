@@ -113,6 +113,7 @@ inline bool isDualUtility(std::wstring_view stem) {
 // prefix as a rule: e.g. 360Tray-Racing remains eligible for normal selection.
 inline bool isNonGameUtility(std::wstring_view stem) {
  return isDualUtility(stem) || stem==L"360tray" ||
+  stem==L"gpdkeyboardtools" || stem==L"gpd.keyboardsrv" || stem==L"gpdtool" || stem==L"gpdtoolservice" ||
   stem==L"红果短剧" || stem==L"红果免费短剧" || stem==L"hongguo" ||
   stem==L"hongguoduanju" || stem==L"hongguo-desktop" || stem==L"hongguo-player";
 }

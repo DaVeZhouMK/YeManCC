@@ -40,7 +40,7 @@ try{
  const dotnet=path.join(process.env.ProgramFiles,'dotnet/dotnet.exe');need(run(dotnet,['build',path.join(csDir,'Oracle.csproj'),'-c','Release','--nologo','-v:q'],'oracle/build.log'),'Oracle build');
  need(run(dotnet,[path.join(csDir,'bin/Release/net10.0/Oracle.dll'),inputFile,vectorsFile],'oracle/run.log'),'Oracle run');result.vectorCount=rows.length;
  const mainPath=path.join(repo,'native/main.cpp'),main=fs.readFileSync(mainPath,'utf8').replace(/\r\n/g,'\n'),before=fs.readFileSync(path.join(root,'main.cpp.before'),'utf8').replace(/\r\n/g,'\n');
- const symbols=['ymccParseAxisToken','ymccSplitAxisRecipe','ymccApplyNamedImuMatrix','inputCaptureBindStandardInput','inputHostPhysicalPublicationSourceAdmitted','inputHostFrameSubmissionSample','legionMotionSubmissionCurrent','inputCaptureDsuFrameCurrent'];
+ const symbols=['ymccParseAxisToken','ymccSplitAxisRecipe','ymccApplyNamedImuMatrix','inputCaptureBindStandardInput','inputHostPhysicalPublicationSourceAdmitted','inputHostFrameSubmissionSample','neptuneSubmissionRefusal','legionMotionSubmissionCurrent','inputCaptureDsuFrameCurrent'];
  const blocks=symbols.map(n=>extract(main,n));const snapshot=extract(main,'InputCaptureGamepadSnapshot','struct');result.sourceBindings=[...blocks,snapshot].map(({code,...r})=>r);result.sourceBindings.push({symbol:'dsu-producer',sha256:sha(producer(main))});result.beforeMainSha256=sha(before);result.beforeRuntimeSha256=sha(fs.readFileSync(path.join(root,'dsu_server.cpp.before')));
  const controllerFixture=snapshotControllerInputFixture(repo,path.join(out,'controller-input'));result.controllerInputDependencies=controllerFixture.inputs;
  const template=controllerFixture.preamble+fs.readFileSync(path.join(templateRoot,'native.cpp'),'utf8');

@@ -1925,6 +1925,107 @@ static void updaterRouteCases() {
         bool blocked=false;try{fixtureDownloadUpdate(args);}catch(...){blocked=true;}
         check(blocked&&picked({L"github.com"}),"unapproved, credentialed or downgraded redirect is never contacted");
     }
+    // Field case: the manifest succeeded but the GitHub ZIP reset before
+    // headers in both Windows modes. Probe failures and an old zero-byte
+    // official sidecar must not force three attempts on the same host.
+    {
+        auto resetSend=full("");resetSend.sendError=ERROR_WINHTTP_CONNECTION_ERROR;
+        auto timeout=full("");timeout.sendError=ERROR_WINHTTP_TIMEOUT;
+        auto tls=full("");tls.sendError=ERROR_WINHTTP_SECURE_FAILURE;
+        const auto seedOfficial=[&](size_t n){
+            if(n)writeText(dataRoot/"update/package.zip.part",payload.substr(0,n));
+            writeText(dataRoot/"update/package.zip.part.json",json{{"url",official},{"version",version},
+                {"sha256",hash},{"etag","\"A\""},{"totalBytes",payload.size()}}.dump());
+        };
+        for(int mode=0;mode<3;++mode){
+            reset("zip-two-modes-"+std::to_string(mode),{resetSend,resetSend,full(payload)});
+            if(mode==0)failInitialProbes=2;
+            else seedOfficial(0);
+            if(mode==2)onFixtureSleep=[&]{rememberOfficialUpdateOffer(offer,true);};
+            else rememberOfficialUpdateOffer(offer,mode==0);
+            g_updateGameDetected=true; // manual dispatch must still recover
+            fixtureTransferRows=json::array();
+            fixtureDownloadUpdate(args);
+            check(picked({L"github.com",L"github.com",L"gh-proxy.org"})&&packageReady()&&
+                !failInitialProbes.load()&&requestHeaders[2].find(L"Range:")==std::wstring::npos&&
+                fixtureClosedHandles==9&&!fixtureCallbackContext&&g_updateDownloadControl.status().operation.empty(),
+                "two official pre-header resets must reach a different approved ZIP host");
+            check(fixtureTransferRows[0]["proxyMode"]!=fixtureTransferRows[1]["proxyMode"]&&
+                fixtureTransferRows[1]["outcome"]=="attempt-ended"&&fixtureTransferRows[2]["route"]==3&&
+                fixtureTransferEnd.at("outcome")=="package-verified","actual alternate route recorded separately from proxy changes");
+        }
+        for(int mode=0;mode<5;++mode){
+            reset("zip-boundary-"+std::to_string(mode),{mode==3?tls:mode==4?unavailable:resetSend,resetSend,full(payload)});
+            seedOfficial(0);
+            if(mode)rememberOfficialUpdateOffer(offer,true);
+            if(mode==1)onFixtureSleep=[]{fixtureTick+=3600001;};
+            if(mode==2)onFixtureSleep=[&]{rememberOfficialUpdateOffer(json{{"version",version},{"sha256",std::string(64,'b')}});};
+            fixtureDownloadUpdate(args);
+            check(packageReady()&&picked({L"github.com",L"github.com",L"github.com"}),
+                "missing, expired or replaced offer, TLS and HTTP failures cannot authorize a new mirror");
+        }
+        for(int mode=0;mode<3;++mode){
+            auto backup=mode==0?resetSend:mode==1?full("not the release"):full(payload);
+            if(mode==2){backup.stallHeaders=true;backup.advanceAtStallMs=probeMs+1;}
+            reset("zip-backup-failed-"+std::to_string(mode),{resetSend,timeout,backup,mode?full(payload):timeout});
+            seedOfficial(0);rememberOfficialUpdateOffer(offer,true);
+            fixtureTransferRows=json::array();bool failed=false;
+            try{fixtureDownloadUpdate(args);}catch(const std::exception&){failed=true;}
+            check(picked({L"github.com",L"github.com",L"gh-proxy.org",L"github.com"})&&failed==(mode==0)&&
+                fixtureClosedHandles==12&&!fixtureCallbackContext&&g_updateDownloadControl.status().operation.empty()&&
+                (failed?noReadyPublication():packageReady()),"one detour only, official last chance, no unverified publish");
+            if(!mode)check(fixtureTransferRows[3]["outcome"]=="attempt-ended"&&
+                fixtureTransferRows[3]["code"]==ERROR_WINHTTP_TIMEOUT,"final outage must not claim another switch");
+            if(mode==1)check(fixtureTransferEnd.at("packageMismatchV1")==json::array({1,3}),
+                "corrupt alternate ZIP cannot publish before fresh official verification");
+        }
+        for(bool changed:{false,true}){
+            auto response=partial(4,payload,changed?"\"B\"":"\"A\"");
+            response.onHeaders=[&]{check(readText(dataRoot/"update/package.zip.part")==payload.substr(0,4)&&
+                json::parse(readText(dataRoot/"update/package.zip.part.json")).at("url")==official,
+                "official prefix is not relabeled before exact range acceptance");};
+            reset(changed?"zip-prefix-reject":"zip-prefix-accept",{timeout,resetSend,response,partial(4,payload)});
+            seedOfficial(4);rememberOfficialUpdateOffer(offer,true);
+            fixtureDownloadUpdate(args);
+            check(requestCount==(changed?4:3)&&requestHosts[2]==L"gh-proxy.org"&&
+                requestHeaders[2].find(L"Range: bytes=4-")!=std::wstring::npos&&
+                requestHeaders[2].find(L"If-Range: \"A\"")!=std::wstring::npos&&packageReady()&&
+                (!changed||(requestHosts[3]==L"github.com"&&requestHeaders[3].find(L"Range: bytes=4-")!=std::wstring::npos)),
+                "strict alternate Range keeps original official bytes and identity on rejection");
+        }
+        for(bool offline:{false,true}){
+            // An accepted alternate 206 can still die before the first
+            // byte. Do not discard the user's earlier official prefix.
+            auto cut=partial(4,payload);cut.failAfter=0;
+            reset(offline?"zip-body-down":"zip-body-return",{resetSend,timeout,cut,offline?timeout:partial(4,payload)});
+            seedOfficial(4);rememberOfficialUpdateOffer(offer,true);
+            bool failed=false;
+            try{fixtureDownloadUpdate(args);}catch(const std::exception&){failed=true;}
+            check(picked({L"github.com",L"github.com",L"gh-proxy.org",L"github.com"})&&
+                requestHeaders[3].find(L"Range: bytes=4-")!=std::wstring::npos&&
+                requestHeaders[3].find(L"If-Range: \"A\"")!=std::wstring::npos&&failed==offline&&
+                (offline?(noReadyPublication()&&readText(dataRoot/"update/package.zip.part")==payload.substr(0,4)):packageReady()),
+                "accepted backup headers then reset must retain prefix on the last official attempt");
+        }
+        // A reset on GitHub's signed asset must not disclose that URL.
+        redirect.headers[WINHTTP_QUERY_LOCATION]="https://release-assets.githubusercontent.com/path?session=fixture-secret";
+        auto deadline=full("");deadline.stallHeaders=true;deadline.advanceAtStallMs=firstPackageByteMs+1;
+        reset("zip-asset-deadline",{redirect,resetSend,deadline,full(payload)});
+        seedOfficial(0);rememberOfficialUpdateOffer(offer,true);fixtureTransferRows=json::array();
+        fixtureDownloadUpdate(args);
+        check(picked({L"github.com",L"release-assets.githubusercontent.com",L"github.com",L"gh-proxy.org"})&&
+              packageReady()&&fixtureTransferRows[1]["code"]==ERROR_WINHTTP_TIMEOUT&&
+              progressEvents.back().at("url")==routeUrl(Route::backup,official)&&
+              fixtureTransferRows.dump().find("fixture-secret")==std::string::npos,
+              "redirect reset and real header deadline change host using only the canonical public package URL");
+        reset("zip-background-game-hold",{resetSend,resetSend,full(payload)});
+        seedOfficial(0);rememberOfficialUpdateOffer(offer,true);
+        onFixtureSleep=[]{g_updateGameDetected=true;};
+        bool held=false;try{fixtureDownloadUpdate(background);}catch(const std::exception&){held=true;}
+        check(held&&requestCount==1&&noReadyPublication()&&g_updateDownloadControl.status().operation.empty(),
+              "background game hold still retires the retry before mirror admission");
+        fixtureTransferRows=nullptr;
+    }
     prepareMirror("route-sticky-official",{unavailable,unavailable,unavailable,unavailable});
     bool capped=false;try{fixtureDownloadUpdate(args);}catch(...){capped=true;}
     check(capped&&picked({L"cdn.gh-proxy.org",L"github.com",L"github.com",L"github.com"}),

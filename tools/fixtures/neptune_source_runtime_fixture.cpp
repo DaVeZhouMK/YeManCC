@@ -420,6 +420,9 @@ static void runModel(std::string model){
     p[9]=0x80;
     receive(&first,{},&packet,size+65);
     check(read().tick==tickMs&&!read().pad.buttons,"latest release wins");
+    using ZeroBatch=ymcc::neptune_input::ZeroTailBatch;
+    check(sizeof(ymcc::neptune_input::Motion)==32,"batch tag uses existing motion padding");
+    check(read().motion.zeroTailBatch==ZeroBatch::EarlierZero,"all decoded axes zero across the batch");
     {
         ns::MotionEvidence before{},after{};
         const auto snapshot=[](auto& e){return ns::read(tickMs,powerId,g_xinputTopologyEpoch,g_xinputSlotIdentityEpoch,&e);};
@@ -430,22 +433,36 @@ static void runModel(std::string model){
         check(after.batch.batches==before.batch.batches+1 && after.batch.earlierValid==before.batch.earlierValid+1 &&
               after.batch.earlierMotion==before.batch.earlierMotion+1 && after.batch.motionBeforeZeroTail==before.batch.motionBeforeZeroTail+1,"earlier IMU visible in evidence");
         check(!live.pad.buttons && !live.motion.observed && live.motion.sequence==42,"zero tail retains release and motion sequence");
+        check(live.motion.zeroTailBatch==ZeroBatch::EarlierMotion,"motion before zero tail on exact sample");
         before=after;p[0]=1;
         receive(&first,{},&packet,size+65);
         snapshot(after);
         check(after.batch.earlierInvalid==before.batch.earlierInvalid+1 && after.batch.earlierMotion==before.batch.earlierMotion,"malformed prefix cannot add motion");
+        check(read().motion.zeroTailBatch==ZeroBatch::EarlierInvalid,"invalid prefix is not all-zero proof");
+        check(live.motion.zeroTailBatch==ZeroBatch::EarlierMotion,"copied evidence does not follow latest");
+        std::array<BYTE,195> mixed{};
+        std::memcpy(mixed.data(),p,65);
+        std::memcpy(mixed.data()+65,p,65);
+        mixed[65]=0;
+        std::memcpy(mixed.data()+130,p+65,65);
+        auto tail=read();
+        ns::observePadBatch(live,tail,mixed.data(),3);
+        check(tail.motion.zeroTailBatch==ZeroBatch::EarlierMotionInvalid &&
+              !tail.motion.observed && tail.motion.sequence==42,"mixed prefix keeps both facts without changing tail");
         p[0]=0;p[31]=0;p[5]=0;p[65+5]=0;
     }
     hid.dwCount=1;
     receive(&first,{},&packet,size);
     check(read().pad.buttons==0x1000,"A press");
     check(!read().motion.observed,"empty IMU does not assert motion");
+    check(read().motion.zeroTailBatch==ZeroBatch::Single,"single tail clears prior batch context");
     ns::MotionEvidence atZero{};
     const auto zeroSample=ns::read(tickMs,powerId,g_xinputTopologyEpoch,g_xinputSlotIdentityEpoch,&atZero);
     check(zeroSample.revision && atZero.zero && atZero.zeroRun,"fresh raw with all six axes zero");
     p[5]=42;p[25]=1;p[27]=2;p[29]=3;p[31]=4;p[33]=5;p[35]=6;
     receive(&first,{},&packet,size);
     const auto motion=read().motion;
+    check(motion.zeroTailBatch==ZeroBatch::Unknown,"nonzero report does not inherit a zero batch");
     ++g_xinputTopologyEpoch;
     ++g_xinputSlotIdentityEpoch;
     const auto preview=ns::readMotionPreview(tickMs,powerId);

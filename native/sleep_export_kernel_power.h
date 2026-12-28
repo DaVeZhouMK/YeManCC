@@ -34,10 +34,10 @@ struct EventHandle {
 
 // Historical XML for explicit export. It supplies no request or recovery authority.
 template<class Current>
-KernelHistoryJson captureKernelPowerHistory(Current current) noexcept {
+KernelHistoryJson capturePowerHistoryRows(Current& current,bool wakeSource,
+        std::chrono::steady_clock::time_point started,unsigned eventLimit,std::size_t& total) noexcept {
     try {
         using Clock = std::chrono::steady_clock;
-        const auto started = Clock::now();
         KernelHistoryJson result = {
             {"schemaVersion", 1}, {"channel", "System"}, {"provider", "Microsoft-Windows-Kernel-Power"},
             {"eventIds", {42, 107, 187, 506, 507}}, {"order", "newest-first"},
@@ -47,6 +47,12 @@ KernelHistoryJson captureKernelPowerHistory(Current current) noexcept {
             {"automaticRepairAuthorized", false}, {"completeWindowsCoverageProven", false},
             {"requestAttributionProven", false}, {"events", KernelHistoryJson::array()}
         };
+        if (wakeSource) {
+            result["provider"] = "Microsoft-Windows-Power-Troubleshooter";
+            result["eventIds"] = {1};
+            result["maxEvents"] = eventLimit;
+            result["scope"] = "explicit-export-only;shared-kernel-history-budget;not-wake-attribution";
+        }
         auto& rows = result.at("events");
         const auto finish = [&](const char* state, DWORD error = ERROR_SUCCESS) {
             result["status"] = state;
@@ -61,10 +67,11 @@ KernelHistoryJson captureKernelPowerHistory(Current current) noexcept {
         const auto expired = [&] { return Clock::now() - started >= std::chrono::milliseconds(kernelHistoryCheckpointMs); };
         if (!current()) return canceled();
 
-        const std::wstring xpath =
+        const std::wstring filter = wakeSource ?
+            L"*[System[Provider[@Name='Microsoft-Windows-Power-Troubleshooter'] and EventID=1 and " :
             L"*[System[Provider[@Name='Microsoft-Windows-Kernel-Power'] and "
-            L"(EventID=42 or EventID=107 or EventID=187 or EventID=506 or EventID=507) and "
-            L"TimeCreated[timediff(@SystemTime) >= 0 and timediff(@SystemTime) <= " +
+            L"(EventID=42 or EventID=107 or EventID=187 or EventID=506 or EventID=507) and ";
+        const std::wstring xpath = filter + L"TimeCreated[timediff(@SystemTime) >= 0 and timediff(@SystemTime) <= " +
             std::to_wstring(kernelHistoryLookbackMs) + L"]]]";
         kernelhistory::EventHandle query;
         query.handle = EvtQuery(nullptr, L"System", xpath.c_str(), EvtQueryChannelPath | EvtQueryReverseDirection);
@@ -73,7 +80,6 @@ KernelHistoryJson captureKernelPowerHistory(Current current) noexcept {
         if (!query.handle) return finish("query-failed", queryError);
 
         std::array<wchar_t, kernelHistoryMaxXmlBytes / sizeof(wchar_t)> buffer;
-        std::size_t total = 0;
         for (;;) {
             if (!current()) return canceled();
             if (expired()) return finish("checkpoint-budget-reached");
@@ -88,7 +94,7 @@ KernelHistoryJson captureKernelPowerHistory(Current current) noexcept {
                 return finish(rows.empty() ? "no-matching-records" : "events-collected");
             }
             if (count != 1 || !event.handle) return finish("invalid-next-result", ERROR_INVALID_DATA);
-            if (rows.size() == kernelHistoryMaxEvents) return finish("event-limit-reached");
+            if (rows.size() == eventLimit) return finish("event-limit-reached");
             if (expired()) return finish("checkpoint-budget-reached");
 
             DWORD used = 0, properties = 0;
@@ -117,6 +123,37 @@ KernelHistoryJson captureKernelPowerHistory(Current current) noexcept {
             total += xml.size();
             rows.push_back({{"xml", std::move(xml)}});
         }
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+// On Deck, 107 can be stamped near suspend, and the programmed alarm is
+// not necessarily the actual wake source. Keep Event 1 outside the kernel
+// stream; only use spare export capacity after the original query finished.
+template<class Current>
+KernelHistoryJson captureKernelPowerHistory(Current current,bool deck=false) noexcept {
+    try {
+        using Clock = std::chrono::steady_clock;
+        const auto started = Clock::now();
+        std::size_t bytes = 0;
+        auto result = capturePowerHistoryRows(current,false,started,kernelHistoryMaxEvents,bytes);
+        if (!deck || !result.is_object() || !result.value("queryExhausted",false)) return result;
+        const auto count = result.at("events").size();
+        if (count >= kernelHistoryMaxEvents || bytes >= kernelHistoryMaxTotalXmlBytes ||
+            Clock::now()-started >= std::chrono::milliseconds(kernelHistoryCheckpointMs)) return result;
+        const unsigned limit = (std::min)(4u,kernelHistoryMaxEvents-static_cast<unsigned>(count));
+        auto wake = capturePowerHistoryRows(current,true,started,limit,bytes);
+        if (!current() || (wake.is_object() && wake.value("win32Error",KernelHistoryJson(nullptr))==ERROR_CANCELLED)) {
+            result["events"].clear();
+            result["status"]="export-power-observation-changed";
+            result["queryExhausted"]=false;
+            result["win32Error"]=ERROR_CANCELLED;
+        } else {
+            result["deckWakeHistory"]=std::move(wake);
+        }
+        result["elapsedMs"]=std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-started).count();
+        return result;
     } catch (...) {
         return nullptr;
     }

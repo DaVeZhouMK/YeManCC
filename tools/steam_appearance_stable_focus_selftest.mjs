@@ -287,15 +287,17 @@ try{
        const el=document.querySelector('main .'+caption),s=getComputedStyle(el),r=el.getBoundingClientRect();
        const card=document.getElementById('card'),c=card.getBoundingClientRect();
        return {base:s.backgroundColor,radius:s.borderRadius,border:s.borderWidth,ink:getComputedStyle(el.firstChild).color,
-         time:getComputedStyle(el.lastChild).color,ring:getComputedStyle(card,'::before').borderWidth,edge:getComputedStyle(card).outlineStyle,
+         shadow:getComputedStyle(el.firstChild).textShadow,time:getComputedStyle(el.lastChild).display,padding:s.padding,
+         outsideTime:getComputedStyle(document.querySelector('#outside .'+caption).lastChild).display,ring:getComputedStyle(card,'::before').borderWidth,edge:getComputedStyle(card).outlineStyle,
          outside:getComputedStyle(document.querySelector('#outside .'+caption)).backgroundColor,
          outsideEdge:getComputedStyle(document.getElementById('outside')).outlineWidth,
          centered:Math.abs(r.left+r.width/2-c.left-c.width/2)<1,above:r.bottom<c.top,height:r.height,hit:s.pointerEvents,filter:s.backdropFilter};
      },{size,caption});
-     assert.equal(check.base,'rgba(7, 25, 40, 0.46)');
-     assert.equal(check.radius,'9px');assert.equal(check.border,'0px');assert.equal(check.ring,'0px');assert.equal(check.edge,'none');
-     assert.equal(check.ink,'rgb(255, 255, 255)');assert.equal(check.time,'rgb(158, 230, 255)');
-     assert.equal(check.hit,'none');assert.equal(check.filter,'none');assert(check.centered&&check.above&&Math.abs(check.height-54)<1,JSON.stringify(check));
+     assert.equal(check.base,'rgba(0, 0, 0, 0)');
+     assert.equal(check.radius,'0px');assert.equal(check.border,'0px');assert.equal(check.ring,'0px');assert.equal(check.edge,'none');
+     assert.equal(check.ink,'rgb(255, 255, 255)');assert.equal(check.time,'none');assert.notEqual(check.outsideTime,'none');
+     assert.equal(check.padding,'0px');assert.equal(check.shadow,'rgba(0, 0, 0, 0.88) 0px 1px 2px');
+     assert.equal(check.hit,'none');assert.equal(check.filter,'none');assert(check.centered&&check.above&&Math.abs(check.height-20.8)<1,JSON.stringify(check));
      assert.equal(check.outside,'rgba(0, 0, 0, 0)');assert.equal(check.outsideEdge,'2px');
    }
    await page.locator('main span').first().evaluate(el=>el.textContent='长标题'.repeat(100));
@@ -322,13 +324,13 @@ try{
        const text=grid.querySelector('.'+caption),cover=document.getElementById('cover').getBoundingClientRect();
        const originalTop=grid.parentElement.getBoundingClientRect().top-16+grid.offsetHeight*(1-size)/2+(12+2.8*16)*size;
        return {clip:clip.top,caption:text.getBoundingClientRect().top,title:text.firstChild.getBoundingClientRect().top,
-         time:text.lastChild.getBoundingClientRect().bottom,cover:cover.top,originalTop,scroll:grid.scrollWidth>grid.clientWidth};
+         bottom:text.firstChild.getBoundingClientRect().bottom,time:getComputedStyle(text.lastChild).display,cover:cover.top,originalTop,scroll:grid.scrollWidth>grid.clientWidth};
      },{size,font,caption});
-     assert(bounds.caption>=bounds.clip&&bounds.title>=bounds.caption&&bounds.time<bounds.cover&&
+     assert(bounds.caption>=bounds.clip&&bounds.title>=bounds.caption&&bounds.bottom>bounds.title&&bounds.bottom<bounds.cover&&bounds.time==='none'&&
        Math.abs(bounds.cover-bounds.originalTop)<1&&bounds.scroll,JSON.stringify({legacy,size,font,bounds}));
    }
-   cases.push('Home '+(legacy?'legacy':'current')+': full title and time inside clipped Steam scrollport without moving cards');
-   cases.push('Home '+(legacy?'legacy':'current')+': borderless ice caption and cover, 46% base, three scales, library focus unchanged');
+   cases.push('Home '+(legacy?'legacy':'current')+': title only inside clipped Steam scrollport without moving cards');
+   cases.push('Home '+(legacy?'legacy':'current')+': white title, single static shadow, no bubble or playtime, three scales, library focus unchanged');
  }
  await page.setContent('<body></body>');
  await labels.close();

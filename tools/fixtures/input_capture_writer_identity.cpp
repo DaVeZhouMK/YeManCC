@@ -17,11 +17,14 @@
 #include "sensor_device_change.h"
 #include "log_frequency_policy.h"
 #include "log_jsonl_boundary.h"
+#include "virtual_output_status.h"
 
 namespace fspath = std::filesystem;
 using json = nlohmann::json;
 static std::mutex g_inputCaptureMx;
 static std::atomic<bool> g_sensorDetailLogging{false};
+static std::atomic<bool> g_oemInputCaptureOnly{false},g_inputCaptureReady{false},
+    g_oemInputCaptureInitRequested{false},g_inputCaptureStop{false};
 static std::wstring g_inputCapturePath;
 static std::ofstream g_inputCaptureLog;
 static unsigned long long g_inputCaptureBytes=0, g_inputCaptureSampleWrites=0;
@@ -141,7 +144,12 @@ static bool checkQueue(const std::wstring& root,const json& sample,const std::st
     g_inputCaptureBytes=0;
     g_inputCaptureSampleWrites=0;
     for(unsigned i=0;i<257;++i)inputCaptureQueueSample(sample);
+    g_oemInputCaptureOnly=true;
+    g_oemInputCaptureInitRequested=true;
     const auto queued=inputCaptureQueueEvidenceForExport();
+    g_oemInputCaptureOnly=false;
+    g_oemInputCaptureInitRequested=false;
+    g_inputCaptureReady=true;
     std::unique_lock<std::mutex> hold(g_inputCaptureMx);
     std::thread worker([]{inputCaptureDrainQueuedSamples();});
     const auto started=GetTickCount64();
@@ -151,7 +159,10 @@ static bool checkQueue(const std::wstring& root,const json& sample,const std::st
     const auto both=inputCaptureQueueEvidenceForExport();
     hold.unlock();
     worker.join();
+    g_inputCaptureStop=true;
     const auto retired=inputCaptureQueueEvidenceForExport();
+    g_inputCaptureStop=false;
+    g_inputCaptureReady=false;
     inputCaptureDrainQueuedSamples();
     inputCaptureQueueSample(json::array());
     inputCaptureQueueSample(sample);
@@ -302,9 +313,24 @@ static bool checkRotation(const std::wstring& root) {
     probe.observeRotation(5000,true,true,0);
     if(retry().at("rotationRetryV1")!=json{{"firstFailureTickMs",0},{"failedAttempts",3},
         {"sharingFailures",2},{"successStartTickMs",4000}})return false;
+    if(retry().at("rotationStartsV1")!=json::array({4000,5000}))return false;
     probe.observeRotation(6000,true,false,5);
     if(retry().at("rotationRetryV1")!=json{{"firstFailureTickMs",6000},{"failedAttempts",1},
         {"sharingFailures",0},{"successStartTickMs",nullptr}})return false;
+    if(retry().at("rotationStartsV1")!=json::array({4000,5000}))return false;
+    probe.observeRotation(7000,true,true,0);
+    probe.observeRotation(7000,true,true,0);
+    if(retry().at("rotationStartsV1")!=json::array({7000,7000}))return false;
+    probe.observeReset(false,false,0,7000);
+    if(retry().contains("rotationStartsV1"))return false;
+    probe.observeRotation(7000,true,true,0);
+    if(retry().at("rotationStartsV1")!=json::array({7000}))return false;
+    probe.beginClear(7000);
+    probe.clearQueueApplied();
+    if(retry().contains("rotationStartsV1") || retry().at("rotationV1").at("replaced")!=3)return false;
+    TestRotation zeroStart;
+    zeroStart.observeRotation(0,true,true,0);
+    if(TestRotation::describe(zeroStart.snapshot(false,true),1).at("rotationStartsV1")!=json::array({0}))return false;
     const auto fresh=read(active);
     std::ofstream out(root+L".rotation.json");
     out<<json{{"blocked",blocked},{"recovered",recovered},{"blockedIo",blockedIo},
@@ -644,6 +670,7 @@ static bool checkRestartWindow(const std::wstring& root) {
 #include "buffered_domain_log.h"
 #include "tick_log_encoding.h"
 #include "legion_motion_source.h"
+#include "neptune_gamepad.h"
 namespace ymcc::inputHost::diagnostics {struct Scope {static bool active(){return false;}};}
 static std::atomic<bool> g_domainLogEnabled[2]={false,false};
 static void inputHostDeferDomainDiagnostic(const char*,const char*,const json&){}
@@ -692,14 +719,26 @@ static bool sgWriteFileAtomic(const std::wstring& path,const std::string& data){
 struct InputCaptureGamepadSnapshot {
         bool live=true,connectedMask=false,readContextStable=true;
         unsigned neptuneRevision=22;
+        uint64_t neptuneTick=0,neptuneRawGeneration=8;
         unsigned long long readStartedTick=0,readCompletedTick=0;
-        unsigned long long readAttemptSequence=0,readTopologyGeneration=71,readPowerGeneration=1;
+        unsigned long long readAttemptSequence=0,readPowerGeneration=1;
+        unsigned readTopologyGeneration=71,readIdentityGeneration=72;
         std::string inputSource="neptune-hid";
-        struct {bool observed=true;} neptuneMotion;
+        struct {bool observed=true;unsigned sequence=0; double gyro[3]{},accel[3]{};
+            ymcc::neptune_input::ZeroTailBatch zeroTailBatch=ymcc::neptune_input::ZeroTailBatch::Unknown;} neptuneMotion;
 };
 #include "neptune-missing-selection.inc"
+namespace selectionFixture {
+    enum class YmccFamily { ValveSteamDeck };
+    enum class PowerLifecycle { Ready };
+    static struct { YmccFamily family=YmccFamily::ValveSteamDeck; } g_machineIdentity;
+    static std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Ready};
+    static std::atomic<unsigned> g_hidResolveCacheGeneration{8},g_xinputTopologyEpoch{71},g_xinputSlotIdentityEpoch{72};
+    static const InputCaptureGamepadSnapshot* t_commonFrameSource=nullptr;
+#include "neptune-selection.inc"
+}
 static json controllerSampleFixture(bool controllerMotionRoute,bool deckMotionRoute,bool observed,unsigned sequence,
-                                    const InputCaptureGamepadSnapshot* t_commonFrameSource=nullptr){
+                                    const InputCaptureGamepadSnapshot* t_commonFrameSource=nullptr, const char* neptuneSelectionRefusal=nullptr){
     std::optional<ymcc::legion_motion::Sample> controllerMotion;
     if(observed){
         controllerMotion.emplace();
@@ -709,6 +748,8 @@ static json controllerSampleFixture(bool controllerMotionRoute,bool deckMotionRo
         controllerMotion->source.captureEpoch=17;
         controllerMotion->source.physicalIdentity=deckMotionRoute?"neptune-hid":"fixture";
     }
+    const unsigned long long capabilityPower=9007199254740993ULL; // not the selected report power
+    const char* neptuneProcessorPath=sequence==1?"reused":"processed";
     const std::optional<int> controllerProcessed=observed?std::optional<int>(1):std::nullopt;
     const bool controllerMotionPair=observed;
     const auto legionMotionSelectedSensorIndex=[](){return 1u;};
@@ -729,7 +770,12 @@ static int neptuneFixture(unsigned count,bool mixed,bool pending=false,bool gate
     g_inputCapturePath=(fspath::current_path()/L"input-capture.jsonl").wstring();
     if(fspath::exists(g_inputCapturePath)||fspath::exists(L"gyro-motion-samples.log"))return 21;
     const auto now=GetTickCount64();
-    const bool deckMotionRoute=true;
+    bool deckMotionRoute=true;
+    unsigned long long g_inputCaptureBusTickGlobal=9007199254740992ULL;
+    const unsigned long long capabilityPower=9007199254740993ULL;
+    const long long frameStartedMs=100;
+    long long g_inputCaptureDetailSampleLastMs=0;
+#include "neptune-detail-window.inc"
     InputCaptureGamepadSnapshot frame;
     const InputCaptureGamepadSnapshot* t_commonFrameSource=&frame;
     const double gx=1,gy=2,gz=3,ax=4,ay=5,az=6;
@@ -747,8 +793,14 @@ static int neptuneFixture(unsigned count,bool mixed,bool pending=false,bool gate
         if(fspath::exists(L"virtual-gamepad-samples.log"))return 90;
         gate(true);
         const auto begin=GetTickCount64();
-        for(const auto* key:{"input-capture-tick-cost","input-capture-ui-cost","system-xinput-heartbeat"})
-            appendDomainLog("virtual",key,json::object());
+        {
+            const auto tickCostEnabled=[](){return true;};
+            const auto busWindowMs=1007LL;
+            ++g_inputCaptureBusTickGlobal;
+#include "cost-window.inc"
+            --g_inputCaptureBusTickGlobal;
+        }
+        appendDomainLog("virtual","system-xinput-heartbeat",json::object());
         json idle={{"windowEndTick",begin}};
         appendDomainLogRecord("virtual","input-idle-window",idle);
         if(idle.size()!=1)return 91;
@@ -759,7 +811,7 @@ static int neptuneFixture(unsigned count,bool mixed,bool pending=false,bool gate
         std::ofstream("virtual-clock.json")<<json::array({begin,end}).dump();
         gate(false);
     }
-    json gates=json::array();
+    json gates=json::array(),decisions=json::array();
     ULONGLONG g_gyroStatusLastTick=0;
     if(mixed)inputCaptureQueueSample({{"kind","sample"},{"t",now}});
     for(unsigned i=0;i<count;++i){
@@ -774,6 +826,7 @@ static int neptuneFixture(unsigned count,bool mixed,bool pending=false,bool gate
         const bool controllerProcessed=motionProcessorReady;
         const bool controllerOutputFinite=controllerProcessed;
         const bool controllerMotionPair=controllerProcessed;
+        const char* neptuneSelectionRefusal=nullptr;
         const char* neptuneProcessorPath=motionProcessorReady?"processed":"empty-result";
         controllerMotion->context={1,2};
         controllerMotion->neptuneRevision=22;
@@ -812,8 +865,11 @@ static int neptuneFixture(unsigned count,bool mixed,bool pending=false,bool gate
 #include "neptune-status-finish.inc"
                 }
             }
+#include "detail-decision.inc"
+            if(statusAdmission)decisions.push_back(inputCaptureQueueEvidenceForExport());
             continue;
         }
+        constexpr std::uint64_t statusAdmission=0; // Non-cadence status probes have no predecessor.
         if(i==0||i+1==count){
             const auto statusTick=GetTickCount64();
             json gyroStatus = {
@@ -828,7 +884,12 @@ static int neptuneFixture(unsigned count,bool mixed,bool pending=false,bool gate
             const auto statusTick=GetTickCount64();
             std::ofstream omitted("missing-selections.jsonl");
             auto emit=[&]{
-                omitted<<controllerSampleFixture(true,true,false,0,t_commonFrameSource).dump()<<'\n';
+                selectionFixture::t_commonFrameSource=t_commonFrameSource;
+                if(selectionFixture::neptuneMotionSnapshot(now,neptuneSelectionRefusal))throw std::logic_error("unexpected selection");
+                constexpr long long prior[]{0,51,50,49,100,101,1};
+                g_inputCaptureDetailSampleLastMs=prior[g_inputCaptureBusTickGlobal-9007199254740992ULL];
+                ++g_inputCaptureBusTickGlobal;
+                omitted<<controllerSampleFixture(true,true,false,0,t_commonFrameSource,neptuneSelectionRefusal).dump()<<'\n';
                 json gyroStatus = {
 #include "neptune-status.inc"
                     {"sampleTickMs",statusTick},{"motionEnabled",true},{"hostAlive",true}};
@@ -839,8 +900,32 @@ static int neptuneFixture(unsigned count,bool mixed,bool pending=false,bool gate
             frame.live=true;frame.readContextStable=false;emit();
             frame.readContextStable=true;frame.neptuneRevision=0;emit();
             frame.neptuneRevision=22;frame.inputSource="other";emit();
-            frame.inputSource="neptune-hid";frame.neptuneMotion.observed=false;emit();
-            frame.neptuneMotion.observed=true;emit();
+            frame.inputSource="neptune-hid";frame.neptuneMotion.observed=false;
+            frame.neptuneTick=now;frame.neptuneMotion.sequence=0;
+            frame.neptuneMotion.zeroTailBatch=ymcc::neptune_input::ZeroTailBatch::EarlierMotionInvalid;
+            emit();
+            frame.neptuneMotion.observed=true;frame.neptuneTick=123;frame.neptuneMotion.sequence=4294967295u;
+            ymcc::neptune_source::publishedRevision=0;
+            emit();
+            // Same frame throughout: the deadline precedes the one publication load.
+            const auto refused=[&](ULONGLONG at,std::string_view expected){
+                return !selectionFixture::neptuneMotionSnapshot(at,neptuneSelectionRefusal) &&
+                    neptuneSelectionRefusal && std::string_view(neptuneSelectionRefusal)==expected;
+            };
+            if(!refused(122,"report-future") || !refused(174,"report-expired") ||
+               !refused(173,"report-unpublished"))return 94;
+            frame.neptuneTick=0;
+            if(!refused(173,"report-zero-tick"))return 95;
+            frame.neptuneTick=123;
+            ymcc::neptune_source::publishedRevision=23;
+            if(!refused(173,"report-revision"))return 96;
+            ymcc::neptune_source::publishedRevision=22;
+            if(!selectionFixture::neptuneMotionSnapshot(173,neptuneSelectionRefusal)||neptuneSelectionRefusal)return 92;
+            ++frame.readIdentityGeneration;
+            if(selectionFixture::neptuneMotionSnapshot(173,neptuneSelectionRefusal)||
+               !neptuneSelectionRefusal||std::string_view(neptuneSelectionRefusal)!="identity")return 93;
+            ymcc::neptune_source::publishedRevision=0;
+            selectionFixture::t_commonFrameSource=nullptr;
         }
     }
     if(gateCycle){
@@ -849,6 +934,169 @@ static int neptuneFixture(unsigned count,bool mixed,bool pending=false,bool gate
         if(g_domainLogStreams[3].evidenceSnapshot().appendCalls!=(gyroOff?0u:2u))return 62;
         g_inputCaptureLog.close();
         g_domainLogStreams[3].close();
+        // Isolated final probe after all original gate-cycle observations.
+        g_domainLogEnabled[1].store(false);
+        const auto statusAdmission=g_inputCaptureDrainEvidence.noteGyroStatusDue(true);
+#include "detail-decision.inc"
+        decisions.push_back(inputCaptureQueueEvidenceForExport());
+        std::ofstream("detail-decisions.json")<<decisions.dump();
+        {
+            ymcc::logging::CaptureDrainEvidence history;
+            const auto limit=ymcc::logging::CaptureDrainEvidence::limit;
+            if(history.priorDetailDecision(2) || history.priorDeckFrameQuiet(2))return 120;
+            history.noteDeckFrameQuiet(1);
+            if(!history.priorDeckFrameQuiet(2) || history.priorDeckFrameQuiet(1) ||
+               history.priorDeckFrameQuiet(3))return 160;
+            history.noteDeckFrameQuiet(limit-1);
+            if(history.priorDeckFrameQuiet(limit))return 161;
+            history.noteDetailDecision(1,true,false);
+            if(history.priorDetailDecision(1)||history.priorDetailDecision(3)||
+               !history.priorDetailDecision(2)||std::string_view(history.priorDetailDecision(2))!="window-closed")return 121;
+            history.noteDetailDecision(2,false,false);
+            if(!history.priorDetailDecision(3)||std::string_view(history.priorDetailDecision(3))!="gate-off")return 122;
+            history.noteDetailDecision(limit-1,true,true);
+            if(history.priorDetailDecision(limit))return 123;
+            const auto exitProbe=[](bool deckMotionRoute,std::uint64_t statusAdmission){
+                static ymcc::logging::CaptureDrainEvidence exitHistory;
+#define g_inputCaptureDrainEvidence exitHistory
+                json gyroStatus=json::object();
+#include "neptune-prior.inc"
+#undef g_inputCaptureDrainEvidence
+                exitHistory.noteDetailDecision(statusAdmission,true,statusAdmission==1);
+                if(deckMotionRoute && statusAdmission==1)exitHistory.noteDeckFrameQuiet(statusAdmission);
+                return gyroStatus;
+            };
+            if(!exitProbe(true,1).empty())return 150;
+            const auto exitRow=exitProbe(false,2);
+            if(exitRow.at("priorDeckExitV1")!=true || exitRow.at("priorDeckFrameQuietV1")!=1 ||
+               exitRow.at("priorDetailDecisionV1")!=json::array({1,"build"}) ||
+               exitRow.at("priorDetailProgressV1")!=json::array({1,false,"unobserved"}))return 151;
+            if(!exitProbe(false,3).empty() || exitProbe(true,4).contains("priorDeckExitV1") ||
+               !exitProbe(false,6).empty())return 152;
+            exitProbe(true,7);
+            const auto closedExit=exitProbe(false,8);
+            if(closedExit.contains("priorDeckFrameQuietV1") || closedExit.at("priorDetailDecisionV1")!=json::array({7,"window-closed"}) ||
+               closedExit.contains("priorDetailProgressV1"))return 153;
+        }
+        // Separate probe after the original controls. Script only the sample payload.
+        json queueSteps=json::array();
+        const auto probe=[&](std::uint64_t statusAdmission){
+#include "detail-decision.inc"
+            queueSteps.push_back(inputCaptureQueueEvidenceForExport());
+            if(wantFullSample){
+                json rec={{"kind","sample"},{"t",now},{"busTick",++g_inputCaptureBusTickGlobal}};
+#include "detail-queued.inc"
+            }
+            queueSteps.push_back(inputCaptureQueueEvidenceForExport());
+        };
+        g_domainLogEnabled[1].store(true);
+        g_inputCaptureDetailSampleLastMs=0;
+        probe(g_inputCaptureDrainEvidence.noteGyroStatusDue(true));
+        probe(g_inputCaptureDrainEvidence.noteGyroStatusDue(true));
+        g_inputCaptureDetailSampleLastMs=0;
+        probe(0);
+        std::ofstream("detail-queued.json")<<queueSteps.dump();
+        g_inputCapturePath=(fspath::current_path()/L"detail-retained.jsonl").wstring();
+        g_inputCaptureBytes=0;
+        inputCaptureDrainQueuedSamples();
+        g_inputCaptureLog.close();
+        std::ofstream("detail-drained.json")<<inputCaptureQueueEvidenceForExport().dump();
+        json appendCases=json::array(),progressCases=json::array();
+        const auto observeProgress=[&](std::uint64_t ordinal){
+            const auto value=g_inputCaptureDrainEvidence.detailProgress(ordinal);
+            progressCases.push_back(json::array({ordinal,value.queueReturned,value.append}));
+        };
+        observeProgress(4);
+        observeProgress(5);
+        const auto tryDrain=[&](const std::wstring& path){
+            g_inputCapturePath=path;
+            g_inputCaptureDetailSampleLastMs=0;
+            probe(g_inputCaptureDrainEvidence.noteGyroStatusDue(true));
+            inputCaptureDrainQueuedSamples();
+            appendCases.push_back(inputCaptureQueueEvidenceForExport());
+            observeProgress(appendCases.size()+5);
+        };
+        tryDrain(L"");
+        tryDrain((fspath::current_path()/L"missing"/L"detail.jsonl").wstring());
+        tryDrain((fspath::current_path()/L"recovered-detail.jsonl").wstring());
+        g_inputCaptureLog.close();
+        std::ofstream("detail-append.json")<<appendCases.dump();
+        observeProgress(7);
+        std::ofstream("detail-progress.json")<<progressCases.dump();
+        // Independent batch lifetime controls, no filesystem manipulation.
+        using Evidence=ymcc::logging::CaptureDrainEvidence;
+        using Result=ymcc::logging::CaptureAppendResult;
+        Evidence evidence;
+        Evidence::Batch older,newer;
+        older.start(evidence,1,0);newer.start(evidence,1,0);
+        auto marked=[](unsigned n){return json{{"kind","sample"},{"detailAdmissionV1",n}};};
+        older.beginRow(marked(1));newer.beginRow(marked(2));
+        newer.finishRow(Result::Flush);older.finishRow(Result::Accepted);
+        if(evidence.detailProgress(2).queueReturned ||
+           std::string_view(evidence.detailProgress(2).append)!="stream-flush" ||
+           std::string_view(evidence.detailProgress(1).append)!="unobserved")return 124;
+        if(evidence.snapshot().detailAppend!=((2ULL<<3)|static_cast<unsigned>(Result::Flush)))return 112;
+        // Even a duplicate ordinal cannot revise a published terminal stage.
+        {Evidence::Batch duplicate;duplicate.start(evidence,1,0);
+         duplicate.beginRow(marked(2));duplicate.finishRow(Result::Accepted);}
+        if(evidence.snapshot().detailAppend!=((2ULL<<3)|static_cast<unsigned>(Result::Flush)) ||
+           std::string_view(evidence.detailProgress(2).append)!="stream-flush")return 125;
+        {Evidence::Batch failed;failed.start(evidence,1,0);failed.beginRow(marked(3));}
+        if(evidence.snapshot().detailAppend!=((3ULL<<3)|static_cast<unsigned>(Result::Threw)))return 113;
+        {Evidence::Batch clear;clear.start(evidence,2,0);clear.beginRow(marked(4));clear.stopAfterClear();}
+        if(evidence.snapshot().detailAppend!=((4ULL<<3)|static_cast<unsigned>(Result::NotAttempted)))return 114;
+        // Exercise actual writer-locked append ordering; deliberately finish a
+        // smaller ordinal later. A failed replacement must not advance either.
+        g_inputCapturePath=(fspath::current_path()/L"detail-order.jsonl").wstring();
+        g_inputCaptureLog.clear();
+        g_inputCaptureBytes=0;
+        const auto accepted=[&](unsigned n){
+            Evidence::Batch batch;batch.start(evidence,1,0);
+            auto row=marked(n);
+            row["t"]=GetTickCount64();row["busTick"]=n;
+            batch.beginRow(row);
+            const auto result=inputCaptureAppendOwned(std::move(row),&batch);
+            batch.finishRow(result);
+            return result==Result::Accepted;
+        };
+        const auto order=[&]{
+            return inputCaptureIoEvidenceForExport().value("detailRotationOrderV1",json::array());
+        };
+        g_inputCaptureLogFailureEvidence.observeReset(false,false,0,1);
+        if(!accepted(9)||!accepted(8))return 131;
+        const auto unrotated=[&]{
+            return inputCaptureIoEvidenceForExport().value("detailUnrotatedV1",json::array());
+        };
+        if(unrotated()!=json::array({9,8}))return 141;
+        g_inputCaptureLogFailureEvidence.observeRotation(2,true,false,32);
+        if(!order().empty()||unrotated()!=json::array({9,8}))return 132;
+        g_inputCaptureLogFailureEvidence.observeRotation(3,true,true,0);
+        if(order()!=json::array({json::array({9,1}),json::array({8,1})}))return 133;
+        if(!unrotated().empty()||!accepted(10)||unrotated()!=json::array({10}))return 134;
+        g_inputCaptureLogFailureEvidence.observeRotation(3,true,true,0);
+        if(order()!=json::array({json::array({9,2}),json::array({8,2}),json::array({10,1})}))return 135;
+        for(unsigned n=11;n<=43;++n)if(!accepted(n))return 136;
+        g_inputCaptureLogFailureEvidence.observeRotation(4,true,true,0);
+        const auto bounded=order();
+        if(bounded.size()!=32||bounded.front()!=json::array({12,1})||bounded.back()!=json::array({43,1}))return 137;
+        g_inputCaptureLogFailureEvidence.clearQueueApplied();
+        if(!order().empty()||!unrotated().empty())return 138;
+        g_inputCaptureLog.close();
+        // Also exercise the real size guard, close, MoveFileEx and reopen.
+        g_inputCaptureLog.clear();
+        g_inputCapturePath=(fspath::current_path()/L"detail-physical.jsonl").wstring();
+        g_inputCaptureBytes=0;
+        g_inputCaptureLogFailureEvidence.observeReset(true,true,0,GetTickCount64());
+        const auto fill=[]{
+            const json pad={{"kind","rotation-padding"},{"padding",std::string(64*1024,'x')}};
+            for(unsigned i=0;i<81&&g_inputCaptureBytes<=kLogMaxBytes;++i)inputCaptureAppend(pad);
+            return g_inputCaptureBytes>kLogMaxBytes;
+        };
+        if(!accepted(45)||!fill()||!accepted(46)||!fill()||!accepted(47))return 139;
+        if(order()!=json::array({json::array({45,2}),json::array({46,1})}))return 140;
+        if(unrotated()!=json::array({47}))return 142;
+        std::ofstream("detail-physical.json")<<inputCaptureIoEvidenceForExport().dump();
+        g_inputCaptureLog.close();
         std::ofstream out("gate-cycle.json");
         out<<gates.dump();
         out.close();
@@ -918,6 +1166,41 @@ static int neptuneWindowFixture() {
     out<<snapshots.dump();
     out.close();
     return out.fail() || g_inputCaptureLog.fail()?43:0;
+}
+
+// Synthetic shape from a retained Deck burst. Repeated reports at four
+// different ages, with explicit drain barriers inside two same-age runs.
+// This is a packing control, not a reconstruction of device read timing.
+static int neptuneBurstFixture() {
+    g_inputCapturePath=(fspath::current_path()/L"input-capture.jsonl").wstring();
+    const auto emit=[](unsigned age,unsigned count) {
+        const ymcc::logging::NeptuneCapture offer{100+age,1,2,100,age,22,0,{1,-0.0,3,0,4,5}};
+        for(unsigned i=0;i<count;++i)inputCaptureQueueNeptune(offer);
+    };
+    emit(0,116);emit(15,250);inputCaptureDrainQueuedSamples();
+    emit(15,255);emit(31,1);inputCaptureDrainQueuedSamples();
+    emit(31,277);emit(46,1);inputCaptureDrainQueuedSamples();
+    g_inputCaptureLog.close();
+    std::ofstream result("burst.json");
+    result<<inputCaptureQueueEvidenceForExport().dump();
+    result.close();
+    return result.fail() || g_inputCaptureLog.fail()?125:0;
+}
+
+// Hold the offer constant and vary only the queue detach boundary.
+// Deliberately synthetic clocks: this is not a replay of device timing.
+static int neptuneDrainBoundaryFixture(unsigned interval) {
+    g_inputCapturePath=(fspath::current_path()/L"input-capture.jsonl").wstring();
+    const ymcc::logging::NeptuneCapture offer{100,1,2,100,0,22,7,{1,-0.0,3,0,4,5}};
+    for(unsigned i=1;i<=109;++i){
+        inputCaptureQueueNeptune(offer);
+        if(i%interval==0 || i==109)inputCaptureDrainQueuedSamples();
+    }
+    g_inputCaptureLog.close();
+    std::ofstream out("boundary.json");
+    out<<inputCaptureQueueEvidenceForExport().dump();
+    out.close();
+    return out.fail()||g_inputCaptureLog.fail()?143:0;
 }
 
 static int neptuneConcurrentFixture() {
@@ -1028,12 +1311,17 @@ namespace deckContextFixture {
 #include "deck-context-ports.inc"
 static int writeRows(bool drainEarly,bool evict=false){
     const std::string gyroProvider="g",accelProvider="a";
-    const bool deckMotionRoute=true;
+    const bool deckMotionRoute=true,live=false,hcMatrixAdmitted=false;
     sensorMeta={true,true,"sensorapi","sensorapi"};
     for(unsigned i=0;i<=128;++i){
         const ULONGLONG now=5000ull+i*50ull;
         json rec={{"kind","sample"},{"t",now},{"busTick",i},{"connected",false},{"inputSource","none"}};
 #include "deck-context-sample.inc"
+        if(evict && i==0){
+            rec["connected"]=true;
+            rec["inputSource"]="neptune-hid";
+            rec["busTick"]=9007199254740993ULL;
+        }
         inputCaptureQueueSample(std::move(rec));
         if(evict && i==0){
             // One refresh, one config-only row, one selector-only row.
@@ -1186,6 +1474,365 @@ static int run(){
 int wmain(int argc, wchar_t** argv) {
     if(argc==3 && std::wstring_view(argv[1])==L"--neptune"){
         const std::wstring_view scenario(argv[2]);
+        if(scenario==L"deck-clear-history"){
+            maintenanceRoot=fspath::current_path().wstring();
+            g_inputCapturePath=(fspath::current_path()/L"missing"/L"capture.jsonl").wstring();
+            const json row={{"kind","sample"},{"inputSource","neptune-hid"},
+                            {"connected",true},{"t",GetTickCount64()},{"busTick",4ULL}};
+            const json permit={{"powerScope",json::array({7,2,11})},{"powerPublicationRevision",13}};
+            json history=json::array();
+            const auto take=[&]{
+                history.push_back(inputCaptureIoEvidenceForExport());
+                const auto tick=history.back().at("snapshotTickMs").get<uint64_t>();
+                for(unsigned n=0;n<100 && GetTickCount64()<=tick;++n)Sleep(1);
+            };
+            if(!clearFixture(permit).at("ok").get<bool>())return 113;
+            take();
+            inputCaptureAppend(row);take();
+            inputCaptureAppend({{"kind","other"}});
+            if(!clearFixture(permit).at("ok").get<bool>())return 114;
+            take();
+            inputCaptureAppend(row);take();
+            if(clearFixture(json::object()).at("ok").get<bool>())return 115;
+            take();
+            std::cout<<history.dump();
+            return 0;
+        }
+        if(scenario==L"deck-fault-history"){
+            g_inputCapturePath=(fspath::current_path()/L"missing"/L"capture.jsonl").wstring();
+            const json row={{"kind","sample"},{"inputSource","neptune-hid"},
+                            {"connected",true},{"t",GetTickCount64()},{"busTick",9ULL}};
+            json history=json::array();
+            const auto take=[&]{
+                history.push_back(inputCaptureIoEvidenceForExport());
+                const auto tick=history.back().at("snapshotTickMs").get<uint64_t>();
+                for(unsigned n=0;n<100 && GetTickCount64()<=tick;++n)Sleep(1);
+            };
+            inputCaptureAppend(row);take();
+            take();
+            inputCaptureAppend({{"kind","other"}});take();
+            inputCaptureAppend(row);take();
+            std::cout<<history.dump();
+            return 0;
+        }
+        if(scenario==L"deck-fault-one" || scenario==L"deck-fault-two" || scenario==L"deck-fault-separate"){
+            const auto path=fspath::current_path()/L"input-capture.jsonl";
+            if(fspath::exists(path))return 111;
+            {std::ofstream seed(path,std::ios::binary);seed<<std::string(kLogMaxBytes,'x')<<"\n";}
+            g_inputCapturePath=path.wstring();
+            g_inputCaptureBytes=fspath::file_size(path);
+            HANDLE held=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,
+                                    OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+            if(held==INVALID_HANDLE_VALUE)return 112;
+            // Deliberately repeat identical sample keys. Only the batch row can disambiguate.
+            const json row={{"kind","sample"},{"inputSource","neptune-hid"},
+                            {"connected",true},{"t",GetTickCount64()},{"busTick",9ULL}};
+            inputCaptureQueueSample(row);
+            if(scenario==L"deck-fault-separate")inputCaptureDrainQueuedSamples();
+            if(scenario!=L"deck-fault-one")inputCaptureQueueSample(row);
+            inputCaptureDrainQueuedSamples();
+            CloseHandle(held);
+            const auto io=inputCaptureIoEvidenceForExport();
+            std::cout<<json{{"inputCaptureLogFailureEvidence",io},
+                            {"inputCaptureQueueEvidence",inputCaptureQueueEvidenceForExport()}}.dump();
+            return 0;
+        }
+        if(scenario==L"deck-fault-batch"){
+            const auto root=fspath::current_path();
+            maintenanceRoot=root.wstring();
+            const auto sample=[](uint64_t bus){
+                return json{{"kind","sample"},{"inputSource","neptune-hid"},
+                            {"connected",true},{"t",GetTickCount64()},{"busTick",bus}};
+            };
+            json views=json::array();
+            const auto save=[&]{
+                const auto io=inputCaptureIoEvidenceForExport();
+                views.push_back({{"inputCaptureLogFailureEvidence",io},
+                                 {"inputCaptureQueueEvidence",inputCaptureQueueEvidenceForExport()}});
+            };
+            resetFixture();
+            // Force an old batch across reset. No concurrent product lifecycle owners.
+            {
+                auto row=sample(11);
+                ymcc::logging::CaptureDrainEvidence::Batch old;
+                {
+                    std::lock_guard<std::mutex> lock(g_inputCaptureSampleQueueMx);
+                    old.start(g_inputCaptureDrainEvidence,1,0);
+                }
+                resetFixture();
+                g_inputCapturePath=(root/L"missing"/L"capture.jsonl").wstring();
+                old.beginRow();
+                const auto result=inputCaptureAppendOwned(std::move(row),&old);
+                old.finishRow(result);
+                if(result!=ymcc::logging::CaptureAppendResult::OpenOrTail)return 110;
+            }
+            save();
+            inputCaptureQueueSample(sample(12));inputCaptureDrainQueuedSamples();save();
+            resetQueueOnlyFixture();
+            inputCaptureQueueSample(sample(13));inputCaptureDrainQueuedSamples();save();
+            resetFixture();save();
+            inputCaptureAppend(sample(14));
+            g_inputCaptureLog.setstate(std::ios::badbit);
+            inputCaptureAppend(sample(15));save();
+            std::cout<<views.dump();
+            return 0;
+        }
+        if(scenario==L"queue-file-reset"){
+            maintenanceRoot=fspath::current_path().wstring();
+            json snapshots=json::array();
+            const auto save=[&]{
+                if(!snapshots.empty()){
+                    const auto prior=snapshots.back().at("inputCaptureQueueEvidence").at("snapshotTickMs").get<ULONGLONG>();
+                    for(unsigned tries=0;tries<100 && GetTickCount64()<=prior;++tries)Sleep(1);
+                }
+                const auto io=inputCaptureIoEvidenceForExport();
+                snapshots.push_back({{"inputCaptureLogFailureEvidence",io},
+                                     {"inputCaptureQueueEvidence",inputCaptureQueueEvidenceForExport()}});
+            };
+            resetFixture();save();
+            resetQueueOnlyFixture();save();
+            HANDLE held=CreateFileW(g_inputCapturePath.c_str(),GENERIC_READ,FILE_SHARE_READ,
+                                    nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+            if(held==INVALID_HANDLE_VALUE)return 109;
+            resetFixture();save();
+            CloseHandle(held);
+            resetFixture();save();
+            std::cout<<snapshots.dump();
+            return 0;
+        }
+        if(scenario==L"queue-reset-drain"){
+            maintenanceRoot=fspath::current_path().wstring();
+            resetFixture();
+            json snapshots=json::array();
+            // Keep real queue snapshot clocks. Only the fixture waits, never the writer.
+            const auto save=[&]{
+                if(!snapshots.empty()){
+                    const auto prior=snapshots.back().at("snapshotTickMs").get<ULONGLONG>();
+                    for(unsigned tries=0;tries<100 && GetTickCount64()<=prior;++tries)Sleep(1);
+                }
+                snapshots.push_back(inputCaptureQueueEvidenceForExport());
+            };
+            save();
+            inputCaptureQueueSample({{"kind","sample"},{"inputSource","neptune-hid"},{"connected",true},
+                                     {"t",1ULL},{"busTick",7ULL}});
+            // Force a detached drain to wait on the existing writer mutex.
+            // Exercise the queue boundary only, not concurrent lifecycle owners.
+            std::unique_lock<std::mutex> hold(g_inputCaptureMx);
+            std::thread worker([]{inputCaptureDrainQueuedSamples();});
+            const auto started=GetTickCount64();
+            while(g_inputCaptureSampleQueuePending.load() && GetTickCount64()-started<3000)
+                std::this_thread::yield();
+            const bool detached=!g_inputCaptureSampleQueuePending.load();
+            if(detached){
+                inputCaptureQueueSample({{"kind","sample"},{"busTick",8ULL}});
+                resetQueueOnlyFixture();
+                save();
+            }
+            hold.unlock();
+            worker.join();
+            if(!detached)return 107;
+            save();
+            g_inputCaptureLog.close();
+            std::ifstream file(g_inputCapturePath,std::ios::binary);
+            std::string row;
+            if(!std::getline(file,row)||json::parse(row).at("busTick")!=7||std::getline(file,row))return 108;
+            file.close();
+            resetFixture();
+            save();
+            std::cout<<snapshots.dump();
+            return 0;
+        }
+        if(scenario==L"deck-reset-order"){
+            const auto root=fspath::current_path();
+            maintenanceRoot=root.wstring();
+            const auto active=root/L"input-capture.jsonl",previous=root/L"input-capture.jsonl.prev";
+            if(fspath::exists(active)||fspath::exists(previous))return 101;
+            const auto sample=[](uint64_t bus){
+                inputCaptureQueueSample({{"kind","sample"},{"inputSource","neptune-hid"},
+                    {"connected",true},{"t",GetTickCount64()},{"busTick",bus}});
+                inputCaptureDrainQueuedSamples();
+            };
+            json views=json::array();
+            const auto save=[&]{views.push_back(inputCaptureIoEvidenceForExport());};
+            g_inputCapturePath=(root/L"missing"/L"capture.jsonl").wstring();
+            sample(1);
+            {
+                std::ofstream seed(active,std::ios::binary);
+                const std::string pad="{\"pad\":\""+std::string(8192-11,'x')+"\"}\n";
+                for(size_t n=0;n<kLogMaxBytes/pad.size();++n)seed<<pad;
+                seed<<"{}\n";
+            }
+            g_inputCapturePath=active.wstring();
+            g_inputCaptureBytes=fspath::file_size(active);
+            HANDLE held=CreateFileW(active.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,
+                                    nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+            if(held==INVALID_HANDLE_VALUE)return 102;
+            sample(2);
+            g_inputCaptureLog.close();
+            save();
+            resetFixture();
+            save();
+            CloseHandle(held);
+            if(!fspath::exists(active)||fspath::exists(previous))return 103;
+            fspath::copy_file(active,L"before.jsonl");
+            resetFixture();
+            save();
+            if(!fspath::exists(previous)||fspath::file_size(active)!=0)return 104;
+            g_inputCapturePath=(root/L"missing"/L"capture.jsonl").wstring();
+            sample(3);
+            save();
+            const json key={{"kind","sample"},{"inputSource","neptune-hid"},{"connected",true},
+                            {"t",0ULL},{"busTick",0ULL}};
+            ymcc::logging::CaptureLogFailureEvidence probe;
+            const auto order=[&]{return ymcc::logging::CaptureLogFailureEvidence::describe(
+                probe.snapshot(false,true),1).at("deckResetOrderV1");};
+            probe.observeRotation(1,true,false,32,&key);
+            probe.observe(ymcc::logging::CaptureLogFailureStage::Write,1001,&key);
+            probe.observeReset(true,true,0,1001);
+            if(order().at("appendBeforeReset")!=true||order().at("rotationBeforeReset")!=true)return 105;
+            probe.observeRotation(1001,true,false,32,&key);
+            probe.observe(ymcc::logging::CaptureLogFailureStage::Write,1001,&key);
+            if(order().at("appendBeforeReset")!=false||order().at("rotationBeforeReset")!=false)return 106;
+            std::cout<<views.dump();
+            return 0;
+        }
+        if(scenario==L"deck-clear-fence"){
+            const auto root=fspath::current_path();
+            maintenanceRoot=root.wstring();
+            const auto active=root/L"input-capture.jsonl",previous=root/L"input-capture.jsonl.prev";
+            if(fspath::exists(active)||fspath::exists(previous))return 93;
+            const json permit={{"powerScope",json::array({7,2,11})},{"powerPublicationRevision",13}};
+            const auto sample=[](uint64_t bus){
+                inputCaptureQueueSample({{"kind","sample"},{"inputSource","neptune-hid"},
+                    {"connected",true},{"t",GetTickCount64()},{"busTick",bus}});
+                inputCaptureDrainQueuedSamples();
+            };
+            const auto waitDue=[]{
+                const auto start=GetTickCount64();
+                while(!g_inputCaptureLogFailureEvidence.rotationDue(GetTickCount64())){
+                    if(GetTickCount64()-start>3000)return false;
+                    Sleep(10);
+                }
+                return true;
+            };
+            g_inputCapturePath=(root/L"missing"/L"capture.jsonl").wstring();
+            sample(1);
+            {std::ofstream seed(active,std::ios::binary);seed<<std::string(kLogMaxBytes,'x')<<"\n";}
+            g_inputCapturePath=active.wstring();
+            g_inputCaptureBytes=fspath::file_size(active);
+            HANDLE held=CreateFileW(active.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,
+                                    nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+            if(held==INVALID_HANDLE_VALUE)return 94;
+            json views=json::array();
+            const auto save=[&]{views.push_back(inputCaptureIoEvidenceForExport());};
+            sample(2);save();
+            if(!waitDue()){CloseHandle(held);return 95;}
+            sample(3);save();
+            const auto denied=clearFixture(permit);
+            CloseHandle(held);
+            if(denied.at("ok")!=false||!fspath::exists(active))return 96;
+            save();
+            if(!waitDue())return 97;
+            sample(4);save();
+            if(!fspath::exists(previous)||!clearFixture(permit).at("ok").get<bool>()||
+               fspath::exists(previous)||fspath::exists(active))return 98;
+            save();
+            g_inputCapturePath=(root/L"missing"/L"capture.jsonl").wstring();
+            sample(5);save();
+            {std::ofstream seed(active,std::ios::binary);seed<<std::string(kLogMaxBytes,'x')<<"\n";}
+            g_inputCapturePath=active.wstring();
+            g_inputCaptureBytes=fspath::file_size(active);
+            held=CreateFileW(active.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,
+                             nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+            if(held==INVALID_HANDLE_VALUE)return 99;
+            const auto again=clearFixture(permit);
+            if(again.at("ok")!=false){CloseHandle(held);return 100;}
+            save();
+            sample(6);save();
+            CloseHandle(held);
+            g_inputCaptureLog.close();
+            std::cout<<views.dump();
+            return 0;
+        }
+        if(scenario==L"deck-rotation-retention"){
+            const auto active=fspath::current_path()/L"input-capture.jsonl";
+            const auto previous=fspath::current_path()/L"input-capture.jsonl.prev";
+            if(fspath::exists(active)||fspath::exists(previous))return 85;
+            {
+                std::ofstream seed(active,std::ios::binary);
+                const std::string pad="{\"pad\":\""+std::string(8192-11,'x')+"\"}\n";
+                for(size_t n=0;n<kLogMaxBytes/pad.size();++n)seed<<pad;
+                seed<<"{}\n";
+            }
+            g_inputCapturePath=active.wstring();
+            g_inputCaptureBytes=fspath::file_size(active);
+            if(g_inputCaptureBytes<=kLogMaxBytes)return 86;
+            const auto sample=[](uint64_t bus){
+                inputCaptureQueueSample({{"kind","sample"},{"inputSource","neptune-hid"},
+                    {"connected",true},{"t",GetTickCount64()},{"busTick",bus}});
+                inputCaptureDrainQueuedSamples();
+            };
+            HANDLE held=CreateFileW(active.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,
+                                    nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+            if(held==INVALID_HANDLE_VALUE)return 87;
+            sample(9007199254740993ULL);
+            const auto blocked=inputCaptureIoEvidenceForExport();
+            CloseHandle(held);
+            if(!inputCaptureFlushLockedForExport())return 88;
+            fspath::copy_file(active,L"blocked.jsonl");
+            const auto tick=blocked.at("rotationV1").at("lastFailure").at("tickMs").get<ULONGLONG>();
+            const auto elapsed=GetTickCount64()-tick;
+            if(elapsed<1000)Sleep(static_cast<DWORD>(1001-elapsed));
+            sample(9007199254740994ULL);
+            if(!inputCaptureFlushLockedForExport())return 89;
+            const auto recovered=inputCaptureIoEvidenceForExport();
+            g_inputCaptureLog.close();
+            if(!fspath::exists(previous))return 90;
+            const json key={{"kind","sample"},{"inputSource","neptune-hid"},{"connected",true},
+                            {"t",0ULL},{"busTick",0ULL}};
+            ymcc::logging::CaptureLogFailureEvidence probe;
+            const auto view=[&]{return ymcc::logging::CaptureLogFailureEvidence::describe(probe.snapshot(false,true),1);};
+            probe.observeRotation(1,false,false,0,&key);
+            if(!view().contains("lastRotationDeckSampleV1"))return 91;
+            probe.observeRotation(1001,true,false,32);
+            if(view().contains("lastRotationDeckSampleV1"))return 92;
+            std::cout<<json::array({blocked,recovered}).dump();
+            return 0;
+        }
+        if(scenario==L"deck-append-fault"){
+            const auto root=fspath::current_path();
+            const json marker={{"kind","controller-motion-owner"}};
+            const auto sample=[](uint64_t bus){
+                inputCaptureQueueSample({{"kind","sample"},{"inputSource","neptune-hid"},
+                    {"connected",true},{"t",1ULL},{"busTick",bus}});
+                inputCaptureDrainQueuedSamples();
+            };
+            json evidence=json::array();
+            g_inputCapturePath=(root/L"missing"/L"capture.jsonl").wstring();
+            sample(0);
+            evidence.push_back(inputCaptureIoEvidenceForExport());
+            g_inputCapturePath=(root/L"capture.jsonl").wstring();
+            inputCaptureAppend(marker);
+            g_inputCaptureLog.setstate(std::ios::badbit);
+            sample(1);
+            evidence.push_back(inputCaptureIoEvidenceForExport());
+            for(bool failWrite:{true,false}){
+                inputCaptureAppend(marker);
+                g_inputCaptureSampleWrites=15;
+                FailingCaptureStream fault(failWrite);
+                auto& stream=static_cast<std::ostream&>(g_inputCaptureLog);
+                auto* original=stream.rdbuf(&fault);
+                sample(failWrite?2ULL:9007199254740993ULL);
+                stream.rdbuf(original);
+                evidence.push_back(inputCaptureIoEvidenceForExport());
+            }
+            sample(5);
+            g_inputCaptureLog.setstate(std::ios::badbit);
+            inputCaptureAppend(marker);
+            evidence.push_back(inputCaptureIoEvidenceForExport());
+            std::cout<<evidence.dump();
+            return 0;
+        }
         if(scenario==L"windows-age")return ageFixture::run();
         if(scenario==L"device-hint")return hintFixture::run();
         if(scenario==L"resume-gate")return resumeFixture::run();
@@ -1345,6 +1992,25 @@ int wmain(int argc, wchar_t** argv) {
         if(scenario==L"context-eviction"){
             ymcc::logging::CaptureDrainEvidence reset;
             const json config={{"testLaneConfig",json::object()}};
+            const json sample={{"kind","sample"},{"inputSource","neptune-hid"},{"connected",true},
+                               {"t",100ULL},{"busTick",0ULL}};
+            for(const auto& patch: {json{{"inputSource","other"}},json{{"connected",false}},
+                                    json{{"kind","other"}},json{{"busTick",true}},json{{"t",-1}}}){
+                auto invalid=sample;invalid.update(patch);
+                reset.observeEvictedSlot(invalid);
+                if(reset.takeDeckDrop().present)return 81;
+            }
+            reset.observeEvictedSlot(sample);
+            auto later=sample;later["busTick"]=8ULL;
+            reset.observeEvictedSlot(later);
+            const auto first=reset.takeDeckDrop();
+            if(!first.present || first.tick!=100 || first.bus!=0 || reset.takeDeckDrop().present)return 82;
+            reset.observeEvictedSlot(sample);
+            reset.resetQueued(1,1);
+            if(reset.takeDeckDrop().present)return 83;
+            reset.observeEvictedSlot(sample);
+            reset.clearQueued(1,1);
+            if(reset.takeDeckDrop().present)return 84;
             reset.observeEvictedSlot(config);
             if(reset.takeContextSlotsDropped(false)!=1||reset.snapshot().contextDrained!=0)return 60;
             reset.observeEvictedSlot(config);
@@ -1385,6 +2051,9 @@ int wmain(int argc, wchar_t** argv) {
             g_inputCaptureLog.close();
             return g_inputCaptureLog.fail()||!fspath::exists(L"input-capture.jsonl.prev")?54:0;
         }
+        for(unsigned n:{1u,2u,16u,109u})
+            if(scenario==L"drain-"+std::to_wstring(n))return neptuneDrainBoundaryFixture(n);
+        if(scenario==L"repeat-burst")return neptuneBurstFixture();
         if(scenario==L"repeat-window")return neptuneWindowFixture();
         if(scenario==L"repeat-concurrent")return neptuneConcurrentFixture();
         if(scenario==L"repeat")return neptuneRepeatFixture();

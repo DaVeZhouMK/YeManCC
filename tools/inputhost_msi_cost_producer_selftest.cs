@@ -112,7 +112,8 @@ internal sealed class Worker : IDisposable
     internal readonly ManualResetEventSlim Entered=new(),Release=new();
     internal int RuntimeCalls,FlagCalls,AppendCalls;
     internal int FailFlagOnce;
-    private readonly bool enabled,blocked;
+    private readonly bool blocked;
+    internal volatile bool enabled;
     internal readonly ConcurrentQueue<int> RuntimeThreads=new(),FlagThreads=new(),AppendThreads=new();
     internal Worker(bool enabled=true,bool blocked=false)
     {
@@ -156,6 +157,28 @@ internal static class ProducerTests
             Check(w.Diagnostic.QueueCounters.Accepted==1,"one diagnostic window reserved: "+msi+"/"+persona);
             Check(w.AppendCalls==0,"blocked observation is never a command-thread write: "+msi+"/"+persona);
         }
+    }
+    private static void PadSelectionBoundary()
+    {
+        using var w=new Worker(enabled:false);
+        var host=new ProductionProducer(w.Diagnostic,new FixtureController("selection"));
+        w.enabled=true;
+        host.Queue(1000);
+        Until(()=>w.Diagnostic.QueueCounters.Completed==1,"first worker flag observed");
+        host.Queue(2000);
+        Until(()=>w.Diagnostic.QueueCounters.Completed==2,"second window saw published gate");
+        host.Mutate(null,"elite");
+        host.Queue(3000);
+        Until(()=>w.Diagnostic.QueueCounters.Completed==3,"other persona");
+        host.Mutate(null,"");
+        host.Queue(4000);
+        Until(()=>w.Diagnostic.QueueCounters.Completed==4,"absent persona");
+        var rows=w.Rows.Select(x=>JsonDocument.Parse(x).RootElement.Clone()).ToArray();
+        Check(rows.Select(x=>x.GetProperty("padSelectionV1").GetString()).SequenceEqual(
+            new[]{"gate-off","captured","other-persona","no-persona"}),"producer selection independent of worker flag");
+        for(int i=0;i<4;i++)
+            Check(rows[i].GetProperty("steamDeckPadSubmissions").ValueKind==(i==1?JsonValueKind.Object:JsonValueKind.Null),"selected payload "+i);
+        Check(w.FlagCalls==4&&w.AppendCalls==4,"no extra flag read or append");
     }
     private static void PadSubmissionSnapshot()
     {
@@ -363,6 +386,7 @@ internal static class ProducerTests
         Group("actual producer is nonblocking and captures immutable data",BlockedAndImmutable);
         Group("actual producer carries immutable per-report pad edges",PadSubmissionSnapshot);
         Group("actual deferred cost producer carries binding-matched immutable motor counters",MotorTraceSnapshot);
+        Group("pad producer gate and worker flag differ",PadSelectionBoundary);
         Group("disabled diagnostics use worker flag gate",OffGate);
         Group("active/pending/closed shutdown stays nonblocking",CloseDoesNotWait);
         Group("source and worker failures stay diagnostic-only",Failures);

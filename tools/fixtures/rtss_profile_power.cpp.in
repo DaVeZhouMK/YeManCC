@@ -483,6 +483,7 @@ int wmain(int argc,wchar_t** argv){
            received(CreateEventW(nullptr,TRUE,FALSE,windowReceived.c_str())),
            stop(CreateEventW(nullptr,TRUE,FALSE,windowStop.c_str()));
     const auto exe=binaryDir+L"\\RTSS.exe";
+    json windowSnapshots=json::object();
     for(const bool slow : {false,true}) {
     ResetEvent(ready.get());ResetEvent(received.get());ResetEvent(stop.get());
     auto cmd=L"\""+exe+L"\" "+(slow?L"--owned-slow-notification-window ":L"--owned-notification-window ")+windowReady+L" "+windowReceived+L" "+windowStop;
@@ -498,6 +499,8 @@ int wmain(int argc,wchar_t** argv){
             ResetEvent(c.get());
             withProof(args);
             const auto notified=bindRtssReloadRequest(args)(args);
+            windowSnapshots[slow?"slow":"ordinary"]=ymcc::rtssconfigevidence::capture(L"",GetTickCount64(),
+                [](const std::string& bytes){return decodeWindowsConfigText(bytes);});
             const auto evidence=ymcc::rtssconfigevidence::replies().snapshot().at(0);
             delivered=notified.value("ok",false)&&notified.value("profileDispatchCompleted",false)&&
                 !notified.contains("frameLimitUiRefreshed")&&WaitForSingleObject(c.get(),0)==WAIT_OBJECT_0&&
@@ -520,6 +523,7 @@ int wmain(int argc,wchar_t** argv){
     json result={{"ok",ok},{"checks",checks},{"scope","Actual native runner/IPC and profile helper; owned mock SDK DLL and waitable handles. No RTSS process, live profiles or devices."}};
 #if FIXTURE_SCOPED
     result["frameLimitExportSnapshots"]={{"ordinaryReload",ordinaryExport},{"retainedFrameLimit",exported}};
+    result["windowSnapshots"]=windowSnapshots;
     result["syntheticProfile"]=capturedProfile;
 #endif
     std::ofstream(fspath::path(argv[2]))<<result.dump(2);

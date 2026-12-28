@@ -11,7 +11,11 @@ export const DEFAULT_TOOLCHAIN='G:/YeManCC-Work/Build/Validation/VirtualControll
 export const SELFTEST='tools/virtual_target_return_pnp_absence_selftest.mjs';
 export const INPUTS=[
  'native/virtual_target_return_pnp_absence.h','native/virtual_target_return_record.h',
+ 'native/virtual_target_return_cold_runtime.h','tools/fixtures/virtual_return_replay.mjs',
+ 'tools/fixtures/native_slot_sampler.mjs','tools/fixtures/baseline_build_storage.mjs',
+ 'tools/boot_modes_fixture/harness.mjs',
  'deps/json/json.hpp','InputHost/Program.cs',SELFTEST,
+ 'tools/fixtures/virtual_target_return_pnp_absence/verify.mjs',
  'tools/fixtures/virtual_target_return_pnp_absence/fixture.cpp',
  'tools/fixtures/virtual_target_return_pnp_absence/README.md',
  'tools/ymcc_sim/global/extra-adapters.mjs',
@@ -51,9 +55,9 @@ export function getPnpAbsenceAdapters(repo=REPO,{env=process.env}={}) {
  let inputs;
  try { inputs={artifactInputs:resolveToolchain({repo,env}).artifacts}; }
  catch(error) { inputs={artifactInputs:[],blockedReason:'PNP_ABSENCE_TOOLCHAIN_UNAVAILABLE: '+error.message}; }
- return [{id:ID,domain:'controller',title:'Actual PnP absence helper: opaque observed IDs, bounded census and five compiled semantic controls',
+ return [{id:ID,domain:'controller',title:'Actual PnP absence helper: opaque observed IDs, bounded census and six compiled semantic controls',
   kind:'node',path:MODULE+'/run.mjs',args:['--out','{outDir}/pnp-absence'],timeoutMs:180000,
   profiles:['desktop','full'],scope:'behavioral-mock',evidenceInputs:INPUTS,...inputs,
   resultFiles:['pnp-absence/RESULT.json'],
-  boundary:'Source-bound production helper + fake Reader only; Release/Checked and five compiled negative controls. Actual ProductionReader ABI is compiled but never called. Field ZIP does not identify the rejected G3E ID; all sample IDs are contract inputs. No product/Host/device/driver/service execution or new hardware authority. The selftest historical status label does not describe current production integration.'}];
+  boundary:'Source-bound production helper + fake Reader only; Release/Checked and six compiled negative controls. Actual ProductionReader ABI is compiled but never called. Field ZIP does not identify the rejected G3E ID; all sample IDs are contract inputs. No product/Host/device/driver/service execution or new hardware authority. The selftest historical status label does not describe current production integration.'}];
 }

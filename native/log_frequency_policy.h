@@ -152,11 +152,16 @@ bool virtualPeriodicFrame(const Json& row) {
         const auto value=row.find(key);
         return value!=row.end() && value->is_number_integer() && *value==expected;
     };
+    // A JSON/string-literal comparison may allocate a temporary JSON
+    // string inside a noexcept operator. Inspect the stored bytes instead.
+    const auto reason=row.find("snapshotReason");
+    const auto diagnostic=row.find("diagnosticOnly"), recovery=row.find("diagnosticRecoveryReoffer");
     return eq("formatVersion",2) && eq("frameScopeSchema",1) &&
-        row.contains("diagnosticOnly") && row["diagnosticOnly"]==true &&
-        row.contains("diagnosticRecoveryReoffer") && row["diagnosticRecoveryReoffer"]==false &&
+        diagnostic!=row.end() && *diagnostic==true &&
+        recovery!=row.end() && *recovery==false &&
         !row.contains("frameTopologyOnlyV1") &&
-        row.contains("snapshotReason") && row["snapshotReason"]=="periodic";
+        reason!=row.end() && reason->is_string() &&
+        reason->template get_ref<const typename Json::string_t&>()=="periodic";
 }
 
 // Repeated quarantine observations are detailed revisits, not a timer.

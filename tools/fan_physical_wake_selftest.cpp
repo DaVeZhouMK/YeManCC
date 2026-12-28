@@ -140,7 +140,8 @@ struct S4SleepBoundary {
  explicit operator bool() const {return sequence!=0;}
 };
 static struct {
- S4SleepBoundary boundary;
+ S4SleepBoundary boundary,resumeBoundary;
+ S4SleepBoundary latestResumeBoundary() const {return resumeBoundary;}
  S4SleepBoundary latestSleepBoundary(std::uint64_t* acceptedActualSuspendAt=nullptr) const {
   if(acceptedActualSuspendAt)*acceptedActualSuspendAt=boundary.type==PBT_APMSUSPEND ? boundary.fileTime100ns : 0;
   return boundary;
@@ -153,6 +154,12 @@ static struct {
 static ::std::atomic<uint64_t> g_sharedPowerSuspendSerial{0};
 #include "fan_sleep_request_marker.inc"
 static SgInternalSleepRequestState g_sgInternalSleepRequest;
+// No standalone intent unless explicitly armed by a caller test.
+static struct {
+ ULONGLONG generation{},standaloneEntry{},standaloneSequence{},standaloneSerial{};
+ bool retryAttempt{};
+} g_sgTask;
+static ULONGLONG g_sgModernStandbyGeneration{},g_sgSleepQueryGeneration{},g_sgConfirmedSuspendGeneration{};
 static struct { bool active() const {return false;} void shutdown(){} } g_radialOverlay;
 ::std::atomic<::ymcc::sleeprequest::Mode> g_sgAutomaticSleepTarget;
 bool g_sgModernStandbyActive=false,renewS4=true;
@@ -270,7 +277,9 @@ struct FixtureFanWebView{bool view=true;};
  ipc_emit(message.at("event").get_ref<const ::std::string&>().c_str(),message.at("data"));
  return true;
 }
-static void appendFanLifecycleLog(const char* event,const json&){
+static json minimumBoundary;
+static void appendFanLifecycleLog(const char* event,const json& detail){
+ if(::std::strcmp(event,"standby-minimum-boundary")==0)minimumBoundary=detail;
  if(failWakeLog&&::std::strcmp(event,failWakeLog)==0){++failedWakeLogs;throw ::std::bad_alloc{};}
  if(::std::strcmp(event,"fan-physical-wake-ready")==0)++readyLogs;
  else if(::std::strcmp(event,"fan-physical-wake-observed")==0)++wakeLogs;
@@ -286,7 +295,16 @@ static FanResumeScheduleResult fanHostScheduleFanResume(unsigned long long g,boo
  if(!continuing)resumes.push_back(g);
  return {true,manual?(continuing?continuing:1ULL):0ULL};
 }
-static bool fanHostEmergencySuspend(const char* reason,unsigned long long g){closes.push_back(g);closeReasons.emplace_back(reason);executionRequestsOwned=executionRequestsOwned&&executionThread!=0&&executionStates[0]==0&&(executionStates.at(executionThread)&ES_SYSTEM_REQUIRED)!=0;if(throwSuspend)throw ::std::runtime_error("fixture-suspend-failed");return true;}
+static constexpr int THREAD_PRIORITY_NORMAL=0,THREAD_PRIORITY_ABOVE_NORMAL=1;
+static int fixturePriority=0,priorityAtRelease=0;
+static bool denyPriority=false;
+static unsigned GetCurrentThread(){return executionThread;}
+static int GetThreadPriority(unsigned){return fixturePriority;}
+static int SetThreadPriority(unsigned thread,int value){
+ if(!thread||denyPriority)return 0;
+ fixturePriority=value;return 1;
+}
+static bool fanHostEmergencySuspend(const char* reason,unsigned long long g){priorityAtRelease=fixturePriority;closes.push_back(g);closeReasons.emplace_back(reason);executionRequestsOwned=executionRequestsOwned&&executionThread!=0&&executionStates[0]==0&&(executionStates.at(executionThread)&ES_SYSTEM_REQUIRED)!=0;if(throwSuspend)throw ::std::runtime_error("fixture-suspend-failed");return true;}
 static unsigned SetThreadExecutionState(unsigned state){const auto previous=executionStates.at(executionThread);executionStates.at(executionThread)=state&ES_SYSTEM_REQUIRED;return previous;}
 static bool PostMessageW(int,UINT message,WPARAM w,LPARAM l){
  if(message==WM_SG_S4_WAKE&&!w&&!l){++kernelWakeHints;return acceptKernelWakeHint;}
@@ -313,6 +331,14 @@ static bool failThisTrace(const char* format) noexcept {
  ++closeTraceFailures;return true;
 }
 static void traceLog(const char* format,...){if(failThisTrace(format))throw ::std::bad_alloc{};}
+struct CloseStamp { ULONGLONG generation,admitted,sent,returned; };
+static CloseStamp closeStamps[2]{};
+static unsigned stampCount=0;
+static void traceLogTry(const char* format,ULONGLONG generation,int,ULONGLONG admitted,ULONGLONG sent,ULONGLONG returned) noexcept {
+ if(failThisTrace(format))return;
+ if(::std::strstr(format,"admitted100ns=")&&stampCount<2)
+    closeStamps[stampCount++]={generation,admitted,sent,returned};
+}
 static void traceLogTry(const char* format,...) noexcept {(void)failThisTrace(format);}
 // Resolve only the extracted functions' std::thread to this deterministic
 // scheduler. detach retains the real worker body; drain explicitly opens its
@@ -351,6 +377,9 @@ namespace std=controlled_std;
 struct FanHttpPowerAdmission {
  bool current() const{return fanHostPowerMayWrite();}
 };
+static std::atomic<bool> g_sgStandbyFanMinimum{false};
+using Minimum=ymcc::fan_wake::StandbyMinimum;
+static Minimum::Endpoint* g_fanStandbyEndpoint=nullptr;
 #include "fan_physical_wake_native_queue.inc"
 #include "fan_physical_wake_native_shared_snapshot.inc"
 struct FixtureDisplaySetting { int PowerSetting; DWORD DataLength; DWORD Data[1]; };
@@ -404,6 +433,7 @@ static void reset(){
  denyReadyCommit=false;committedReadyPublications=0;fixtureFanProjection={};
  sharedPowerKnown=true;sharedPowerPending=false;sharedPowerAlwaysMoves=false;sharedDiagnosticPublication=false;sharedPowerReads=sharedPowerPendingFromRead=0;
  sharedPowerEntryOnSecondRead=0;
+ g_sgTask={};g_sgModernStandbyGeneration=g_sgSleepQueryGeneration=g_sgConfirmedSuspendGeneration=0;
  sharedSuspendSerial=3;sharedNotificationSequence=4;g_sharedPowerSuspendSerial=sharedSuspendSerial;
  check("native caller case leaves no waiting worker",workers.empty());
  workers.clear();g_fanPhysicalWake.~Observation();new (&g_fanPhysicalWake) Observation;
@@ -411,7 +441,7 @@ static void reset(){
  g_fanSleepCleanupInFlight.store(false);g_fanSleepCleanupGeneration.store(0);
   disarms=workerStarts=readyPosts=readyLogs=wakeLogs=sharedWakeOffers=0;active=failThread=sleepRetry=throwSuspend=failSuspendNotification=false;sharedGeneration=2;
   failWakeLog=nullptr;failedWakeLogs=0;
-  failCloseTrace=false;closeTraceFailures=writeCancels=0;g_fanLeaseId.clear();g_fanLeaseKeepaliveArmed=false;
+  stampCount=0;failCloseTrace=false;closeTraceFailures=writeCancels=0;g_fanLeaseId.clear();g_fanLeaseKeepaliveArmed=false;
   executionThread=0;executionStates.assign(1,0);executionRequestsOwned=true;
  events.clear();eventDetails.clear();projectedPowerEvents.clear();closes.clear();closeReasons.clear();resumes.clear();
  dropFanWakeEvents=failFanWakeTimer=false;fanWakeDrops=0;fanWakeTimer=nullptr;fanWakeTimerId=0;fanWakeTimerDue=0;++fanWakeIntentRevision;
@@ -1848,6 +1878,10 @@ static void testCallers(){
  check("real native queued generation cannot publish early",resumes.empty()&&readyLogs==0&&events.size()==2);
  drain();
  check("real native one worker drains old and newest Close in order",closes==::std::vector<unsigned long long>{old,next}&&workerStarts==1&&sharedWakeOffers==1&&readyPosts==0&&g_fanPhysicalWake.ready(next));
+ check("only initiating Close has a known queue timestamp",
+       stampCount==2&&closeStamps[0].generation==old&&closeStamps[0].admitted!=0&&
+       closeStamps[0].sent>=closeStamps[0].admitted&&closeStamps[0].returned>=closeStamps[0].sent&&
+       closeStamps[1].generation==next&&!closeStamps[1].admitted&&closeStamps[1].sent!=0);
  check("queued Close keeps its own reason despite a duplicate",closeReasons==::std::vector<::std::string>{"kernel-power-506-physical","suspend-broadcast"});
  fanHostPublishPhysicalWake(next);
  check("real native newest completion permits one current ready publication",resumes==::std::vector<unsigned long long>{next}&&readyLogs==1&&events.back()=="fan.resume-ready");
@@ -1904,6 +1938,102 @@ static void testCallers(){
  drain();fanHostPublishPhysicalWake(firstAfterLoss);fanHostPublishPhysicalWake(firstAfterLoss);
  check("first lost suspend notification resumes once after its original Close",
        closes==::std::vector<unsigned long long>{firstAfterLoss}&&resumes==closes&&readyLogs==1&&commitCalls==0);
+ reset();active=true;g_powerLifecycle.store(PowerLifecycle::Suspended);
+ {
+  struct Port final:Minimum::Endpoint {
+   unsigned sent=0,duty=100;ULONGLONG advanceTo=0;bool resumeDuringSnapshot=false;
+   bool early=false;
+   Minimum::Facts snapshot(const Minimum::Request& c) noexcept override{
+    const auto at=c.edge100ns/10000;
+    if(advanceTo)fakeTick=advanceTo;
+    if(resumeDuringSnapshot)sharedNotificationSequence=8; // Resume advances ingress, not latestSleepBoundary.
+    return {Minimum::Phase::PrepareSleep,true,true,true,true,true,true,c.generation,c.generation,
+      at,at,at+3,42000,48000};
+   }
+   bool trySubmit(const Minimum::Request& c) noexcept override{
+    ++sent;
+    Minimum::Request::State live;
+    duty=static_cast<unsigned>(c.evaluate(live,c.generation,fakeTick,42000,true,false));
+    early=g_fanLeaseKeepaliveArmed&&workers.empty()&&!writeCancels&&c.restoreMilliC==90000&&c.maxDurationMs==997;
+    return true;
+   }
+  } port;
+  g_fanStandbyEndpoint=&port;g_sgStandbyFanMinimum=true;
+  g_sleepPowerDispatch.boundary={134428888842325352ULL,7,4};
+  sharedNotificationSequence=7;g_fanLeaseId="Win5-075209";g_fanLeaseKeepaliveArmed=true;
+  fakeTick=134428888842355352ULL;
+  const auto cycle=g_fanPhysicalWake.confirmedSuspend(sharedGeneration,134428888842325352ULL);
+  fanHostQueueSuspend("suspend-broadcast",cycle);
+  fanHostQueueSuspend("suspend-confirmed",cycle);
+  check("Win5 075209 maximum to 1 before lease disarm, once, 90C auto ceiling",
+        port.sent==1&&port.early&&port.duty==1&&!g_fanLeaseKeepaliveArmed&&workers.size()==1);
+  fakeTick=134428889998270000ULL;drain();
+  check("Win5 delayed host cleanup never replays 1 percent",port.sent==1&&closes.size()==1);
+  check("Win5 minimum distinguishes immediate request from deferred close",
+        minimumBoundary.at("submitted")==true&&minimumBoundary.at("physicalEffectVerified")==false&&
+        minimumBoundary.at("preparation100ns")=="134428888842325352"&&
+        minimumBoundary.at("closeDispatch100ns")=="134428889998270000");
+  for(unsigned race=0;race<3;++race){
+   reset();active=true;g_powerLifecycle.store(PowerLifecycle::Suspending);
+   g_sgStandbyFanMinimum=true;g_fanLeaseId="Win5-early-wake";g_fanLeaseKeepaliveArmed=true;
+   fakeTick=134428888842355352ULL;
+   g_sleepPowerDispatch.boundary={134428888842325352ULL,7,4};
+   sharedNotificationSequence=race==0?8:7;
+   if(race==2)++g_sleepPowerDispatch.boundary.fileTime100ns;
+   port.resumeDuringSnapshot=race==1;
+   const auto overlap=g_fanPhysicalWake.confirmedSuspend(sharedGeneration,134428888842325352ULL);
+   fanHostQueueSuspend("suspend-broadcast",overlap);drain();
+   check("Win5 latest callback or replaced suspend vetoes minimum but not release",
+     port.sent==1&&closes.size()==1&&!g_fanLeaseKeepaliveArmed);
+  }
+  for(auto edge:{134428972667315140ULL,134428973058223852ULL}){
+   reset();active=true;g_powerLifecycle.store(PowerLifecycle::Suspending);
+   g_sgStandbyFanMinimum=true;g_fanLeaseId="Win5-100851";g_fanLeaseKeepaliveArmed=true;
+   fakeTick=edge+30000;sharedNotificationSequence=7;g_sleepPowerDispatch.boundary={edge,7,4};
+   port.resumeDuringSnapshot=false;
+   port.advanceTo=edge==134428972667315140ULL?134428972797407929ULL:134428973103435926ULL;
+   const auto id=g_fanPhysicalWake.confirmedSuspend(sharedGeneration,edge);
+   fanHostQueueSuspend("suspend-broadcast",id);
+   g_sleepPowerDispatch.resumeBoundary={port.advanceTo,8,18};
+   drain();
+   check("Win5 delayed close logged separately from minimum",
+         minimumBoundary.at("closeStartedAfterResume")==true&&minimumBoundary.at("submitted")==false);
+   g_sleepPowerDispatch.resumeBoundary={};
+   check("Win5 100851 expired snapshot before resume delivery: release only",
+         port.sent==1&&closes.size()==1&&!g_fanLeaseKeepaliveArmed);
+  }
+  g_fanStandbyEndpoint=nullptr;
+  for(int mode=0;mode<5;++mode){
+   reset();active=true;g_powerLifecycle.store(PowerLifecycle::Suspending);
+   const auto edge=134429020586395611ULL;
+   fakeTick=edge+22860;sharedNotificationSequence=7;g_sleepPowerDispatch.boundary={edge,7,4};
+   g_sgStandbyFanMinimum=true;g_fanLeaseId="Win5-113002";g_fanLeaseKeepaliveArmed=true;
+   const auto id=g_fanPhysicalWake.confirmedSuspend(sharedGeneration,edge);
+   fanHostQueueSuspend("suspend-broadcast",id);
+   denyPriority=mode==1;throwSuspend=mode==2;
+   if(mode==3)g_sleepPowerDispatch.resumeBoundary={edge+23000,8,18};
+   if(mode==4)fakeTick=edge+10000000;
+   drain();
+   const bool raised=mode==0||mode==2;
+   check("Win5 113002 expedite fresh release only; restore on failure, no low duty",
+      closes.size()==1&&fixturePriority==0&&priorityAtRelease==int(raised)&&
+      minimumBoundary.at("releasePriorityRaised")==raised&&
+      minimumBoundary.at("cleanupConfirmed")==(mode!=2)&&minimumBoundary.at("submitted")==false);
+   denyPriority=false;throwSuspend=false;g_sleepPowerDispatch.resumeBoundary={};
+  }
+  reset();active=true;g_powerLifecycle.store(PowerLifecycle::Suspended);
+  g_fanLeaseId="Win5-actual-backend";g_fanLeaseKeepaliveArmed=true;
+  fakeTick=134428888842355352ULL;
+  const auto unsupported=g_fanPhysicalWake.confirmedSuspend(sharedGeneration,134428888842325352ULL);
+  fanHostQueueSuspend("suspend-confirmed",unsupported);
+  fakeTick=134428889998270000ULL;drain();
+  check("Win5 actual backend absence never claims a 1 percent write",
+        fan_history::unavailableAt.load()==134428888842325352ULL&&
+        minimumBoundary.at("decision")=="no-transient-backend"&&minimumBoundary.at("submitted")==false&&
+        minimumBoundary.at("leaseAtAdmission")==true&&minimumBoundary.at("physicalEffectVerified")==false&&
+        minimumBoundary.at("admitted100ns")=="134428888842355352"&&closes.size()==1);
+  g_sgStandbyFanMinimum=false;
+ }
  reset();active=true;g_powerLifecycle.store(PowerLifecycle::Suspended);
  g_fanLeaseId="lease-before-sleep";g_fanLeaseKeepaliveArmed=true;
  failWakeLog="native-lease-keepalive-stopped";bool disarmLogEscaped=false;
@@ -2274,6 +2404,64 @@ int main(int argc,char** argv){
  }
 #endif
  {
+     fan_history::Journal ledger;
+     fan_history::Journal::Close closed{};
+     const fan_history::Identity key{1,2,3,4,5,6};
+     ledger.close(key,100,7,110,true);
+     check("never backfill close after exit",!ledger.read(100,110,&closed)&&!closed.at);
+     check("record skipped minimum independently of return",!ledger.read(100,200,&closed)&&closed.at==110&&closed.minimumSkipped);
+     ledger.returned(key,140);
+     check("return at exit not in interval",!ledger.read(100,140,&closed)&&closed.at==110);
+     check("paired close and provider return",ledger.read(100,141,&closed)==140&&closed.minimumSkipped);
+     ledger.close(key,150,8,160,false);
+     check("conflicting identity discards both",!ledger.read(100,200,&closed)&&!closed.at&&!closed.minimumSkipped&&
+         !ledger.read(150,200,&closed)&&!closed.at);
+     using Min=ymcc::fan_wake::StandbyMinimum;
+     Min::Facts f{Min::Phase::PrepareSleep,true,true,true,true,true,true,2,2,2000,1900,2100,42000,48000};
+     using Profile=Min::Request;
+     const Profile hidden{2,20000000};
+     using Target=Profile::Target;
+     Profile::State state;
+     auto evaluate=[&](unsigned temp){return hidden.evaluate(state,2,21000000,temp,true,false);};
+     for(auto t:{42000u,70000u,70000u,70000u,80000u,85000u,89000u,89999u})
+         check("hidden profile has no interpolation",evaluate(t)==Target::Minimum);
+     check("raw 90C forces 100 percent immediately",evaluate(90000)==Target::Maximum&&
+           static_cast<unsigned>(evaluate(91000))==100);
+     check("hot trip latched until handoff",evaluate(42000)==Target::Maximum);
+     check("firmware expiry releases even after trip",hidden.evaluate(state,2,30000000,91000,true,false)==Target::Automatic);
+     for(unsigned fault=0;fault<5;++fault){
+         state={};
+         const auto first=evaluate(45000);
+         const auto released=hidden.evaluate(state,fault==1?3:2,fault==2?20999999:21000001,
+                                            fault==3?0:45000,fault!=4,fault==0);
+         check("handoff, stale generation, clock reversal or sensor failure cannot re-enter",
+               first==Target::Minimum&&released==Target::Automatic&&evaluate(45000)==Target::Automatic);
+     }
+     Min gate;
+     check("one transient minimum per fan generation",gate.claim(f)==Min::Decision::RequestOnePercent &&
+         gate.claim(f)==Min::Decision::ReleaseOnly);
+     auto veto=[&](const char* why,auto mutate){
+         auto bad=f; mutate(bad);
+         check(why,Min{}.claim(bad)==Min::Decision::ReleaseOnly);
+     };
+     for(auto flag:{&Min::Facts::enabled,&Min::Facts::continuous,&Min::Facts::ownsFan,
+                    &Min::Facts::autonomousExpiry,&Min::Facts::thermalOverride,&Min::Facts::nonStalling})
+         veto("missing permission or autonomous protection",[&](auto& v){v.*flag=false;});
+     for(auto phase:{Min::Phase::Hibernate,Min::Phase::Unknown,Min::Phase::Suspended,Min::Phase::Resuming})
+         veto("not preparing normal sleep",[&](auto& v){v.phase=phase;});
+     veto("stale temperature",[](auto& v){v.sampleMs=1099;});
+     veto("unknown temperature",[](auto& v){v.hottestMilliC=0;});
+     veto("thermal boundary",[](auto& v){v.hottestMilliC=48000;});
+     veto("ceiling",[](auto& v){v.hottestMilliC=50000;v.safeBelowMilliC=65000;});
+     veto("late preparation",[](auto& v){v.nowMs=3001;v.sampleMs=3000;});
+     // Win5 012822: callback and Host acceptance (UTC FILETIME), fresh sensor on return.
+     veto("Win5 125s delayed Host cannot apply minimum before 507",[](auto& v){
+         v.edgeMs=134428659453938982ULL/10000;
+         v.nowMs=134428660707305477ULL/10000;
+         v.sampleMs=v.nowMs;
+     });
+     veto("clock reversal",[](auto& v){v.nowMs=1800;});
+     veto("superseded",[](auto& v){++v.current;});
      Observation diagnostic;
      check("diagnostic reads do not synchronize or advance fan wake generation",
          diagnostic.diagnosticGeneration(2)==0 && diagnostic.diagnosticGeneration(1)==1 &&

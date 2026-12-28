@@ -1,7 +1,7 @@
 /** Actual GyroMotionView + child SFCs in Chromium. Only IO is mocked.
  * No YMCC process, device, calibration or settings action is performed.
  * Run: node tools/gyro_xyz_format_browser_selftest.mjs [outDir | --out outDir]
- * Output precedence: CLI directory, YMCC_GYRO_XYZ_OUT, timestamped default.
+ * Output precedence: CLI directory, YMCC_GYRO_XYZ_OUT, fixed cleaned scratch (no reports).
  * Optional: YMCC_GYRO_XYZ_OUT, YMCC_UI_BROWSER_MODULE_DIR, YMCC_UI_BROWSER_EXE.
  */
 import assert from 'node:assert/strict';
@@ -15,8 +15,14 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const req = createRequire(path.join(root, 'package.json'));
 const { build } = req('esbuild');
 const { parse, compileScript, compileStyle } = req('vue/compiler-sfc');
-const runtime = process.env.YMCC_UI_BROWSER_MODULE_DIR || 'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
-const { chromium } = createRequire(path.join(runtime, '_gyro-xyz-selftest.cjs'))('playwright');
+import {fixtureBrowserExecutable,resolveHwinfoInput,withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
+import {withBrowserFixtureOutput} from './fixtures/browser_fixture_output.mjs';
+const runtime=process.env.YMCC_UI_BROWSER_MODULE_DIR||path.resolve(root,'../../../Temp/YMCC-StaticBlockedUI-Dependencies/node_modules');
+assert(path.isAbsolute(runtime));
+resolveHwinfoInput(path.join(runtime,'playwright/package.json'));
+const loadBrowser=createRequire(path.join(runtime,'_gyro-xyz-selftest.cjs'));
+const driver=resolveHwinfoInput(loadBrowser.resolve('playwright'));
+const executablePath=fixtureBrowserExecutable(process.env.YMCC_UI_BROWSER_EXE);
 const evidenceRoot = 'G:/YeManCC-Work/Build/Validation/Controller-Status-G3E-20261021/gyro';
 const args = process.argv.slice(2);
 let cliOut;
@@ -33,28 +39,44 @@ for (let index = 0; index < args.length; index++) {
   assert(cliOut === undefined, 'specify the output directory only once');
   cliOut = value;
 }
-const out = path.resolve(cliOut || process.env.YMCC_GYRO_XYZ_OUT || path.join(evidenceRoot, 'runs', new Date().toISOString().replace(/[:.]/g, '-')));
+const requested=cliOut||process.env.YMCC_GYRO_XYZ_OUT;
+if(requested)await withBrowserFixtureOutput(requested,run);
+else await withHwinfoFixtureOutput(null,'browser',async dir=>{
+  const keys=['TMP','TEMP','TMPDIR','ESBUILD_TEMP_DIR','HOME','USERPROFILE','APPDATA','LOCALAPPDATA','CHROME_CRASHPAD_DATABASE_PATH'];
+  const prior=keys.map(key=>process.env[key]);
+  try{
+    for(const key of keys)process.env[key]=dir;
+    await run(dir);
+    assert.deepEqual(fs.readdirSync(dir).filter(name=>name==='sources'||/\.(png|json|css|js)$/i.test(name)),[]);
+  }finally{
+    keys.forEach((key,i)=>{if(prior[i]===undefined)delete process.env[key];else process.env[key]=prior[i]});
+  }
+},{logCleanup:console.error});
+async function run(out){
+const {chromium}=loadBrowser(driver);
 assert(!fs.existsSync(path.join(out, 'results.json')), 'use a fresh evidence directory');
-fs.mkdirSync(out, { recursive: true });
+
 const sources = new Map(), errors = [], cases = [], screenshots = [], baselines = [];
-const tracked = ['src/views/GyroMotionView.vue', 'src/components/GyroStatusPreview.vue', 'src/bridge/gyroAxisFormat.ts', 'tools/gyro_presentation_selftest.ts', 'tools/gyro_xyz_format_browser_selftest.mjs'];
+const tracked = ['src/views/GyroMotionView.vue', 'src/components/GyroStatusPreview.vue', 'src/components/GyroInputOutputPreview.vue', 'src/bridge/gyroAxisFormat.ts', 'tools/gyro_presentation_selftest.ts', 'tools/gyro_xyz_format_browser_selftest.mjs'];
 function source(filename) {
   const relative = path.relative(root, filename).replaceAll('\\', '/');
   if (!sources.has(relative)) {
     const data = fs.readFileSync(filename);
     sources.set(relative, { data, sha256: createHash('sha256').update(data).digest('hex') });
+    if(requested){
     const copy = path.join(out, 'sources', relative);
     fs.mkdirSync(path.dirname(copy), { recursive: true });
     fs.writeFileSync(copy, data);
+    }
   }
   return sources.get(relative).data.toString('utf8');
 }
 for (const file of tracked) source(path.join(root, file));
 const mocks = {
   '@/bridge/gameInputEditor': `import {loadSettings} from '@/bridge/settingsRepository';export async function readGameInputEditor(){return {input:(await loadSettings()).input,target:{exe:'',pid:0,processCreated:'',generation:1},ownerEpoch:1,gameName:''}};export async function saveGameInputEditor(){window.__fixture.writes.push('saveGameInputEditor');throw Error('unexpected settings write')};export function onGameInputEditorChanged(){return ()=>{}}`,
-  '@/bridge/ipc': `export function setGyroTelemetryInterest(){};export const isNativeRuntime=true;export function getLastGamepadState(){return null};export function on(name,cb){const list=window.__fixture.events[name]??=new Set();list.add(cb);return ()=>list.delete(cb)};export async function invoke(method,args){window.__fixture.requests.push({method,args});if(method==='input.shortcutRuntime.get')return {active:false};if(method==='gyro.calibrate.status')return {status:'not-calibrated',trusted:false};throw Error('unexpected fixture IPC: '+method)}`,
+  '@/bridge/ipc': `export function emitNativeEvent(){};export function setGyroTelemetryInterest(){};export const isNativeRuntime=true;export function getLastGamepadState(){return null};export function on(name,cb){const list=window.__fixture.events[name]??=new Set();list.add(cb);return ()=>list.delete(cb)};export async function invoke(method,args){window.__fixture.requests.push({method,args});if(method==='power.lifecycle')return {known:true,phase:'ready',generation:1,suspendSerial:7,observedNotificationSequence:1,publicationRevision:1,notificationPending:false,hardwareWritesAllowed:true};if(method==='input.shortcutRuntime.get')return {active:false};if(method==='gyro.calibrate.status')return {status:'not-calibrated',trusted:false};throw Error('unexpected fixture IPC: '+method)}`,
   '@/bridge/settingsRepository': `export {mergeSettings} from ${JSON.stringify(path.join(root, 'src/bridge/settingsRepository.ts'))};export function onInputSettingsChanged(){return ()=>{}};export async function loadSettings(){return structuredClone(window.__fixture.settings)};export async function compareAndSwapInputSettings(){window.__fixture.writes.push('compareAndSwapInputSettings');throw Error('unexpected settings write')}`,
-  '@/bridge/performanceSchedule': `export async function loadGameCustomConfig(){return {entries:{},rtss:{}}};export async function removeGameCustomProfile(){throw Error('profile removal outside display fixture')};export async function restorePerformanceScheduleIfConfigured(){throw Error('performance restore outside display fixture')}`,
+  '@/bridge/performanceSchedule': `export function allowsGameCustomAutoMemory(){return false};export async function loadGameCustomConfig(){return {entries:{},rtss:{}}};export async function removeGameCustomProfile(){throw Error('profile removal outside display fixture')};export async function restorePerformanceScheduleIfConfigured(){throw Error('performance restore outside display fixture')}`,
   '@/bridge/gameInputOverride': `export function getGameInputOverrideState(){return {locked:false,identity:''}};export function subscribeGameInputOverrideState(cb){cb(getGameInputOverrideState());return ()=>{}}`,
   '@/bridge/api': `export const fs={},settingsStore={},shell={open:async()=>{throw Error('unexpected shell action')}},windowApi={controllerEditorWidth:async()=>{throw Error('unexpected window action')}}`,
   '@/bridge/gameproc': `export async function closeJoyxoffIfRunning(){};export async function getGameInputRedistState(){return {mouseInterfaceAvailable:true}}`,
@@ -63,13 +85,13 @@ const fixture = `
 import {createApp,nextTick} from 'vue';
 import Gyro from './src/views/GyroMotionView.vue';
 import {normalizeSettings} from './src/bridge/settingsRepository.ts';
-window.__fixture={settings:normalizeSettings({input:{outputTarget:{persona:'disabled',buttonMappingEnabled:false,gyroEnabled:false},gyroMotion:{enabled:false,preset:'fps',outputMode:'virtual-stick',motionMode:'on'}}}),events:{},requests:[],writes:[]};
+window.__fixture={settings:normalizeSettings({input:{outputTarget:{persona:'disabled',buttonMappingEnabled:false,gyroEnabled:true},gyroMotion:{enabled:true,preset:'fps',outputMode:'virtual-stick',motionMode:'on'}}}),events:{},requests:[],writes:[]};
 const app=createApp(Gyro);app.mount('#app');
 let sequence=0;
 window.__gyroXYZ={
  async feed(values,direct=false){
   if(direct)window.__gyroAxisRef.value={x:values[0],y:values[1],z:values[2]};
-  else window.dispatchEvent(new CustomEvent('input:motion-telemetry',{detail:{sequence:++sequence,timestampUtc:'2026-10-21T00:00:00Z',sensorPresent:true,gyro:{x:values[0],y:values[1],z:values[2]},accel:{x:0,y:0,z:1},orientation:{w:1,x:0,y:0,z:0}}}));
+  else window.dispatchEvent(new CustomEvent('input:motion-telemetry',{detail:{inputReceiptPowerScope:[1,7,1],sequence:++sequence,timestampUtc:'2026-10-21T00:00:00Z',sensorPresent:true,gyro:{x:values[0],y:values[1],z:values[2]},accel:{x:0,y:0,z:1},orientation:{w:1,x:0,y:0,z:0}}}));
   await new Promise(requestAnimationFrame);await nextTick();
  },ready:true
 };`;
@@ -108,8 +130,8 @@ async function bundle(label) {
   }}]});
   const css=['src/styles/tokens.css','src/styles/integratedConsole.css'].map(file=>source(path.join(root,file))).join('\n')+'\n'+styles.join('\n');
   const js=built.outputFiles[0].text;
-  fs.writeFileSync(path.join(out,label+'.js'),js);
-  fs.writeFileSync(path.join(out,label+'.css'),css);
+  if(requested)fs.writeFileSync(path.join(out,label+'.js'),js);
+  if(requested)fs.writeFileSync(path.join(out,label+'.css'),css);
   builds[label]={js,css};
 }
 let browser,server,passed=false,failure=null;
@@ -125,19 +147,19 @@ try {
   });
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   const origin='http://127.0.0.1:'+server.address().port;
-  browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',args:['--disable-background-networking','--disable-component-update']});
+  browser=await chromium.launch({headless:true,executablePath,args:['--disable-background-networking','--disable-component-update']});
   const open=async(label,height)=>{
     const page=await browser.newPage({viewport:{width:1280,height},deviceScaleFactor:1});
     page.on('pageerror',error=>errors.push(String(error)));
     await page.route('**/*',route=>route.request().url().startsWith(origin+'/')?route.continue():route.abort());
     await page.goto(origin+'/'+label);
-    await page.waitForFunction(()=>window.__gyroXYZ?.ready&&window.__fixture.requests.some(r=>r.method==='input.shortcutRuntime.get')&&document.querySelectorAll('.gyro-rate-values b').length===3);
+    await page.waitForFunction(()=>window.__gyroXYZ?.ready&&window.__fixture.requests.some(r=>r.method==='input.shortcutRuntime.get')&&document.querySelectorAll('.gyro-rate-values b').length===3,null,{timeout:4000});
     return page;
   };
   const observe=page=>page.evaluate(()=>{
     const rect=node=>{const r=node.getBoundingClientRect();return {x:r.x,y:r.y,width:r.width,height:r.height,right:r.right,bottom:r.bottom}};
     const preview=document.querySelector('.gyro-status-preview'),numbers=[...document.querySelectorAll('.gyro-rate-values b')];
-    const geometry=['.gyro-integrated-page','.gyro-overview-card','.gyro-status-preview','.gyro-space-scene','.gyro-space-caption','.gyro-power-row','.gyro-preset-field'];
+    const geometry=['.gyro-integrated-page','.gyro-overview-card','.gyro-status-preview','.gyro-space-scene','.gyro-space-caption',document.querySelector('.gyro-power-row')?'.gyro-power-row':'.gyro-heading-status','.gyro-preset-field'];
     return {geometry:Object.fromEntries(geometry.map(s=>[s,rect(document.querySelector(s))])),numbers:numbers.map(node=>{
       const range=document.createRange();range.selectNodeContents(node);const dot=document.createRange();const index=node.textContent.indexOf('.');if(index>=0){dot.setStart(node.firstChild,index);dot.setEnd(node.firstChild,index+1)}
       return {text:node.textContent,box:rect(node),glyphs:rect(range),axis:rect(node.parentElement),decimal:index>=0?rect(dot):null,font:getComputedStyle(node).fontFamily,variant:getComputedStyle(node).fontVariantNumeric,whiteSpace:getComputedStyle(node).whiteSpace};
@@ -168,13 +190,13 @@ try {
       assert.equal(row.numbers.length,3);
       for(let axis=0;axis<3;axis++){
         const n=row.numbers[axis],original=initial.numbers[axis];
-        if(expected)assert.equal(n.text,expected[axis],label+' text');
+        if(expected)assert.equal(n.text,expected[axis].trim(),label+' text');
         sameRect(n.box,original.box,label+' number '+axis);sameRect(n.axis,original.axis,label+' label '+axis);
         assert(n.glyphs.x>=n.box.x-0.1&&n.glyphs.right<=n.box.right+0.1,label+' glyphs fit number slot');
         assert(n.glyphs.y>=n.box.y-0.1&&n.glyphs.bottom<=n.box.bottom+0.1,label+' full glyph height visible');
         assert(n.box.x>=row.preview.x&&n.box.right<=row.preview.right,label+' number inside preview');
         assert(n.box.bottom<=height,label+' number visible in viewport');
-        assert.equal(n.variant,'tabular-nums');assert.equal(n.whiteSpace,'pre');
+        assert.equal(n.variant,'tabular-nums');assert.equal(n.whiteSpace,'nowrap');
         if(decimal&&n.decimal)near(n.decimal.x,original.decimal.x,label+' decimal column '+axis);
       }
       for(const selector of Object.keys(initial.geometry))sameRect(row.geometry[selector],initial.geometry[selector],label+' stable '+selector);
@@ -185,7 +207,7 @@ try {
       const row=await observe(page);validate(row,item.name,[item.text,item.text,item.text],!item.text.includes('e'));
       cases.push({viewport:{width:1280,height},name:item.name,input:String(item.value),observation:row});
       if(['minus-999.9','zero','minus-1234.5','minus-max-finite'].includes(item.name)){
-        const name=`1280x${height}-${item.name}.png`;await page.screenshot({path:path.join(out,name)});screenshots.push(name);
+        const name=`1280x${height}-${item.name}.png`;const png=await page.screenshot();assert.equal(png.toString('ascii',1,4),'PNG');if(requested){fs.writeFileSync(path.join(out,name),png);screenshots.push(name)}
       }
     }
     // Mixed values also prove that one axis cannot push its neighbors.
@@ -204,7 +226,8 @@ try {
 finally {
   if(browser)await browser.close();
   if(server)await new Promise(resolve=>server.close(resolve));
-  fs.writeFileSync(path.join(out,'source-bindings.json'),JSON.stringify([...sources].map(([file,s])=>({path:file,sha256:s.sha256})),null,2));
-  fs.writeFileSync(path.join(out,'results.json'),JSON.stringify({passed,failure,scope:'actual Vue SFCs; isolated Chromium; memory IO only; no device actions',viewports:['1280x720','1280x800'],cases,baselines,screenshots,errors},null,2));
-  console.log(`gyro XYZ browser selftest ${passed?'PASS':'FAIL'}: ${cases.length} cases; ${out}`);
+  if(requested)fs.writeFileSync(path.join(out,'source-bindings.json'),JSON.stringify([...sources].map(([file,s])=>({path:file,sha256:s.sha256})),null,2));
+  if(requested)fs.writeFileSync(path.join(out,'results.json'),JSON.stringify({passed,failure,scope:'actual Vue SFCs; isolated Chromium; memory IO only; no device actions',viewports:['1280x720','1280x800'],cases,baselines,screenshots,errors},null,2));
+  console.log(`gyro XYZ browser selftest ${passed?'PASS':'FAIL'}: ${cases.length} cases; ${requested?out:"no reports"}`);
+}
 }

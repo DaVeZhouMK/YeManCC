@@ -14,7 +14,7 @@ template<class T> inline void publishConfirmedWake(std::atomic<T>& marker,T at) 
     while(prior<at&&!marker.compare_exchange_weak(prior,at,std::memory_order_acq_rel)){}
 }
 enum class Quality { Unknown, Bad, Healthy };
-enum class Action { None, Sleep, Hibernate, PowerOff };
+enum class Action { None, Sleep, Hibernate, Retire };
 struct Observation {
     Quality quality=Quality::Unknown;
     U64 begin=0,end=0; // Windows event FILETIME, 100ns, never collection time.
@@ -89,7 +89,7 @@ struct Episode {
     void invalidate(){badBegin=badEnd=lastObservation=0;}
     // Non-consuming check for an ALREADY selected stage. Every blocking source
     // query and terminal drain must re-evaluate this with current clocks/data.
-    // next may already be4 for the one terminal shutdown attempt.
+    // next may already be4 for the terminal observation.
     Decision dispatch(unsigned stage,U64 tick,U64 fileTime)const {
         if(!origin||stage>=deadlines.size())return {};
         if(tick<startTick||fileTime<origin)return {Action::None,stage,"canceled"};
@@ -101,7 +101,7 @@ struct Episode {
         if(!fresh||badEnd<=badBegin)return {Action::None,stage,"unknown-or-stale"};
         if((badEnd-badBegin)/10000<escalationBadMs)return {Action::None,stage,"insufficient-continuous-evidence"};
         if(stage==3&&(!hibernateRejected||hibernateAccepted))return {Action::None,stage,"hibernate-not-proven-rejected"};
-        return {stage<2?Action::Sleep:stage==2?Action::Hibernate:Action::PowerOff,stage,"current-known-bad"};
+        return {stage<2?Action::Sleep:stage==2?Action::Hibernate:Action::Retire,stage,"current-known-bad"};
     }
     Decision poll(U64 tick,U64 fileTime,bool permitted) {
         if(!active())return {};

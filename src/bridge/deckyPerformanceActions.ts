@@ -1,5 +1,5 @@
 import type {PerformanceScalar} from '../../decky-plugin/src/performanceModel';
-import {type ContinuousPerformanceSnapshot,type ContinuousSidePatch,APPLICATION_TDP_MAX,CONTROL_CORE_OPTIONS,CONTROL_POWER_SCHEMES,SAVING_RULES} from './performanceControls';
+import {type ContinuousPerformanceSnapshot,type ContinuousSidePatch,APPLICATION_TDP_MAX,CONTROL_CORE_OPTIONS,CONTROL_POWER_SCHEMES,SAVING_RULES,cpuProtectionPreference,floatProtectionAvailable} from './performanceControls';
 import {validPerformanceMirror,performancePatchAllowed,type PerformanceMirrorView,type PerformanceControl} from '../../decky-plugin/src/performanceModel';
 
 // Projection only: policy calculation and persistence belong to performanceSchedule.
@@ -16,9 +16,11 @@ export function performanceMirrorView(s:ContinuousPerformanceSnapshot,sourceRevi
   ];
   const coreChoices=CONTROL_CORE_OPTIONS.map(o=>({data:o.value,label:o.label}));
   const scheme=s.powerScheme??'yeman',cpuManaged=b.mode!=='manual'||scheme==='yeman';
+  const protection=cpuProtectionPreference(b.auto);
   if(b.mode==='auto')controls.push(
     {key:'bias',label:'CPU / GPU 优先倾向',kind:'slider',value:b.auto.bias,min:0,max:100,step:5,enabled:true},
     {key:'saving',label:'节能浮动',kind:'choice',value:b.auto.saving,choices:Object.entries(SAVING_RULES).map(([data,r])=>({data,label:r.label})),enabled:true},
+    {key:'floatProtection',label:'CPU保护',kind:'toggle',value:protection,enabled:protection||floatProtectionAvailable(b)},
     {key:'coreHigh',label:'高功耗核心',kind:'choice',value:b.auto.coreHigh,choices:coreChoices,enabled:s.hybrid},
     {key:'coreLow',label:'低功耗核心',kind:'choice',value:b.auto.coreLow,choices:coreChoices,enabled:s.hybrid},
     {key:'coreSplit',label:'切换低功耗核心瓦数',kind:'slider',value:Math.min(b.auto.coreSplit,b.tdp),min:0,max:Math.min(max,b.tdp),step:1,suffix:' W',enabled:s.hybrid});
@@ -40,7 +42,7 @@ export function performanceMirrorPatch(patch:Record<string,PerformanceScalar>,vi
   const out:ContinuousSidePatch={};
   for(const [key,value]of Object.entries(patch)){
     if(['mode','tdp','powerScheme'].includes(key))(out as any)[key]=value;
-    else if(['bias','saving','coreSplit','coreLow','coreHigh'].includes(key))(out.auto??={})[key as keyof NonNullable<ContinuousSidePatch['auto']>]=value as never;
+    else if(['bias','saving','floatProtection','coreSplit','coreLow','coreHigh'].includes(key))(out.auto??={})[key as keyof NonNullable<ContinuousSidePatch['auto']>]=value as never;
     else if(['frequencyMHz','unlimited','aggressiveness','turbo','coreMode'].includes(key))(out.manual??={})[key as keyof NonNullable<ContinuousSidePatch['manual']>]=value as never;
     else if(key==='hyperThreadMode')out.hyperThreadMode=value as 'default'|'on'|'off';
     else throw Error('不支持的性能参数');

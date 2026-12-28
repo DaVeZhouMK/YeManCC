@@ -63,3 +63,5 @@ reparse/未知file-type/读取中元数据变化拒绝通过文件API叶上的�
 该模式仅编译Release/Checked归档模块，使用同一真实创建边界夹具运行两种前置状态：已有历史record、record为Missing。专用子进程在原生CreateFileW(CREATE_NEW)成功后，尚未返回Session、故尚未owner初始化或record访问时，通过仅用于夹具的事件回执停住；父夹具验证其他写者仍被拒，然后强制终止自己启动的子进程。下一独立进程必须ready并保留旧record或Missing。红例明确要求这两项业务断言失败，不能将编译失败或崩溃误作复现。
 
 本次`pre-fix-red01/`中，原模块Release/Checked各2场景/28断言、恰好2项预期失败：下个进程因空owner返回Invalid；原record/Missing没有被写动。`run02/`使用修复模块执行完整42场景/283断言，并运行上述同一创建崩溃边界；每个正式变体有13个专用子进程、3次仅针对自建夹具进程的异常终止。两种第二进程均ready，旧记录字节或Missing保持原样。
+
+日常离线测试：在主线执行 node tools/virtual_target_return_session_selftest.mjs --workspace-msvc。复用 G 盘当前 SDK 和 hwinfo-cold-return-single，不能与归还记录、冷启动测试并行。仅在真实测试子进程均确认退出后回收；缺少终态报告时保留本次临时槽，勿强删。旧版本对照仍使用显式 --out、--toolchain 和 --baseline-session。

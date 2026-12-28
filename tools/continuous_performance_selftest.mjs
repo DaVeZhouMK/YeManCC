@@ -43,7 +43,7 @@ const frameModel = evaluate('src/bridge/frameRateModel.ts');
 let afterSettingsCommit=null;
 let scopedFrameCommit=null;
 let beforeTdpSnapshot=null,afterTdpDispatch=null;
-let tdpWriteMode='ack';let residentOwner=null;const ownerReads={settings:0,files:0,source:0};let sectionJson='',sectionRevision=0;
+let tdpWriteMode='ack';let residentOwner=null;const ownerReads={settings:0,files:0,source:0};const sectionRevisions=new Map();
 let side='ac', game=null, generation=1, flipOnTdp=false, failSave=false, acceptedLimit=150, clockMs=Date.now(), deviceTemplate='portable';
 class TestDate extends Date { static now(){return clockMs} }
 let settings={input:{},rtss:{frameRates:frameModel.frameRatePair({}),future:'KEEP'},performanceSchedule:{configured:false,enabled:false},other:{keep:42}};
@@ -72,7 +72,7 @@ const repository={loadSettings:async()=>{ownerReads.settings++;return clone(sett
       activeBoot:document.extensions?.bootModesActiveBoot??null,startupSettings:includeStartupSettings?document:undefined};
   },
   validateSettingsRead:async()=>{},
-  getSettingsSectionRevision:key=>{const json=JSON.stringify(settings[key]||{});if(json!==sectionJson){sectionJson=json;++sectionRevision}return sectionRevision},
+  getSettingsSectionRevision:key=>{const json=JSON.stringify(settings[key]||{}),prev=sectionRevisions.get(key);if(prev?.json!==json)sectionRevisions.set(key,{json,revision:(prev?.revision??0)+1});return sectionRevisions.get(key).revision},
   readSettingsSection:async key=>{ownerReads.settings++;return clone(settings[key]||{})},mergeSettings:(a,b)=>({...a,...b}),
   saveSettingsSection:async(key,value)=>{if(failSave)throw Error('disk full');settings[key]=clone(value)},replaceSettingsSection:async(key,value)=>{settings[key]=clone(value)},
   updateSettings:async(mutate,_options,scope)=>{const next=clone(settings);mutate(next);if(scopedFrameCommit)await scopedFrameCommit(scope);if(failSave)throw Error('disk full');settings=next;afterSettingsCommit?.()}};
@@ -92,8 +92,8 @@ function freshSchedule(powerSource=wakePower,readPower=async()=>clone(wakePowerF
  './bootModeGlobalPreferences':evaluate('src/bridge/bootModeGlobalPreferences.ts',{'./inputConfigHash':evaluate('src/bridge/inputConfigHash.ts'),'./settingsBaseline':evaluate('src/bridge/settingsBaseline.ts',{'../../PowerControl/settings-baseline.json':JSON.parse(fs.readFileSync('PowerControl/settings-baseline.json','utf8'))})}),
   './performanceControls':models,'./powerSource':{powerSourceMode:source},'./powerLifecycleState':powerSource,'./gameCorePolicy':gameCore,
   './gamePolicyTarget':target,'./api':{powerLifecycle:{get:readPower},fs:{gameCustomWriteCurrent:async()=>({ticket:0,state:'unknown',remainingMs:0}),gameCustomWriteTicket:async()=>1,exists:async p=>files.has(p),readTextFile:async(p,_max,options)=>{ownerReads.files++;if(beforeCustomFileRead)await beforeCustomFileRead(p,options);return files.get(p)},writeTextFileAtomic:async(p,v)=>{files.set(p,v)},writeTextFile:async(p,v)=>{files.set(p,v)}}},
-  './settingsSnapshot':evaluate('src/bridge/settingsSnapshot.ts',{'vue':require('vue')}),'./frameRateLimits':frames,'./settingsRepository':repository,'./gamedetect':{isGameStatusCurrent:()=>gameStatusCurrent,detectGame:async()=>game,validateGameTarget:async()=>true,isCurrentGameTarget:t=>!!game&&game.pid===t.pid&&game.processCreated===t.processCreated},'./yeman':yeman,'./cpuProfiles':{loadCpuProfiles:async()=>({profiles:{}})},
-  './autofloat':realFloatBackend??{pauseContinuousFloatForTdpEdit:async()=>{const owner=residentOwner;if(!owner)return null;return {current:()=>residentOwner===owner,accept:(requested,accepted)=>{owner.lastReceipt={requested,accepted}},release(){}}},disableFloat:async()=>{writes.push({kind:'stop'})},enableContinuousFloat:async(bank,s,t,current,applyCore,receipt)=>{residentOwner={current,applyCore};writes.push({kind:'float',side:s,tdp:bank.tdp,target:t,receipt})},setFloatRtssLinked(){},getFloatInfo:()=>({enabled:false}),updateContinuousFloatCoreRules(){},holdContinuousFloatAfterCoreChange(){},cancelPendingRtssSync(){},notifyTdpMaxChanged:async()=>{},applyFloatSettings:async()=>{},enableFloat:async()=>{},setFloatTarget:async()=>{}},
+  './settingsSnapshot':evaluate('src/bridge/settingsSnapshot.ts',{'vue':require('vue')}),'./frameRateLimits':frames,'./settingsRepository':repository,'./gamedetect':{isGameStatusCurrent:()=>gameStatusCurrent,detectGame:async()=>game,validateGameTarget:async()=>true,isCurrentGameTarget:t=>!!game&&game.pid===t.pid&&game.processCreated===t.processCreated},'./yeman':yeman,'./cpuProfiles':{loadCpuProfiles:async()=>clone(settings.cpu??{profiles:{}})},
+  './autofloat':realFloatBackend??{pauseContinuousFloatForTdpEdit:async()=>{const owner=residentOwner;if(!owner)return null;return {current:()=>residentOwner===owner,accept:(requested,accepted)=>{owner.lastReceipt={requested,accepted}},release(){}}},disableFloat:async()=>{writes.push({kind:'stop'})},enableContinuousFloat:async(bank,s,t,current,applyCore,receipt)=>{residentOwner={current,applyCore,bank};writes.push({kind:'float',side:s,tdp:bank.tdp,target:t,receipt})},setFloatRtssLinked(){},getFloatInfo:()=>({enabled:false}),updateContinuousFloatCoreRules(){},holdContinuousFloatAfterCoreChange(){},cancelPendingRtssSync(){},notifyTdpMaxChanged:async()=>{},applyFloatSettings:async()=>{},enableFloat:async()=>{},setFloatTarget:async()=>{}},
 },{Date:TestDate,AbortController});}
 const schedule=freshSchedule();
 function gamepadTdpApp(schedule, handleIpc) {
@@ -692,10 +692,10 @@ await check('无游戏/无GPU/无帧率时手动倾向照常写CPU，最右限�
  const before=await schedule.getContinuousPerformanceSnapshot(),prior=clone(before.bank),dc=clone(before.controls.dc);
  for(const [bias,freq,aggr,turbo] of [[100,1200,10,false],[0,0,100,true],[50,2900,55,true]]){
   const s=await schedule.getContinuousPerformanceSnapshot(),count=writes.length;
-  const next=await schedule.updateContinuousPerformanceControls(s.identity,{mode:'auto',auto:{bias,saving:'none'}});
+  const next=await schedule.updateContinuousPerformanceControls(s.identity,{mode:'auto',auto:{bias,saving:'none',floatProtection:false}});
   const issued=writes.slice(count),cpu=issued.filter(w=>w.kind==='cpu').at(-1);assert.ok(cpu,'Slider commit must reach the real schedule CPU path');
   assert.equal(cpu.acFreq,freq);assert.equal(cpu.acAggr,aggr);assert.equal(cpu.acTurbo,turbo);assert.deepEqual(Array.from(cpu.sides),['ac']);assert.equal(next.bank.auto.bias,bias);
-  assert.deepEqual(clone(next.controls.dc),dc);assert.equal(issued.filter(w=>w.kind==='float').length,0,'No floating means no automatic owner');
+  assert.deepEqual(clone(next.controls.dc),dc);assert.equal(issued.filter(w=>w.kind==='float').length,0,'Both savings and CPU protection off means no automatic owner');
  }
  const s=await schedule.getContinuousPerformanceSnapshot();await schedule.updateContinuousPerformanceControls(s.identity,{mode:prior.mode,auto:prior.auto});
 });
@@ -778,9 +778,38 @@ await check('延迟核心刷新只改核心，不重启浮动或重放TDP和CPU'
   assert.deepEqual(writes.slice(before).map(w=>w.kind),['core']);
  }finally{off()}
 });
+await check('Deck first selection only: AC/DC 16 W, standard 150 W edit survives reload, no repair of saved banks',async()=>{
+ const saved=clone(settings),original=yeman.getTdpExecutionCapability,oldTemplate=deviceTemplate;
+ let reads=0;
+ try{
+  yeman.getTdpExecutionCapability=async()=>{reads++;return {provider:'default',ready:true,selected:false,minPL1:2,maxPL1:200,initialTdpWatts:16}};
+  const fresh={version:2,configured:true,enabled:true,templateDefaults:true,profiles:{},active:{ac:'elite',dc:'medium'}};
+  settings.performanceSchedule=clone(fresh);
+  const owner=freshSchedule(),before=writes.length;
+  const seed=await owner.loadPerformanceSchedule();
+  assert.deepEqual([seed.controls.ac.tdp,seed.controls.ac.tdpCeiling,seed.controls.dc.tdp,seed.controls.dc.tdpCeiling],[16,16,16,16]);
+  assert.equal(writes.length,before);assert.deepEqual(settings.performanceSchedule,fresh);
+  const first=await owner.getContinuousPerformanceSnapshot('global');
+  assert.equal(first.hardwareMaximum,150);
+  const updated=await owner.updateContinuousPerformanceControls(first.identity,{tdpCeiling:150,tdp:150});
+  assert.equal(updated.bank.tdp,150);
+  const count=reads,reloaded=await freshSchedule().loadPerformanceSchedule();
+  assert.deepEqual([reloaded.controls.ac.tdp,reloaded.controls.ac.tdpCeiling,reloaded.controls.dc.tdp],[150,150,16]);
+  settings.performanceSchedule.controls.dc.tdp=11;settings.performanceSchedule.templateDefaults=true;
+  assert.equal((await freshSchedule().loadPerformanceSchedule()).controls.dc.tdp,11);
+  delete settings.performanceSchedule.controls.ac;
+  assert.equal((await freshSchedule().loadPerformanceSchedule()).controls.dc.tdp,11);
+  assert.equal(reads,count);
+  settings.performanceSchedule=clone(fresh);
+  yeman.getTdpExecutionCapability=async()=>{settings.performanceSchedule=clone(saved.performanceSchedule);return {ready:true,initialTdpWatts:16}};
+  await assert.rejects(freshSchedule().loadPerformanceSchedule(),/已变化/);
+ }finally{settings=saved;yeman.getTdpExecutionCapability=original;deviceTemplate=oldTemplate;}
+});
 await check('只按电池识别两套新模板，已保存参数不被台式机模板覆盖',async()=>{
  const saved=clone(settings.performanceSchedule);settings.performanceSchedule={configured:false,enabled:false};deviceTemplate='portable';
- let s=await schedule.getContinuousPerformanceSnapshot('global');assert.deepEqual([s.controls.ac.tdp,s.controls.ac.tdpCeiling,s.controls.ac.auto.bias,s.controls.ac.auto.saving],[55,55,25,'medium']);
+ let s=await schedule.getContinuousPerformanceSnapshot('global');
+ assert.equal(s.controls.ac.auto.floatProtection,true);assert.equal(s.controls.dc.auto.floatProtection,true);
+ assert.deepEqual([s.controls.ac.tdp,s.controls.ac.tdpCeiling,s.controls.ac.auto.bias,s.controls.ac.auto.saving],[55,55,25,'medium']);
  assert.deepEqual([s.controls.dc.tdp,s.controls.dc.auto.bias,s.controls.dc.auto.saving,s.controls.dc.auto.coreSplit],[30,50,'large',15]);
  deviceTemplate='desktop';s=await schedule.getContinuousPerformanceSnapshot('global');assert.deepEqual([s.controls.ac.tdp,s.controls.ac.auto.bias,s.controls.ac.auto.saving],[120,0,'medium']);
  settings.performanceSchedule=saved;s=await schedule.getContinuousPerformanceSnapshot('global');assert.equal(s.controls.ac.tdp,saved.controls.ac.tdp);deviceTemplate='portable';
@@ -1149,6 +1178,205 @@ await check('Manual power scheme retains the submitted publication at the schedu
  }finally{scopedFrameCommit=undefined;yeman.ensureSelectedPowerScheme=originalSelection;}
 });
 
+await check('浮动保护: AC/DC 缺项默认开，显式关闭持久化，旧专属独立，手动不触发',()=>{
+ for(const side of ['ac','dc']){
+  const original=models.defaultContinuousBank(side);
+  assert.equal(original.auto.floatProtection,true);
+  assert.equal(models.defaultContinuousBank(side,'desktop').auto.floatProtection,true);
+  const absent=clone(original);delete absent.auto.floatProtection;
+  assert.equal(models.normalizeContinuousBank(absent,side).auto.floatProtection,true);
+  for(const value of [undefined,null,'true',1,false,{}]){
+   const input=clone(original);input.auto.floatProtection=value;
+   assert.notEqual(models.normalizeContinuousBank(input,side).auto.floatProtection,true);
+   if(typeof value!=='boolean')assert.throws(()=>models.patchContinuousBank(original,{auto:{floatProtection:value}},side));
+  }
+  const enabled=models.patchContinuousBank(original,{auto:{floatProtection:true}},side);
+  assert.equal(enabled.auto.floatProtection,true);assert.deepEqual(clone(enabled.manual),clone(original.manual));
+  const manual=models.patchContinuousBank(enabled,{mode:'manual'},side);
+  assert.throws(()=>models.patchContinuousBank(manual,{auto:{floatProtection:true}},side));
+  const disabled=models.patchContinuousBank(enabled,{auto:{floatProtection:false}},side);
+  assert.equal(disabled.auto.floatProtection,false);
+  assert.equal(models.normalizeContinuousBank(clone(disabled),side).auto.floatProtection,false);
+  assert.equal(models.patchContinuousBank(disabled,{auto:{bias:65}},side).auto.floatProtection,false);
+  assert.deepEqual(clone(models.patchContinuousBank(disabled,{auto:{floatProtection:true}},side)),clone(original));
+  const global=schedule.defaultPerformanceScheduleConfig();global.controls=models.normalizeContinuousControls();global.controls[side]=disabled;
+  const legacy={enabled:true,ac:global.profiles.ac.performance,dc:global.profiles.dc.performance};
+  assert.equal(schedule.continuousControlsForEntry(legacy,global)[side].auto.floatProtection,true);
+ }
+});
+await check('CPU保护: Win5 缺电池项和旧档位实际接管，双侧独立关闭后重新读取',async()=>{
+ const saved=clone(settings),previous=game,originalFile=files.get(sourcePath);
+ try{
+  acceptedLimit=150;tdpWriteMode='ack';
+  for(const path of ['win5','legacy','dedicated'])for(const supply of ['ac','dc']){
+   const legacy=path!=='win5';
+   game=path==='dedicated'?{name:'legacy-guard.exe',path:'C:/Games/legacy-guard.exe',pid:700,processCreated:'100700'}:null;
+   side=source.value=supply;residentOwner=null;
+   const cfg=schedule.defaultPerformanceScheduleConfig();cfg.enabled=cfg.configured=true;cfg.suspended=false;
+   if(legacy){
+    delete cfg.controls;
+    settings.cpu={active:'balanced',profiles:{balanced:{acFreq:2900,dcFreq:2100,acAggr:64,dcAggr:32,acTurbo:true,dcTurbo:false}}};
+    for(const key of ['ac','dc'])Object.assign(cfg.profiles[key][cfg.active[key]],{cpuPreset:'balanced',cpuTarget:'none'});
+    if(game)files.set(sourcePath,JSON.stringify({version:1,entries:{[game.name]:{enabled:true,ac:cfg.profiles.ac[cfg.active.ac],dc:cfg.profiles.dc[cfg.active.dc]}},rtss:{}}));
+   }else {
+    cfg.controls=models.normalizeContinuousControls();
+    cfg.controls.ac.auto.bias=80;cfg.controls.dc.auto.bias=65;
+    cfg.controls[supply].auto.saving='none';
+    delete cfg.controls.dc.auto.floatProtection;
+   }
+   settings.performanceSchedule=clone(cfg);
+   const service=freshSchedule(),snap=await service.getContinuousPerformanceSnapshot('effective',supply);
+   assert.equal(snap.identity.scope,game?'dedicated':'global');
+   assert.equal(snap.controls.ac.auto.floatProtection,true);assert.equal(snap.controls.dc.auto.floatProtection,true);
+   assert.equal(await service.restorePerformanceScheduleIfConfigured(supply,{restoreRemembered:true}),'auto');
+   assert.equal(residentOwner?.bank.auto.floatProtection,true,supply+'/'+legacy);
+   assert.equal(residentOwner.current.isCurrent(),true);
+   if(legacy){
+    assert.equal(residentOwner.bank.manual.frequencyMHz,supply==='ac'?2900:2100);
+    assert.equal(await residentOwner.current(),true);
+    settings.cpu={...settings.cpu,revisionProbe:path+supply};
+    assert.equal(residentOwner.current.isCurrent(),false);assert.equal(await residentOwner.current(),false);continue;
+   }
+   assert.equal(residentOwner.bank.auto.saving,'none');
+   const snapshot=await service.getContinuousPerformanceSnapshot('global',supply);
+   await service.updateContinuousPerformanceControls(snapshot.identity,{auto:{floatProtection:false}});
+   const reread=await freshSchedule().getContinuousPerformanceSnapshot('global',supply);
+   assert.equal(reread.bank.auto.floatProtection,false);assert.equal(reread.controls[supply==='ac'?'dc':'ac'].auto.floatProtection,true);
+  }
+ }finally{settings=saved;game=previous;files.set(sourcePath,originalFile);side=source.value='ac';residentOwner=null;}
+});
+await check('浮动保护: 公用 AC/DC 和游戏专属分别保存、读回、关闭；旧常驻不能授权原保护',async()=>{
+ game=null;side='ac';source.value='ac';tdpWriteMode='ack';acceptedLimit=150;
+ const editor=freshSchedule();let s=await editor.getContinuousPerformanceSnapshot('global');
+ s=await editor.updateContinuousPerformanceControls(s.identity,{mode:'auto',tdp:30,tdpCeiling:35,auto:{bias:65,saving:'aggressive',floatProtection:false}});
+ const before=clone(s.controls),manual=clone(s.bank.manual);
+ s=await editor.updateContinuousPerformanceControls(s.identity,{auto:{floatProtection:true}});
+ assert.equal(s.bank.auto.floatProtection,true);assert.equal(settings.performanceSchedule.controls.ac.auto.floatProtection,true);
+ assert.equal((await freshSchedule().getContinuousPerformanceSnapshot('global')).bank.auto.floatProtection,true);
+ assert.equal(s.bank.auto.bias,65);assert.deepEqual(clone(s.bank.manual),manual);assert.deepEqual(clone(s.controls.dc),before.dc);
+ const old=residentOwner;assert.equal(await old.current(),true);assert.equal(old.current.isCurrent(),true);
+ s=await editor.updateContinuousPerformanceControls(s.identity,{auto:{floatProtection:false}});
+ assert.equal(old.current.isCurrent(),false);assert.deepEqual(clone(s.controls),before);
+ assert.equal(settings.performanceSchedule.controls.ac.auto.floatProtection,false);
+ assert.equal((await freshSchedule().getContinuousPerformanceSnapshot('global','ac')).bank.auto.floatProtection,false);
+ const off=await editor.getContinuousPerformanceSnapshot('global','dc'),writeCount=writes.length;
+ const dc=await editor.updateContinuousPerformanceControls(off.identity,{mode:'auto',auto:{floatProtection:true}});
+ assert.equal(dc.bank.auto.floatProtection,true);assert.notEqual(dc.controls.ac.auto.floatProtection,true);assert.equal(writes.length,writeCount);
+ const savedGlobal=JSON.stringify(settings.performanceSchedule.controls);
+ game={name:'fp-guard.exe',path:'C:/Games/fp-guard.exe',pid:695,processCreated:'100695'};
+ const config=await editor.loadPerformanceSchedule(),file=clone(await editor.loadGameCustomConfig());
+ file.entries['fp-guard.exe']={enabled:true,displayName:'Guard',controls:before,ac:clone(config.profiles.ac.performance),dc:clone(config.profiles.dc.performance)};
+ await editor.saveGameCustomConfig(file);
+ const initial=await editor.getContinuousPerformanceSnapshot('effective');assert.equal(initial.identity.scope,'dedicated');
+ const active=await editor.updateContinuousPerformanceControls(initial.identity,{auto:{floatProtection:true}});
+ assert.equal(active.bank.auto.floatProtection,true);assert.equal((await freshSchedule().getContinuousPerformanceSnapshot('effective')).bank.auto.floatProtection,true);
+ const offAgain=await editor.updateContinuousPerformanceControls(active.identity,{auto:{floatProtection:false}});
+ assert.notEqual(offAgain.bank.auto.floatProtection,true);assert.equal(JSON.stringify(settings.performanceSchedule.controls),savedGlobal);
+ assert.notEqual((await freshSchedule().getContinuousPerformanceSnapshot('effective')).bank.auto.floatProtection,true);
+ const mirror=evaluate('src/bridge/deckyPerformanceActions.ts',{
+  './performanceControls':models,'../../decky-plugin/src/performanceModel':evaluate('decky-plugin/src/performanceModel.ts')
+ });
+ let revision=0;
+ const project=s=>mirror.performanceMirrorView(s,String(++revision));
+ const guard=v=>v.controls.find(c=>c.key==='floatProtection');
+ for(const supply of ['ac','dc']){
+  side=source.value=supply;
+  const owner=freshSchedule();
+  let current=await owner.getContinuousPerformanceSnapshot('effective');
+  if(current.bank.mode==='manual'){
+   assert.equal(guard(project(current)),undefined);
+   current=await owner.updateContinuousPerformanceControls(current.identity,mirror.performanceMirrorPatch({mode:'auto'},project(current)));
+  }
+  const view=project(current),other=supply==='ac'?'dc':'ac';
+  assert.equal(view.scope,'game');assert.equal(view.side,supply);
+  const prior=current.bank.auto.floatProtection;
+  assert.equal(guard(view)?.value,prior);
+  await owner.updateContinuousPerformanceControls(current.identity,mirror.performanceMirrorPatch({floatProtection:!prior},view));
+  const reopened=freshSchedule(),saved=await reopened.getContinuousPerformanceSnapshot('effective');
+  assert.equal(saved.bank.auto.floatProtection,!prior);
+  assert.deepEqual(clone(saved.controls[other]),clone(current.controls[other]));
+  await reopened.updateContinuousPerformanceControls(saved.identity,{auto:{floatProtection:prior}});
+  assert.equal(guard(project(await freshSchedule().getContinuousPerformanceSnapshot('effective'))).value,prior);
+  assert.equal(JSON.stringify(settings.performanceSchedule.controls),savedGlobal);
+ }
+ game=null;
+ for(const supply of ['dc','ac']){
+  side=source.value=supply;
+  const restored=project(await freshSchedule().getContinuousPerformanceSnapshot('effective'));
+  assert.equal(restored.scope,'global');
+  assert.equal(guard(restored).value,JSON.parse(savedGlobal)[supply].auto.floatProtection);
+ }
+});
+await check('自动概览合并普通回执，保留故障和其他操作反馈',()=>{
+ const s={configured:true,side:'ac',actualSide:'ac',bank:models.defaultContinuousBank('ac')};
+ const ack={mode:'ac',watts:30};
+ assert.equal(models.continuousPerformanceDataNotice(s,ack,true),'');
+ assert.match(models.continuousPerformanceDataNotice(s,ack),/当前写入回执 30 W/);
+ s.bank.tdpValid=false;s.bank.cpuValid=false;
+ assert.match(models.continuousPerformanceDataNotice(s,ack,true),/TDP 源数据异常.*CPU 参数未确认/);
+ const receipt={requested:30,accepted:30,ok:true,proof:'write-ack'};
+ assert.equal(models.continuousPerformanceSaveNotice({tdpWriteReceipt:receipt},true),'设置已保存');
+ assert.match(models.continuousPerformanceSaveNotice({tdpWriteReceipt:{...receipt,ok:false},frameRateDispatchError:'失败'},true),/写入未确认.*RTSS 下发失败/);
+});
+await check('浮动保护: 实际调度与浮动联动，已确认例外只在同侧生效；关闭后不再越限',async()=>{
+ const {floatFixture:ff}=await import('./continuous_float_runtime_selftest.mjs');
+ await ff.reset();realFloatBackend=ff.runtime;
+ const service=freshSchedule(),events=[];game={name:'guard-owner.exe',path:'C:/Games/guard-owner.exe',pid:101,processCreated:'100101'};
+ side=source.value='ac';acceptedLimit=150;tdpWriteMode='ack';
+ ff.bind({game:()=>game,repository,yeman,monitor:()=>{
+  const ts=ff.now();
+  return {topActive:true,fpsActive:true,hwDown:false,collectedAt:ts,heartbeatAt:ts,hwinfoOkAt:ts,
+   top:{ts,tdpW:20,cpuPowerValid:true,cpuUsage:15,cpuUsageValid:true,cpuUsageTs:ts,coreUsage:[12,78.5,8,10],coreUsageTs:ts,
+    gpuName:'Selected iGPU',gpuSelectionPresent:true,gpuUsagePct:50,
+    displayedFramerate:{source:'pm-game-app',pid:game.pid,processCreated:game.processCreated,game:game.name,
+     fps:43,fps1:9.6,frameCount:43,observedAt:ts,validUntil:ts+2500,pollPeriodMs:1000}}};
+ }});
+ const stop=service.subscribeFloatProtection(value=>events.push(value?.limitMHz??null));
+ try{
+  const current=await service.getContinuousPerformanceSnapshot('effective');
+  // Pin the target instead of inheriting an earlier FPS test's setting.
+  // Force a real bank transition; an unchanged bank with only an FPS edit does not start an owner.
+  const baseline=await service.updateContinuousPerformanceControls(current.identity,{mode:'auto',auto:{floatProtection:false,bias:65,saving:'aggressive'},tdp:current.bank.tdp===30?29:30,tdpCeiling:35,
+   frameRate:{fps:60,lastFps:60,ceiling:60}});
+  const firstReads=async()=>{
+   await ff.runtime.__test.settled();assert.equal(ff.runtime.getFloatInfo().target,60);
+   const before={...ownerReads};await ff.step();
+   // The post-commit readback can change the cached game document identity.
+   // Compare its single reconciliation against the ordinary OFF path.
+   return Object.fromEntries(Object.keys(before).map(k=>[k,ownerReads[k]-before[k]]));
+  };
+  const normal=await firstReads();assert.deepEqual(events,[]);
+  const active=await service.updateContinuousPerformanceControls(baseline.identity,{auto:{floatProtection:true}});
+  assert.equal(active.frameRates.ac.fps,60);assert.equal(active.bank.auto.floatProtection,true);
+  const saved=JSON.stringify(settings),guarded=await firstReads();
+  assert.deepEqual(guarded,normal);assert(guarded.source<=1&&guarded.settings<=1&&guarded.files<=2);
+  const before={...ownerReads};for(let i=0;i<6;i++)await ff.step();
+  console.log('FLOAT_PROTECTION_READS '+JSON.stringify({previousTarget:current.frameRates.ac.fps,normal,guarded,steady:Object.fromEntries(Object.keys(before).map(k=>[k,ownerReads[k]-before[k]]))}));
+  assert.deepEqual(events,[3800],JSON.stringify({info:ff.runtime.getFloatInfo(),state:ff.runtime.__test.state(),bank:ff.runtime.__test.bank(),writes:ff.writes()}));assert.equal(ff.writes().cpu.at(-1).acFreq,3800);
+  assert.deepEqual(ownerReads,before);assert.equal(JSON.stringify(settings),saved);
+  const off=await service.updateContinuousPerformanceControls(active.identity,{auto:{floatProtection:false}});
+  await ff.runtime.__test.settled();
+  assert.notEqual(off.bank.auto.floatProtection,true);assert.equal(ff.writes().cpu.at(-1).acFreq,2300);
+  for(let n=0;n<35;n++)await ff.step();
+  assert.deepEqual(events,[3800,null]);assert.equal(ff.writes().cpu.filter(p=>p.acFreq>2300).length,1);
+  // Re-enter through the schedule with neither game, savings, nor a frame target.
+  game=null;
+  const desktop=await service.getContinuousPerformanceSnapshot('effective');
+  ff.bind({monitor:()=>{
+   const ts=ff.now();
+   return {topActive:true,fpsActive:false,heartbeatAt:ts,collectedAt:ts,hwDown:false,
+    top:{ts,cpuUsage:12,cpuUsageTs:ts,cpuUsageValid:true,coreUsageTs:ts,coreUsage:[98,4,9],tdpW:10}};
+  }});
+  const daily=await service.updateContinuousPerformanceControls(desktop.identity,{mode:'auto',auto:{floatProtection:true,bias:100,saving:'none'},
+   frameRate:{fps:0,lastFps:60,ceiling:0}});
+  await ff.runtime.__test.settled();assert.equal(ff.runtime.getFloatInfo().target,0);
+  await ff.step();assert.equal(events.at(-1),2700);assert.equal(ff.runtime.getFloatInfo().protection.pid,0);
+  assert.equal(daily.bank.auto.saving,'none');assert.equal(daily.bank.auto.bias,100);
+  await service.updateContinuousPerformanceControls(daily.identity,{auto:{floatProtection:false}});
+  assert.equal(ff.runtime.getFloatInfo().enabled,false);assert.equal(events.at(-1),null);
+  assert.equal(writes.filter(x=>x.kind==='cpu').at(-1).acFreq,1200);
+ }finally{stop();await ff.runtime.disableFloat();realFloatBackend=null;game=null;}
+});
 const result={pass:true,count:cases.length,cases};
 writePrimary?.(result);
 preparePerformanceEvidence(output,'profile-input-hotkey-interleave.json',evidenceOptions)?.(profileReport);

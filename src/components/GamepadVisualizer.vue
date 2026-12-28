@@ -3,7 +3,7 @@ import { ref, shallowRef, onMounted, onBeforeUnmount, onActivated, onDeactivated
 import { on as onIpc } from '@/bridge/ipc';
 import { getSharedPowerLifecycle, onSharedPowerLifecycle, requestSharedPowerLifecycleReconcile, requestSharedPowerLifecycleScopedReadback, sharedPowerWriteScope, type SharedPowerWriteScope } from '@/bridge/powerLifecycleState';
 import { isUiPowerReady, isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
-import { createGamepadPresenter, EMPTY_GAMEPAD_PRESENTATION } from '@/bridge/gamepadPresentation';
+import { createGamepadPresenter, EMPTY_GAMEPAD_PRESENTATION, presentationButtonPressed } from '@/bridge/gamepadPresentation';
 import { createPressFeedback } from '@/bridge/controllerPressFeedback';
 import { createControllerPreviewTrace } from '@/robust/controllerPreviewTrace';
 import ControllerDeviceDiagram from '@/components/ControllerDeviceDiagram.vue';
@@ -91,14 +91,14 @@ function updatePressFeedback(buttons: readonly boolean[], oem: readonly string[]
   // Axis-only frames do not change press edges. OEM eligibility can change independently.
   if (buttons.length <= 32 && !oem.length) {
     let mask = 0;
-    for (let i = 0; i < buttons.length; ++i) if (buttons[i]) mask |= 1 << i;
+    for (let i = 0; i < buttons.length; ++i) if (presentationButtonPressed(buttons[i])) mask |= 1 << i;
     if (mask === feedbackMask) return;
     feedbackMask = mask;
   } else {
     feedbackMask = undefined;
   }
   const pressed: string[] = [];
-  for (let i = 0; i < buttons.length; ++i) if (buttons[i]) pressed.push('button:' + i);
+  for (let i = 0; i < buttons.length; ++i) if (presentationButtonPressed(buttons[i])) pressed.push('button:' + i);
   for (const key of oem) {
     if (props.oemKeys.keys.some(k => k.keyId === key && k.captureImplemented !== false)) pressed.push('oem:' + key);
   }
@@ -208,14 +208,16 @@ function clearInputPresentation(): void {
 function presentCurrentFrame(payload: unknown): void {
   const raw = payload as { connected?: boolean; buttons?: boolean[]; oemPressedKeys?: string[] };
   // Hidden previews still observe current frames for the existing B hold.
-  testBHeld = raw.connected === true && Boolean(raw.buttons?.[1]);
+  // The native wire carries booleans. Never arm an exit from a truthy malformed value.
+  testBHeld = raw.connected === true && Array.isArray(raw.buttons) && raw.buttons[1] === true;
   if (!raw.connected && testMode.value) setTestMode(false);
   syncTestBHold();
   if (props.minimumPressFeedback && presentationVisible()) {
-    if (raw.connected) updatePressFeedback(raw.buttons || [], raw.oemPressedKeys || []);
+    if (raw.connected) updatePressFeedback(Array.isArray(raw.buttons) ? raw.buttons : [], Array.isArray(raw.oemPressedKeys) ? raw.oemPressedKeys : []);
     else resetPressFeedback();
   }
-  presenter.accept(payload);
+  // A disconnect can still carry the last sampled axes, buttons or OEM keys.
+  presenter.accept(raw.connected ? payload : null);
 }
 
 onBeforeUpdate(() => observePreview('willPatch'));
@@ -246,7 +248,7 @@ onMounted(() => {
   let lastReadyScope: SharedPowerWriteScope | null = null;
   stopState = onIpc('gamepad.state', (payload) => {
     observePreview('receipt', payload);
-    const receipt = payload as { inputReceiptPowerScope?: unknown; inputReceiptPowerPublicationRevision?: unknown } | null;
+    const receipt = payload as { connected?: unknown; inputReceiptPowerScope?: unknown; inputReceiptPowerPublicationRevision?: unknown } | null;
     const wire = receipt?.inputReceiptPowerScope;
     const wirePublication = receipt?.inputReceiptPowerPublicationRevision;
     if (wirePublication !== undefined && (typeof wirePublication !== 'number' || !Number.isSafeInteger(wirePublication) || wirePublication < 0)) return;
@@ -258,9 +260,14 @@ onMounted(() => {
     const sameScope = live && live[0] === generation && live[1] === suspendSerial && live[2] === sequence;
     if (sameScope && !power?.publicationAdmissionReused &&
         (publication === undefined || publication === power?.publicationRevision)) {
-      presentCurrentFrame(payload);
+      // Only a confirmed disconnect may exit test mode. A damaged current
+      // sample cancels held input, but is not proof the controller left.
+      if (typeof receipt?.connected !== 'boolean') clearInputPresentation();
+      else presentCurrentFrame(payload);
       return;
     }
+    // Invalid late/early frames cannot retire or replace another scope's input.
+    if (typeof receipt?.connected !== 'boolean') return;
     const livePublication = power?.publicationRevision;
     const futurePublication = sameScope && publication !== undefined && livePublication !== undefined && publication > livePublication;
     if (sameScope && !futurePublication) return;
@@ -277,7 +284,7 @@ onMounted(() => {
     if (alreadyRequested && pendingFrame?.publication !== undefined &&
         (publication === undefined || publication < pendingFrame.publication)) return;
     const requestNewPublication = atFloor && futurePublication && pendingFrame?.publication !== publication;
-    pendingFrame = { scope, publication, payload };
+    pendingFrame = { scope, publication, payload: receipt.connected ? payload : null };
     if (!atFloor && !alreadyRequested) requestSharedPowerLifecycleScopedReadback(scope);
     else if (requestNewPublication) requestSharedPowerLifecycleReconcile('gamepad-frame-publication');
   });

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Offline negative tests. Fixtures remain inside the requested research directory.
+// Offline negative tests. Discard inputs; explicit work directories receive only a bounded receipt.
+import {withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -10,9 +11,9 @@ const tool=path.join(path.dirname(fileURLToPath(import.meta.url)),'steam_control
 const args=process.argv.slice(2);let work;
 if(args.length===2&&args[0]==='--work-dir')work=path.resolve(args[1]);
 else if(args.length)throw Error('Usage: node tools/steam_controller_consumer_evidence_selftest.mjs [--work-dir <research-directory>]');
-else work=path.resolve(path.dirname(tool),'../../../../Docs/Research/Sleep/SteamNonSteamRecovery-20261011/ROUND37-ACK-CONSUMER-CONTRACT');
-if(!fs.statSync(work).isDirectory())throw Error('Existing research directory required.');
-const fixtures=fs.mkdtempSync(path.join(work,'selftest-fixtures-')),tests=[];
+if(work&&!fs.statSync(work).isDirectory())throw Error('Existing research directory required.');
+function exercise(fixtures,env){
+const tests=[];
 function test(name,fn){try{fn();tests.push({name,status:'pass'});}catch(e){tests.push({name,status:'fail',message:e.message});}}
 const local='2026-10-14T11:02:00',ms=Date.parse('2026-10-14T03:02:00Z');
 const birth=String(BigInt(Date.parse('2026-10-14T03:01:00Z'))*10000n+116444736000000000n);
@@ -46,8 +47,10 @@ test('backwards-source-clock-is-contradicted',()=>{const r=analyzeDirectory(fixt
 test('generic-first-and-sustained-generation-collision-does-not-link',()=>{const first={event:'wake-input-chain-first-frame',time:local,pid:9,generation:3},sustained={event:'wake-input-chain-sustained',time:local,pid:9,generation:3,acceptedSinceBoot:999};const r=analyzeDirectory(fixture('generic-sustained',{...base,'native-lifecycle.log':[boot,first,sustained].map(o=>JSON.stringify(o)).join('\n')+'\n'}));assert(!r.diagnostics.some(d=>d.kind==='sustained-on-first-generation-frame'));for(const e of r.evidence.filter(e=>e.layer==='L1'))assert.equal(e.identity.sharedWakeNamespace,null);});
 test('explicit-shared-schema-binds-first-and-sustained-within-lifetime',()=>{const first={event:'wake-input-chain-first-frame',time:local,pid:9,powerGeneration:3,generation:999},sustained={event:'wake-input-chain-sustained',time:local,pid:9,powerGeneration:3,generation:999,acceptedSinceBoot:999};const r=analyzeDirectory(fixture('explicit-sustained',{...base,'native-lifecycle.log':[boot,first,sustained].map(o=>JSON.stringify(o)).join('\n')+'\n'}));assert(r.diagnostics.some(d=>d.kind==='sustained-on-first-generation-frame'));assert.equal(r.evidence.find(e=>e.kind==='wake-input-chain-first-frame').identity.sharedWakeGeneration,3);});
 test('empty-input-is-unknown-without-fallback-discovery',()=>{const r=analyzeDirectory(fixture('empty'));assert.equal(r.files.length,0);assert.equal(r.evidence.length,0);noConsumption(r);});
-test('symlinked-member-outside-explicit-input-is-rejected',()=>{const outside=fixture('external',{'logs/controller.txt':'private'}),inside=fixture('symlink');fs.symlinkSync(outside,path.join(inside,'steam'),'junction');assert.throws(()=>analyzeDirectory(inside),/escapes/);});
-test('CLI-missing-input-output-replacement-and-input-write-refused',()=>{const missing=spawnSync(process.execPath,[tool],{encoding:'utf8'});assert.equal(missing.status,1);assert.match(missing.stderr,/explicit/);const dir=fixture('cli',base),occupied=path.join(fixtures,'occupied.json');fs.writeFileSync(occupied,'DO-NOT-OVERWRITE');let p=spawnSync(process.execPath,[tool,'--input',dir,'--output',occupied],{encoding:'utf8'});assert.equal(p.status,1);assert.equal(fs.readFileSync(occupied,'utf8'),'DO-NOT-OVERWRITE');p=spawnSync(process.execPath,[tool,'--input',dir,'--output',path.join(dir,'output.json')],{encoding:'utf8'});assert.equal(p.status,1);assert(!fs.existsSync(path.join(dir,'output.json')));});
+test('symlinked-member-outside-explicit-input-is-rejected',()=>{const outside=fixture('external',{'logs/controller.txt':'private'}),inside=fixture('symlink');const link=path.join(inside,'steam');fs.symlinkSync(outside,link,'junction');
+ try {assert.throws(()=>analyzeDirectory(inside),/escapes/);}
+ finally {fs.unlinkSync(link);}});
+test('CLI-missing-input-output-replacement-and-input-write-refused',()=>{const missing=spawnSync(process.execPath,[tool],{encoding:'utf8',env:{...process.env,...env,TEMP:fixtures,TMP:fixtures,TMPDIR:fixtures}});assert.equal(missing.status,1);assert.match(missing.stderr,/explicit/);const dir=fixture('cli',base),occupied=path.join(fixtures,'occupied.json');fs.writeFileSync(occupied,'DO-NOT-OVERWRITE');let p=spawnSync(process.execPath,[tool,'--input',dir,'--output',occupied],{encoding:'utf8',env:{...process.env,...env,TEMP:fixtures,TMP:fixtures,TMPDIR:fixtures}});assert.equal(p.status,1);assert.equal(fs.readFileSync(occupied,'utf8'),'DO-NOT-OVERWRITE');p=spawnSync(process.execPath,[tool,'--input',dir,'--output',path.join(dir,'output.json')],{encoding:'utf8',env:{...process.env,...env,TEMP:fixtures,TMP:fixtures,TMPDIR:fixtures}});assert.equal(p.status,1);assert(!fs.existsSync(path.join(dir,'output.json')));});
 test('schema-2-explicit-current-count-is-not-legacy-sustained-claim',()=>{const first={event:'wake-input-chain-first-frame',time:local,pid:9,powerGeneration:3,inputChainEvidenceSchema:2,countPowerGeneration:3,sampledHostEpoch:5,acceptedInCurrentGeneration:1,gameInputUnverified:true},sustained={...first,event:'wake-input-chain-sustained',acceptedInCurrentGeneration:50,nonNeutralAcceptedInCurrentGeneration:2};const r=analyzeDirectory(fixture('schema2',{...base,'native-lifecycle.log':[boot,first,sustained].map(o=>JSON.stringify(o)).join('\n')+'\n'}));assert(!r.diagnostics.some(d=>d.kind==='sustained-on-first-generation-frame'));assert.equal(r.evidence.find(e=>e.kind==='wake-input-chain-sustained').facts.acceptedInCurrentGeneration,50);noConsumption(r);});
 test('schema-2-sample-common-field-conflict-is-contradicted',()=>{const a={...native,inputChainEvidenceSchema:2,countPowerGeneration:999};const r=analyzeDirectory(fixture('schema2-conflict',{...base,'native-lifecycle.log':[boot,a].map(o=>JSON.stringify(o)).join('\n')+'\n'}));assert.equal(r.evidence.find(e=>e.kind==='input-host-submit-stats').observation,'contradicted');noConsumption(r);});
 test('independent-reader-start-without-read-is-unknown',()=>{const r=analyzeDirectory(fixture('os-start-only',{...base,'msi-controller-visibility.log':JSON.stringify({event:'start',observerPid:77,parentPid:9,wakeGeneration:3,utcEpochMs:ms})+'\n'}));assert.equal(r.coverage.L2.apiReadObservations,0);assert.equal(r.layerClaims.find(c=>c.layer==='L2').observation,'unknown');noConsumption(r);});
@@ -194,4 +197,19 @@ test('R39-local-ordinals-remain-exact-u64-strings',()=>{const n='184467440737095
 
 test('R39-unsafe-numeric-ordinal-token-is-not-a-declared-string',()=>{for(const field of ['attemptOrdinal','creationOrdinal']){const row={...currentCreate,targetCreationLifetimeEvidence:{...sdkLifetime,[field]:'9007199254740993',lifetimeToken:'target-creation:v1:'+sdkNs+':9007199254740993'}},text=JSON.stringify(row).replace('"'+field+'":"9007199254740993"','"'+field+'":9007199254740993'),d=fixture('r39-numeric-'+field,{...base,'native-lifecycle.log':JSON.stringify(ownerBoot)+'\n'+text+'\n','msi-controller-visibility.log':[ownerStart,diBridge].map(v=>JSON.stringify(v)).join('\n')+'\n'}),r=analyzeDirectory(d);assert.equal(lifetimeFact(r).status,'unknown');bridgeUnknown(r);}});
 const result={schema:'ymcc-controller-consumer-selftest-v1',pass:tests.every(t=>t.status==='pass'),tests:tests.length,failures:tests.filter(t=>t.status==='fail'),results:tests,fixtureDirectory:fixtures,scope:'offline-analysis-only;no-product-host-game-Steam-device-or-collector-operations'};
-const output=path.join(fixtures,'selftest-result.json');fs.writeFileSync(output,JSON.stringify(result,null,2)+'\n');console.log(JSON.stringify({...result,results:undefined,output},null,2));if(!result.pass)process.exitCode=1;
+return {...result,fixtureDirectory:null};
+}
+function run(receiptDir){
+ if(receiptDir&&fs.readdirSync(receiptDir).length)throw Error('FIXTURE_STORAGE_NONEMPTY_OUTPUT');
+ const result=withHwinfoFixtureOutput(null,'standalone-output',exercise,{logCleanup:console.error});
+ const output=receiptDir?path.join(receiptDir,'selftest-result.json'):null;
+ if(output){
+  const data=JSON.stringify(result,null,2)+'\n';
+  if(Buffer.byteLength(data)>1024*1024)throw Error('FIXTURE_STORAGE_RECEIPT_LIMIT');
+  fs.writeFileSync(output,data,{flag:'wx'});
+ }
+ return {...result,results:undefined,output};
+}
+const summary=work?await withHwinfoFixtureOutput(path.join(work,'consumer-single'),'standalone-output',run):run();
+console.log(JSON.stringify(summary,null,2));
+if(!summary.pass)process.exitCode=1;

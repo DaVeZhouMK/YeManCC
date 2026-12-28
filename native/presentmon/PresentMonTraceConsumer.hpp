@@ -219,6 +219,9 @@ struct PresentEvent {
     int32_t SyncInterval;
     uint32_t PresentFlags;
 
+    // YMCC: per-event game output identity, not the transient mLastPresentByWindow key.
+    uint64_t YmccGameWindow = 0;
+
     // (FrameType, DisplayedQPC) for each time the frame was displayed
     std::vector<std::pair<FrameType, uint64_t>> Displayed;
 
@@ -325,8 +328,11 @@ struct PMTraceConsumer
     // The following are parameters to the analysis, which can be configured prior to starting the
     // trace session.
 
-    // YMCC: optional target-only observation of kernel Present_Info. Set
-    // before Start and immutable until the ProcessTrace thread has joined.
+    // YMCC: only the HUD PID changes on a verified game / LS output transition.
+    std::atomic<uint32_t> mHudPid{0};
+    void* mHudContext = nullptr;
+    void (*mHudDxgi)(void*,uint32_t,uint32_t,uint64_t,uint64_t,bool,uint32_t) noexcept = nullptr;
+    // Kernel observer and all callback pointers are fixed before ProcessTrace.
     uint32_t mKernelTarget = 0;
     void* mKernelContext = nullptr;
     void (*mKernelEnd)(void*,uint64_t,uint32_t,uint64_t) noexcept = nullptr;

@@ -50,7 +50,7 @@ def main():
     parser.add_argument('--expected-before-start-sha256')
     args=parser.parse_args()
     if args.out is None:
-        with fixture_temporary_directory(ROOT,prefix='ymcc-host-retire-') as folder:
+        with fixture_temporary_directory(ROOT,prefix='ymcc-host-retire-', single_slot=True) as folder:
             return run_checks(args,Path(folder),retain=False)
     out=checked_output(parser,project_workspace(ROOT),args.out)
     try:
@@ -61,7 +61,7 @@ def main():
 
 def run_checks(args,out,*,retain):
     from fixtures.sleep_residency.output_scope import bind_output_environment
-    files=[Path(__file__).resolve(),HELPER,*sorted(FIX.glob('*')),*[ROOT/'native'/n for n in ('main.cpp','input_host_process_retirement.h','virtual_controller_stop_runtime.h','virtual_controller_start_runtime.h','virtual_controller_runtime_contract.h','virtual_start_protection.h')],ROOT/'deps/json/json.hpp']
+    files=[Path(__file__).resolve(),HELPER,*sorted(FIX.glob('*')),*[ROOT/'native'/n for n in ('main.cpp','fan_return_history.h','log_frequency_policy.h','log_snapshot_state.h','input_host_remote_power.h','input_host_shared_power.h','sleep_power_state.h','sleep_power_observation.h','sleep_power_revocation.h','sleep_power_remote_transport.h','sleep_power_remote_provider.h','sleep_power_remote_contract.h','virtual_controller_queued_start_runtime.h','input_host_process_retirement.h','virtual_controller_stop_runtime.h','virtual_controller_start_runtime.h','virtual_controller_runtime_contract.h','virtual_start_protection.h')],ROOT/'deps/json/json.hpp']
     files=[p for p in files if p.is_file()]
     need(bool(args.before_quarantine)==bool(args.expected_before_sha256),'Baseline path and approved SHA are required together')
     if args.before_quarantine:files.append(args.before_quarantine.resolve())
@@ -110,9 +110,15 @@ def run_checks(args,out,*,retain):
             begin=beforeStart.index('    if (g_inputHostProcess) {');end=beforeStart.index('    if (g_inputHostStartBlocked)',begin)
             parts['baselineStartOldSessionAndPostGates']={'file':str(args.before_start.resolve()),'text':beforeStart[begin:end],'sha256':sha(beforeStart[begin:end].encode())}
             parts['baselineStartQuarantineGate']=dict(file=str(args.before_start.resolve()),**block(beforeStart,r'^    if \(g_inputHostReleaseQuarantined\)\s*\{'))
+        queued=inputs[ROOT/'native/virtual_controller_queued_start_runtime.h'].decode('utf-8-sig')
+        a=queued.index('namespace ymcc::inputHost::partialStartCleanup {')
+        b=queued.index('} // namespace ymcc::inputHost::partialStartCleanup',a)+1
+        parts['cleanupScope']=dict(file='native/virtual_controller_queued_start_runtime.h',text=queued[a:b],sha256=sha(queued[a:b].encode()))
+        parts['logObservation']=dict(file='native/main.cpp',**function(mainText,'inputHostLogQuarantineObservationLocked'))
         save(out/'source-bindings.json',parts)
         production='\n'.join(parts[n]['text'] for n in ('inputHostPrimaryThreadRetirementProvenLocked','inputHostClearLocked','inputHostPipeOnlyReturnAdmittedLocked','inputHostStopRestoresVisibilityWithoutProof','inputHostStopHoldsPhysicalVisibility','inputHostOwnedCleanupProvenLocked','inputHostDisabledCleanupProvenLocked','inputHostStopLocked','inputHostReconcileQuarantine','inputHostReconcileQuarantineOnLifecycleThread'))
-        production+='\nstatic bool startOldSessionConsumer(){\n'+parts['startQuarantineGate']['text']+'\n'+parts['startOldSessionAndPostGates']['text']+'\n++ports.creates;return false;\n}\n'
+        production=parts['cleanupScope']['text']+'\ntemplate<class Build>\n'+parts['logObservation']['text']+'\n'+production
+        production+='\nstatic bool startOldSessionConsumer(){\nInputHostRuntimeReturnPower admitted;auto* startPower=&admitted;\n'+parts['startQuarantineGate']['text']+'\n'+parts['startOldSessionAndPostGates']['text']+'\n++ports.creates;return false;\n}\n'
         if args.before_start:production+='\nstatic bool baselineStartOldSessionConsumer(){\n'+parts['baselineStartQuarantineGate']['text']+'\n'+parts['baselineStartOldSessionAndPostGates']['text']+'\n++ports.creates;return false;\n}\n'
         checkedQuarantine='processRetirement::retire' in parts['inputHostReconcileQuarantine']['text']
         production='#define HISTORICAL_START '+str(int(bool(args.before_start)))+'\n'+production
@@ -146,9 +152,16 @@ def run_checks(args,out,*,retain):
             target=out/profile;target.mkdir();exe=target/'fixture.exe'
             argv=[compiler,'/nologo','/std:c++20','/utf-8','/EHsc','/permissive-','/W4','/WX','/wd4505',*flags,'/I'+str(source/'native'),'/I'+str(source/'deps/json'),'/I'+str(source/'tools/fixtures/input_host_process_retirement'),fixture,'/Fo'+str(target/'fixture.obj'),'/Fe'+str(exe)]
             save(target/'build-command.json',[str(v) for v in argv])
-            built=helper.execute(argv,target,env,target/'build.log',60);need(built.returncode==0,profile+' build failed: '+str(target/'build.log'))
+            built=helper.execute(argv,target,env,target/'build.log',60)
+            if built.returncode:
+                detail=str(target/'build.log') if retain else (built.stdout+built.stderr)[:1200]
+                raise RuntimeError(profile+' build failed: '+detail)
             run=helper.execute([exe],target,env,target/'run.log',45)
-            need(run.returncode==0,profile+' execution failed: '+str(target/'run.log'))
+            if run.returncode:
+                detail=str(target/'run.log') if retain else (run.stderr+run.stdout)[:1200]
+                if not retain and run.stdout.startswith('{'):
+                    detail=str([row for row in json.loads(run.stdout)['rows'] if not row.get('pass')])[:1200]
+                raise RuntimeError(profile+' execution failed: '+detail)
             result=json.loads(run.stdout);save(target/'result.json',result)
             imported=helper.execute([compiler.parent/'dumpbin.exe','/imports',exe],target,env,target/'imports.txt',20)
             need(imported.returncode==0,'dumpbin imports')

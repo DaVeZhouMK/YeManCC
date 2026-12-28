@@ -6,12 +6,37 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fixtureBrowserExecutable, resolveHwinfoInput } from './fixtures/hwinfo_fixture_output.mjs';
 import { fingerprints, listenBootFixture, repo } from './boot_modes_fixture/harness.mjs';
 import { buildProductPreview } from './ymcc_sim/global/ui-navigation/templates/build.mjs';
 
+// No arguments: current overview, fixed scratch only. Explicit legacy invocations
+// keep their old scope; never substitute overview results for the legacy suite.
 const [target, ...extraArgs] = process.argv.slice(2);
-assert(target && extraArgs.length === 0 && (target === '--stdout' || !target.startsWith('--')),
-  'Specify a fresh evidence directory or --stdout for a summary without a receipt file');
+const overview=target===undefined||target==='--overview'||extraArgs[0]==='--overview';
+const usage='Usage: node tools/key_feedback_direction_scope_browser_selftest.mjs [--scratch|--stdout|absolute-fresh-directory] [--overview]';
+if(target==='--help'&&!extraArgs.length){console.log(usage);process.exit(0);}
+assert(!extraArgs.length||(extraArgs.length===1&&extraArgs[0]==='--overview'&&target!=='--overview'),usage);
+const report=target!==undefined&&!['--scratch','--stdout','--overview'].includes(target);
+const {withHwinfoFixtureOutput,withFreshFixtureOutput}=await import('./fixtures/hwinfo_fixture_output.mjs');
+if(report){
+  assert(path.isAbsolute(target),usage);
+  await withFreshFixtureOutput(target,out=>scratch(out),{boundedOutput:true});
+}else await scratch(null);
+
+async function scratch(out){
+  return withHwinfoFixtureOutput(null,'standalone-output',async dir=>{
+    const keys=['TMP','TEMP','TMPDIR','ESBUILD_TEMP_DIR','HOME','USERPROFILE','APPDATA','LOCALAPPDATA','CHROME_CRASHPAD_DATABASE_PATH'];
+    const previous=keys.map(key=>process.env[key]);
+    try{
+      for(const key of keys)process.env[key]=dir;
+      await run(out);
+    }finally{
+      keys.forEach((key,i)=>{if(previous[i]===undefined)delete process.env[key];else process.env[key]=previous[i];});
+    }
+  },{logCleanup:console.error});
+}
+async function run(out){
 const intendedCore = path.resolve(repo, '../../../Testing/YMCC');
 const core = fs.realpathSync(intendedCore);
 assert.equal(path.relative(intendedCore, core), '', 'The YMCC core directory must not be redirected');
@@ -23,7 +48,7 @@ const assertInsideCore = (location, label) => {
     `${label} escapes ${core}: ${resolved}`);
   assert(fs.statSync(resolved).isDirectory(), `${label} must be a directory`);
 };
-const out = target === '--stdout' ? null : path.resolve(target);
+const scope=overview?'monitor-overview':'legacy-monitor-editor';
 if (out) assertInsideCore(path.dirname(out), 'Evidence parent');
 assertInsideCore(tmpdir(), 'Effective temp');
 for (const name of ['TMP', 'TEMP', 'TMPDIR', 'LOCALAPPDATA', 'APPDATA', 'USERPROFILE', 'HOME', 'CHROME_CRASHPAD_DATABASE_PATH']) {
@@ -33,7 +58,8 @@ if (process.env.NODE_COMPILE_CACHE && process.env.NODE_DISABLE_COMPILE_CACHE !==
   assertInsideCore(process.env.NODE_COMPILE_CACHE, 'NODE_COMPILE_CACHE');
 }
 const template = 'tools/ymcc_sim/global/ui-navigation/templates';
-const modules = process.env.YMCC_UI_BROWSER_MODULE_DIR || 'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
+const modules = process.env.YMCC_UI_BROWSER_MODULE_DIR || path.resolve(repo,'../../../Temp/YMCC-StaticBlockedUI-Dependencies/node_modules');
+resolveHwinfoInput(path.join(modules,'playwright/package.json'));
 const { chromium } = createRequire(path.join(modules, '_direction-scope.cjs'))('playwright');
 const types = { '/product.html': 'text/html', '/product.js': 'text/javascript', '/product.css': 'text/css' };
 let preview;
@@ -46,21 +72,20 @@ const server = createServer((req, res) => {
 const cases = [], errors = [];
 const sourceHashes = fingerprints(['src/gamepad/engine.ts', 'src/gamepad/controlScope.ts', 'src/bridge/keyFeedback.ts',
   'src/components/SettingsSections.vue', 'src/components/MonitorOutputSettings.vue', 'src/components/MonitorEditorWindow.vue', 'src/views/MonitorOutputView.vue',
-  'src/components/Dropdown.vue', 'src/components/Slider.vue', `${template}/build.mjs`, `${template}/entry.ts`, 'tools/key_feedback_direction_scope_browser_selftest.mjs']);
+  'src/components/Dropdown.vue', 'src/components/Slider.vue', 'src/components/SwitchControl.vue', `${template}/build.mjs`, `${template}/entry.ts`, `${template}/memoryIpc.ts`, 'tools/key_feedback_direction_scope_browser_selftest.mjs']);
 let browser;
-if (out) fs.mkdirSync(out);
 try {
   preview = await buildProductPreview({ sourceRoot: repo, memoryOnly: true, includeLibraryEntry: false,
     log: out ? console.log : console.error });
   await listenBootFixture(server);
   const origin = `http://127.0.0.1:${server.address().port}`;
-  browser = await chromium.launch({ channel: 'msedge', headless: true, args: ['--disable-gpu'] });
+  browser = await chromium.launch({ executablePath: fixtureBrowserExecutable(process.env.YMCC_UI_BROWSER_EXE), headless: true, args: ['--disable-gpu'] });
   for (const height of [720, 800]) {
     const page = await browser.newPage({ viewport: { width: 1280, height }, hasTouch: true });
     page.setDefaultTimeout(8000);
     page.on('pageerror', err => errors.push(err.message));
     await page.route('**/*', route => route.request().url().startsWith(origin + '/') || route.request().url().startsWith('data:') ? route.continue() : route.abort());
-    await page.goto(origin + '/product.html?route=%2Frtss&nativeWidth=1&sectionFeedback=1&controllerScope=global');
+    await page.goto(origin + '/product.html?route=%2Frtss&nativeWidth=1&sectionFeedback=1&controllerScope=global'+(overview?'&widthHold=monitor':''));
     await page.waitForFunction(() => window.__previewReady);
     await page.evaluate(() => {
       const state = { phase: 'ready', known: true, generation: 3, suspendSerial: 2, observedNotificationSequence: 10,
@@ -72,17 +97,480 @@ try {
     const power = [3,2,10];
     await page.waitForFunction(stamp => JSON.stringify(window.__sectionFeedback.scope()) === JSON.stringify(stamp), power);
     let seq = 0;
-    const input = (action, stamp = power, keyFeedbackConfirm = false) => page.evaluate(async ({ action, stamp, uiSeq, keyFeedbackConfirm }) => {
+    const input = (action, stamp = power, keyFeedbackConfirm = false, repeat = false) => page.evaluate(async ({ action, stamp, uiSeq, keyFeedbackConfirm, repeat }) => {
       const f = window.__sectionFeedback;
       f.sounds.length = 0;
       f.confirms.length = 0;
-      window.dispatchEvent(new CustomEvent('ipc:gamepad.ui-input', { detail: { action, uiSeq, repeat: false,
-        provenance: { session: 'direction-scope', keyFeedbackPower: stamp, keyFeedbackConfirm } } }));
-      while (f.pending()) await new Promise(requestAnimationFrame);
+      window.dispatchEvent(new CustomEvent('ipc:gamepad.ui-input', { detail: { action, uiSeq, repeat, heldMs: repeat ? 600 : 0,
+        provenance: { session: '1:1', inputPowerScope: [3,2,10], inputPowerPublicationRevision: 10, keyFeedbackPower: stamp, keyFeedbackConfirm } } }));
+      const deadline=performance.now()+4000;
+      while (f.pending()) {
+        if(performance.now()>deadline) throw Error('direction feedback did not settle');
+        await new Promise(requestAnimationFrame);
+      }
       return f.sounds.slice();
-    }, { action, stamp, uiSeq: ++seq, keyFeedbackConfirm });
+    }, { action, stamp, uiSeq: ++seq, keyFeedbackConfirm, repeat });
     const cue = name => [{ cue: name, document: 'section-feedback', power }];
     const active = control => control.evaluate(el => el === document.activeElement);
+    if(overview){
+      const home=page.locator('.mhome');
+      await home.waitFor();
+      const style=home.getByRole('button',{name:'监控样式',exact:true});
+      const countWrites=()=>page.evaluate(()=>window.__monitorWriteFixture.writes.length);
+      const before=await countWrites();
+      await style.focus();
+      assert.deepEqual(await input('confirm'),cue('DefaultOk'));
+      const menu=page.locator('[role="listbox"][data-gp-dropdown-menu]:not([inert])');
+      await menu.waitFor();
+      const focused=()=>menu.evaluate(el=>[...el.querySelectorAll('[role=option]')].indexOf(document.activeElement));
+      const first=await focused();
+      assert(first>=0);
+      assert.deepEqual(await input('nav-down',[2,2,10]),[]);
+      assert.equal(await focused(),first+1);
+      assert.deepEqual(await input('nav-up'),cue('BasicNav'));
+      assert.equal(await focused(),first);
+      assert.deepEqual(await input('back'),cue('DefaultOk'));
+      await menu.waitFor({state:'hidden'});
+      assert(await active(style));
+      cases.push({height,path:'overview style selection: stale feedback stamp mutes only cue; cancel returns focus'});
+      for(const key of ['Enter','Space']){
+        await page.keyboard.down(key);
+        try{
+          await menu.waitFor();
+          assert.equal(await focused(),first);
+          await page.keyboard.press('ArrowDown');
+          assert.equal(await focused(),first+1);
+          await page.keyboard.down(key);
+          assert.equal(await menu.count(),1,'held '+key+' committed a newly focused option');
+          assert.equal(await focused(),first+1);
+        }finally{await page.keyboard.up(key)}
+        await page.keyboard.press('ArrowUp');
+        assert.equal(await focused(),first);
+        await page.keyboard.down(key);
+        try{
+          await menu.waitFor({state:'hidden'});
+          assert(await active(style));
+          await page.keyboard.down(key);
+          assert.equal(await menu.count(),0,'held '+key+' reopened the trigger');
+        }finally{await page.keyboard.up(key)}
+        assert.equal(await menu.count(),0);
+        assert.equal(await countWrites(),before);
+        cases.push({height,path:'held '+key+' cannot commit across focus transfer or reopen after selection'});
+      }
+      await style.focus();
+      assert.deepEqual(await input('confirm'),cue('DefaultOk'));
+      await menu.waitFor();
+      const options=menu.getByRole('option');
+      assert.equal(await options.count(),7);
+      const current=options.nth(first),hovered=options.nth(first+3);
+      assert(await active(current));
+      await hovered.hover();
+      assert(await active(current),'hover does not own gamepad selection');
+      assert.deepEqual(await input('nav-down'),cue('BasicNav'));
+      assert.equal(await focused(),first+1);
+      assert.deepEqual(await input('nav-up'),cue('BasicNav'));
+      assert(await active(current));
+      await hovered.hover();
+      await menu.press('Enter');
+      assert.equal(await menu.count(),1,'no focused option must not select hover');
+      await current.press('Enter');
+      await menu.waitFor({state:'hidden'});
+      assert(await active(style));
+      assert.deepEqual(await page.evaluate(()=>window.__sectionFeedback.sounds.slice()),cue('BasicNav'));
+      assert.equal(await countWrites(),before);
+      await page.mouse.move(2,2);
+      cases.push({height,path:'overview keyboard activation ignores pointer highlight and preserves saved layout'});
+      for(const id of ['data','edit']){
+        const entry=home.locator('[data-wing="'+id+'"]');
+        await entry.focus();
+        await input('confirm');
+        const wing=page.locator('.mwing[data-gp-modal="monitor-editor"]');
+        await wing.waitFor();
+        if(id==='data'){
+          await page.waitForFunction(()=>window.__editorWidthFixture.waiting,null,{timeout:3000});
+          await addCover(null);
+          const cover=page.locator('#direction-cover button');
+          await cover.focus();
+          await page.evaluate(()=>window.__editorWidthFixture.releaseReply());
+          await page.waitForFunction(()=>!window.__editorWidthFixture.owner,null,{timeout:3000});
+          await page.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done()))));
+          assert(await active(cover),'late editor width must not steal covering modal focus');
+          assert.deepEqual(await page.evaluate(()=>window.__sectionFeedback.sounds.slice()),[]);
+          await page.locator('#direction-cover').evaluate(el=>el.remove());
+          await wing.locator('.seg-btn.active').first().focus();
+          assert.deepEqual(await input('back'),cue('CloseSideMenu'));
+          await wing.waitFor({state:'detached'});
+          assert(await active(entry));
+          await input('confirm');
+          await wing.waitFor();
+          cases.push({height,path:'delayed monitor width preserves the top modal and suppresses covered opening feedback'});
+        }
+        await page.waitForFunction(()=>document.activeElement?.closest('.mwing')!=null);
+        assert.deepEqual(await page.evaluate(()=>window.__sectionFeedback.sounds.slice()),cue('OpenSideMenu'));
+        if(id==='edit'){
+          const picture=wing.locator('.fonts .dd-trigger').first();
+          await picture.focus();
+          assert.deepEqual(await input('confirm'),cue('DefaultOk'));
+          await menu.waitFor();
+          const original=await focused();
+          assert(original>=0);
+          assert.deepEqual(await input('nav-down',power,false,true),cue('BasicNav'));
+          assert.equal(await focused(),original+1);
+          assert.deepEqual(await input('back'),cue('DefaultOk'));
+          await menu.waitFor({state:'hidden'});
+          assert(await active(picture));
+          assert(await wing.isVisible(),'first Back must only dismiss the nested dropdown');
+          assert.equal(await countWrites(),before);
+          cases.push({height,path:'appearance drawer owns focus after nested picture dropdown cancellation'});
+          // Inject out-of-contract repeats with distinct sequences; the native
+          // A/B producer normally emits edges only. Direction repeats remain valid.
+          assert.deepEqual(await input('back',power,false,true),[],'repeated B crossed into the drawer');
+          assert(await wing.isVisible());
+          assert.deepEqual(await input('confirm',power,false,true),[],'repeated A reopened the menu');
+          assert.equal(await menu.count(),0);
+          assert(await active(picture));
+          assert.equal(await countWrites(),before);
+          cases.push({height,path:'synthetic held A/B cannot reactivate or dismiss the parent after dropdown Back'});
+          assert.deepEqual(await input('confirm'),cue('DefaultOk'));
+          await menu.waitFor();
+          await page.keyboard.down('Escape');
+          try{
+            await menu.waitFor({state:'hidden'});
+            await page.keyboard.down('Escape');
+            assert(await wing.isVisible(),'held Escape must not dismiss the parent monitor drawer');
+            assert(await active(picture));
+          }finally{await page.keyboard.up('Escape')}
+          assert.equal(await countWrites(),before);
+          cases.push({height,path:'held Escape dismisses only the nested picture dropdown'});
+          const size=wing.getByRole('slider',{name:'监控整体大小',exact:true});
+          await size.focus();
+          const saved=await size.inputValue();
+          assert.deepEqual(await input('confirm'),cue('DefaultOk'));
+          await addCover(null);
+          assert.deepEqual(await input('nav-left'),cue('BasicNav'));
+          assert(await active(page.locator('#direction-cover button')));
+          assert.equal(await size.inputValue(),saved);
+          await page.locator('#direction-cover').evaluate(el=>el.remove());
+          await size.dispatchEvent('change');
+          await page.waitForTimeout(350); // Beyond the live editor's 150 ms save window.
+          assert.equal(await size.inputValue(),saved);
+          await size.focus();
+          assert.equal(await countWrites(),before);
+          cases.push({height,path:'a covering modal blocks scale input and late change without saving'});
+        }
+        assert.deepEqual(await input('back'),cue('CloseSideMenu'));
+        await wing.waitFor({state:'hidden'});
+        assert(await active(entry));
+        cases.push({height,path:'overview '+id+' drawer opens, closes and restores controller focus'});
+      }
+      assert.equal(await countWrites(),before);
+      // Switching tabs changes the Back destination without changing the saved layout.
+      for(const [from,to,action] of [['edit','data','nav-right'],['data','edit','nav-left']]){
+        await home.locator('[data-wing="'+from+'"]').focus();
+        await input('confirm');
+        const panel=page.locator('.mwing[data-gp-modal="monitor-editor"]');
+        const tabs=panel.locator('.seg').first();
+        const selected=tabs.locator('[aria-pressed="true"]');
+        await page.waitForFunction(()=>document.activeElement?.matches('.mwing .seg-btn.active'),null,{timeout:3000});
+        assert(await active(selected));
+        assert.deepEqual(await input(action),cue('BasicNav'));
+        assert(await active(tabs.locator('[aria-pressed="false"]')));
+        assert.deepEqual(await input('confirm'),cue('DefaultOk'));
+        assert(await active(selected));
+        assert.equal(await selected.innerText(),to==='edit'?'编辑外观':'显示数据');
+        assert.equal(await panel.locator('.fonts').count(),to==='edit'?1:0);
+        assert.deepEqual(await input('confirm'),[],'active tab is a no-op');
+        assert.deepEqual(await input('back'),cue('CloseSideMenu'));
+        await panel.waitFor({state:'detached'});
+        assert(await active(home.locator('[data-wing="'+to+'"]')));
+        assert.equal(await countWrites(),before);
+        cases.push({height,path:'drawer '+from+' to '+to+' changes Back destination without saving'});
+      }
+      await home.locator('[data-wing="edit"]').focus();
+      await input('confirm');
+      await page.waitForFunction(()=>document.activeElement?.matches('.mwing .seg-btn.active'),null,{timeout:3000});
+      await addCover(null,'after-back');
+      await page.locator('.mwing').waitFor({state:'detached',timeout:3000});
+      assert(await active(page.locator('#direction-cover button')),'drawer return must not override the next modal');
+      await page.locator('#direction-cover').evaluate(el=>el.remove());
+      assert.equal(await countWrites(),before);
+      cases.push({height,path:'new modal opened in the Back event retains focus across drawer retirement'});
+      // Appearance is live, not a draft: a valid step survives a later overlay.
+      await home.locator('[data-wing="edit"]').focus();
+      await input('confirm');
+      await page.waitForFunction(()=>document.activeElement?.closest('.mwing')!=null);
+      const scale=page.locator('.mwing').getByRole('slider',{name:'监控整体大小',exact:true});
+      await scale.focus();
+      const initial=Number(await scale.inputValue());
+      const storedScale=()=>page.evaluate(()=>window.__monitorPreview.preferences.ymcc.scale);
+      assert.equal(await storedScale(),initial/100);
+      const holdSave=()=>page.evaluate(()=>{
+        const f=window.__monitorWriteFixture;
+        delete f.releaseScaleSave;
+        f.nextSave=()=>new Promise(resolve=>{ f.releaseScaleSave=resolve; });
+      });
+      const waitHeld=()=>page.waitForFunction(()=>typeof window.__monitorWriteFixture.releaseScaleSave==='function',null,{timeout:3000});
+      const releaseAndHoldNext=()=>page.evaluate(()=>{
+        const f=window.__monitorWriteFixture;
+        const release=f.releaseScaleSave;
+        delete f.releaseScaleSave;
+        f.nextSave=()=>new Promise(resolve=>{ f.releaseScaleSave=resolve; });
+        release();
+      });
+      await holdSave();
+      assert.deepEqual(await input('confirm'),cue('DefaultOk'));
+      assert.deepEqual(await input('nav-right'),cue('SliderUp'));
+      assert.equal(Number(await scale.inputValue()),initial+5);
+      await addCover(null);
+      assert.deepEqual(await input('nav-left'),cue('BasicNav'));
+      assert(await active(page.locator('#direction-cover button')));
+      await page.waitForFunction(n=>window.__monitorWriteFixture.writes.length>n,before,{timeout:3000});
+      assert.equal(await storedScale(),initial/100);
+      await page.evaluate(()=>window.__monitorWriteFixture.releaseScaleSave());
+      await page.waitForFunction(v=>window.__monitorPreview.preferences.ymcc.scale===v,(initial+5)/100,{timeout:3000});
+      await page.waitForTimeout(350);
+      assert(await active(page.locator('#direction-cover button')));
+      assert.equal(await storedScale(),(initial+5)/100);
+      assert.equal(await countWrites(),before+1);
+      assert.equal(Number(await scale.inputValue()),initial+5);
+      cases.push({height,path:'live scale saves one valid step, never the covered direction'});
+      await page.locator('#direction-cover').evaluate(el=>el.remove());
+      await scale.focus();
+      assert.deepEqual(await input('confirm'),cue('DefaultOk'));
+      assert.deepEqual(await input('nav-left'),cue('SliderDown'));
+      assert.equal(Number(await scale.inputValue()),initial);
+      await page.waitForFunction(v=>window.__monitorPreview.preferences.ymcc.scale===v,initial/100,{timeout:3000});
+      await page.waitForTimeout(350);
+      assert.equal(await countWrites(),before+2);
+      assert.equal(await storedScale(),initial/100);
+      cases.push({height,path:'late save preserves covering focus; a fresh edit restores persisted scale'});
+      // Hold both writes independently. The first receipt must not overwrite
+      // the newer preview, and the queued write must carry the last step.
+      await holdSave();
+      assert.deepEqual(await input('nav-right'),cue('SliderUp'));
+      await waitHeld();
+      for(const step of [10,15]){
+        assert.deepEqual(await input('nav-right'),cue('SliderUp'));
+        assert.equal(Number(await scale.inputValue()),initial+step);
+      }
+      await page.waitForTimeout(350);
+      assert.equal(await countWrites(),before+3);
+      assert.equal(await storedScale(),initial/100);
+      await releaseAndHoldNext();
+      await waitHeld();
+      assert.equal(await storedScale(),(initial+5)/100);
+      assert.equal(Number(await scale.inputValue()),initial+15);
+      cases.push({height,path:'earlier save receipt cannot rewind a newer live scale preview'});
+      await page.evaluate(()=>window.__monitorWriteFixture.releaseScaleSave());
+      await page.waitForFunction(v=>window.__monitorPreview.preferences.ymcc.scale===v,(initial+15)/100,{timeout:3000});
+      await page.waitForTimeout(350);
+      assert.equal(await countWrites(),before+4);
+      assert.equal(Number(await scale.inputValue()),initial+15);
+      assert.equal(await storedScale(),(initial+15)/100);
+      cases.push({height,path:'queued scale steps coalesce into one write with the latest value'});
+      const mismatch=page.locator('[role="alert"]:visible').filter({hasText:'monitor receipt mismatch'});
+      assert.equal(await mismatch.count(),0);
+      await page.evaluate(()=>{window.__monitorWriteFixture.mismatch=true;});
+      assert.deepEqual(await input('nav-left'),cue('SliderDown'));
+      await mismatch.first().waitFor({timeout:3000});
+      await page.waitForTimeout(350);
+      assert.equal(await countWrites(),before+5);
+      assert.equal(await storedScale(),(initial+15)/100);
+      assert(await active(scale));
+      cases.push({height,path:'mismatched receipt surfaces an alert without retrying or changing storage'});
+      const retryValue=Number(await scale.inputValue())-5;
+      assert.notEqual(retryValue,initial+15);
+      await holdSave();
+      assert.deepEqual(await input('nav-left'),cue('SliderDown'));
+      await waitHeld();
+      assert.equal(await storedScale(),(initial+15)/100);
+      assert(await mismatch.count()>0,'a pending retry is not a successful receipt');
+      cases.push({height,path:'failed scale save remains visible until retry is confirmed'});
+      await page.evaluate(()=>window.__monitorWriteFixture.releaseScaleSave());
+      await page.waitForFunction(v=>window.__monitorPreview.preferences.ymcc.scale===v,retryValue/100,{timeout:3000});
+      await page.waitForTimeout(350);
+      assert.equal(await mismatch.count(),0);
+      assert.equal(await countWrites(),before+6);
+      assert.equal(Number(await scale.inputValue()),retryValue);
+      assert.equal(await storedScale(),retryValue/100);
+      cases.push({height,path:'fresh controller edit after a rejected receipt saves once and clears the alert'});
+      await holdSave();
+      await page.evaluate(()=>{window.__monitorWriteFixture.mismatch=true;});
+      assert.deepEqual(await input('nav-right'),cue('SliderUp'));
+      await waitHeld();
+      assert.deepEqual(await input('nav-right'),cue('SliderUp'));
+      await releaseAndHoldNext();
+      await waitHeld();
+      assert.equal(await storedScale(),retryValue/100);
+      await mismatch.first().waitFor({timeout:3000});
+      assert.equal(Number(await scale.inputValue()),retryValue+10);
+      await page.evaluate(()=>window.__monitorWriteFixture.releaseScaleSave());
+      await page.waitForFunction(v=>window.__monitorPreview.preferences.ymcc.scale===v,(retryValue+10)/100,{timeout:3000});
+      await page.waitForTimeout(350);
+      assert.equal(await countWrites(),before+8);
+      assert.equal(await mismatch.count(),0,'superseded failure remains visible after successful scale save');
+      cases.push({height,path:'newer queued scale success retires the earlier mismatch alert'});
+      const opacity=page.locator('.mwing').getByRole('slider',{name:'背景不透明度',exact:true});
+      const alpha=Number(await opacity.inputValue());
+      const persisted=await storedScale();
+      await page.evaluate(()=>{window.__monitorWriteFixture.mismatch=true;});
+      assert.deepEqual(await input('nav-right'),cue('SliderUp'));
+      await mismatch.first().waitFor({timeout:3000});
+      await opacity.focus();
+      await opacity.press(alpha>0?'Home':'End');
+      const targetAlpha=alpha>0?0:100;
+      assert.equal(Number(await opacity.inputValue()),targetAlpha);
+      await page.waitForFunction(v=>window.__monitorPreview.preferences.ymcc.opacity===v,targetAlpha/100,{timeout:3000});
+      await page.waitForTimeout(350);
+      assert.equal(await countWrites(),before+10);
+      assert.equal(await storedScale(),persisted);
+      assert(await mismatch.count()>0,'opacity success cannot acknowledge a rejected scale edit');
+      cases.push({height,path:'independent opacity save neither commits failed scale nor clears its warning'});
+      const denied=page.locator('[role="alert"]:visible').filter({hasText:'opacity save denied'});
+      await page.evaluate(()=>{window.__monitorWriteFixture.nextSave=async()=>{throw Error('opacity save denied');};});
+      await opacity.press(targetAlpha===0?'End':'Home');
+      await denied.first().waitFor({timeout:3000});
+      assert.equal(await mismatch.count(),0);
+      assert.equal(await countWrites(),before+11);
+      assert.equal(await page.evaluate(()=>window.__monitorPreview.preferences.ymcc.opacity),targetAlpha/100);
+      await opacity.press(targetAlpha===0?'Home':'End');
+      await opacity.press(targetAlpha===0?'End':'Home');
+      await page.waitForFunction(v=>window.__monitorPreview.preferences.ymcc.opacity===v,1-targetAlpha/100,{timeout:3000});
+      assert.equal(await storedScale(),persisted);
+      assert.equal(await denied.count(),0);
+      assert(await mismatch.count()>0,'second failure and recovery lost the unresolved scale warning');
+      cases.push({height,path:'recovering opacity does not forget an earlier scale failure'});
+      await scale.focus();
+      await scale.press('Home');
+      await page.waitForFunction(()=>window.__monitorPreview.preferences.ymcc.scale===0.2,null,{timeout:3000});
+      await page.waitForTimeout(350);
+      assert.equal(await mismatch.count(),0);
+      assert.equal(await countWrites(),before+13);
+      cases.push({height,path:'individual retries retire both failed controls without extra writes'});
+      const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+      const fps=page.locator('.mwing').getByRole('switch',{name:'突出 FPS',exact:true});
+      await fps.waitFor({timeout:3000});
+      const checked=await fps.getAttribute('aria-checked');
+      assert(['true','false'].includes(checked));
+      const next=checked==='false';
+      const readFps=()=>page.evaluate(()=>window.__monitorPreview.preferences.ymcc.fpsEmphasis!==false);
+      assert.equal(await readFps(),!next);
+      await fps.focus();
+      await holdSave();
+      await page.evaluate(()=>{window.__monitorWriteFixture.mismatch=true;});
+      assert.deepEqual(await input('confirm'),[]);
+      await waitHeld();
+      assert.equal(await fps.getAttribute('aria-checked'),checked);
+      await page.evaluate(()=>window.__monitorWriteFixture.releaseScaleSave());
+      await mismatch.first().waitFor({timeout:3000});
+      assert.deepEqual(await sounds(),[]);
+      assert.equal(await readFps(),!next);
+      assert.equal(await fps.getAttribute('aria-checked'),checked);
+      assert.equal(await countWrites(),before+14);
+      cases.push({height,path:'FPS switch rejects inconsistent receipt without toggling or sounding'});
+      await fps.tap();
+      await page.waitForFunction(v=>(window.__monitorPreview.preferences.ymcc.fpsEmphasis!==false)===v,next,{timeout:3000});
+      assert.equal(await fps.getAttribute('aria-checked'),String(next));
+      assert.deepEqual(await sounds(),cue(next?'ToggleOn':'ToggleOff'));
+      assert.equal(await mismatch.count(),0);
+      assert.equal(await countWrites(),before+15);
+      await page.evaluate(()=>window.__sectionFeedback.setSound(false));
+      await fps.focus();
+      assert.deepEqual(await input('confirm'),[]);
+      await page.waitForFunction(v=>(window.__monitorPreview.preferences.ymcc.fpsEmphasis!==false)===v,!next,{timeout:3000});
+      assert.equal(await fps.getAttribute('aria-checked'),checked);
+      assert.deepEqual(await sounds(),[]);
+      assert.equal(await countWrites(),before+16);
+      cases.push({height,path:'FPS touch retry confirms once; muted controller still restores setting'});
+      await page.evaluate(()=>window.__sectionFeedback.setSound(true));
+      await fps.focus();
+      await addCover(null);
+      assert.deepEqual(await input('confirm'),[]);
+      await fps.press('Space');
+      await page.waitForTimeout(200);
+      assert.deepEqual(await sounds(),[]);
+      assert.equal(await countWrites(),before+16);
+      assert.equal(await readFps(),!next);
+      await page.locator('#direction-cover').evaluate(el=>el.remove());
+      cases.push({height,path:'covered FPS switch ignores controller and stale keyboard focus'});
+      await fps.focus();
+      await holdSave();
+      assert.deepEqual(await input('confirm'),[]);
+      await waitHeld();
+      await addCover(null);
+      const topButton=page.locator('#direction-cover button');
+      await topButton.focus();
+      await page.evaluate(()=>window.__monitorWriteFixture.releaseScaleSave());
+      await page.waitForFunction(v=>(window.__monitorPreview.preferences.ymcc.fpsEmphasis!==false)===v,next,{timeout:3000});
+      await page.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done()))));
+      assert.equal(await fps.getAttribute('aria-checked'),String(next));
+      assert(await active(topButton));
+      assert.deepEqual(await sounds(),[],'covered receipt must not play a stale switch cue');
+      assert.equal(await countWrites(),before+17);
+      await page.locator('#direction-cover').evaluate(el=>el.remove());
+      await fps.focus();
+      await fps.press('Space');
+      await page.waitForFunction(v=>(window.__monitorPreview.preferences.ymcc.fpsEmphasis!==false)===v,!next,{timeout:3000});
+      assert.equal(await fps.getAttribute('aria-checked'),checked);
+      assert.deepEqual(await sounds(),cue(next?'ToggleOff':'ToggleOn'));
+      assert.equal(await countWrites(),before+18);
+      cases.push({height,path:'late FPS receipt cannot steal modal focus or sound; fresh Space confirms once'});
+      // Start with a new popup feedback scope after the covered/muted tests.
+      await input('back');
+      await fps.waitFor({state:'detached',timeout:3000});
+      await home.locator('[data-wing="edit"]').focus();
+      await input('confirm');
+      await fps.waitFor({timeout:3000});
+      await page.waitForFunction(()=>document.activeElement?.matches('.mwing .seg-btn.active'),null,{timeout:3000});
+      assert.deepEqual(await sounds(),cue('OpenSideMenu'));
+      await holdSave();
+      await fps.focus();
+      assert.deepEqual(await input('confirm'),[]);
+      await waitHeld();
+      await input('back');
+      await fps.waitFor({state:'detached',timeout:3000});
+      assert.deepEqual(await sounds(),cue('CloseSideMenu'));
+      assert(await active(home.locator('[data-wing="edit"]')));
+      await input('confirm');
+      await fps.waitFor({timeout:3000});
+      const reopened=page.locator('.mwing .seg-btn.active').first();
+      await page.waitForFunction(()=>document.activeElement?.matches('.mwing .seg-btn.active'),null,{timeout:3000});
+      assert.deepEqual(await sounds(),cue('OpenSideMenu'));
+      assert(await active(reopened));
+      assert.equal(await fps.getAttribute('aria-checked'),checked);
+      await page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;window.__monitorWriteFixture.releaseScaleSave()});
+      await page.waitForFunction(v=>(window.__monitorPreview.preferences.ymcc.fpsEmphasis!==false)===v,next,{timeout:3000});
+      assert.equal(await fps.getAttribute('aria-checked'),String(next));
+      assert(await active(reopened));
+      assert.deepEqual(await sounds(),[],'retired drawer must not confirm through the replacement');
+      assert.equal(await countWrites(),before+19);
+      await fps.focus();
+      await fps.press('Space');
+      await page.waitForFunction(v=>(window.__monitorPreview.preferences.ymcc.fpsEmphasis!==false)===v,!next,{timeout:3000});
+      assert.deepEqual(await sounds(),cue(next?'ToggleOff':'ToggleOn'));
+      assert.equal(await countWrites(),before+20);
+      cases.push({height,path:'reopened drawer adopts pending FPS save without replaying its feedback or moving focus'});
+      await fps.focus();
+      await page.evaluate(()=>{window.__sectionFeedback.sounds.length=0});
+      await page.keyboard.down('Enter');
+      try{
+        await page.waitForFunction(v=>(window.__monitorPreview.preferences.ymcc.fpsEmphasis!==false)===v,next,{timeout:3000});
+        assert(await active(fps));
+        await page.keyboard.down('Enter');
+        await page.keyboard.down('Enter');
+      }finally{await page.keyboard.up('Enter')}
+      await page.waitForTimeout(250);
+      assert.equal(await countWrites(),before+21,'held Enter must commit only one FPS change');
+      assert.equal(await readFps(),next);
+      assert.deepEqual(await sounds(),cue(next?'ToggleOn':'ToggleOff'));
+      await page.keyboard.press('Enter');
+      await page.waitForFunction(v=>(window.__monitorPreview.preferences.ymcc.fpsEmphasis!==false)===v,!next,{timeout:3000});
+      assert.equal(await countWrites(),before+22);
+      assert.equal(await fps.getAttribute('aria-checked'),checked);
+      cases.push({height,path:'held Enter commits a single FPS switch change; release rearms confirmation'});
+      await page.close();
+      continue;
+    }
     await page.locator('[data-monitor-edit]').focus();
     assert.deepEqual(await input('confirm'), cue('ShowModal'));
     const modal = page.getByRole('dialog', { name: '编辑自定义监控' });
@@ -183,6 +671,14 @@ try {
           const button = document.createElement('button');
           button.textContent = 'Cover'; layer.append(button); document.body.append(layer);
         };
+        if(event==='after-back'){
+          const back=new CustomEvent('ipc:gamepad-back',{cancelable:true});
+          window.dispatchEvent(back);
+          if(!back.defaultPrevented)throw Error('monitor did not consume Back');
+          add();
+          document.querySelector('#direction-cover button').focus();
+          return;
+        }
         if (selector) document.querySelector(selector).addEventListener(event, add, { once: true, capture: true });
         else add();
       }, { selector, event });
@@ -653,6 +1149,7 @@ try {
     cases.push({ height, path: 'switch actual direction, covered keyboard, inconsistent save, touch confirmation and muted A' });
     await page.close();
   }
+  if(overview)assert.equal(cases.length,62);
   assert.deepEqual(errors, []);
   if (out) console.log(JSON.stringify({ passed: cases.length }));
 } catch (error) {
@@ -665,8 +1162,9 @@ try {
     [url, createHash('sha256').update(value).digest('hex')])) : null;
   if (out) {
     const previewBuild = preview ? { ...preview.receipt, assetHashes } : null;
-    fs.writeFileSync(path.join(out, 'result.json'), JSON.stringify({ cases, errors, sourceHashes, previewBuild }, null, 2), { flag: 'wx' });
+    fs.writeFileSync(path.join(out, 'result.json'), JSON.stringify({ scope, cases, errors, sourceHashes, previewBuild }, null, 2), { flag: 'wx' });
   } else {
-    console.log(JSON.stringify({ passed: cases.length, errors: errors.length, assetHashes }));
+    console.log(JSON.stringify({ scope, passed: cases.length, errors: errors.length, assetHashes }));
   }
+}
 }

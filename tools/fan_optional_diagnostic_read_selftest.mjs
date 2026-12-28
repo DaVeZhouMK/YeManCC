@@ -89,9 +89,16 @@ function fixture(mode = 'missing', savedLogging = true) {
         if(mode.startsWith('save-')) Object.assign(reply,{ok:false,reason:'settings-save-unconfirmed',
           runtimeApplied:mode!=='save-incomplete'});
         if(mode==='save-opposite') reply.enabled=!msg.args.enabled;
+        if(mode==='save-domain'||mode==='domain') reply.appliedOrdinalV1=3;
+        if(mode==='mixed-domain') reply.virtual=!msg.args.enabled;
+        if(mode==='save-mixed') reply.gyro=!msg.args.enabled;
+        if(mode==='refusal') reply.gateRefusalV1=null;
+        if(mode==='runtime') reply.runtimeApplied=true;
+        if(mode==='null') {queueMicrotask(()=>deliver(msg,null));return;}
         queueMicrotask(() => deliver(msg, reply)); return;
       }
-      held = value => deliver(msg, {enabled:value});
+      held = value => deliver(msg, mode==='raw'?value:{enabled:value});
+      if (mode==='raw') return;
       if (mode === 'missing') return;
       queueMicrotask(() => mode === 'reject'
         ? deliver(msg, undefined, 'unknown: fanLog.setEnabled') : deliver(msg, {enabled:mode==='on'}));
@@ -154,7 +161,11 @@ await check('optional diagnostic read settles as unknown within one second after
   try {
     const p=f.observe(f.api.readFanDiagnosticLogging());
     await f.advance(999); assert.equal(p.status,'pending');
+    assert.equal(f.api.getRendererFanGateReadEvidence(),'pending');
     await f.advance(1); assert.equal(p.status,'fulfilled','optional logging read still owns initialization');
+    assert.equal(f.api.getRendererFanGateReadEvidence(),'timeout');
+    f.lateReply(true);await f.flush();
+    assert.equal(f.api.getRendererFanGateReadEvidence(),'timeout');
     assert.equal(p.value,null); assert.equal(queryCalls(f).length,1); assert.equal(writeCalls(f).length,0);
     assert.equal(f.timers.size,0);
   } finally {await f.done();}
@@ -197,6 +208,7 @@ for (const authoritative of [true,false]) await check('normal readonly authority
   try {
     const p=f.observe(f.api.initializeFanFeature()); await f.flush();
     assert.equal(p.status,'fulfilled',p.error??'normal read is blocked');
+    assert.equal(f.api.getRendererFanGateReadEvidence(),authoritative?'on':'off');
     assert.equal(p.value.diagnosticLoggingEnabled,authoritative);
     assert.equal(f.api.fanDiagnosticLoggingEnabled.value,authoritative);
     assert.equal(f.api.fanFeatureEnabled.value,false);
@@ -227,7 +239,7 @@ await check('late readonly reply cannot undo the later explicit logging choice o
     assert.equal(f.timers.size,0);
   } finally {release(); await f.done();}
 });
-for(const [mode,enabled] of [['save-failed',true],['save-failed',false],['save-incomplete',true],['save-opposite',true]]){
+for(const [mode,enabled] of [['save-failed',true],['save-failed',false],['save-incomplete',true],['save-opposite',true],['domain',true],['save-domain',false],['mixed-domain',true],['save-mixed',false],['refusal',true],['runtime',true],['null',false]]){
   await check('legacy fan write: '+mode+' enabled='+enabled,async()=>{
     const f=fixture(mode,!enabled);
     const release=f.api.onSharedPowerLifecycle(()=>{});
@@ -253,17 +265,22 @@ function diagnostics(f) {
   let mode='normal';
   const context={...f.api,ref:value=>({value}),watch(){},settingsFeedbackEpoch:0,
     settingsActive:{value:true},settingsSection:{value:'diagnostics'},isUiVisible:()=>true,
-    observeDetailGateStage(){},errMsg:{value:''},captureSharedPowerPublicationPermit:()=>({wire:{},current:()=>true}),
+    observeDetailGateStage(){},observeDetailGateRecovery(){return ()=>{};},
+    errMsg:{value:''},captureSharedPowerPublicationPermit:()=>({wire:{},current:()=>true}),
     invoke:async(cmd,args)=>{
       calls.push(cmd);
       if(cmd==='logs.domainGetEnabled') {
         if(mode==='conflict')return {virtual:true,gyro:false};
         if(mode==='rejected-read')return {ok:false,virtual:true};
         if(mode==='malformed-read')return {virtual:'true'};
+        if(mode==='write-refusal')return {virtual:true,gyro:true,gateRefusalV1:'missing-proof'};
+        if(mode==='write-host')return {virtual:true,hostFlagIssueV1:'fan'};
         return {virtual:true,gyro:true};
       }
       assert.equal(cmd,'logs.domainSetEnabled');
-      if(mode==='denied')return {ok:false,reason:'denied',virtual:args.enabled};
+      if(mode==='denied')return {ok:false,reason:'enabled-boolean-required'};
+      if(mode==='unknown-denial')return {ok:false,reason:'denied'};
+      if(mode==='mixed-denial')return {ok:false,reason:'denied',virtual:args.enabled};
       return {ok:mode==='normal',virtual:args.enabled,gyro:args.enabled,
         ...(mode==='partial'?{runtimeApplied:true,reason:'settings-save-unconfirmed'}:{})};
     }};
@@ -275,7 +292,7 @@ await check('invalid or conflicting unified reads cannot open either logging gat
   try {
     await f.api.initializeFanFeature();
     const ui=diagnostics(f);
-    for(const mode of ['conflict','rejected-read','malformed-read']){
+    for(const mode of ['conflict','rejected-read','malformed-read','write-refusal','write-host']){
       ui.setMode(mode);await ui.loadDetailLogging();
       assert.equal(ui.detailLoggingEnabled.value,false);
       assert.equal(f.api.fanDiagnosticLoggingEnabled.value,false);
@@ -307,7 +324,24 @@ await check('real unified settings switch controls the lazy Fan sender without a
     }
     assert.equal(accepted,2);
     assert.equal(f.calls.filter(c=>c.cmd==='fanLog.write').length,3);
-    assert.equal(ui.calls.length,5);
+    assert.deepEqual(ui.calls,Array(5).fill('logs.domainSetEnabled'));
+    // A refusal carrying runtime fields requires an independent two-domain
+    // read. Neither the requested value nor a missing fixture hook is proof.
+    ui.setMode('mixed-denial');
+    await ui.toggleDetailLogging(false,()=>++accepted);
+    assert.deepEqual(ui.calls.slice(5),['logs.domainSetEnabled','logs.domainGetEnabled']);
+    assert.equal(accepted,2);
+    assert.equal(ui.detailLoggingEnabled.value,true);
+    assert.equal(f.api.fanDiagnosticLoggingEnabled.value,true);
+    ui.setMode('normal');
+    await ui.toggleDetailLogging(false,()=>{});
+    assert.equal(f.api.fanDiagnosticLoggingEnabled.value,false);
+    ui.setMode('unknown-denial');
+    await ui.toggleDetailLogging(true,()=>++accepted);
+    assert.deepEqual(ui.calls.slice(7),['logs.domainSetEnabled','logs.domainSetEnabled','logs.domainGetEnabled']);
+    assert.equal(accepted,2);
+    assert.equal(ui.detailLoggingEnabled.value,true);
+    assert.equal(f.api.fanDiagnosticLoggingEnabled.value,true);
     assert.equal(queryCalls(f).length,1);assert.equal(writeCalls(f).length,0);
     assert.equal(f.starts,0);assert.equal(f.data.saves.length,0);
   } finally {await f.done();}
@@ -325,6 +359,55 @@ for(const enabled of [true,false])await check('pending Fan initialization cannot
     assert.equal(f.api.fanDiagnosticLoggingEnabled.value,enabled);
     assert.equal(init.value.diagnosticLoggingEnabled,enabled);
     assert.equal(writeCalls(f).length,0);assert.equal(f.data.saves.length,0);
+  } finally {await f.done();}
+});
+for (const [key,reply] of Object.entries({
+  busy:{ok:false,reason:'gate-busy'}, busyValue:{ok:false,reason:'gate-busy',enabled:true},
+  busyExtra:{ok:false,reason:'gate-busy',raw:'private'}, busyUnconfirmed:{reason:'gate-busy'}, reason:{enabled:true,reason:'power-transition'}, badOk:{enabled:true,ok:'false'},
+  runtime:{enabled:true,runtimeApplied:true}, mixed:{enabled:false,ok:true,reason:'private'},
+  retired:{enabled:true,gateRetirementV1:'revoked'},
+  domainLock:{enabled:true,settingsLockTimeoutV1:true}, mixedVirtual:{enabled:true,virtual:false}, mixedGyro:{enabled:false,gyro:true},
+  ordinal:{enabled:true,appliedOrdinalV1:1}, nullOrdinal:{enabled:false,appliedOrdinalV1:null},
+  badFlag:{enabled:true,hostFlagIssueV1:'both'}, refused:{enabled:true,ok:false},
+  admission:{enabled:true,gateAdmissionV1:'registration'}, nullCause:{enabled:false,gateAdmissionV1:null}
+})) await check('do not adopt contradictory optional fan read '+key,async()=>{
+  const f=fixture('raw',!reply.enabled);
+  try {
+    const p=f.observe(f.api.initializeFanFeature());await f.flush();
+    f.lateReply(reply);await f.flush();
+    assert.equal(p.status,'fulfilled');
+    assert.deepEqual(plain(f.api.getRendererFanGateEvidence()),{enabled:false,observed:false});
+    assert.equal(f.api.getRendererFanGateReadEvidence(),key==='busy'?'gate-busy':reply.ok===false?'rejected':'invalid');
+    assert.equal(p.value.diagnosticLoggingEnabled,!reply.enabled);
+    assert.equal(queryCalls(f).length,1);assert.equal(writeCalls(f).length,0);
+    assert.equal(f.data.saves.length,0);
+  } finally {await f.done();}
+});
+for(const enabled of [false,true])await check('gate authority survives missing optional path '+enabled,async()=>{
+  const f=fixture('raw',!enabled);
+  try {
+    const init=f.observe(f.api.initializeFanFeature());await f.flush();
+    f.lateReply({enabled,path:null});await f.flush();
+    assert.equal(init.status,'fulfilled');
+    assert.equal(init.value.diagnosticLoggingEnabled,enabled);
+    assert.deepEqual(plain(f.api.getRendererFanGateEvidence()),{enabled,observed:true});
+    assert.equal(queryCalls(f).length,1);assert.equal(writeCalls(f).length,0);
+    assert.equal(f.data.saves.length,0);
+  } finally {await f.done();}
+});
+await check('a superseded read deadline cannot overwrite a later valid reply',async()=>{
+  const f=fixture('raw');
+  try {
+    assert.equal(f.api.getRendererFanGateReadEvidence(),'not-observed');
+    const first=f.observe(f.api.readFanDiagnosticLogging());await f.flush();
+    const next=f.observe(f.api.readFanDiagnosticLogging());await f.flush();
+    f.lateReply({enabled:false,ok:true,path:'private'});await f.flush();
+    assert.equal(next.value,false);
+    await f.advance(1000);
+    assert.equal(first.value,null);
+    assert.equal(f.api.getRendererFanGateReadEvidence(),'off');
+    assert.deepEqual(plain(f.api.getRendererFanGateEvidence()),{enabled:false,observed:false});
+    assert.equal(writeCalls(f).length,0);
   } finally {await f.done();}
 });
 await check('malformed optional logging response stays unknown',async()=>{

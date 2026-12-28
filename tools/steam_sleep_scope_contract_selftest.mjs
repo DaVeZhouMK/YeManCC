@@ -25,16 +25,21 @@ const defaultProfiles = [
 // The original two-profile default stays unchanged. New source coverage is explicit.
 const scopeProfileAt=process.argv.indexOf('--scope-profile');
 const scopeProfile=scopeProfileAt<0?'':process.argv[scopeProfileAt+1];
-assert(scopeProfileAt<0||['valve-win64-1794424036','valve-win64-1797451042'].includes(scopeProfile),'unknown or empty scope profile');
+assert(scopeProfileAt<0||['valve-win64-1794424036','valve-win64-1797451042','valve-win64-1797911173'].includes(scopeProfile),'unknown or empty scope profile');
 const expectScopeRejected=process.argv.includes('--expect-scope-rejected');
 assert(!expectScopeRejected||(scopeProfile&& !process.argv.includes('--expect-beta-rejected')),'source rejection control requires the explicit new profile');
-const december=scopeProfile==='valve-win64-1797451042';
-const profiles=december?[{channel:'stable',version:'1797451042',bundleSha256:'3478474b3bea5268fa431b36c25e0413620f718a33a7a20bf860484fa3dcf737',methodLength:932,methodFnv1a32:47543343,packageSha256:'64894033048111ee15022721076ef5d8f8c36c494c6b6ed80dac0cd71712eaff'}]:
+// Local Dec 21 build: same two methods, not the same bundle. Do not
+// substitute its digest for the earlier manifest-verified package.
+const installedDecember=scopeProfile==='valve-win64-1797911173';
+const december=installedDecember||scopeProfile==='valve-win64-1797451042';
+const profiles=installedDecember?[{channel:'stable',version:'1797911173',scopeVersion:'1797451042',
+  bundleSha256:'507db07fded9662e992e7329aa06e4a1ae1a8d2f7c2b4ac98c5ee01831460e43',methodLength:932,methodFnv1a32:47543343}]:
+  december?[{channel:'stable',version:'1797451042',bundleSha256:'3478474b3bea5268fa431b36c25e0413620f718a33a7a20bf860484fa3dcf737',methodLength:932,methodFnv1a32:47543343,packageSha256:'64894033048111ee15022721076ef5d8f8c36c494c6b6ed80dac0cd71712eaff'}]:
   scopeProfile?[{channel:'stable',version:'1794424036',bundleSha256:'4b818cd371388e06c66fe8c0bb592b7dfd4a6fb55eb56844d1b360b64aec3046',methodLength:1043,methodFnv1a32:3939488289,packageSha256:'c4ef0ef15369de9076657e67af5b218d95d71402ed3f92a1b3d096fb06a7b69b'}]:defaultProfiles;
 const arg = name => process.argv[process.argv.indexOf(name) + 1];
 // Optional cross-boundary run using the actual serialized request sent to the
 // offline Steam transport by sleep_steam_only_selftest.py. Never fill a field.
-let nativeWake;
+let nativeWake,manualOrders;
 if(process.argv.includes('--native-wake-log')){
   assert(december&&!expectScopeRejected,'a native wake replay requires the December profile');
   const log=fs.readFileSync(arg('--native-wake-log'),'utf8').split(/\r?\n/);
@@ -44,8 +49,14 @@ if(process.argv.includes('--native-wake-log')){
   nativeWake=JSON.parse(requests[0].slice(tag.length));
   assert.equal(nativeWake.operation,'sleep.reconcile');
   assert.equal(nativeWake.contactProof.power,'12523239');
+  const orders=log.filter(line=>line.startsWith('WIN5_MANUAL_ORDER ')).map(line=>line.replace(/\r$/,''));
+  if(orders.length){
+    assert.deepEqual(orders,['WIN5_MANUAL_ORDER 17218 0','WIN5_MANUAL_ORDER 17218 1']);
+    manualOrders=orders.map(line=>Number(line.split(' ')[1]));
+  }
 }
 const pinnedLocal=process.argv.includes('--pinned-december-bundle');
+assert(!installedDecember||pinnedLocal,'the local December profile needs an explicit pinned bundle');
 assert(!pinnedLocal||december&&!process.argv.includes('--source-index')&&!expectScopeRejected,'ambiguous bundle selection');
 assert(pinnedLocal||process.argv.includes('--source-index'), 'pass --source-index pointing to the manifest-verified Valve source index');
 const index = pinnedLocal?null:JSON.parse(fs.readFileSync(arg('--source-index'), 'utf8'));
@@ -153,6 +164,7 @@ for(const profile of profiles) {
   const bundle=raw.toString('utf8'),method=extractMethod(bundle);
   const update=december?extractMethod(bundle,'UpdateAppOverview(e){'):null;
   assert.equal(method.length,profile.methodLength);assert.equal(fnv(method),profile.methodFnv1a32);
+  if(installedDecember){assert.equal(update.length,1110);assert.equal(fnv(update),3951810306);}
   if(expectScopeRejected){
     const f=fixture(profile,method,{local:4,rawRunning:[945360]}),r=await f.fn(f.request);
     assert(!r.ok&&!r.mutated);assert.equal(r.reason,'steam-rescope-schema-changed');assert.equal(f.stats.calls,0);
@@ -166,7 +178,7 @@ for(const profile of profiles) {
     }
     assert(r.ok&&r.mutated&&r.runtimeAccepted&&!r.healthVerified);assert.equal(f.stats.calls,1);
     assert.deepEqual([...f.scope.m_runningAppIDs],[-1895035161]);assert.equal(f.target.local_per_client_data.display_status,local);
-    assert.equal(r.gameInput,'unknown');if(!expectBetaRejected)assert.equal(r.rescopeContract.profile,'valve-win64-'+profile.version);
+    assert.equal(r.gameInput,'unknown');if(!expectBetaRejected)assert.equal(r.rescopeContract.profile,'valve-win64-'+(profile.scopeVersion??profile.version));
     const again=await f.fn(f.request);assert(again.ok&&!again.mutated);assert.equal(f.stats.calls,1);
     rows.push({channel:profile.channel,case:'real-running-'+local,result:'one-native-rescope-then-noop',contract:r.rescopeContract});
   }
@@ -249,7 +261,8 @@ for(const profile of profiles) {
   }
   // 16:10 Win5. The actual game and host survive a CM login while Steam's
   // backing overview changes. Never use the UI-only repair as the oracle.
-  if(december)for(const variant of ['ui-only','relogin-stopped','relogin-late','relogin-lost-again','relogin-launching','relogin-launch-aborted','relogin-launch-complete']){
+  if(december)for(const variant of ['wake-overlap','wake-spaced','wake-stopped','wake-natural','wake-launching','wake-manual',
+    'manual-gap-before','manual-gap-stopped','manual-gap-late','ui-only','relogin-stopped','relogin-late','relogin-lost-again','relogin-launching','relogin-launch-aborted','relogin-launch-complete']){
     let elapsed=46,backend=4,windows=[0],sends=0;
     const f=fixture(profile,method,{rawRunning:[-1895035161],clock:{now:()=>elapsed}});
     const store=f.window.appStore;
@@ -306,6 +319,61 @@ for(const profile of profiles) {
     if(variant!=='ui-only')backend=11;
     notify(11);
     assert(!await observe());
+    if(variant.startsWith('manual-gap-')){
+      // Field ordering; the two manual response payloads are simulated.
+      // They restart the shared coalescing window even if still stopped.
+      const late=variant==='manual-gap-late',prior=variant==='manual-gap-before';
+      for(const at of [8553,10048,12038]){
+        elapsed=at;
+        const r=await f.fn(at===8553?request:{...request,manualCardRefresh:true,steamButtonRefresh:at===12038});
+        assert(!r.ok&&r.mutated&&r.rescopeContract?.overviewRefresh==='complete'&&r.contactRecovery.proofAccepted&&
+          r.after.overviews[0].localDisplayStatus===11&&r.after.overviews[0].inRunningList===false);
+      }
+      if(late||prior)backend=4;
+      elapsed=prior?14171:manualOrders?.[Number(late)]??17218;
+      const r=await f.fn(request);
+      assert.equal(r.rescopeContract?.overviewRefresh,prior?'coalesced':'complete');
+      assert.equal(r.ok,late);
+      assert.equal(sends,prior?3:4);
+      const lateReads=[];
+      for(const ms of [18750,20281,21812,23765,25281]){elapsed=ms;lateReads.push(await observe());}
+      assert(lateReads.every(ok=>ok===late));
+      rows.push({channel:profile.channel,case:'win5-075209-'+variant,sends,lateReads,automatic:r.rescopeContract.overviewRefresh,
+        nativeIntervalUsed:!prior&&!!manualOrders,actualOverviewUpdate:true,protobufMocked:true,actualBackendVerified:false});
+      continue;
+    }
+    if(variant.startsWith('wake-')){
+      // Same two automatic owners, no simulated button except the manual case.
+      // Steam's real store receives a late backend change only on a fresh replay.
+      const first=await f.fn(request);
+      assert(!first.ok&&first.rescopeContract?.overviewRefresh==='complete'&&sends===1);
+      elapsed=6912;
+      if(variant==='wake-overlap'){
+        const early=await f.fn(request);
+        assert(!early.ok&&!early.mutated&&early.rescopeContract?.overviewRefresh==='coalesced');
+      }
+      if(variant==='wake-manual'){
+        backend=4;
+        assert((await f.fn({...request,manualCardRefresh:true})).ok);
+      }
+      elapsed=11000;
+      if(variant!=='wake-stopped')backend=variant==='wake-launching'?1:4;
+      if(variant==='wake-natural')notify(backend);
+      elapsed=12312;
+      if(variant!=='wake-overlap'&&!await observe()){
+        const late=await f.fn(request);
+        assert.equal(late.rescopeContract?.overviewRefresh,'complete');
+        assert.equal(late.ok,variant==='wake-spaced');
+      }
+      const lateReads=[];
+      for(const at of [13812,15312,16812,18312,19812]){elapsed=at;lateReads.push(await observe());}
+      const stable=['wake-spaced','wake-natural','wake-manual'].includes(variant);
+      assert(lateReads.every(ok=>ok===stable));
+      assert.equal(sends,['wake-overlap','wake-natural'].includes(variant)?1:2);
+      rows.push({channel:profile.channel,case:'win5-010152-'+variant,sends,lateReads,
+        actualOverviewUpdate:true,protobufMocked:true,actualBackendVerified:false});
+      continue;
+    }
     const responses=[];
     for(const at of [6312,6664,9120,9938,12069,12615,12826,13028,16376,18560,18919]){
       elapsed=at;

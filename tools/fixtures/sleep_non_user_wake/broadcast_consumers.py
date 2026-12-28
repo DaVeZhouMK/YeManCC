@@ -19,10 +19,13 @@ struct FixtureHistorySnapshot {
 static std::atomic<const FixtureHistorySnapshot*> g_gameValveObservation{nullptr};
 static std::string W2U(const std::wstring&){return {};}
 namespace ymcc::manualdebug { static void cancelPrompt() noexcept {} }
+static std::atomic<bool> g_sgStandbyFanMinimum{false};
 static void sgBluetoothWake(bool) noexcept {}
 static void sgBluetoothSuspend(ULONGLONG,ULONGLONG) noexcept {}
 namespace sleepBatteryHistory {
 static void observe(int,ULONGLONG,std::nullptr_t,ULONGLONG,ULONGLONG,ULONGLONG) noexcept {}
+static unsigned seenPercent=101;
+static void percentNotice(unsigned level) noexcept {seenPercent=level;}
 static void confirmedRepeat(ULONGLONG,ULONGLONG,ULONGLONG) noexcept {}
 static void noteReturn(ULONGLONG,ULONGLONG,ULONGLONG,ULONGLONG) noexcept {}
 static void retry(ULONGLONG,const char*,bool,ULONGLONG=0,ULONGLONG=0) noexcept {}
@@ -107,6 +110,7 @@ namespace ymcc::media::downloads {static void notify(const std::wstring&){}}
 static void sharedGameMediaPowerChanged(){}
 struct Store{std::wstring root(){return L"";}};static Store& sharedGameMediaStore(){static Store s;return s;}
 namespace ymcc::idle{static const GUID sessionDisplay={};}
+static const GUID YM_SLEEP_BATTERY_PERCENT={0xa7ad8041};
 static const GUID YM_GUID_ACDC_POWER_SOURCE={1},YM_GUID_ACTIVE_POWERSCHEME={2},YM_GUID_MONITOR_POWER_ON={3};
 static std::atomic<int> g_idleSessionDisplayState{-1},g_idleLegacyMonitorState{-1};static bool g_monitorOn=true;
 static void inputCaptureSessionDisplayPowerChanged(DWORD){}
@@ -509,6 +513,8 @@ int main(int argc,char** argv){
           !g_sleepPowerDispatch.hasPending()&&!g_sleepPowerDispatch.pendingSuspend(),
           "display notification alone creates no sleep or wake work");
    };
+   setting(YM_SLEEP_BATTERY_PERCENT,89);
+   check(sleepBatteryHistory::seenPercent==89,"percentage dispatch reached passive journal only");
    setting(YM_GUID_MONITOR_POWER_ON,0);
    setting(YM_GUID_MONITOR_POWER_ON,1);
    setting(ymcc::idle::sessionDisplay,0);
@@ -956,6 +962,11 @@ int main(int argc,char** argv){
    check(suspensionRow.value("receiptSequence",0ull)==g_sleepPowerDispatch.latestActualSuspend().sequence&&
          suspensionRow.value("suspendStageTicksMs",json::object())==expectedStages,
          "confirmed suspend attaches all five stages to its actual PBT receipt even with isolated diagnostic failure");
+   const auto tail=json{{"afterInput",nowTick},{"afterNotification",nowTick},
+                        {"afterModeRead",nowTick},{"beforePrepare",nowTick},{"afterPrepare",nowTick}};
+   check(query ? !suspensionRow.contains("bareSuspendTailV1") :
+                 suspensionRow.value("bareSuspendTailV1",json::object())==tail,
+         "bare suspend tail checkpoints use this receipt only; query confirmation excluded");
    if(!inject){
     check(fixtureFanAtSuspendJournal==1&&fixtureFanAtSleepCapture==1&&fixtureFanAtSleepLog==1,
           "confirmed Fan handoff is queued before all synchronous suspend diagnostics");
@@ -987,6 +998,8 @@ int main(int argc,char** argv){
          "button action veto preserves generic suspend lifecycle");
    check(suspendQueued==0&&!g_sgSleepIntentArmed&&!g_sgRepairEligible&&!g_sgSleepCycleActive.load()&&
          requestCount==requestsBefore,"bare suspend cannot convert a button action veto into a pause or sleep request");
+   check(g_sleepPowerDispatch.snapshot()["recentDeliveries"].back().at("bareSuspendTailV1").at("afterModeRead")==nowTick,
+         "non-sleep bare path records the same mode read boundary");
    broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMRESUMECRITICAL,0);
    check(g_powerLifecycle==PowerLifecycle::Ready&&!frozen&&requestCount==requestsBefore,
          "generic wake still reaches Ready without a sleep request");
@@ -1198,6 +1211,7 @@ int main(int argc,char** argv){
    check(g_powerLifecycle==PowerLifecycle::Ready&&!frozen,"later critical wake reaches the shared Ready owner");
   }else if(selected=="suspend-queue-original-witness"||selected=="suspend-queue-resume-clock-regressed"){
    const bool wakeAtQueue=selected=="suspend-queue-resume-clock-regressed";
+   g_sgStandbyFanMinimum.store(!wakeAtQueue);
    fixtureUseNativeQueue=true;
    const auto originalTime=nowFile;
    fixtureResumeStageHook=[&](const char* stage){
@@ -1212,6 +1226,13 @@ int main(int argc,char** argv){
    fixtureResumeStageHook=nullptr;
    const auto suspend=g_sleepPowerDispatch.latestActualSuspend();
    const auto wake=g_sleepPowerDispatch.latestResumeBoundary();
+   unsigned fanReceipts=0;
+   for(const auto& [name,info]:facts)if(name=="power-broadcast"&&info.value("code",0u)==PBT_APMSUSPEND){
+       ++fanReceipts;
+       check(info.value("standbyFanMinimum",std::string{})==(wakeAtQueue?"off":"release-only-unverified"),
+             "fan preference is not a hardware receipt");
+   }
+   check(fanReceipts==1,"one fan policy status on original suspend receipt");
    check(suspend&&visits["ordinary-queue-entry"]==1&&visits["steam-prepare"]==1,"the bare suspend entered the real queue path");
    SgWorkItem item{};
    if(wakeAtQueue){

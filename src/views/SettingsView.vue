@@ -66,7 +66,7 @@ import {
   initializeFanFeature,
   setFanDiagnosticLoggingEnabled,
 } from '@/bridge/fanFeature';
-import { clearFanDiagnosticLogs, exportFanDiagnosticLogs, fanDiagnosticLog, getRendererFanGateEvidence } from '@/bridge/fanDiagnostics';
+import { clearFanDiagnosticLogs, exportFanDiagnosticLogs, fanDiagnosticLog, getRendererFanGateEvidence, getRendererFanGateReadEvidence, getRendererFanWritesEvidence } from '@/bridge/fanDiagnostics';
 import {
   clearInputDiagnosticLogs,
   observeInputDiagnosticsUi,
@@ -107,6 +107,7 @@ async function onRadialTestingChange(enabled: boolean, accepted: () => void): Pr
   finally { radialTestingBusy.value = false; }
 }
 import SwitchControl from '@/components/SwitchControl.vue';
+import { EDIT_LARGE_STEP, EDIT_REPEAT_BASE_MS, PERFORMANCE_EDIT_REPEAT_RATE } from '@/gamepad/sliderRepeat';
 import { type ShadeKey, shadeDraft, wallpaperShade, modes, wallMode, profile, fixedMedia, customMedia, receiveFixed, updateProfile, gameImage, wallSeconds, pauseImage, previewOpen } from '@/bridge/wallpaperModes';
 const wallChoices=['Steam 壁纸','动态视频','图片壁纸'];
 const wallSpeeds=[30,15,10,0];
@@ -338,6 +339,10 @@ function createBackgroundTuning(channel: 'opacity', read: () => number, publish:
 const opacityTuning = createBackgroundTuning(
   'opacity', () => Math.round(getBackgroundOpacity() * 100), value => previewBackgroundOpacity(value / 100), '背景可见度');
 const { value: bgOpacity, busy: opacitySaving } = opacityTuning;
+const wallpaperRepeat = {
+  accelerate:true, repeatIntervalMs:EDIT_REPEAT_BASE_MS,
+  repeatRatePercent:PERFORMANCE_EDIT_REPEAT_RATE, repeatLargeStep:EDIT_LARGE_STEP,
+} as const;
 const shadeControls = [
   {key:'veil',label:'底板遮蔽'}, {key:'railShade',label:'侧栏遮蔽'}, {key:'cardShade',label:'气泡遮蔽'},
 ] as const;
@@ -738,6 +743,10 @@ watch(settingsActive, (active, _, onCleanup) => {
   if (active) onCleanup(onUiVisibilityChange((state, source) => {
     if (source !== 'initial' && !state.visible) {
       ++settingsFeedbackEpoch;
+      if (settingsSection.value === 'diagnostics') {
+        retireDetailLogRead();
+        invalidateDetailLogSnapshot();
+      }
       closeMaintenance(false);
       cancelBackgroundTuning();
       retireMsiShieldPresentation();
@@ -888,54 +897,232 @@ const inputLogStatus = ref('');
 // 默认档（常开、无 UI）：仅错误与关键事件；详细档：全量诊断明细。
 const detailLoggingEnabled = ref(false);
 // Retain the last known value internally, but never invert it after a lost
-// write reply until a new read confirms both halves of the runtime gate.
+// write reply or a split read until a new read confirms both runtime gates.
 const detailLogNeedsReadback = ref(false);
+// An initial false or a previous publication is not a gate observation.
+// Keep this separate from the stricter two-domain recovery after a write.
+const detailLogSnapshotPending = ref(true);
+const detailLogPendingRead = ref(0);
+function detailLogUnconfirmed(): boolean {
+  return detailLogSnapshotPending.value || detailLogNeedsReadback.value;
+}
 const detailLogRefreshing = ref(false);
 const detailLogBusy = ref(false);
 const detailMaintenanceBusy = ref(false);
 // Export feedback belongs below the diagnostic card's buttons, not in a popup.
 const detailLogStatus = ref('');
+// Keep read-only refresh feedback separate from export and write outcomes.
+const detailLogManualNotice = ref('');
+// An unrelated page warning can arrive while a write is in flight. Keep
+// the prior action's history on the card without claiming a current value.
+const detailLogWriteHistory = ref('');
+function detailLogCardStatus(): string {
+  const notice = detailLogUnconfirmed() ? detailLogManualNotice.value : '';
+  return [notice, detailLogWriteHistory.value, detailLogStatus.value].filter(Boolean).join(' ');
+}
 let detailLogReadRevision = 0;
+// Pending, busy and retired reads don't replace the last adopted value.
+// Keep its revision separate from the most recent read attempt.
+let detailLogAdoptedReadRevision = 0;
 const detailLogUnknown = '日志设置未能确认保存：当前状态未知，请点击“高频日志 · 待确认”刷新。';
+const detailLogPermitLost = '日志设置失败：电源状态尚未确认，未更改高频日志。已请求同步，待确认时点击仅刷新状态。';
+const detailLogDeniedRefreshed = '已刷新高频日志状态，之前的操作未执行。';
+const detailLogDeniedPending = '之前的操作未执行。高频日志状态待确认，点击仅刷新状态。';
 const detailLogStillUnknown = '仍无法确认高频日志状态，未再次写入。请稍后点击刷新，或直接导出日志。';
 const detailLogRuntimeOnly = '日志设置未能确认保存：已读回本次运行的开关状态，重启后请检查。';
+const detailLogRefreshed = '已读回本次运行的高频日志状态，重启后的状态以实际设置为准。';
+// Only update warnings still owned by this operation.
+let detailGateNotice: { initial?: string; pending: string; refreshed: string } | undefined;
+function showAppliedGateNotice(initial: string, history: string): void {
+  if (errMsg.value) {
+    detailLogWriteHistory.value = history;
+    return;
+  }
+  detailGateNotice = {
+    initial,
+    pending: '当前高频日志状态待确认，点击仅刷新状态。' + history,
+    refreshed: '已刷新当前高频日志状态。' + history,
+  };
+  errMsg.value = initial;
+}
+function invalidateDetailLogSnapshot(): void {
+  detailLogSnapshotPending.value = true;
+  // Retire only our own readback notices, never another setting's warning.
+  if (errMsg.value === detailLogRuntimeOnly) errMsg.value = detailLogUnknown;
+  else if (errMsg.value === detailLogRefreshed) errMsg.value = detailLogStillUnknown;
+  else if (errMsg.value === detailLogDeniedRefreshed) errMsg.value = detailLogDeniedPending;
+  else if (detailGateNotice && (errMsg.value === detailGateNotice.initial ||
+           errMsg.value === detailGateNotice.refreshed))
+    errMsg.value = detailGateNotice.pending;
+}
+type DetailReadResult = 'retired-timeout' | 'retired-error' | 'manual-ready-retired' | 'manual-ready-pending' | 'manual-ready-deadline' | 'manual-ready-mismatch' |
+  'not-observed' | 'pending' | 'no-permit' | 'blocked-rejected-proof' | 'retired' | 'invalid' |
+  'conflict' | 'pair-incomplete' | 'gate-busy' | 'timeout' | 'error' | 'on' | 'off';
+let lastDetailRead: { outcome: DetailReadResult; manualRefreshV1?: true } = { outcome: 'not-observed' };
+// Retire only renderer ownership. The pending IPC still settles normally.
+function retireDetailLogRead(): number {
+  ++detailLogReadRevision;
+  detailLogManualNotice.value = '';
+  if (rendererGateRecheckV1?.readback === 'pending') rendererGateRecheckV1.readback = 'retired';
+  detailLogPendingRead.value = 0;
+  detailLogRefreshing.value = false;
+  if (lastDetailRead.outcome === 'pending' || lastDetailRead.outcome === 'manual-ready-pending')
+    lastDetailRead = { ...lastDetailRead,
+      outcome: lastDetailRead.outcome === 'manual-ready-pending' ? 'manual-ready-retired' : 'retired' };
+  return detailLogReadRevision;
+}
+// Track the source of the displayed value, not just the last read. A
+// subsequent write can legitimately change the display without another read.
+let detailLogDisplayOrigin: 'read-single' | 'read-pair' | 'write-confirmed' | 'write-opposite' | 'runtime-only' | 'unconfirmed' = 'unconfirmed';
+let detailLogDisplayWrite: { direction: 'enable' | 'disable'; invocation: number; initialInvocation: number; appliedOrdinalV1?: number } | undefined;
+// Last recheck trigger in this view, not a current display or Native write ID.
+let rendererGateRecheckV1: { direction: 'enable' | 'disable'; reason: 'split' | 'read-opposes-reply';
+  reply: 'confirmed' | 'opposite' | 'runtime-only';
+  readback: DetailReadResult | 'skipped' } | undefined;
+function detailGateReadEvidence() {
+  return {
+    lastRead: lastDetailRead.outcome,
+    // The last read attempt can outlive a later write. This marks only its origin.
+    ...(lastDetailRead.manualRefreshV1 ? { manualRefreshV1: true } : {}),
+    display: detailLogUnconfirmed() ? 'unconfirmed' : detailLoggingEnabled.value ? 'on' : 'off',
+    needsPair: detailLogNeedsReadback.value,
+    rendererGateDisplayV1: detailLogUnconfirmed() ? 'unconfirmed' : detailLogDisplayOrigin,
+    ...(!detailLogUnconfirmed() && detailLogDisplayWrite && detailLogDisplayWrite.invocation < Number.MAX_SAFE_INTEGER
+      ? { rendererGateDisplayWriteV1: { direction: detailLogDisplayWrite.direction,
+          invocation: detailLogDisplayWrite.invocation, initialInvocation: detailLogDisplayWrite.initialInvocation },
+          ...(detailLogDisplayWrite.appliedOrdinalV1 !== undefined
+            ? { rendererGateAppliedOrdinalV1: detailLogDisplayWrite.appliedOrdinalV1 } : {}) } : {}),
+  };
+}
+// Keep only a rejected proof identity, never the requested switch direction.
+let detailRejectedPublication: string | undefined;
 function detailLoggingVisible(): boolean {
   return settingsActive.value && settingsSection.value === 'diagnostics' && isUiVisible();
 }
-async function loadDetailLogging(requireBoth = false): Promise<'on' | 'off' | 'skipped' | 'timeout' | 'unconfirmed'> {
+async function loadDetailLogging(requireBoth = false, manual?: { revision: number },
+                                 recheck?: typeof rendererGateRecheckV1): Promise<'on' | 'off' | 'skipped' | 'timeout' | 'unconfirmed'> {
   const permit = captureSharedPowerPublicationPermit();
-  if (!permit || !detailLoggingVisible() || detailMaintenanceBusy.value) return 'skipped';
-  const revision = ++detailLogReadRevision;
+  if (!detailLoggingVisible() || detailMaintenanceBusy.value) return 'skipped';
+  const revision = retireDetailLogRead();
+  // Claim the manual refresh before posting: a synchronous lifecycle
+  // notification during invoke can already have started a successor read.
+  if (manual) {
+    manual.revision = revision;
+    detailLogRefreshing.value = true;
+  }
+  invalidateDetailLogSnapshot();
+  const origin = manual ? { manualRefreshV1: true as const } : {};
+  if (!permit) {
+    lastDetailRead = { ...origin, outcome: 'no-permit' };
+    return 'skipped';
+  }
+  // A maintenance or page refresh is not a new power confirmation.
+  if (detailRejectedPublication) {
+    if (detailRejectedPublication === sharedPowerPublicationKey(getSharedPowerLifecycle())) {
+      lastDetailRead = { ...origin, outcome: 'blocked-rejected-proof' };
+      return 'unconfirmed';
+    }
+    detailRejectedPublication = undefined;
+  }
+  // A superseded completion can update only its own detached observation.
+  const observation: typeof lastDetailRead = { ...origin, outcome: 'pending' };
+  lastDetailRead = observation;
+  if (recheck) recheck.readback = 'pending';
+  detailLogPendingRead.value = revision;
   const epoch = settingsFeedbackEpoch;
+  const ownsRead = () => revision === detailLogReadRevision && epoch === settingsFeedbackEpoch &&
+    permit.current() && detailLoggingVisible() && !detailMaintenanceBusy.value;
   try {
     const reply = await invoke<{ virtual?: boolean; gyro?: boolean; ok?: boolean; reason?: unknown }>(
       'logs.domainGetEnabled', {}, { timeoutMs: 2000 });
-    if (revision === detailLogReadRevision && epoch === settingsFeedbackEpoch && permit.current() &&
-        detailLoggingVisible() && !detailMaintenanceBusy.value && (reply?.ok === undefined || reply.ok === true) &&
-        typeof reply?.virtual === 'boolean' && reply.reason === undefined &&
-        ((!requireBoth && !detailLogNeedsReadback.value && reply.gyro === undefined) || reply.gyro === reply.virtual)) {
-      detailLoggingEnabled.value = reply.virtual;
-      if (detailLogNeedsReadback.value && (errMsg.value === detailLogUnknown || errMsg.value === detailLogStillUnknown))
-        errMsg.value = detailLogRuntimeOnly;
-      detailLogNeedsReadback.value = false;
-      adoptUnifiedDiagnosticGate(reply.virtual);
-      return reply.virtual ? 'on' : 'off';
+    if (!ownsRead()) {
+      observation.outcome = 'retired';
+      return 'unconfirmed';
     }
+    // A write-only receipt is not a gate snapshot, even with matching bits.
+    // In particular it must not clear a two-domain readback or enable Fan.
+    if (reply && typeof reply === 'object' &&
+        ['enabled', 'path', 'gateRetirementV1', 'settingsLockTimeoutV1', 'appliedOrdinalV1', 'runtimeApplied', 'gateRefusalV1', 'gateAdmissionV1', 'hostFlagIssueV1'].some(key => key in reply)) {
+      observation.outcome = 'invalid';
+      return 'unconfirmed';
+    }
+    if (reply?.ok === false && reply.reason === 'gate-busy' &&
+        Object.keys(reply).length === 2) {
+      observation.outcome = 'gate-busy';
+      return 'unconfirmed';
+    }
+    // A rejected read cannot establish a split, even if it includes
+    // opposite bits. Do not create or clear a prior pair requirement here.
+    if (!reply || (reply.ok !== undefined && reply.ok !== true) || reply.reason !== undefined ||
+        typeof reply.virtual !== 'boolean') {
+      observation.outcome = 'invalid';
+      return 'unconfirmed';
+    }
+    if ((!requireBoth && !detailLogNeedsReadback.value && reply.gyro === undefined) || reply.gyro === reply.virtual) {
+      detailLogDisplayWrite = undefined;
+      detailLogDisplayOrigin = reply.gyro === undefined ? 'read-single' : 'read-pair';
+      detailLogAdoptedReadRevision = revision;
+      detailLoggingEnabled.value = reply.virtual;
+      // The next click now toggles the gate. Never leave a refresh-only
+      // instruction beside a confirmed switch, or claim a write succeeded.
+      if (errMsg.value === detailLogPermitLost || errMsg.value === detailLogDeniedPending)
+        errMsg.value = detailLogDeniedRefreshed;
+      else if (detailGateNotice && errMsg.value === detailGateNotice.pending)
+        errMsg.value = detailGateNotice.refreshed;
+      else if (detailLogUnconfirmed() && errMsg.value === detailLogUnknown)
+        errMsg.value = detailLogRuntimeOnly;
+      else if (detailLogUnconfirmed() && errMsg.value === detailLogStillUnknown)
+        errMsg.value = detailLogRefreshed;
+      detailLogNeedsReadback.value = false;
+      detailLogSnapshotPending.value = false;
+      adoptUnifiedDiagnosticGate(reply.virtual);
+      observation.outcome = reply.virtual ? 'on' : 'off';
+      return observation.outcome;
+    }
+    if (detailLogNeedsReadback.value && reply.gyro === undefined) {
+      observation.outcome = 'pair-incomplete';
+      return 'unconfirmed';
+    }
+    observation.outcome = typeof reply.gyro === 'boolean' ? 'conflict' : 'invalid';
+    // Once this live read has seen a split, a legacy single-bit response
+    // cannot show that the two gates converged, even on a newer publication.
+    if (observation.outcome === 'conflict') detailLogNeedsReadback.value = true;
     return 'unconfirmed';
   } catch (error) {
-    // Keep the last confirmed setting until the next read.
-    return error instanceof IpcTimeoutError ? 'timeout' : 'unconfirmed';
+    // A late rejection must pass the same ownership check as a reply.
+    // Keep the transport category, without attributing it to the current view.
+    if (!ownsRead()) {
+      observation.outcome = error instanceof IpcTimeoutError ? 'retired-timeout' : 'retired-error';
+      return 'unconfirmed';
+    }
+    observation.outcome = error instanceof IpcTimeoutError ? 'timeout' : 'error';
+    return observation.outcome === 'timeout' ? 'timeout' : 'unconfirmed';
+  } finally {
+    // Only this invocation can settle its recheck. Later passive/manual
+    // reads own the display, never the historical result of this read.
+    if (recheck && revision === detailLogReadRevision) recheck.readback = observation.outcome;
+    if (detailLogPendingRead.value === revision) detailLogPendingRead.value = 0;
   }
 }
 watch([settingsActive, settingsSection], ([active, section], _, onCleanup) => {
+  retireDetailLogRead();
+  detailLogWriteHistory.value = '';
+  invalidateDetailLogSnapshot();
   if (!active || section !== 'diagnostics') return;
-  let observed: string | undefined;
+  let observed: string | null | undefined = null;
   const refresh = () => {
     const permit = captureSharedPowerPublicationPermit();
     const publication = permit ? `${permit.operationKey}:${permit.wire.powerPublicationRevision}` : undefined;
     if (publication === observed) return;
     observed = publication;
-    if (permit) void loadDetailLogging();
+    if (permit && detailLoggingVisible() && !detailMaintenanceBusy.value) {
+      void loadDetailLogging();
+    } else {
+      retireDetailLogRead();
+      invalidateDetailLogSnapshot();
+      if (!permit && detailLoggingVisible() && !detailMaintenanceBusy.value)
+        lastDetailRead = { outcome: 'no-permit' };
+    }
   };
   onCleanup(onSharedPowerLifecycle(refresh, {
     observePublicationRevision: true, observeNotificationSequence: true, observeSuspendSerial: true,
@@ -946,26 +1133,74 @@ watch([settingsActive, settingsSection], ([active, section], _, onCleanup) => {
   requestSharedPowerLifecycleReconcile('diagnostic-log-entry');
 }, { flush: 'sync' });
 watch(detailMaintenanceBusy, busy => {
-  ++detailLogReadRevision;
+  retireDetailLogRead();
+  invalidateDetailLogSnapshot();
   if (!busy) void loadDetailLogging();
 }, { flush: 'sync' });
 async function refreshUnconfirmedDetailLog(): Promise<void> {
   if (detailLogRefreshing.value || detailLogBusy.value || detailMaintenanceBusy.value || !detailLoggingVisible()) return;
   const epoch = settingsFeedbackEpoch;
+  if (detailLogPendingRead.value && detailLogPendingRead.value === detailLogReadRevision) return;
   const priorError = errMsg.value;
-  detailLogRefreshing.value = true;
+  const manual = { revision: -1 };
   try {
-    const result = await loadDetailLogging(true);
-    if (epoch !== settingsFeedbackEpoch || !detailLoggingVisible() || detailMaintenanceBusy.value || detailLogBusy.value) return;
-    if (result === 'skipped') requestSharedPowerLifecycleReconcile('diagnostic-log-manual-read');
-    if (detailLogNeedsReadback.value && errMsg.value === priorError)
-      errMsg.value = detailLogStillUnknown;
+    // A gate read may finish before power.lifecycle. Do not expose a writable
+    // switch on the rejected proof while that read is pending or times out.
+    if (detailRejectedPublication && detailRejectedPublication === sharedPowerPublicationKey(getSharedPowerLifecycle())) {
+      manual.revision = retireDetailLogRead();
+      detailLogRefreshing.value = true;
+      // This wait precedes logs.domainGetEnabled. A later subscriber read
+      // owns its own observation; never replace it on late completion.
+      const wait: typeof lastDetailRead = { outcome: 'manual-ready-pending', manualRefreshV1: true };
+      lastDetailRead = wait;
+      const ready = await confirmDetailLogPublication();
+      // A write retires the read revision before invoking Native. An export
+      // shares the busy flag but only snapshots the read; it must not cancel it.
+      if (manual.revision !== detailLogReadRevision || epoch !== settingsFeedbackEpoch ||
+          !detailLoggingVisible() || detailMaintenanceBusy.value) {
+        wait.outcome = 'manual-ready-retired';
+        return;
+      }
+      if (!ready || ready === 'deadline' || !ready.current()) {
+        wait.outcome = ready === 'deadline' ? 'manual-ready-deadline' : 'manual-ready-mismatch';
+        detailLogManualNotice.value = ready === 'deadline'
+          ? '等待电源就绪超时，本次刷新未更改开关。请稍后再刷新。'
+          : '电源许可未确认，本次刷新未更改开关。请稍后再刷新。';
+        return;
+      }
+      // A fresh authoritative Ready can also revalidate an unchanged stamp
+      // after a transient Native failure. This manual action never writes.
+      detailRejectedPublication = undefined;
+    }
+    const result = await loadDetailLogging(detailLogNeedsReadback.value, manual);
+    if (manual.revision !== detailLogReadRevision) return;
+    if (epoch !== settingsFeedbackEpoch || !detailLoggingVisible() || detailMaintenanceBusy.value) return;
+    if (result === 'skipped') requestSharedPowerLifecycleReconcile(
+      detailRejectedPublication ? 'diagnostic-log-retry-retired' : 'diagnostic-log-manual-read');
+    if (manual.revision === detailLogReadRevision && detailLogUnconfirmed()) {
+      const outcome = lastDetailRead.outcome;
+      detailLogManualNotice.value = outcome === 'timeout' ? '读取高频日志开关超时，请稍后再刷新。'
+        : outcome === 'retired-timeout' || outcome === 'retired-error' || outcome === 'retired'
+          ? '本次高频日志读取已失效，请重新刷新状态。'
+        : outcome === 'gate-busy' ? '高频日志开关正忙，请稍后再刷新。'
+        : outcome === 'pair-incomplete' ? '缺少陀螺仪日志开关状态，请再次刷新或导出日志。'
+        : outcome === 'conflict' ? '两项日志开关状态不一致，请刷新或导出日志。'
+        : outcome === 'no-permit' ? '正在同步电源状态，请稍后再刷新。'
+        : '未能读回高频日志开关状态，请刷新或导出日志。';
+    }
+    if (manual.revision === detailLogReadRevision && detailLogUnconfirmed() && errMsg.value === priorError) {
+      if (!priorError || priorError === detailLogUnknown) errMsg.value = detailLogStillUnknown;
+      else if (priorError === detailLogPermitLost) errMsg.value = detailLogDeniedPending;
+    }
   } finally {
-    detailLogRefreshing.value = false;
+    if (manual.revision === detailLogReadRevision) {
+      if (lastDetailRead.outcome === 'manual-ready-pending') lastDetailRead = { ...lastDetailRead, outcome: 'manual-ready-retired' };
+      detailLogRefreshing.value = false;
+    }
   }
 }
 function onDetailLoggingClick(event: MouseEvent): void {
-  if (detailLogNeedsReadback.value) {
+  if (detailLogUnconfirmed()) {
     void refreshUnconfirmedDetailLog();
     return;
   }
@@ -976,35 +1211,78 @@ function onDetailLoggingClick(event: MouseEvent): void {
 async function toggleDetailLogging(next: boolean, accepted: () => void): Promise<void> {
   if (detailLogBusy.value || detailMaintenanceBusy.value) return;
   detailLogBusy.value = true;
+  detailGateNotice = undefined;
+  detailLogWriteHistory.value = '';
   errMsg.value = '';
   const epoch = settingsFeedbackEpoch;
-  ++detailLogReadRevision;
+  let writeReadRevision = retireDetailLogRead();
   try {
     let permit = captureSharedPowerPublicationPermit();
-    const expired = '未能确认电源状态，未更改高频日志，请稍后或唤醒后重试';
     if (!permit?.current()) {
+      // A missed power notification can leave a previously confirmed
+      // display visible. Invalidate it before synchronous reconcile fanout.
+      detailLogSnapshotPending.value = true;
+      errMsg.value = detailLogPermitLost;
       observeDetailGateStage(next, 'noPermit');
       requestSharedPowerLifecycleReconcile('diagnostic-log-no-permit');
-      throw new Error('电源状态尚未确认，已请求同步，请稍后或唤醒后重试');
+      return;
     }
-    type GateReply = { ok?: boolean; virtual?: boolean; gyro?: boolean; runtimeApplied?: boolean; reason?: string };
+    type GateReply = { ok?: boolean; virtual?: boolean; gyro?: boolean; runtimeApplied?: boolean; appliedOrdinalV1?: number;
+      reason?: string; hostFlagIssueV1?: unknown; gateRefusalV1?: unknown; gateAdmissionV1?: unknown;
+      settingsLockTimeoutV1?: unknown; gateRetirementV1?: unknown };
+    function saveWarning(reply: GateReply): string {
+      return (reply.settingsLockTimeoutV1 === true ? '等待配置锁超时，' : '') +
+        '未能确认保存，重启后请检查开关。';
+    }
+    function hostWarning(issue: unknown): string {
+      const host = issue === 'fan' ? '风扇宿主' : issue === 'input' ? '输入宿主' :
+        issue === 'both' ? '风扇宿主和输入宿主' : '';
+      return host ? host + '的日志标记同步失败，' +
+        (next ? '可能缺少该部分日志。' : '可能继续记录该部分日志。') : '';
+    }
+    // Keep the first invocation even when the retry itself times out.
+    let initialInvocation = 0;
     const unknownReply = async (invocation: number, cause: Parameters<typeof observeDetailGateRecovery>[1] = 'invalid-reply'): Promise<null> => {
-      ++detailLogReadRevision;
+      // Reopening diagnostics may already have posted (or adopted) a
+      // passive read before this write became uncertain. Retire that read,
+      // but don't leave the newly visible switch waiting for another click.
+      const reentered = epoch !== settingsFeedbackEpoch && writeReadRevision !== detailLogReadRevision;
+      retireDetailLogRead();
       detailLogNeedsReadback.value = true;
       observeDetailGateStage(next, 'replyUnknown');
-      const finish = observeDetailGateRecovery(next, cause, invocation);
+      const finish = observeDetailGateRecovery(next, cause, invocation, initialInvocation);
       // Retiring the local wait does not cancel Native. Never replay this write.
       // A fresh read can update only the runtime display, not confirm persistence.
       const readback = epoch === settingsFeedbackEpoch && detailLoggingVisible() && !detailMaintenanceBusy.value
         ? await loadDetailLogging(true) : 'skipped';
       finish(readback);
-      if (epoch === settingsFeedbackEpoch)
-        errMsg.value = detailLogNeedsReadback.value ? detailLogUnknown : detailLogRuntimeOnly;
+      // The successor owns its own read. Do not bind the new display to
+      // the retired action, replay the setter, or report its success.
+      if (reentered && detailLoggingVisible() && !detailMaintenanceBusy.value)
+        void loadDetailLogging(true);
+      // A successor may have resolved the two-domain requirement, then
+      // started another read. Only the current display can claim a result.
+      if (epoch === settingsFeedbackEpoch) {
+        if (errMsg.value) detailLogWriteHistory.value = '上次高频日志操作未能确认保存，重启后请检查开关。';
+        else errMsg.value = detailLogUnconfirmed() ? detailLogUnknown : detailLogRuntimeOnly;
+      }
       return null;
+    };
+    const retirementCauses: Record<string, string> = {
+      'missing-binding': '缺少许可绑定', 'snapshot-unavailable': '未取得电源快照',
+      'scope-changed': '电源范围已变化', 'publication-changed': '许可版本已变化', revoked: '许可已撤销',
+    };
+    const causes: Record<string, string> = {
+      'snapshot-unavailable': '未取得电源状态', generation: '电源代际已变化',
+      'suspend-serial': '挂起序号已变化', notification: '电源通知已更新',
+      publication: '许可版本已更新', registration: '未能登记电源状态监听',
+      'recheck-unavailable': '复核时未取得电源状态', 'recheck-scope': '复核时电源范围变化',
+      'recheck-publication': '复核时许可版本变化', 'final-check': '最终检查时许可已失效',
     };
     let invocation = 0;
     const write = async (grant: NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>) => {
       invocation = observeDetailGateStage(next, 'invoked');
+      initialInvocation ||= invocation;
       let reply: GateReply;
       try {
         reply = await invoke<GateReply>('logs.domainSetEnabled', {
@@ -1014,11 +1292,52 @@ async function toggleDetailLogging(next: boolean, accepted: () => void): Promise
         return unknownReply(invocation, error instanceof IpcTimeoutError ? 'timeout' :
           error instanceof IpcPostError ? 'post-failed' : error instanceof IpcRemoteError ? 'native-error' : 'invoke-error');
       }
+      // Fan and Domain share a gate but not a reply contract. Never adopt
+      // a cross-shaped receipt as a saved or runtime-only domain change.
+      if (reply && typeof reply === 'object' && ('enabled' in reply || 'path' in reply))
+        return unknownReply(invocation);
+      if (reply?.settingsLockTimeoutV1 !== undefined &&
+          (reply.settingsLockTimeoutV1 !== true || reply.ok !== false ||
+           reply.reason !== 'settings-save-unconfirmed' || reply.runtimeApplied !== true))
+        return unknownReply(invocation);
+      const stage = reply?.gateRefusalV1;
+      if (reply?.gateRetirementV1 !== undefined && (stage !== 'retired-before-write' ||
+          typeof reply.gateRetirementV1 !== 'string' ||
+          !Object.prototype.hasOwnProperty.call(retirementCauses, reply.gateRetirementV1)))
+        return unknownReply(invocation);
+      // An applied ordinal cannot be a pre-write refusal, even if a stale
+      // publication would otherwise allow one retry.
+      if (reply?.appliedOrdinalV1 !== undefined &&
+          (!Number.isSafeInteger(reply.appliedOrdinalV1) || reply.appliedOrdinalV1 <= 0 ||
+           reply.virtual !== next || reply.gyro !== next ||
+           (reply.ok !== true && reply.reason !== 'settings-save-unconfirmed')))
+        return unknownReply(invocation);
+      if (reply?.gateAdmissionV1 !== undefined && (stage !== 'admission-rejected' ||
+          typeof reply.gateAdmissionV1 !== 'string' || !Object.prototype.hasOwnProperty.call(causes, reply.gateAdmissionV1)))
+        return unknownReply(invocation);
+      if (stage !== undefined && (reply.ok !== false || reply.reason !== 'power-transition' ||
+          (stage !== 'exiting' && stage !== 'missing-proof' && stage !== 'admission-rejected' && stage !== 'retired-before-write')))
+        return unknownReply(invocation);
+      // A flag issue is emitted only after the runtime change. Never treat
+      // a contradictory refusal as authorization for a second write.
+      if (reply?.hostFlagIssueV1 !== undefined &&
+          (!hostWarning(reply.hostFlagIssueV1) || reply.virtual !== next || reply.gyro !== next))
+        return unknownReply(invocation);
       if (reply?.ok === false) {
-        if (reply.reason === 'power-transition' &&
-            (reply.runtimeApplied !== undefined || reply.virtual !== undefined || reply.gyro !== undefined))
-          return unknownReply(invocation);
-        observeDetailGateStage(next, reply.reason === 'power-transition' ? 'powerRejected' : 'otherRejected');
+        // A negative reply can arrive after the runtime gate changed. Only a
+        // complete runtime-only receipt or a plain refusal is unambiguous.
+        const runtimeOnly = reply.reason === 'settings-save-unconfirmed';
+        // Only exact pre-write receipts can authorize a retry. Even an
+        // otherwise recognized refusal may carry an unfamiliar apply result.
+        // Keep legacy ok/reason and the two validated admission fields.
+        const plainRefusal = (reply.reason === 'power-transition' || reply.reason === 'unknown-domain' ||
+          reply.reason === 'enabled-boolean-required') &&
+          Object.keys(reply).every(key => key === 'ok' || key === 'reason' ||
+            key === 'gateRefusalV1' || key === 'gateAdmissionV1' || key === 'gateRetirementV1');
+        if (runtimeOnly
+          ? reply.runtimeApplied !== true || reply.virtual !== next || reply.gyro !== next
+          : !plainRefusal) return unknownReply(invocation);
+        observeDetailGateStage(next, reply.reason === 'power-transition' ? 'powerRejected' : 'otherRejected', runtimeOnly);
       } else if (reply?.ok === true && typeof reply.virtual === 'boolean' &&
                  (reply.gyro === undefined || reply.gyro === reply.virtual) &&
                  reply.reason === undefined && (reply.runtimeApplied === undefined || reply.runtimeApplied === true)) {
@@ -1026,61 +1345,187 @@ async function toggleDetailLogging(next: boolean, accepted: () => void): Promise
       } else return unknownReply(invocation);
       return reply;
     };
+    let confirmationFailure: 'confirmation-deadline' | 'confirmation-mismatch' | undefined;
+    let confirmedRefusal: 'revision-not-newer' | 'rejected-again' | undefined;
     let r = await write(permit);
     if (!r) return;
     // Native returns this explicit refusal only BEFORE any setting is changed.
     // Never replay a timeout, an ambiguous reply or an action across a power edge.
     if (r.ok === false && r.reason === 'power-transition') {
-      const record = observeDetailGatePower(next, invocation);
+      const record = observeDetailGatePower(next, invocation, r.gateRefusalV1, r.gateAdmissionV1, r.gateRetirementV1);
       const original = permit;
-      if (epoch !== settingsFeedbackEpoch) record('inactive');
+      if (r.gateRefusalV1 === 'exiting' || r.gateRefusalV1 === 'missing-proof') record(r.gateRefusalV1);
+      else if (epoch !== settingsFeedbackEpoch) record('inactive');
       else if (captureSharedPowerPublicationPermit()?.operationKey !== original.operationKey) record('scope-unavailable');
       else if (!detailLoggingVisible() || detailMaintenanceBusy.value) record('inactive');
       else {
         const refreshed = await confirmDetailLogPublication();
-        if (!refreshed) record('unconfirmed');
+        if (!refreshed || refreshed === 'deadline') {
+          confirmationFailure = refreshed === 'deadline' ? 'confirmation-deadline' : 'confirmation-mismatch';
+          record(confirmationFailure);
+        }
         else if (refreshed.operationKey !== original.operationKey) record('scope-changed');
-        else if (!(refreshed.wire.powerPublicationRevision > original.wire.powerPublicationRevision)) record('revision-not-newer');
+        else if (!(refreshed.wire.powerPublicationRevision > original.wire.powerPublicationRevision)) {
+          confirmedRefusal = 'revision-not-newer';
+          record(confirmedRefusal);
+        }
         else if (epoch !== settingsFeedbackEpoch || !detailLoggingVisible() || detailMaintenanceBusy.value) record('inactive');
         else if (!refreshed.current()) record('revoked');
         else {
           permit = refreshed;
-          ++detailLogReadRevision;
+          writeReadRevision = retireDetailLogRead();
           observeDetailGateStage(next, 'retried');
           record('retried');
           r = await write(permit);
           if (!r) return;
-          if (r.ok === false && r.reason === 'power-transition') record('rejected-again');
+          if (r.ok === false && r.reason === 'power-transition') {
+            confirmedRefusal = 'rejected-again';
+            record(confirmedRefusal, invocation, r.gateRefusalV1, r.gateAdmissionV1, r.gateRetirementV1);
+          }
         }
       }
     }
-    if (r?.reason === 'power-transition') throw new Error(expired);
+    if (r?.reason === 'power-transition') {
+      // Feedback belongs to the original view, but a rejected proof can
+      // remain cached across settings re-entry and passive gate reads.
+      // Legacy refusals provide no stage. Quarantine the same stamp only
+      // after Ready returned it unchanged or the permitted retry was refused.
+      // A failed confirmation alone cannot invalidate a successor read.
+      const staleProof = (confirmedRefusal !== undefined && r.gateRefusalV1 === undefined) ||
+        r.gateRefusalV1 === 'retired-before-write' ||
+        (typeof r.gateAdmissionV1 === 'string' && ['generation', 'suspend-serial', 'notification',
+          'publication', 'recheck-scope', 'recheck-publication', 'final-check'].includes(r.gateAdmissionV1));
+      if (staleProof && permit.current()) {
+        // A gate read confirms runtime bits, not power admission. Retire even
+        // a later read on this same stamp, never one on a newer publication.
+        detailRejectedPublication = sharedPowerPublicationKey(getSharedPowerLifecycle());
+        retireDetailLogRead();
+        detailLogSnapshotPending.value = true;
+      }
+      if (epoch !== settingsFeedbackEpoch) return;
+      if (writeReadRevision === detailLogReadRevision && (confirmationFailure || !permit.current()))
+        detailLogSnapshotPending.value = true;
+      const retired = r.gateRefusalV1 === 'retired-before-write';
+      const code = retired ? r.gateRetirementV1 : r.gateAdmissionV1;
+      const labels = retired ? retirementCauses : causes;
+      const detail = typeof code === 'string' && Object.prototype.hasOwnProperty.call(labels, code) ? '（' + labels[code] + '）' : '';
+      // Legacy replies identify a power refusal but not the point of rejection.
+      const cause = r.gateRefusalV1 === 'exiting' ? '程序正在退出'
+        : r.gateRefusalV1 === 'missing-proof' ? '请求缺少电源状态凭据'
+        : retired ? '写入前电源许可已失效' + detail
+        : r.gateRefusalV1 === 'admission-rejected' ? '电源许可校验未通过' + detail
+        : '高频日志操作因电源状态被拒绝（回执未说明阶段）';
+      if (confirmationFailure) {
+        // A later read refreshes the switch, not the earlier Ready decision.
+        const reason = confirmationFailure === 'confirmation-deadline'
+          ? '未在等待时间内确认电源就绪' : '电源许可与当前状态不一致';
+        const history = '上次操作：' + (r.gateRefusalV1 ? cause + '；' : '') + reason + '，未重试，未更改高频日志开关。';
+        if (errMsg.value) detailLogWriteHistory.value = history;
+        else {
+          detailGateNotice = {
+            pending: history + '点击“高频日志 · 待确认”仅刷新状态。',
+            refreshed: '已刷新高频日志状态。' + history,
+          };
+          errMsg.value = detailLogUnconfirmed() ? detailGateNotice.pending : detailGateNotice.refreshed;
+        }
+        return;
+      }
+      const refusal = cause + (confirmedRefusal === 'rejected-again' ? '，重试后仍被拒绝' : '，未重试') + '。本次操作未更改开关。';
+      if (errMsg.value) {
+        detailLogWriteHistory.value = '上次操作：' + refusal;
+        return;
+      }
+      if (r.gateRefusalV1 === 'exiting') throw new Error(refusal);
+      if (r.gateRefusalV1 === 'missing-proof') throw new Error(refusal + '请重新打开设置后重试。');
+      if (!detailLogUnconfirmed()) throw new Error(refusal + '请稍后重试。');
+      detailGateNotice = {
+        pending: '日志设置失败：' + refusal + '当前状态待确认，点击仅刷新状态。',
+        refreshed: '已刷新高频日志开关状态。上次操作：' + refusal,
+      };
+      errMsg.value = detailGateNotice.pending;
+      return;
+    }
+    // A passive read can see a split or a unified state opposite to the
+    // delayed write receipt. Neither IPC completion establishes Native order.
+    // Only compare a confirmed read made since this particular write attempt.
+    const conflictingRead = detailLogAdoptedReadRevision > writeReadRevision &&
+      detailLoggingEnabled.value !== r.virtual;
+    if ((detailLogNeedsReadback.value || conflictingRead) && (r.ok === true || r.runtimeApplied === true) &&
+        epoch === settingsFeedbackEpoch && permit.current() && detailLoggingVisible() && !detailMaintenanceBusy.value) {
+      rendererGateRecheckV1 = { direction: next ? 'enable' : 'disable',
+        reason: conflictingRead ? 'read-opposes-reply' : 'split',
+        reply: r.ok !== true ? 'runtime-only' : r.virtual === next ? 'confirmed' : 'opposite', readback: 'skipped' };
+      detailLogNeedsReadback.value = true;
+      const save = r.ok === true ? '' : saveWarning(r);
+      const conflict = conflictingRead ? '高频日志读取结果与写入回执不一致' : '操作期间两项日志开关状态不一致';
+      const history = '上次操作：' + conflict + '。' + save + hostWarning(r.hostFlagIssueV1);
+      if (errMsg.value) detailLogWriteHistory.value = history;
+      else {
+        detailGateNotice = {
+          pending: '高频日志状态待确认，点击仅刷新状态。' + history,
+          refreshed: '已刷新当前高频日志状态。' + history,
+        };
+        errMsg.value = detailGateNotice.pending;
+      }
+      void loadDetailLogging(true, undefined, rendererGateRecheckV1);
+      return;
+    }
     if (r?.ok === false && r.reason === 'settings-save-unconfirmed' &&
         r.runtimeApplied === true && r.virtual === next && r.gyro === next) {
       // The runtime gate already changed. Never replay this request as a power refusal.
       if (epoch !== settingsFeedbackEpoch || !permit.current() || !detailLoggingVisible() || detailMaintenanceBusy.value) {
-        void loadDetailLogging();
+        retireDetailLogRead();
+        detailLogNeedsReadback.value = true;
+        void loadDetailLogging(true);
         return;
       }
-      ++detailLogReadRevision;
+      retireDetailLogRead();
+      detailLogSnapshotPending.value = false;
+      detailLogDisplayWrite = { direction: next ? 'enable' : 'disable', invocation, initialInvocation, appliedOrdinalV1: r.appliedOrdinalV1 };
+      detailLogDisplayOrigin = 'runtime-only';
       detailLoggingEnabled.value = next;
       adoptUnifiedDiagnosticGate(next);
-      errMsg.value = (next ? '本次运行已开启' : '本次运行已关闭') + '高频日志，但未能确认保存，重启后请检查开关。';
+      const warning = hostWarning(r.hostFlagIssueV1);
+      const save = saveWarning(r);
+      showAppliedGateNotice((next ? '本次运行已开启' : '本次运行已关闭') + '高频日志，但' + save + warning,
+        '上次操作' + save + (warning ? '上次操作：' + warning : ''));
       return;
     }
-    if (r?.ok !== true || typeof r.virtual !== 'boolean') throw new Error(r?.reason || '日志设置未能确认保存');
-    if (epoch !== settingsFeedbackEpoch || !permit.current()) {
-      void loadDetailLogging();
+    if (r?.ok !== true || typeof r.virtual !== 'boolean')
+      throw new Error(r?.reason === 'unknown-domain' || r?.reason === 'enabled-boolean-required'
+        ? '高频日志请求参数无效，未更改开关。' : '日志设置未能确认保存');
+    if (epoch !== settingsFeedbackEpoch || !permit.current() || !detailLoggingVisible() || detailMaintenanceBusy.value) {
+      // A valid reply from an older view or publication cannot authorize
+      // inversion of the old switch if the successor read is skipped or lost.
+      retireDetailLogRead();
+      detailLogNeedsReadback.value = true;
+      void loadDetailLogging(true);
       return;
     }
-    ++detailLogReadRevision;
+    retireDetailLogRead();
+    detailLogSnapshotPending.value = false;
+    detailLogDisplayWrite = { direction: next ? 'enable' : 'disable', invocation, initialInvocation, appliedOrdinalV1: r.appliedOrdinalV1 };
+    detailLogDisplayOrigin = r.virtual === next ? 'write-confirmed' : 'write-opposite';
     detailLoggingEnabled.value = r.virtual;
     adoptUnifiedDiagnosticGate(r.virtual);
-    if (r.virtual !== next) throw new Error('当前开关状态与请求不一致，请重新检查。');
+    if (r.virtual !== next) {
+      showAppliedGateNotice('日志设置失败：当前开关状态与请求不一致，请重新检查。',
+        '上次高频日志操作：写入回执与请求不一致。');
+      return;
+    }
+    const warning = hostWarning(r.hostFlagIssueV1);
+    if (warning) {
+      showAppliedGateNotice('高频日志开关已保存。' + warning, '上次操作：' + warning);
+      return;
+    }
     accepted();
   } catch (e) {
     // Keep failures visible without acknowledging the requested switch change.
-    if (epoch === settingsFeedbackEpoch) errMsg.value = '日志设置失败：' + (e instanceof Error ? e.message : String(e));
+    if (epoch === settingsFeedbackEpoch) {
+      const reason = e instanceof Error ? e.message : String(e);
+      if (!errMsg.value) errMsg.value = '日志设置失败：' + reason;
+      else detailLogWriteHistory.value = '上次高频日志操作：' + reason;
+    }
   } finally {
     detailLogBusy.value = false;
   }
@@ -1090,8 +1535,10 @@ async function confirmDetailLogPublication() {
   let cancel: (() => void) | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    return await new Promise<Permit>(resolve => {
-      timer = setTimeout(() => resolve(null), 1500);
+    // This is a renderer Ready wait, not the deadline of a write or a
+    // power.lifecycle IPC. A denied read also may not deliver Ready.
+    return await new Promise<Permit | 'deadline'>(resolve => {
+      timer = setTimeout(() => resolve('deadline'), 1500);
       cancel = requestSharedPowerLifecycleReadyConfirmation(state => {
         const confirmed = sharedPowerPublicationKey(state);
         resolve(confirmed && confirmed === sharedPowerPublicationKey(getSharedPowerLifecycle())
@@ -1124,7 +1571,7 @@ async function exportAllLogs(event: MouseEvent): Promise<void> {
           detailLogStatus.value = '已取消，未开始导出。';
           return;
         }
-        if (confirmed?.operationKey === key && confirmed.current()) permit = confirmed;
+        if (confirmed !== 'deadline' && confirmed?.operationKey === key && confirmed.current()) permit = confirmed;
       }
       if (!permit) {
         requestSharedPowerLifecycleReconcile('diagnostic-export-no-permit');
@@ -1132,8 +1579,12 @@ async function exportAllLogs(event: MouseEvent): Promise<void> {
         return;
       }
     }
+    const { rendererGateDisplayV1, rendererGateDisplayWriteV1, rendererGateAppliedOrdinalV1, ...rendererGateReadV1 } = detailGateReadEvidence();
     const args = { ...permit.wire, tdpDiagnosticDeliveryFailures: tdpDiagnosticDeliveryFailures(), tdpDiagnosticDeliveryEvidence: tdpDiagnosticDeliveryEvidence(), frontendDiagnosticDeliveryFailures: frontendDiagnosticDeliveryFailures(), frontendDiagnosticDeliveryEvidence: frontendDiagnosticDeliveryEvidence(), sharedPowerLifecycleDiagnostics: getSharedPowerLifecycleDiagnostics(), priorOrdinaryExportReply: takeOrdinaryExportReplyEvidence(),
-      rendererFanGateV1: getRendererFanGateEvidence(), bootModeStartup: getBootModeStartupEvidence() };
+      ...(rendererGateRecheckV1 ? { rendererGateRecheckV1: { ...rendererGateRecheckV1 } } : {}),
+      rendererGateReadV1, rendererGateDisplayV1, rendererGateDisplayWriteV1, rendererGateAppliedOrdinalV1, rendererFanGateV1: getRendererFanGateEvidence(),
+      rendererFanGateReadV1: getRendererFanGateReadEvidence(), rendererFanWritesV1: getRendererFanWritesEvidence(),
+      bootModeStartup: getBootModeStartupEvidence() };
     const started = performance.now();
     const r = await invoke<{
       ok?: boolean; path?: string; count?: number; reason?: string;
@@ -1882,13 +2333,13 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
   <button v-for="(t,i) in ['慢','标准','快','静止']" :key="t" :aria-pressed="wallSeconds===wallSpeeds[i]" data-key-feedback-own-cue @click="chooseWallpaper($event,wallMode==='steam'?{steam:wallSpeeds[i]}:{image:wallSpeeds[i]})">{{t}}</button>
 </div></div>
 <div class="ranges" data-gp-slider-draft @gp:slider-edit-cancel="cancelBackgroundTuning">
-     <Slider :model-value="bgOpacity" label="背景可见度" unit="%" :min="bgOpacityMin" :max="bgOpacityMax" :step="1" :accelerate="false" require-edit-start :disabled="!backgroundControlEnabled || opacitySaving" @gp:slider-edit-start="opacityTuning.begin" @update:model-value="opacityTuning.preview" @commit="opacityTuning.commit" />
-<Slider v-if="wallMode!=='steam'" :model-value="Math.round(bgPosition.x)" label="水平位置" unit="%" :min="0" :max="100" :step="1" :disabled="bgPositionSaving" require-edit-start
+     <Slider :model-value="bgOpacity" label="背景可见度" unit="%" :min="bgOpacityMin" :max="bgOpacityMax" :step="1" v-bind="wallpaperRepeat" require-edit-start :disabled="!backgroundControlEnabled || opacitySaving" @gp:slider-edit-start="opacityTuning.begin" @update:model-value="opacityTuning.preview" @commit="opacityTuning.commit" />
+<Slider v-if="wallMode!=='steam'" :model-value="Math.round(bgPosition.x)" label="水平位置" v-bind="wallpaperRepeat" unit="%" :min="0" :max="100" :step="1" :disabled="bgPositionSaving" require-edit-start
  @update:model-value="x=>previewPosition({x,y:bgPosition.y})" @commit="x=>savePosition({x,y:bgPosition.y})" @gp:slider-edit-cancel="cancelPositionEdit"/>
 </div>
 <div class="ranges shade-controls" data-gp-slider-draft @gp:slider-edit-cancel="cancelShade">
   <Slider v-for="item in shadeControls" :key="item.key" :label="item.label" :model-value="wallpaperShade(item.key)"
-    unit="%" :min="0" :max="100" :step="1" :accelerate="false" require-edit-start commit-unchanged :disabled="bgBusy"
+    unit="%" :min="0" :max="100" :step="1" v-bind="wallpaperRepeat" require-edit-start commit-unchanged :disabled="bgBusy"
     @update:model-value="value=>previewShade(item.key,value)" @commit="value=>commitShade(item.key,value)" />
 </div>
 <div class="options" v-if="wallMode==='video'||wallSeconds">
@@ -1904,14 +2355,14 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
  <template #diagnostics="{ active }"><div class="diagnostics-flow"><section class="card fan-log-card" aria-label="诊断日志">
       <h3 class="card-title">诊断日志</h3>
       <div class="fan-log-actions">
-        <button class="fan-log-action" :class="{ enabled: !detailLogNeedsReadback && detailLoggingEnabled }" type="button"
-          :disabled="detailLogBusy || detailMaintenanceBusy" :aria-pressed="detailLogNeedsReadback ? undefined : detailLoggingEnabled"
-          :aria-busy="detailLogRefreshing" :title="detailLogNeedsReadback ? '仅读取当前状态，不更改开关' : undefined"
-          data-key-feedback-own-cue @click="onDetailLoggingClick">{{ detailLogNeedsReadback ? (detailLogRefreshing ? '高频日志 · 刷新中' : '高频日志 · 待确认') : detailLoggingEnabled ? '高频日志 · 开' : '高频日志 · 关' }}</button>
+        <button class="fan-log-action" :class="{ enabled: !detailLogUnconfirmed() && detailLoggingEnabled }" type="button"
+          :disabled="detailLogBusy || detailMaintenanceBusy" :aria-pressed="detailLogUnconfirmed() ? undefined : detailLoggingEnabled"
+          :aria-busy="detailLogRefreshing || !!detailLogPendingRead" :title="detailLogUnconfirmed() ? '仅读取当前状态，不更改开关' : undefined"
+          data-key-feedback-own-cue @click="onDetailLoggingClick">{{ detailLogUnconfirmed() ? (detailLogRefreshing || detailLogPendingRead ? '高频日志 · 刷新中' : '高频日志 · 待确认') : detailLoggingEnabled ? '高频日志 · 开' : '高频日志 · 关' }}</button>
         <DiagnosticLogPauseClearButton :active="active && settingsActive" :disabled="detailLogBusy" @busy-change="value=>detailMaintenanceBusy=value" @status="value=>detailLogStatus=value" @error="value=>errMsg=value" />
         <button class="fan-log-action" type="button" :disabled="detailLogBusy || detailMaintenanceBusy" title="包含 Windows 电源报告查询" data-key-feedback-own-cue @click="exportAllLogs">导出日志</button>
       </div>
-      <p v-if="detailLogStatus" class="muted body fan-log-status" role="status">{{ detailLogStatus }}</p>
+      <p v-if="detailLogCardStatus()" class="muted body fan-log-status" role="status">{{ detailLogCardStatus() }}</p>
     </section>
   <component :is="bugReportSettings" v-if="bugReportSettings" />
   <section class="card fxsound-repair-card" aria-label="FxSound 修复">

@@ -1,11 +1,11 @@
 // Ordinary pause work owns the source receipt captured before Steam preparation.
 // It grants no power or retry action. A later wake cannot be borrowed by this
 // older queue item, even while the GUI has not consumed the callback yet.
-static bool sgOrdinaryPauseCurrent(const SgWorkItem& item) {
+static bool sgOrdinaryPauseCurrent(const SgWorkItem& item,const char* queueStage=nullptr) {
     const auto now=sgNowFileTime();
     const auto phase=g_powerLifecycle.load(std::memory_order_acquire);
     const auto resume=g_sleepPowerDispatch.latestResumeBoundary();
-    return item.kind==SgWork::Suspend && item.pauseOrdinaryWitness && item.generation &&
+    const bool current=item.kind==SgWork::Suspend && item.pauseOrdinaryWitness && item.generation &&
         item.generation==currentPowerGeneration() && !g_exitRequested.load(std::memory_order_acquire) &&
         (phase==PowerLifecycle::Suspending || phase==PowerLifecycle::Suspended) &&
         (!item.pauseTriggerFileTime || item.pauseTriggerFileTime<=now) &&
@@ -13,6 +13,19 @@ static bool sgOrdinaryPauseCurrent(const SgWorkItem& item) {
         (!item.pauseWakeFileTime || (item.pauseTriggerFileTime && item.pauseWakeFileTime<item.pauseTriggerFileTime)) &&
         resume.sequence==item.pauseResumeSequence &&
         (!resume || (item.pauseTriggerFileTime && resume.fileTime100ns && resume.fileTime100ns<item.pauseTriggerFileTime));
+    // Only the two unlocked queue checks may journal this veto. Use the
+    // exact resume sampled above, not a later read or an inferred wake cause.
+    if(!current && queueStage && resume && (resume.sequence!=item.pauseResumeSequence ||
+       (item.pauseTriggerFileTime && resume.fileTime100ns>=item.pauseTriggerFileTime))){
+        try {
+            sgRecordFact("sleep-game-pause-queue-veto",{{"generation",item.generation},{"stage",queueStage},
+                {"triggerFileTime100ns",item.pauseTriggerFileTime},{"expectedResumeSequence",item.pauseResumeSequence},
+                {"resumeSequence",resume.sequence},{"resumeFileTime100ns",resume.fileTime100ns},
+                {"queued",false},{"pauseAttempted",false},{"powerActionAuthorized",false},
+                {"detailLogsRequired",false},{"mandatoryEvidence",true}});
+        } catch (...) {} // A failed diagnostic cannot reopen a stale pause.
+    }
+    return current;
 }
 
 // An exact resource continuation in the existing SleepWork owner. It cannot

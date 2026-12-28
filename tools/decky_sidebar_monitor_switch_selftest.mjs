@@ -1,5 +1,5 @@
 // Exact Decky host/relay/action with inert monitor IO. No installed settings/hardware.
-import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';
+import path from 'node:path';import assert from 'node:assert/strict';
 import {createMirrorHostFixture} from './fixtures/decky_mirror_host_fixture.mjs';
 import {displayOwnerDirectory} from './boot_modes_fixture/harness.mjs';
 const requestedOutput=process.env.YMCC_DECKY_ARTIFACT_ROOT;
@@ -106,11 +106,40 @@ await check('sleep between monitor commit and receipt preserves the saved OFF',a
  }finally{release?.();f.stop();}
 });
 await check('pending ACK prevents overlapping intent and duplicate receipt never writes twice',async()=>{const f=await fixture();let finish;try{f.state.monitorApplyHook=()=>new Promise(resolve=>finish=resolve);const packet=await f.packet({enabled:false});f.emit('deckySidebar.mirrorRequest',packet);await flush();assert.equal(f.counts.monitorSaves,1);assert.equal((await f.edit({enabled:true})).ok,false);finish({ok:true,applied:'off',phase:'done',reason:'inert ACK'});await flush();f.state.monitorApplyHook=null;assert.equal((await f.send(packet)).ok,true);assert.equal(f.counts.monitorSaves,1);assert.equal(f.counts.monitorApplies,1);}finally{finish?.({ok:true,applied:'off',phase:'done',reason:'cleanup'});f.stop();}});
+for(const superseded of [false,true])await check('delayed OFF save receipt during second suspension, superseded='+superseded,async()=>{
+ const f=await fixture();let release;
+ const applied=[];
+ try{
+  f.state.monitorSaveReceiptHook=()=>new Promise(resolve=>{release=resolve;});
+  f.state.monitorApplyHook=prefs=>{
+   applied.push([prefs.enabled,f.state.power.phase,f.state.power.suspendSerial]);
+   return {ok:true,applied:'off',phase:'done',reason:'inert current ACK'};
+  };
+  const packet=await f.packet({enabled:false});
+  f.emit('deckySidebar.mirrorRequest',packet);await flush();
+  assert(release);assert.equal(f.state.monitor.enabled,false);
+  const publish=async(serial,ready)=>{
+   const p=f.state.power;
+   Object.assign(p,{phase:ready?'ready':'suspended',suspendSerial:serial,hardwareWritesAllowed:ready,
+    observedNotificationSequence:p.observedNotificationSequence+1,publicationRevision:p.publicationRevision+1});
+   f.emit('power.lifecycleChanged',structuredClone(p));await flush();
+  };
+  await publish(1,false);await publish(1,true);await publish(2,false);
+  if(superseded){f.state.monitor.enabled=true;f.monitorChanged();await flush();}
+  release();await flush();
+  assert.deepEqual(applied,[]);
+  await publish(2,true);
+  f.emit('power.lifecycleChanged',structuredClone(f.state.power));await flush();
+  assert.deepEqual(applied,superseded?[]:[[false,'ready',2]]);
+  assert.equal(f.counts.monitorSaves,1);
+  assert.equal(f.state.monitor.enabled,superseded);
+ }finally{release?.();f.stop();}
+});
 const result={cases:cases.length,results:cases,exactProductionHostRelayAction:true,originalDisplayIO:'inert',realConfigWrites:0,hardwareWrites:0};
 if(validation){
- fs.mkdirSync(validation,{recursive:true});
+ const {writeValidation}=await import('./fixtures/decky_task_paths.mjs');
  displayOwnerDirectory(validation);
- fs.writeFileSync(path.join(validation,'MONITOR-SWITCH-SELFTEST.json'),JSON.stringify(result,null,2),{flag:'wx'});
+ writeValidation(path.join(validation,'MONITOR-SWITCH-SELFTEST.json'),JSON.stringify(result,null,2),{flag:'wx'});
 }
 console.log(JSON.stringify(result,null,2));
 console.log('Decky monitor switch PASS '+cases.length);

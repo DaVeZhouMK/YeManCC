@@ -1,4 +1,5 @@
 #include <Xinput.h>
+#include "input_capture_log_evidence.h"
 #include "log_ai_index.h"
 struct CommonFrameSample {
  std::string inputSource="xinput";bool live=true,readContextStable=true,specialXbox=false;
@@ -32,6 +33,40 @@ static json readDetailRows(const fspath::path& root){
 }
 int wmain(int argc,wchar_t** argv){try{
  if(argc!=2)return 3;const fspath::path root(argv[1]);fspath::create_directories(root);g_testRoot=root.wstring();(void)ymcc::sleepfactlog::writerIdentity();DWORD before=0,after=0;if(!GetProcessHandleCount(GetCurrentProcess(),&before))return 3;
+ {
+    const auto probe=[](bool enabled,bool transition,bool boundary,ULONGLONG stamp,long long expectedPerSecond,bool g_inputCaptureOwnerDispatchesBus){
+        (void)g_inputCaptureOwnerDispatchesBus;
+        const long long busWindowMs=1008;
+        const unsigned long long g_inputCaptureBusTickCount=expectedPerSecond+6,busySkips=0,expectedPublishHz=125,readyPower=2;
+        const unsigned evidenceRateFlags=0,previousRateFlags=1;
+        const bool abnormal=false,excessiveRate=false;
+        struct Window {bool transition,interruptionBoundary;const char* interruption;const char* previousInterruption;
+            unsigned long long startReadyPower;};
+        const Window window{transition,boundary,boundary?"power-context-changed":nullptr,nullptr,1};
+        unsigned calls=0;
+        auto clock=[&](){return stamp+calls++;};
+        auto gate=[&](const char*){return enabled;};
+        json captured=json::array();
+        auto sink=[&](const char* event,json row){row["event"]=event;captured.push_back(std::move(row));};
+#define GetTickCount64 clock
+#define domainLogEnabled gate
+#define appendNativeLifecycleLog sink
+@@BUS_RATE@@
+#undef appendNativeLifecycleLog
+#undef domainLogEnabled
+#undef GetTickCount64
+        return std::make_pair(calls,captured);
+    };
+    for(bool owner:{false,true})for(long long reference:{120LL,240LL})for(bool enabled:{false,true})for(unsigned mode=0;mode<3;++mode)for(ULONGLONG tick:{0ULL,9007199254740993ULL}){
+        const auto [calls,events]=probe(enabled,mode==1,mode==2,tick,reference,owner);
+        bool ok=calls==unsigned(enabled||mode!=0) && events.size()==unsigned(enabled)+unsigned(mode!=0);
+        for(const auto& row:events)ok=ok&&row.at("busRateTickV1")==tick&&row.at("windowMs")==1008&&
+            row.value("lowTickThreshold",0LL)==reference-15&&row.value("busRefV1",0)==(owner?2:1);
+        if(mode)ok=ok&&events.front().at("event")==(mode==1?"input-capture-bus-rate":"input-capture-bus-rate-boundary");
+        if(enabled)ok=ok&&events.back().at("busRateSampleScope")==unsigned(mode==2?2:5);
+        check(ok,("rate-clock-owner-"+std::to_string(owner)+"-gate-"+std::to_string(enabled)+"-reference-"+std::to_string(reference)+"-mode-"+std::to_string(mode)+"-tick-"+std::to_string(tick)).c_str());
+    }
+ }
  CommonFrameSample sample;t_commonFrameSource=&sample;
  const json frame={{"hostSubmission","frame-accepted"},{"frameProof",{{"hostReceipt",{{"epoch",1ULL},{"hostInstanceId","host"},{"runId","run"}}}}}};
  const auto initialFailures=g_commonFrameEvidenceFailures;ymcc::testing::allocationFault::failAfter(0);for(unsigned i=0;i<100000;++i)inputCaptureCommonFrameEvidence(frame,false);const auto offArm=ymcc::testing::allocationFault::countdown.load();ymcc::testing::allocationFault::failAfter(-1);
@@ -51,17 +86,24 @@ int wmain(int argc,wchar_t** argv){try{
 #ifndef YMCC_COMMON_FRAME_OLD_ONLY
  const auto recoveryRows=g_commonFrameEvidenceRows;ymcc::testing::allocationFault::failAfter(0);for(unsigned i=0;i<100000;++i)inputCaptureCommonFrameEvidence(frame,false);const auto recoveredArm=ymcc::testing::allocationFault::countdown.load();ymcc::testing::allocationFault::failAfter(-1);
  check(recoveredArm==0&&g_commonFrameEvidenceRows==recoveryRows,"successful-recovery-is-offered-once-without-new-frame-allocations");
- fixtureTick=1999;inputCaptureCommonFrameEvidence(frame,true);check(g_commonFrameEvidenceRows==recoveryRows,"original-one-Hz-sampling-window-not-shortened");
- fixtureTick=2000;inputCaptureCommonFrameEvidence(frame,true);flushNativeLifecycleLogs(false);auto detailed=readDetailRows(root);
+ bool quiet=false;
+ fixtureTick=1999;inputCaptureCommonFrameEvidence(frame,true,&quiet);
+ check(quiet,"unchanged-999ms-is-cadence-suppressed");
+ check(g_commonFrameEvidenceRows==recoveryRows,"original-one-Hz-sampling-window-not-shortened");
+ fixtureTick=2000;inputCaptureCommonFrameEvidence(frame,true,&quiet);
+ check(!quiet,"periodic-1000ms-not-suppressed");
+ flushNativeLifecycleLogs(false);auto detailed=readDetailRows(root);
  check(detailed.size()==1&&detailed.back()["snapshotReason"]=="periodic"&&detailed.back()["diagnosticRecoveryReoffer"]==false&&detailed.back()["semanticNeutral"]==true&&readRecoveryRows(root).size()==rows.size(),"original-periodic-neutrality-sample-remains-detailed");
- ++sample.readPowerGeneration;++g_powerGeneration;inputCaptureCommonFrameEvidence(frame,false);rows=readRecoveryRows(root);
+ ++sample.readPowerGeneration;++g_powerGeneration;quiet=true;inputCaptureCommonFrameEvidence(frame,false,&quiet);
+ check(!quiet,"transition-not-cadence-suppressed");rows=readRecoveryRows(root);
  check(rows.back()["snapshotReason"]=="state-change"&&rows.back()["diagnosticRecoveryReoffer"]==false&&rows.back()["source"]["powerGeneration"]==2,"real-source-generation-transition-keeps-original-meaning");
  ++sample.readTopologyGeneration;timestampAllocationFault=true;const auto preparationBefore=count(Failure::preparationException);inputCaptureCommonFrameEvidence(frame,false);timestampAllocationFault=false;
  check(count(Failure::preparationException)==preparationBefore+1&&ymcc::logging::nativeLogFailureEvidence().residentRecordPreparationFailurePending.load(),"generic-Native-record-preparation-failure-is-actual-and-separate");
  appendNativeLifecycleLog("session-clean-exit",{{"commonFrameRecovery",2}});const auto prepRows=readRecoveryRows(root).size();inputCaptureCommonFrameEvidence(frame,false);rows=readRecoveryRows(root);
  check(rows.size()==prepRows+1&&rows.back()["diagnosticRecoveryReoffer"]==true,"same-source-also-reoffered-after-original-Native-preparation-recovery");
  closeStreams();g_testRoot=(root/L"missing"/L"parent").wstring();appendNativeLifecycleLog("session-clean-exit",{{"commonFrameFailure",3}});g_testRoot=root.wstring();appendNativeLifecycleLog("session-clean-exit",{{"commonFrameRecovery",3}});
- g_domainLogEnabled[1]=false;const auto offRows=g_commonFrameEvidenceRows;ymcc::testing::allocationFault::failAfter(0);for(unsigned i=0;i<100000;++i)inputCaptureCommonFrameEvidence(frame,false);const auto offEpochArm=ymcc::testing::allocationFault::countdown.load();ymcc::testing::allocationFault::failAfter(-1);
+ g_domainLogEnabled[1]=false;quiet=true;inputCaptureCommonFrameEvidence(frame,false,&quiet);
+ check(!quiet,"gate-off-not-cadence-suppressed");const auto offRows=g_commonFrameEvidenceRows;ymcc::testing::allocationFault::failAfter(0);for(unsigned i=0;i<100000;++i)inputCaptureCommonFrameEvidence(frame,false);const auto offEpochArm=ymcc::testing::allocationFault::countdown.load();ymcc::testing::allocationFault::failAfter(-1);
  check(offEpochArm==0&&g_commonFrameEvidenceRows==offRows,"log-recovery-does-not-bypass-virtual-detail-OFF-gate");
  g_domainLogEnabled[1]=true;const auto reenabled=readRecoveryRows(root).size();inputCaptureCommonFrameEvidence(frame,false);rows=readRecoveryRows(root);
  check(rows.size()==reenabled+1&&rows.back()["diagnosticRecoveryReoffer"]==true,"original-virtual-gate-ON-can-offer-current-state-after-confirmed-recovery");
@@ -90,6 +132,73 @@ int wmain(int argc,wchar_t** argv){try{
  check(idleArm==0&&g_commonFrameEvidenceRows==idleRows&&g_commonFrameEvidenceFailures==idleErrors,"50000-none-topology-advances-within-window-do-not-allocate-or-write");
  const auto oldDetail=readDetailRows(root).size();fixtureTick=4000;inputCaptureCommonFrameEvidence(disabled,false);flushNativeLifecycleLogs(false);detailed=readDetailRows(root);
  check(readRecoveryRows(root).size()==rows.size()&&detailed.size()==oldDetail+1&&detailed.back()["snapshotReason"]=="periodic"&&detailed.back()["source"]["inactiveTopologySample"]==true&&detailed.back()["source"]["topologyGeneration"]==idle.readTopologyGeneration,"due-sample-of-current-inactive-topology-uses-detail-file");
+ check(!detailed.back().contains("inactiveFrameDefaultsV1") && detailed.back().at("source").at("hardwarePacketAgeKnown")==false,"topology-sample-retains-inline-proof-flags");
+ fixtureTick+=1000;inputCaptureCommonFrameEvidence(disabled,false);flushNativeLifecycleLogs(false);detailed=readDetailRows(root);
+ const auto& compactIdle=detailed.back();
+ check(compactIdle.at("inactiveFrameDefaultsV1")==1 && compactIdle.at("frameCopiesV1")==1 &&
+       compactIdle.at("source").at("readAttemptSequence")==idle.readAttemptSequence &&
+       compactIdle.at("steamConsumptionProven")==false && !compactIdle.contains("physicalIdentitySampleBindingProven") &&
+       !compactIdle.at("source").contains("hardwarePacketAgeKnown") && !compactIdle.at("source").contains("steamConsumptionProven"),
+       "stable-disabled-same-row-negative-defaults-only");
+ {
+  json full=compactIdle;
+  full.erase("inactiveFrameDefaultsV1");
+  full["physicalIdentitySampleBindingProven"]=false;
+  full["source"]["hardwarePacketAgeKnown"]=false;
+  full["source"]["steamConsumptionProven"]=false;
+  for(unsigned bits=1;bits<=3;++bits){
+   auto input=full;
+   input.erase("frameCopiesV1");
+   const auto tick=input.at("source").at("readStartedTick").get<unsigned long long>();
+   input["source"]["readCompletedTick"]=tick+(bits==2?1:0);
+   if(bits&2)input["frameProof"]={{"sampleSequence",42},{"hostReceipt",{{"sampleSequence",42}}}};
+   auto primary=input;
+   primary["frameCopiesV1"]=bits;
+   if(bits&1)primary["source"].erase("readCompletedTick");
+   if(bits&2)primary["frameProof"]["hostReceipt"].erase("sampleSequence");
+   const auto& expected=bits==1?compactIdle:primary;
+   bool clean=true,finished=false;
+   unsigned failuresSeen=0;
+   for(int fail=0;fail<64;++fail){
+    auto trial=input;
+    ymcc::testing::allocationFault::failAfter(fail);
+    bool escaped=false;
+    try{ymcc::logging::compactCommonFrameCopies(trial);}catch(...){escaped=true;}
+    const bool fired=ymcc::testing::allocationFault::countdown.load()<0;
+    ymcc::testing::allocationFault::failAfter(-1);
+    if(escaped)clean=false;
+    if(!fired){finished=trial==expected;break;}
+    ++failuresSeen;
+    // A second optional marker can fail after the first is complete.
+    if(trial!=input && !(bits==1 && trial==primary))clean=false;
+   }
+   check(clean&&finished&&failuresSeen>0,("frame-copy-allocation-fallback-mask-"+std::to_string(bits)).c_str());
+  }
+  bool reached=false,atomic=true;
+  int injected=0;
+  for(int fail=0;fail<64;++fail){
+   auto trial=full;
+   ymcc::testing::allocationFault::failAfter(fail);
+   bool escaped=false;
+   try{ymcc::logging::compactInactiveFrameDefaults(trial);}catch(...){escaped=true;}
+   const bool fired=ymcc::testing::allocationFault::countdown.load()<0;
+   ymcc::testing::allocationFault::failAfter(-1);
+   if(escaped)atomic=false;
+   if(!fired){reached=trial==compactIdle;break;}
+   ++injected;
+   if(trial!=full)atomic=false;
+  }
+  check(reached&&atomic&&injected>0,"optional-inactive-frame-allocation-failure-preserves-complete-inline-row");
+  for(const auto* field:{"hardwarePacketAgeKnown","steamConsumptionProven","live","inactiveTopologySample"}){
+   auto trial=full;trial["source"][field]=true;
+   const auto original=trial;
+   ymcc::testing::allocationFault::failAfter(0);
+   ymcc::logging::compactInactiveFrameDefaults(trial);
+   const auto arm=ymcc::testing::allocationFault::countdown.load();
+   ymcc::testing::allocationFault::failAfter(-1);
+   check(arm==0&&trial==original,"inactive-frame-conflicting-source-stays-inline-without-allocation");
+  }
+ }
  const auto expectResident=[&](const json& observation,const char* name){const auto count=readRecoveryRows(root).size();inputCaptureCommonFrameEvidence(observation,false);const auto result=readRecoveryRows(root);check(result.size()==count+1&&result.back()["snapshotReason"]=="state-change"&&!result.back()["source"].contains("inactiveTopologySample"),name);};
  --idle.readTopologyGeneration;expectResident(disabled,"topology-regression-retains-resident-evidence");
  ++idle.readTopologyGeneration;++idle.readPowerGeneration;expectResident(disabled,"power-generation-change-is-resident-without-waiting");
@@ -150,22 +259,55 @@ int wmain(int argc,wchar_t** argv){try{
  fixtureTick+=1000;inputCaptureCommonFrameEvidence(held,false);flushNativeLifecycleLogs(false);detailed=readDetailRows(root);
  check(isCompact(detailed.back())&&detailed.back().at("source").at("neptuneReadV1")==json::array({5,101,22,42}),"deck-periodic-current-read");
  check(!detailed.back().at("source").contains("neptuneReadOmissionV1"),"deck-read-never-also-omitted");
+ check(!detailed.back().at("source").contains("neptuneUnobservedTailV1"),"deck-current-no-unobserved-tail");
  idle.neptuneMotion.observed=false;
  inputCaptureCommonFrameEvidence(held,false);
  check(g_commonFrameEvidenceRows==deckRows+1,"deck-omission-alone-does-not-emit");
  fixtureTick+=1000;inputCaptureCommonFrameEvidence(held,false);flushNativeLifecycleLogs(false);detailed=readDetailRows(root);
  check(!detailed.back().at("source").contains("neptuneReadV1")&&detailed.back().at("source").value("neptuneReadOmissionV1","")=="motion-unobserved","deck-unobserved-omits-read");
+ check(detailed.back().at("source").value("neptuneUnobservedTailV1",json(nullptr))==json::array({5,22,42,101}),"deck-unobserved-tail-on-existing-frame");
+ idle.neptuneMotion.sequence=0;
+ fixtureTick+=1000;inputCaptureCommonFrameEvidence(held,false);flushNativeLifecycleLogs(false);detailed=readDetailRows(root);
+ check(detailed.back().at("source").value("neptuneUnobservedTailV1",json(nullptr))==json::array({5,22,0,101}),"deck-unobserved-tail-zero-sequence");
  const auto omission=[&](const char* reason){
      fixtureTick+=1000;inputCaptureCommonFrameEvidence(held,false);flushNativeLifecycleLogs(false);
      const auto currentRows=readDetailRows(root);
      const auto& src=currentRows.back().at("source");
-     return !src.contains("neptuneReadV1")&&src.value("neptuneReadOmissionV1","")==reason;
+     return !src.contains("neptuneReadV1")&&src.value("neptuneReadOmissionV1","")==reason&&!src.contains("neptuneUnobservedTailV1");
  };
+ idle.neptuneTick=0;check(omission("motion-unobserved"),"deck-unobserved-no-tick");
+ idle.neptuneTick=fixtureTick+1001;check(omission("motion-unobserved"),"deck-unobserved-future-tick");
+ idle.neptuneTick=101;
  idle.neptuneRevision=0;check(omission("no-revision"),"deck-missing-revision-before-unobserved");
  idle.neptuneRevision=22;idle.neptuneMotion.observed=true;idle.neptuneTick=0;
  check(omission("no-tick"),"deck-missing-tick");
  idle.neptuneTick=fixtureTick+1001;check(omission("after-observation"),"deck-future-tick");
  idle.neptuneTick=101;
+ {
+    ymcc::logging::CaptureDrainEvidence g_inputCaptureDrainEvidence;
+    const auto probe=[&](bool deckMotionRoute,std::uint64_t statusAdmission){
+        const auto& hostFrame=held;
+        const bool publishedSemanticNeutral=false;
+        json gyroStatus=json::object();
+        if(statusAdmission){
+@@QUIET_PRIOR@@
+            g_inputCaptureDrainEvidence.noteDetailDecision(statusAdmission,true,false);
+        }
+@@QUIET_CALL@@
+        return gyroStatus;
+    };
+    const auto countBefore=g_commonFrameEvidenceRows;
+    check(probe(true,1).empty(),"no-quiet-before-first-Deck-status");
+    probe(true,0);
+    check(probe(true,2).at("priorDeckFrameQuietV1")==1 && g_commonFrameEvidenceRows==countBefore,
+          "same-Deck-iteration-throttled-exact-carry-no-extra-frame");
+    fixtureTick+=1000;
+    check(probe(true,3).at("priorDeckFrameQuietV1")==2 && g_commonFrameEvidenceRows==countBefore+1,
+          "Deck-throttle-prior-even-when-current-periodic");
+    check(!probe(true,4).contains("priorDeckFrameQuietV1"),"Deck-periodic-no-stale-quiet");
+    check(probe(false,5).at("priorDeckFrameQuietV1")==4 &&
+          !probe(true,6).contains("priorDeckFrameQuietV1"),"exit-carries-quiet-non-Deck-cannot-seed");
+ }
  t_commonFrameSource=nullptr;expectResident(held,"missing-source-remains-a-resident-change");
  fixtureTick+=1000;inputCaptureCommonFrameEvidence(held,false);flushNativeLifecycleLogs(false);detailed=readDetailRows(root);
  check(isCompact(detailed.back())&&detailed.back().at("source").at("snapshotKnown")==false&&!detailed.back().at("source").contains("inputSource"),"periodic-missing-source-stays-unknown-with-no-freshness-observation");

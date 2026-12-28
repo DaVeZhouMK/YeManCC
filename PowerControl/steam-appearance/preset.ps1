@@ -264,7 +264,13 @@ function Get-ForeignThemeRows($BackendThemes=@()) {
             }
         }
         $live=if($null -ne $activeNames){$activeNames.Contains($name)}else{@($BackendThemes|Where-Object name -eq $name|Where-Object enabled).Count -gt 0}
-        [pscustomobject]@{name=$name;folder=$dir.Name;path=$config;manifestPath=$manifest;active=$active;invalid=$bad;manifestInvalid=$manifestInvalid;live=$live;needsDisable=($active -or $live -or $bad -or $manifestInvalid -or $name -in $script:ThemeNames);duplicate=($name -in $script:ThemeNames);retired=($name -in $script:RetiredThemeNames -or $dir.Name -in $script:RetiredThemeNames)}
+        # CSS Loader owns independent themes. Disk/backend activation is
+        # observation only, not a reason to prepare, reset or rewrite them.
+        # Keep the same conflict decision for status and transaction staging.
+        $duplicate=$name -in $script:ThemeNames
+        [pscustomobject]@{name=$name;folder=$dir.Name;path=$config;manifestPath=$manifest;active=$active;invalid=$bad;manifestInvalid=$manifestInvalid;live=$live;
+            needsDisable=($duplicate -or $manifestInvalid -or $bad);duplicate=$duplicate;
+            retired=($name -in $script:RetiredThemeNames -or $dir.Name -in $script:RetiredThemeNames)}
     }
 }
 # Remove only known retired payload files; never traverse or recursively delete a user's theme directory.

@@ -55,6 +55,22 @@ static void idleEntry(){
  current::work=0;bool observed=false;current::duringWork=[&]{observed=current::g_inputHostMx.ownedByCurrentThread();};
  check(current::request("HIDHIDE_QUERY"),"idle caller adopts owner");current::duringWork={};check(observed,"adopted owner covers work");check(!current::g_inputHostMx.ownedByCurrentThread(),"adopted guard releases at function exit");check(current::work==1,"exactly one idle request work");
 }
+static void exceptionalEntry(){
+ struct Injected {};
+ current::work=0;
+ for(bool held : {false,true}){
+  std::unique_lock<current::InputHostMutex> outer(current::g_inputHostMx,std::defer_lock);
+  if(held)outer.lock();
+  bool observed=false,caught=false;
+  current::duringWork=[&]{observed=current::g_inputHostMx.ownedByCurrentThread();throw Injected{};};
+  try{current::request("HIDHIDE_QUERY");}catch(const Injected&){caught=true;}
+  current::duringWork={};
+  check(observed&&caught&&current::work==0,"failure occurs inside transaction before work commits");
+  check(current::g_inputHostMx.ownedByCurrentThread()==held,"unwind releases only a locally adopted owner");
+ }
+ check(current::request("HIDHIDE_QUERY")&&current::work==1,"next request succeeds after unwind");
+ check(!current::g_inputHostMx.ownedByCurrentThread(),"retry leaves no transaction owner");
+}
 static void foreignEntry(){
  current::work=0;std::promise<void> acquired,release;auto ready=acquired.get_future();auto permit=release.get_future();
  std::thread holder([&]{std::lock_guard<current::InputHostMutex> owned(current::g_inputHostMx);acquired.set_value();permit.wait();});
@@ -102,6 +118,7 @@ int main(){try{
  group("same-thread owner observation never reenters base mutex",ownerObservation);
  group("held actual request prefix retains caller owner",heldEntry);
  group("idle actual request prefix adopts exact work scope",idleEntry);
+ group("actual request unwind preserves only the caller's ownership",exceptionalEntry);
  group("foreign actual request prefix fails before work",foreignEntry);
  group("thread identity is not shared with foreign thread",distinctThreadIdentity);
  group("real standard mutex handoff remains serialized",handoffs);

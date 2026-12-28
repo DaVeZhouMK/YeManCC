@@ -68,6 +68,45 @@ internal static class CostRetentionFixture
             Check("tiny-cap-never-overflows-for-markers", Enumerable.Range(0,20).All(i => HostCostLog.Append(small, "{\"n\":"+i+"}", 128, 64, false)) && new FileInfo(Path.Combine(small,"input-host-cost.log")).Length <= 128);
             var partial = DirectoryFor(root,"partial-tail"); var partialFile = Path.Combine(partial,"input-host-cost.log"); File.WriteAllText(partialFile,"{\"incomplete\":");
             Check("unterminated-old-row-does-not-merge-new-record", HostCostLog.Append(partial,Row(900003),cap,1024,false) && JsonDocument.Parse(File.ReadAllLines(partialFile)[^1]).RootElement.GetProperty("sequence").GetInt32()==900003);
+            var repair = DirectoryFor(root,"tail-boundary");
+            var repairFile = Path.Combine(repair,"input-host-cost.log");
+            var oldBody = "{\"t\":991,\"text\":\"\u624b\u67c4\"}\r";
+            File.WriteAllText(repairFile,"{}\n"+oldBody);
+            bool appended = HostCostLog.Append(repair,"{\"t\":992}",cap,1024,false);
+            var recovered = Rows(repairFile).ToArray();
+            var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(oldBody))).ToLowerInvariant();
+            Check("separator-bound-to-exact-previous-utf8-body", appended && recovered.Length==4 &&
+                recovered[2].GetProperty("event").GetString()=="cost-tail-separated" &&
+                recovered[2].GetProperty("bodySha256").GetString()==digest &&
+                File.ReadAllText(repairFile).StartsWith("{}\n"+oldBody+"\n",StringComparison.Ordinal));
+            Check("complete-source-no-repair-marker", HostCostLog.Append(repair,"{}",cap,1024,false) && Rows(repairFile).Count()==5);
+            string exact = new string('x',cap-4);
+            var tight = DirectoryFor(root,"tight-boundary");
+            var tightFile = Path.Combine(tight,"input-host-cost.log");
+            File.WriteAllText(tightFile,exact);
+            Check("separator-cannot-displace-new-row-or-force-compaction",HostCostLog.Append(tight,"{}",cap,1024,false) &&
+                File.ReadAllText(tightFile)==exact+"\n{}\n");
+            var fit = DirectoryFor(root,"exact-marker");
+            var fitFile = Path.Combine(fit,"input-host-cost.log");
+            File.WriteAllText(fitFile,oldBody);
+            int exactCap = Encoding.UTF8.GetByteCount(oldBody) + 4 + 112;
+            Check("separator-marker-exact-cap",HostCostLog.Append(fit,"{}",exactCap,112,false) &&
+                new FileInfo(fitFile).Length==exactCap && Rows(fitFile).Count()==3);
+            bool compactFits = true;
+            foreach (int room in new[]{61,62,111,112})
+            {
+                var testRoot=DirectoryFor(root,"separator-"+room);
+                var testFile=Path.Combine(testRoot,"input-host-cost.log");
+                File.WriteAllText(testFile,oldBody);
+                var budget=exactCap-112+room;
+                compactFits &= HostCostLog.Append(testRoot,"{}",budget,1024,false);
+                var lines=File.ReadAllLines(testFile);
+                compactFits &= new FileInfo(testFile).Length<=budget && lines[0]==oldBody.TrimEnd('\r') && lines[^1]=="{}";
+                compactFits &= room<62 ? lines.Length==2 : lines.Length==3 && (room==112 ?
+                    lines[1].Contains("cost-tail-separated") :
+                    lines[1]=="{\"costTailV1\":\""+Convert.ToBase64String(Convert.FromHexString(digest))+"\"}");
+            }
+            Check("separator-fallback-whole-digest-and-no-extra-compaction",compactFits);
             var invalid = DirectoryFor(root,"invalid-destination"); Directory.CreateDirectory(Path.Combine(invalid,"input-host-cost.log"));
             Check("IO-failure-stays-local-and-does-not-escape", !HostCostLog.Append(invalid,Row(1),cap,1024,false));
             var oversizeRecord = DirectoryFor(root,"oversize-record"); HostCostLog.Append(oversizeRecord,Row(2,10000),cap,1024,false);

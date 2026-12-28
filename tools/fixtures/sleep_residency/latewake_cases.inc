@@ -3,7 +3,7 @@
 #include "sleep_cancel_ready.h"
 namespace sleep_timeout_fixture {
 static json lateScenarios=json::array();
-static void lateReset(){reset();g_sgRetrySleepTimeout=false;g_sgResleepEnabled=true;g_sgRetryEntryFailure=false;g_powerLifecycle=PowerLifecycle::Suspended;}
+static void lateReset(){reset();displayCalls=0;sgDisplayGeneration=sgDisplayIntent=sgDisplaySent=0;g_sgDisplayRetryOrigin=0;g_sgLastKernel507Reason=-1;g_sgRetrySleepTimeout=false;g_sgResleepEnabled=true;g_sgRetryEntryFailure=false;g_powerLifecycle=PowerLifecycle::Suspended;}
 static void advanceMs(ULONGLONG ms){fixtureTick+=ms;fixtureFileTime+=ms*10000;}
 static void observe507(int reason,ULONGLONG elapsed,ULONGLONG deliveryDelay=0){
     at(elapsed+deliveryDelay);g_sgLastKernel507EventFileTime=epoch+elapsed*10000;
@@ -1007,11 +1007,72 @@ static unsigned lateWakeNativeTests(const json& payload){
             "must not invoke Windows under either mode or schedule an extra retry");
         check(g_sgAutomaticSleepBudget.requests()==1,"late veto does not refund or replenish the prior charge");
     });
-    lateScenario("entry-success-after-dispatch-log-vetoes",[]{g_sgRetryEntryFailure=true;sgStartSleepRetry(SgRetryKind::EntryFailure,"explicit-failed-entry");afterLog=[](const char* event){if(std::string(event)=="sleep-request-dispatch")sgSleepTimeoutRecordSystemSuccess(fixtureFileTime);};dispatch();check(!apiCalls&&!monitorCalls,"callback-side Windows success vetoes after the actual final sender log");});
-    lateScenario("entry-Windows-reentry-after-dispatch-log-vetoes",[]{g_sgRetryEntryFailure=true;g_entryFailureInterruptedAt=fixtureFileTime;sgStartSleepRetry(SgRetryKind::EntryFailure,"explicit-failed-entry");afterLog=[](const char* event){if(std::string(event)=="sleep-request-dispatch")g_sgLastKernel506EventFileTime=fixtureFileTime;};dispatch();check(!apiCalls&&!monitorCalls,"Windows reentry during final source preparation wins before actual suspend");});
-    lateScenario("entry-hibernate-handoff-callback-vetoes",[]{g_sgRetryEntryFailure=true;sgStartSleepRetry(SgRetryKind::EntryFailure,"explicit-failed-entry");afterLog=[](const char* event){if(std::string(event)=="sleep-request-dispatch")systemWakeCallback(507,-1,fixtureFileTime,fixtureFileTime,20);};dispatch();check(!apiCalls&&!monitorCalls,"actual reason20 callback hands the entry to Windows before the sender");});
-
-    lateScenario("entry-screen-OFF-after-dispatch-log-vetoes",[]{g_sgRetryEntryFailure=true;g_sgLastS0WakeReason=32;g_entryFailureExpanded=true;g_entryFailureInterruptedAt=fixtureFileTime;sgStartSleepRetry(SgRetryKind::EntryFailure,"explicit-failed-entry");afterLog=[](const char* event){if(std::string(event)=="sleep-request-dispatch")g_entryFailureNewOffFileTime=fixtureFileTime;};dispatch();check(!apiCalls&&!monitorCalls,"screen returning OFF during sender preparation cancels the broadened retry");});
+    const auto displayRace=[](int race){
+        g_sgRetryEntryFailure=true;g_powerLifecycle=PowerLifecycle::Resuming;
+        sgDisplayGeneration=fixtureGeneration;sgDisplayIntent=epoch;
+        g_sgLastKernel506EventFileTime=epoch;g_sgLastKernel506Reason=1;
+        at(603);g_sgLastKernel507Reason=7;g_sgLastKernel507EventFileTime=fixtureFileTime;
+        g_entryFailureInterruptedAt=fixtureFileTime;g_sgLastS0WakeReason=7;
+        if(race==4){g_entryFailureExpanded=true;g_sgLastS0WakeReason=32;}
+        sgStartSleepRetry(SgRetryKind::EntryFailure,"explicit-failed-entry");
+        check(g_sgRetryDueTick!=0,"entry retry actually scheduled");
+        unsigned injected=0;
+        duringDisplayPolicy=[&]{
+            ++injected;
+            if(race==1)sgSleepTimeoutRecordSystemSuccess(fixtureFileTime);
+            if(race==2)g_sgLastKernel506EventFileTime=fixtureFileTime;
+            if(race==3)systemWakeCallback(507,-1,fixtureFileTime,fixtureFileTime,20);
+        };
+        if(race==4){at(700);g_entryFailureNewOffFileTime=fixtureFileTime;}
+        allowFixtureDisplay=(race==0);dispatch();allowFixtureDisplay=false;duringDisplayPolicy=nullptr;
+        if(race==4)check(!facts.empty()&&facts.back().second.value("reason","")=="display-off-after-interruption","OFF is actual veto");
+        check(injected==(race==4?0u:1u),"policy query reached exactly once unless expanded OFF rejected early");
+        check(!apiCalls&&!monitorCalls&&displayCalls==(race?0u:1u),"only clean control reaches simulated display endpoint");
+        check(g_sgAutomaticSleepBudget.requests()==(race?0u:1u),"veto preserves shared budget");
+    };
+    lateScenario("delayed-display-observation-must-not-become-timeout-api",[&]{
+        g_sgRetrySleepTimeout=true;originalEntry();arm();
+        check(g_sgSleepTimeoutWindow.waiting,"timeout armed before button failure");
+        displayRace(0);
+        const auto due=g_sgRetryDueTick;
+        check(due>fixtureTick&&g_sgTask.retryKind==SgRetryKind::EntryFailure,"display observation owns timer");
+        deadline();
+        const bool converted=g_sgTask.retryKind==SgRetryKind::SleepTimeout;
+        if(g_sgRetryDueTick)dispatch();
+        check(!converted&&!apiCalls&&displayCalls==1&&g_sgAutomaticSleepBudget.requests()==1,
+              "delayed display observation cannot be converted into a second API request");
+    });
+    for(const bool manual:{false,true})lateScenario(manual?"display-observation-manual-veto":"display-observation-independent-timeout",[&]{
+        g_sgRetrySleepTimeout=true;originalEntry();arm();
+        displayRace(0);
+        check(g_sgRetryDueTick==fixtureTick+5000,"bounded display observation");
+        dispatch();
+        check(!sgSleepRetryActive()&&!apiCalls&&!g_sgRetryDueTick&&displayCalls==1,
+              "normal observation expiry never dispatches sleep");
+        check(aborts==1&&!g_sgSleepTimeoutWindow.active()&&!timers.count(timeoutTimerId),
+              "aborted entry retires the original timeout alongside the observation");
+        at(10000);const auto fresh=fixtureFileTime;
+        g_sgLastPowerButtonSleepIntentFileTime=g_sgLatestUserSleepEntryFileTime=fresh;
+        g_sgLastKernel506EventFileTime=g_sgLatestSleepEntryFileTime=fresh;
+        g_powerLifecycle=PowerLifecycle::Suspending;
+        sgSleepTimeoutRecordKernel(506,1,fresh,fixtureGeneration);arm();
+        check(g_sgSleepTimeoutWindow.waiting&&g_sgSleepTimeoutWindow.origin==fresh,"fresh timeout is independent");
+        deadline();
+        check(g_sgSleepTimeoutWindow.waiting&&!apiCalls,"retired deadline cannot fire fresh timeout early");
+        if(manual){at(249999);wake();}
+        at(250000);sgSleepTimeoutTick();
+        if(g_sgRetryDueTick){
+            check(g_sgTask.retryKind==SgRetryKind::SleepTimeout,"only independent timeout may remain");
+            dispatch();
+        }
+        check(apiCalls==(manual?0u:1u)&&g_sgAutomaticSleepBudget.requests()==(manual?1u:2u),
+              "independent timeout obeys human wake and accounts separately");
+    });
+    lateScenario("entry-display-control",[&]{displayRace(0);});
+    lateScenario("entry-success-during-policy-vetoes",[&]{displayRace(1);});
+    lateScenario("entry-Windows-reentry-during-policy-vetoes",[&]{displayRace(2);});
+    lateScenario("entry-hibernate-handoff-callback-vetoes",[&]{displayRace(3);});
+    lateScenario("entry-screen-OFF-before-policy-vetoes",[&]{displayRace(4);});
 
 #endif
     lateReset();g_sgResleepEnabled=false;::captured.clear();

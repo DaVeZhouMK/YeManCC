@@ -31,7 +31,7 @@ def row(**kw):
 
 class LightingReceiptTests(unittest.TestCase):
     def audit(self,members):
-        with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='controller-lighting-receipt-') as directory, warnings.catch_warnings():
+        with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='controller-lighting-receipt-', single_slot=True) as directory, warnings.catch_warnings():
             warnings.simplefilter('ignore',UserWarning)
             p=Path(directory)/'test.zip'
             with ZipFile(p,'w') as z:

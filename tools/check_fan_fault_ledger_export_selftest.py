@@ -110,6 +110,117 @@ class FaultLedgerExportTests(unittest.TestCase):
         self.assertEqual(mismatched['state'], 'receipt-byte-mismatch')
         self.assertNotIn(key, mismatched)
 
+    def test_physical_ledger_byte_partition_includes_multichunk_tail(self):
+        parts = [b'\xef\xbb\xbf{"eventName":"oem.power-boundary"}\r\n',
+                 b'{"eventName":"private"}\n', b'{"eventName":[]}\n', b'[]\n',
+                 b'a'*200 + b'\n', b'{"eventName":"oem.power-boundary"}\n', b'b'*201]
+        for tail in (parts[-1], b'{}'):
+            raw = b''.join(parts[:-1]) + tail
+            receipt = (f'hostFaultLedgerStatus=present\nhostFaultLedgerPacked=1\n'
+                       f'hostFaultLedgerSize={len(raw)}\nhostFaultLedgerSha256={sha256(raw).hexdigest()}\n')
+            with patch('check_fan_fault_ledger_export.MODE_LINE_LIMIT', 64):
+                report = self.report([(MANIFEST, receipt), (LEDGER, raw)], include_background_modes=True)
+            view = report['backgroundSubmittedFanModesV1']['physicalVolumeV1']
+            groups = view['byLabel']
+            self.assertEqual((view['rows'],view['bytes']), (7,len(raw)))
+            self.assertEqual(sum(v['rows'] for v in groups.values()),7)
+            self.assertEqual(sum(v['bytes'] for v in groups.values()),len(raw))
+            self.assertEqual(groups['oversized']['firstByteOffset'],sum(map(len,parts[:4])))
+            self.assertEqual(groups['oversized']['rows'],2 if len(tail)>64 else 1)
+            self.assertEqual('unterminated' in groups,len(tail)<=64)
+            self.assertEqual(groups['oem.power-boundary']['bytes'],len(parts[0])+len(parts[5]))
+            self.assertEqual(groups['other-object']['rows'],2)
+            self.assertEqual(groups['invalid-json-object']['firstLine'],4)
+            self.assertNotIn('private',json.dumps(view))
+
+    def test_verified_previous_member_requires_exact_complete_prefix(self):
+        def compare(old, new, *, bad_old=False, bad_new=False):
+            with ledger_scratch() as folder:
+                prior, current = folder/'alternate.zip', folder/'test.zip'
+                for path, body, bad in ((prior,old,bad_old),(current,new,bad_new)):
+                    digest = '0'*64 if bad else sha256(body).hexdigest()
+                    receipt = (f'hostFaultLedgerStatus=present\nhostFaultLedgerPacked=1\n'
+                               f'hostFaultLedgerSize={len(body)}\nhostFaultLedgerSha256={digest}\n')
+                    with ZipFile(path, 'x', ZIP_DEFLATED) as archive:
+                        archive.writestr(MANIFEST, receipt)
+                        archive.writestr(LEDGER, body)
+                with patch('check_fan_fault_ledger_export.MODE_LINE_LIMIT', 64):
+                    return audit(current, 16, previous=prior)
+
+        old = b'\xef\xbb\xbf{}\r\n' + b'x'*202 + b'\n'
+        event = b'{"eventName":"oem.power-boundary"}\n'
+        tail = event + b'bad\n' + b'z'*205 + b'\n{}'
+        key = 'backgroundSubmittedFanModesV1'
+        report = compare(old, old+tail)
+        view = report[key]['previousLedgerV1']
+        self.assertEqual(view['state'], 'exact-lf-prefix')
+        self.assertEqual(report['budgetState'], 'over')
+        self.assertEqual(report[key]['physicalVolumeV1']['rows'], 6)
+        suffix = view['suffix']
+        self.assertEqual((suffix['rows'], suffix['bytes']), (4,len(tail)))
+        self.assertEqual(sum(g['bytes'] for g in suffix['byLabel'].values()), len(tail))
+        self.assertEqual(suffix['byLabel']['oem.power-boundary'],
+                         dict(rows=1,bytes=len(event),firstLine=3,firstByteOffset=len(old)))
+        self.assertEqual(suffix['byLabel']['oversized']['rows'],1)
+        self.assertEqual(suffix['byLabel']['unterminated']['bytes'],2)
+        same = compare(old,old)[key]['previousLedgerV1']
+        self.assertEqual(same['state'],'identical')
+        self.assertEqual(same['suffix'],dict(rows=0,bytes=0,byLabel={}))
+        for prior, current, expected in ((old, old[:-1], 'current-shorter'),
+                (old, old.replace(b'x',b'y')+tail, 'prefix-mismatch'),
+                (old[:-1], old+tail, 'not-lf-boundary'), (b'',old,'empty-prefix')):
+            item = compare(prior,current)[key]['previousLedgerV1']
+            self.assertEqual(item['state'],expected)
+            self.assertNotIn('suffix',item)
+        item = compare(old,old+tail,bad_old=True)[key]['previousLedgerV1']
+        self.assertEqual(item['state'],'previous-unverified')
+        self.assertNotIn('suffix',item)
+        self.assertNotIn(key,compare(old,old+tail,bad_new=True))
+
+    def test_boundary_cut_matches_across_prefix_without_recounting_history(self):
+        from io import BytesIO
+        from check_fan_fault_ledger_export import _background_mode_scan
+
+        def row(n, end=False, instance='a'*32):
+            scope = f'fan:37:{n}'
+            meta = dict(operationId=scope, fanScope=scope, callSite='OpenHcDevice')
+            details = dict(metadata=meta, state='scope-ended' if end else 'entered',
+                           monotonicTick=105 if end else 100, durationMs=5)
+            return json.dumps(dict(eventName='oem.power-boundary', schemaVersion=2,
+                diagnosticSchemaVersion=1, processId=37, hostInstanceId=instance, details=details)).encode()+b'\n'
+
+        old = row(1)+row(1,True)+row(2)+row(3)+row(3)+row(3)+row(4)
+        new = row(2,True)+row(3,True)+row(4,True,'b'*32)+row(5)+row(5,True)+row(0)+row(6,True)+row(6)
+        baseline = dict(state='receipt-bytes-match',memberBytes=len(old),memberSha256=sha256(old).hexdigest())
+
+        def scan(data):
+            report = _background_mode_scan(BytesIO(data),baseline)[2]['previousLedgerV1']
+            return report['boundaryCutV1']
+
+        self.assertEqual(scan(old)['byEvent'],{})
+        result = scan(old+new)
+        self.assertEqual(result['prefixLines'],7)
+        view = result['byEvent']['oem.power-boundary']
+        self.assertEqual((view['endpointRows'],view['unkeyedRows']),(8,1))
+        self.assertEqual(view['spanning']['scopeStateCounts'],{'paired-in-order':1,'ambiguous':1})
+        self.assertEqual(view['spanning']['firstWitnessLines']['paired-in-order'],[3,8])
+        self.assertEqual(view['spanning']['firstSuffixLine'],8)
+        self.assertEqual(view['suffixOnly']['scopeStateCounts'],{'terminal-only':1,'paired-in-order':1,'reversed':1})
+        self.assertEqual(view['suffixOnly']['firstSuffixLine'],10)
+        self.assertEqual(view['suffixOnly']['pairedTiming']['matchingByCallSite']['OpenHcDevice'],
+                         dict(pairs=1,maxMs=5,maxLines=[11,12]))
+        self.assertNotIn('a'*32,json.dumps(result))
+        with patch('check_fan_fault_ledger_export.MODE_SCOPE_LIMIT',5):
+            limited = scan(old+new)['byEvent']['oem.power-boundary']
+        self.assertEqual(limited,dict(state='scope-limit-exceeded',endpointRows=8,unkeyedRows=1))
+
+    def test_root_case_alias_cannot_certify_ledger(self):
+        canonical = [(MANIFEST,self.receipt),(LEDGER,self.data)]
+        for alias in (MANIFEST.upper(),LEDGER.upper()):
+            report = self.report(canonical+[(alias,b'private')],include_background_modes=True)
+            self.assertEqual(report['state'],'ambiguous-root-member')
+            self.assertNotIn('backgroundSubmittedFanModesV1',report)
+
     def test_background_pairing_uses_lifetime_and_refuses_partial_counts_at_cap(self):
         def row(seq, phase, *, instance='a'*32, schema=2):
             scope = f'fan:37:{seq}'

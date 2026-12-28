@@ -342,16 +342,22 @@ public:
     // cannot prove a split. Read both adjacent 506s and Windows accounting
     // under one lock, without consuming the coordinator's wake evidence.
     bool pairedSleepContinuation(std::uint64_t generation,std::uint64_t suspendAt,
-                                 std::uint64_t exitAt,std::uint64_t adjacent) const noexcept {
+                                 std::uint64_t exitAt,std::uint64_t adjacent,
+                                 std::uint64_t budgetSuccessor=0) const noexcept {
         std::lock_guard lock(mutex_);
         const auto& start=entries_[1];
         const auto& next=entries_[0];
         const auto& split=exits_[0];
+        // Capacity accounting only: no permission for game, radio or retries.
+        // Do not use an AC switch or a different entry near this receipt.
+        if(budgetSuccessor&&(start.at!=suspendAt||next.at!=budgetSuccessor||
+           start.generation!=generation||split.reason!=55||
+           start.reason<0||start.reason==20||start.reason==28||start.reason==12))return false;
         if(!generation||!suspendAt||!exitAt||!start.at||!start.generation||
-           (start.reason!=1&&start.reason!=3)||start.at>suspendAt||suspendAt>=exitAt||
+           (!budgetSuccessor&&start.reason!=1&&start.reason!=3)||start.at>suspendAt||suspendAt>=exitAt||
            start.generation>generation||generation-start.generation>1||
            split.at!=exitAt||split.generation!=generation||!split.continuing||split.sessionEnded||
-           (split.reason!=28&&split.reason!=briefSleepSegmentReason)||
+           (!budgetSuccessor&&split.reason!=28&&split.reason!=briefSleepSegmentReason)||
            next.generation!=generation||next.reason!=split.reason||
            next.at<exitAt||next.at-exitAt>adjacent||
            start.conflictingOriginal||next.conflictingOriginal||split.conflictingOriginal||
@@ -366,6 +372,8 @@ public:
         if(parsed.at!=exitAt||parsed.generation!=generation||parsed.reason!=split.reason||
            !parsed.continuing||parsed.sessionEnded||parsed.conflictingOriginal||
            !parsed.sleepUs||parsed.sleepUs>parsed.sessionUs||completedExits_.front().at>=start.at)return false;
+        if(budgetSuccessor&&(!*id.boot||!*id.scenarioV2||!*id.exitScenario||
+           parsed.identity!=id))return false;
         const auto elapsed=(exitAt-start.at)/10;
         if((elapsed>parsed.sessionUs?elapsed-parsed.sessionUs:parsed.sessionUs-elapsed)>16000)return false;
         return split.reason!=28||(!split.acSplit.displayUs&&split.acSplit.sessionUs==parsed.sessionUs&&

@@ -2,7 +2,7 @@ import { isControllerPersona, migrateControllerPersona } from './controllerPerso
 import { powerSourceEpoch, powerSourceMode } from './powerSource';
 import { observePerformanceReceipt } from './tdpStaticDiagnostics';
 import { beginSharedPowerLifecycleReadback, captureSharedPowerPublicationPermit, getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from './powerLifecycleState';
-import { performanceConsumptionSignature, normalizeHyperThreadMode, normalizeControlPowerSchemes, type ControlPowerSchemes, defaultContinuousBank, normalizeContinuousControls, normalizeContinuousBank, patchContinuousBank, automaticCpuControls, manualCpuMinimum, continuousCoreAt, stepContinuousCore, toPowerCoreMode, type ContinuousCoreState,
+import { performanceConsumptionSignature, normalizeHyperThreadMode, normalizeControlPowerSchemes, type ControlPowerSchemes, defaultContinuousBank, normalizeContinuousControls, normalizeContinuousBank, patchContinuousBank, automaticCpuControls, floatProtectionAvailable, manualCpuMinimum, continuousCoreAt, stepContinuousCore, toPowerCoreMode, type ContinuousCoreState,
   type ContinuousControls, type ContinuousSideControls, type ContinuousSidePatch, type ContinuousPerformanceIdentity as ControlsIdentity, type ContinuousPerformanceSnapshot as ControlsSnapshot } from './performanceControls';
 import { detectGameCorePolicy, applyGameCorePolicy, clearGameCorePolicy } from './gameCorePolicy';
 import { getPolicyGame, gamePolicyKey } from './gamePolicyTarget';
@@ -33,6 +33,7 @@ import { pauseContinuousFloatForTdpEdit,
   enableContinuousFloat,
   disableFloat,
   getFloatInfo,
+  onFloatUpdate,
   type FloatProfile,
   type TdpFloatStrategy,
   cancelPendingRtssSync,
@@ -40,6 +41,22 @@ import { pauseContinuousFloatForTdpEdit,
   updateContinuousFloatCoreRules,
   holdContinuousFloatAfterCoreChange,
 } from './autofloat';
+
+// Presentation only: replay the resident owner's last acknowledged exception.
+export type FloatProtectionStatus = ReturnType<typeof getFloatInfo>['protection'];
+export function subscribeFloatProtection(listener: (value: FloatProtectionStatus) => void): () => void {
+  let previous: FloatProtectionStatus;
+  const publish = (info: ReturnType<typeof getFloatInfo>) => {
+    const value = info.enabled && info.tdpOwnerCurrent && !info.tdpSafetyReason ? info.protection : undefined;
+    if (value === previous || value && previous && value.side === previous.side && value.pid === previous.pid &&
+        value.birth === previous.birth && value.limitMHz === previous.limitMHz && value.baseMHz === previous.baseMHz &&
+        value.aggressiveness === previous.aggressiveness && value.returning === previous.returning) return;
+    previous = value;
+    listener(value);
+  };
+  publish(getFloatInfo());
+  return onFloatUpdate(publish);
+}
 
 export type PowerSide = 'ac' | 'dc';
 export type ScheduleMode = 'eco' | 'balanced' | 'medium' | 'performance' | 'elite' | 'extreme';
@@ -495,6 +512,11 @@ export async function loadPerformanceSchedule(captureStartup?: (context: Continu
   const incomplete = !stored || typeof stored !== 'object' || Array.isArray(stored) || !stored.ac || !stored.dc;
   const needsTemplate = incomplete && !hasLegacyProfiles && typeof detectPerformanceTemplate === 'function';
   const template = needsTemplate ? await waitForGameCustomRead(detectPerformanceTemplate(), preparation?.signal) : 'portable';
+  // Only a pristine template may select a device's initial TDP choice.
+  // Partial/damaged banks, legacy profiles and saved modes never opt in.
+  const initialCapability = freshDefaults && needsTemplate
+    ? await waitForGameCustomRead(getTdpExecutionCapability(), preparation?.signal) : undefined;
+  const initialWatts = initialCapability?.ready ? initialCapability.initialTdpWatts : undefined;
   preparation?.check();
   if (needsTemplate) {
     // Template detection crosses an asynchronous native boundary. Recheck the
@@ -510,7 +532,7 @@ export async function loadPerformanceSchedule(captureStartup?: (context: Continu
   // Retain the last display value for damaged data only within the same applied
   // scene and settings generation. It never authorizes a missing hardware value.
   const retained = configCacheOwner === owner ? configCache?.controls : undefined;
-  const deviceControls: ContinuousControls = { version: 1, ac: defaultContinuousBank('ac', template), dc: defaultContinuousBank('dc', template) };
+  const deviceControls: ContinuousControls = { version: 1, ac: defaultContinuousBank('ac', template, initialWatts), dc: defaultContinuousBank('dc', template, initialWatts) };
   const fallbackControls = retained ?? deviceControls;
   configCache = normalizeConfig(raw, fallbackControls);
   configCacheOwner = owner;
@@ -2500,6 +2522,7 @@ export function continuousControlsForEntry(entry: GameCustomProfile | undefined,
   const next = continuousControlsFromSchedule(global, cpuProfiles);
   if (entry) for (const side of ['ac', 'dc'] as const) {
     next[side].mode = 'auto'; // Old dedicated entries always owned the automatic controller.
+    next[side].auto.floatProtection = true; // Old dedicated banks have no switch of their own.
     const values = cpuProfiles?.profiles[entry[side].cpuPreset];
     if (values) {
       const frequency = side === 'ac' ? values.acFreq : values.dcFreq;
@@ -2961,12 +2984,24 @@ async function applyContinuousBankUnsafe(side: PowerSide, requested: ContinuousS
     return cached ? cached.tdpValid !== false && cached.tdp === bank.tdp && cached.mode === bank.mode && cached.auto.saving === bank.auto.saving :
       entry[side].tdpValid !== false && Math.min(150, entry[side].tdpMax) === bank.tdp && entry[side].tdpStrategy === bank.auto.saving;
   };
+  // Named tiers have no stored controls. Reconstruct their CPU policy with
+  // the same preset data as the editor, only at a legacy checkpoint. Never
+  // accept a missing modern owner as permission to keep a previous lift.
+  let legacyCpu: Awaited<ReturnType<typeof loadCpuProfiles>> | undefined;
+  let legacyCpuRevision: number | null = null;
+  let legacyVerified = false;
+  let observedLegacyEntry: GameCustomProfile | undefined;
+  const legacyCurrent = () => legacyVerified && legacyCpuRevision !== null &&
+    legacyCpuRevision === getSettingsSectionRevision('cpu') &&
+    tdpCheckpointRevision !== null && tdpCheckpointRevision === getSettingsSectionRevision('performanceSchedule') &&
+    (!expectedTarget || observedLegacyEntry === gameCustomCache?.entries[gameKey]);
   const cachedCpuPolicyCurrent = () => {
     const entry = gameKey ? gameCustomCache?.entries[gameKey] : undefined;
     if (expectedTarget ? !entry || entry.enabled === false : entry && entry.enabled !== false) return false;
     const current = expectedTarget ? entry?.controls?.[side] : configCache?.controls?.[side];
-    if (!current) return true; // Legacy profiles were reconciled before admission.
-    return current.cpuValid !== false && current.mode === bank.mode && (bank.mode === 'auto' ? current.auto.bias === bank.auto.bias && current.auto.saving === bank.auto.saving :
+    if (!current) return bank.mode !== 'auto' || bank.auto.floatProtection !== true || legacyCurrent();
+    return current.cpuValid !== false && current.mode === bank.mode && (bank.mode === 'auto' ? current.auto.bias === bank.auto.bias && current.auto.saving === bank.auto.saving &&
+      (current.auto.floatProtection === true) === (bank.auto.floatProtection === true) :
       current.manual.frequencyMHz === bank.manual.frequencyMHz && current.manual.unlimited === bank.manual.unlimited &&
       current.manual.aggressiveness === bank.manual.aggressiveness && current.manual.turbo === bank.manual.turbo);
   };
@@ -3036,6 +3071,7 @@ async function applyContinuousBankUnsafe(side: PowerSide, requested: ContinuousS
     if ((now?.pid || 0) !== (game?.pid || 0) || String(now?.processCreated || '') !== String(game?.processCreated || '')) return false;
     if (expectedTarget && (!isPolicyTargetCurrent(expectedTarget) || !currentPerformanceTarget(expectedTarget))) return false;
     const custom = await ensureScopedGameCustomConfig(wake), entry = gameKey ? custom.entries[gameKey] : undefined;
+    const cachedEntry = expectedTarget ? gameCustomCache?.entries[gameKey] : undefined;
     const config = await loadScopedPerformanceSchedule(wake, (context, settings) => {
       tdpCheckpointRevision = getSettingsSectionRevision('performanceSchedule');
       const claim = bootStartupReceiptOwner(settings);
@@ -3055,14 +3091,27 @@ async function applyContinuousBankUnsafe(side: PowerSide, requested: ContinuousS
       } else if (JSON.stringify(context) !== JSON.stringify(receiptStartup)) startupStillCurrent = false;
     });
     if (bank.mode === 'manual' && normalizeControlPowerSchemes(config.powerSchemes)[side] !== selectedScheme) return false;
+    const legacy = bank.mode === 'auto' && bank.auto.floatProtection === true &&
+      (expectedTarget ? !!entry && !entry.controls : config.configured && !config.controls);
+    if (legacy && !legacyCpu) {
+      const revision = getSettingsSectionRevision('cpu');
+      if (revision === null) return false;
+      legacyCpu = await readWakePerformance(wake, loadCpuProfiles);
+      legacyCpuRevision = revision;
+    }
     receiptConfig = config;
     // Recheck after the document/power awaits as well as before them.
     if (!isGameStatusCurrent() || admitted?.() === false ||
         (game ? !isCurrentGameTarget(game) : getPolicyGame() !== null) ||
         (expectedTarget && !currentPerformanceTarget(expectedTarget)) || config.suspended) return false;
-    if (expectedTarget) return !!entry && entry.enabled !== false && JSON.stringify(continuousControlsForEntry(entry, config)[side]) === fingerprint;
-    if (entry && entry.enabled !== false) return false;
-    return config.configured && JSON.stringify((config.controls ? config.controls[side] : continuousControlsFromSchedule(config)[side])) === fingerprint;
+    if (expectedTarget ? !entry || entry.enabled === false : !config.configured || (entry && entry.enabled !== false)) return false;
+    const current = expectedTarget ? continuousControlsForEntry(entry, config, legacy ? legacyCpu : undefined)[side] :
+      config.controls?.[side] ?? continuousControlsFromSchedule(config, legacy ? legacyCpu : undefined)[side];
+    const matches = JSON.stringify(current) === fingerprint;
+    legacyVerified = legacy && matches;
+    if (!legacyVerified) return matches;
+    observedLegacyEntry = cachedEntry;
+    return legacyCurrent();
   };
   const bankCheckpoint = async () => bankOwnerPower.current() && await checkpoint() && bankOwnerPower.current();
   assertScheduleOpCurrent();
@@ -3288,7 +3337,7 @@ async function applyContinuousBankUnsafe(side: PowerSide, requested: ContinuousS
     if (!residentContextCurrent()) return false;
     const revision = getSettingsSectionRevision('performanceSchedule');
     if (revision === null) return false;
-    if (revision === observedRevision && observedCustom === gameCustomCache) return true;
+    if (revision === observedRevision && observedCustom === gameCustomCache) return !legacyVerified || legacyCurrent();
     if (!reconciliation) {
       const pending = checkpoint().then(current => {
         if (!current || !residentContextCurrent()) return false;
@@ -3310,7 +3359,9 @@ async function applyContinuousBankUnsafe(side: PowerSide, requested: ContinuousS
       getSettingsSectionRevision('performanceSchedule') === observedRevision && cachedTdpOwnerCurrent() && cachedCpuPolicyCurrent() });
   liveCheckpoint = residentCheckpoint;
   if (!bankOwnerPower.current()) return false;
-  if (bank.cpuValid !== false && tdpDataReady() && bank.mode === 'auto' && bank.auto.saving !== 'none' && target > 0) await enableContinuousFloat({ ...bank, tdp: acceptedWatts ?? watts }, side, target, residentCheckpoint, (tdp, power) => applyCore(tdp, false, { ...power, key: bankOwnerPower.key }),
+  const requiresFloat = bank.mode === 'auto' && ((bank.auto.saving !== 'none' && target > 0) ||
+    (bank.auto.floatProtection === true && floatProtectionAvailable(bank)));
+  if (bank.cpuValid !== false && tdpDataReady() && requiresFloat) await enableContinuousFloat({ ...bank, tdp: acceptedWatts ?? watts }, side, target, residentCheckpoint, (tdp, power) => applyCore(tdp, false, { ...power, key: bankOwnerPower.key }),
     acceptedWatts === null ? undefined : { requested: watts, accepted: acceptedWatts }, receipt => {
       // Complete the missing initial TDP part once. Healthy float writes do not
       // re-read settings or republish the already completed startup witness.
@@ -3324,7 +3375,6 @@ async function applyContinuousBankUnsafe(side: PowerSide, requested: ContinuousS
     const editOperation = runningScheduleOpGen;
     const coreOrigin = runningSchedulePower;
     if (!coreOrigin?.current() || !residentContextCurrent() || JSON.stringify(prior) !== fingerprint || !await checkpoint()) return null;
-    const requiresFloat = bank.mode === 'auto' && bank.auto.saving !== 'none' && target > 0;
     const paused = requiresFloat ? await pauseContinuousFloatForTdpEdit(next.tdp) : null;
     if (requiresFloat && !paused) return null;
     try {

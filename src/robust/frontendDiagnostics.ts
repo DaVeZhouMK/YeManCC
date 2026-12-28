@@ -111,33 +111,96 @@ function emptyGateStages() {
   return { noPermit: 0, invoked: 0, retried: 0, powerRejected: 0, otherRejected: 0, opposite: 0, replyUnknown: 0, confirmed: 0 };
 }
 const gateStages = { enable: emptyGateStages(), disable: emptyGateStages() };
-export function observeDetailGateStage(enabled: boolean, stage: keyof ReturnType<typeof emptyGateStages>): number {
-  const row = enabled ? gateStages.enable : gateStages.disable;
+// Keep the legacy eight counters intact. Only complete runtime-only
+// receipts belong to this subset of non-power negative replies.
+const gateRuntimeOnly = { enable: 0, disable: 0 };
+export function observeDetailGateStage(enabled: boolean, stage: keyof ReturnType<typeof emptyGateStages>, runtimeOnly = false): number {
+  const direction = enabled ? 'enable' : 'disable';
+  const row = gateStages[direction];
+  if (stage === 'otherRejected' && runtimeOnly) gateRuntimeOnly[direction] = addOne(gateRuntimeOnly[direction]);
   row[stage] = addOne(row[stage]);
   return row[stage];
 }
 
-type GatePowerDecision = 'pending' | 'scope-unavailable' | 'inactive' | 'unconfirmed' |
-  'scope-changed' | 'revision-not-newer' | 'revoked' | 'retried' | 'rejected-again';
+type GatePowerDecision = 'pending' | 'exiting' | 'missing-proof' | 'scope-unavailable' | 'inactive' | 'unconfirmed' |
+  'confirmation-deadline' | 'confirmation-mismatch' | 'scope-changed' | 'revision-not-newer' |
+  'revoked' | 'retried' | 'rejected-again';
 let lastGatePower: { direction: 'enable' | 'disable'; invocation: number; decision: GatePowerDecision } | undefined;
-export function observeDetailGatePower(enabled: boolean, invocation: number) {
+function refusalStage(value: unknown) {
+  return value === 'exiting' || value === 'missing-proof' || value === 'admission-rejected' ||
+    value === 'retired-before-write' ? value : 'unspecified';
+}
+type RefusalStage = ReturnType<typeof refusalStage>;
+let lastGateRefusal: { direction: 'enable' | 'disable'; invocation: number; initial: RefusalStage;
+  retryInvocation?: number; retry?: RefusalStage } | undefined;
+function admissionCause(stage: RefusalStage, value: unknown) {
+  if (stage !== 'admission-rejected') return undefined;
+  return value === 'snapshot-unavailable' || value === 'generation' || value === 'suspend-serial' ||
+    value === 'notification' || value === 'publication' || value === 'registration' ||
+    value === 'recheck-unavailable' || value === 'recheck-scope' || value === 'recheck-publication' ||
+    value === 'final-check' ? value : undefined;
+}
+function retirementCause(stage: RefusalStage, value: unknown) {
+  if (stage !== 'retired-before-write') return undefined;
+  return value === 'missing-binding' || value === 'snapshot-unavailable' || value === 'scope-changed' ||
+    value === 'publication-changed' || value === 'revoked' ? value : undefined;
+}
+type GateCause<T> = { direction: 'enable' | 'disable'; invocation: number;
+  initial?: T; retryInvocation?: number; retry?: T };
+type GateAdmission = GateCause<ReturnType<typeof admissionCause>>;
+type GateRetirement = GateCause<ReturnType<typeof retirementCause>>;
+let lastGateAdmission: GateAdmission | undefined;
+let lastGateRetirement: GateRetirement | undefined;
+export function observeDetailGatePower(enabled: boolean, invocation: number, first?: unknown, cause?: unknown,
+                                       retirementReason?: unknown) {
   const observation: NonNullable<typeof lastGatePower> = {
     direction: enabled ? 'enable' : 'disable', invocation, decision: 'pending',
   };
+  const refusal: NonNullable<typeof lastGateRefusal> = {
+    direction: observation.direction, invocation, initial: refusalStage(first),
+  };
   lastGatePower = observation;
-  return (decision: GatePowerDecision) => { observation.decision = decision; };
+  lastGateRefusal = refusal;
+  const admission: GateAdmission = { direction: observation.direction, invocation };
+  const initial = admissionCause(refusal.initial, cause);
+  if (initial) admission.initial = initial;
+  lastGateAdmission = admission;
+  const retirement: GateRetirement = { direction: observation.direction, invocation };
+  const retired = retirementCause(refusal.initial, retirementReason);
+  if (retired) retirement.initial = retired;
+  lastGateRetirement = retirement;
+  // Late completions mutate only their own pair, never the next action.
+  return (decision: GatePowerDecision, retryInvocation?: number, retryStage?: unknown, retryCause?: unknown, retryRetirement?: unknown) => {
+    observation.decision = decision;
+    if (decision === 'rejected-again' && retryInvocation !== undefined) {
+      refusal.retryInvocation = retryInvocation;
+      refusal.retry = refusalStage(retryStage);
+      const finalCheck = retirementCause(refusal.retry, retryRetirement);
+      if (finalCheck) {
+        retirement.retryInvocation = retryInvocation;
+        retirement.retry = finalCheck;
+      }
+      const retry = admissionCause(refusal.retry, retryCause);
+      if (retry) {
+        admission.retryInvocation = retryInvocation;
+        admission.retry = retry;
+      }
+    }
+  };
 }
 
 type GateRecovery = {
+  initialInvocation?: number;
   direction: 'enable' | 'disable';
   invocation: number;
   cause: 'timeout' | 'post-failed' | 'native-error' | 'invoke-error' | 'invalid-reply';
   readback: 'on' | 'off' | 'unconfirmed' | 'skipped' | 'timeout' | 'pending';
 };
 let lastGateRecovery: GateRecovery | undefined;
-export function observeDetailGateRecovery(enabled: boolean, cause: GateRecovery['cause'], invocation: number) {
+export function observeDetailGateRecovery(enabled: boolean, cause: GateRecovery['cause'], invocation: number, initialInvocation: number) {
   const direction = enabled ? 'enable' : 'disable';
   const observation: GateRecovery = { direction, invocation, cause, readback: 'pending' };
+  if (invocation < Number.MAX_SAFE_INTEGER) observation.initialInvocation = initialInvocation;
   lastGateRecovery = observation;
   // A late read can update its own record only, not a newer failure.
   return (readback: Exclude<GateRecovery['readback'], 'pending'>) => { observation.readback = readback; };
@@ -152,7 +215,16 @@ export function frontendDiagnosticDeliveryEvidence() {
       capacityRejectedRequests: capacityRejectedByChannel[i],
     })),
     ...(lastGatePower ? { rendererGatePowerV1: { ...lastGatePower } } : {}),
+    ...(lastGateRefusal && (lastGateRefusal.initial !== 'unspecified' ||
+        (lastGateRefusal.retry !== undefined && lastGateRefusal.retry !== 'unspecified'))
+      ? { rendererGateRefusalV1: { ...lastGateRefusal } } : {}),
+    ...(lastGateRetirement && (lastGateRetirement.initial || lastGateRetirement.retry)
+      ? { rendererGateRetirementV1: { ...lastGateRetirement } } : {}),
+    ...(lastGateAdmission && (lastGateAdmission.initial || lastGateAdmission.retry)
+      ? { rendererGateAdmissionV1: { ...lastGateAdmission } } : {}),
     ...(lastGateRecovery ? { rendererGateRecoveryV1: { ...lastGateRecovery } } : {}),
+    ...(gateStages.enable.otherRejected || gateStages.disable.otherRejected
+      ? { rendererGateRuntimeOnlyV1: { ...gateRuntimeOnly } } : {}),
     rendererGateStagesV1: { enable: { ...gateStages.enable }, disable: { ...gateStages.disable } },
     quickPauseReads: { schema: 1, rows: quickPauseReads.map(row => ({ ...row })) },
     overlaySessionEntry: { schema: 1, counterLimit: Number.MAX_SAFE_INTEGER,

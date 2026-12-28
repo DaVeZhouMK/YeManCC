@@ -26,7 +26,6 @@ constexpr const char* label(Model m) noexcept {
     return m == Model::Lcd ? "Steam Deck LCD" : m == Model::Oled ? "Steam Deck OLED" : "";
 }
 
-// Windows Deck uses 4..16 W by request. This is a scheduling domain, not a
-// detected firmware maximum or a substitute for the helper's CPU dispatch.
-inline constexpr int minimumWatts = 4, maximumWatts = 16;
+// Initial AC/DC choice only. Never use it as a hardware or request limit.
+inline constexpr int initialTdpWatts = 16;
 } // namespace ymcc::capabilities::deck

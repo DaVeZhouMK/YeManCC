@@ -1078,6 +1078,15 @@ def run_shared_facts(output_dir: pathlib.Path, selection: str = 'shared-facts', 
         if not all(row['passed'] for row in fan_checks):
             print(json.dumps(fan_checks, indent=2))
             return 2
+        with zipfile.ZipFile(result['focusBoundaryArchive']) as z:
+            focus_doc=json.loads(z.read('log-export-snapshot.json'))
+            focus_open=focus_doc['focusTraceOpenV1']
+            focus_row,=[r for r in focus_doc['files'] if r['entry']=='focus-trace.log']
+            assert focus_open['listIndex']==focus_row['listIndex'] and focus_open['flushReturned'] is True
+            assert focus_open['calls']==focus_open['streamAcceptedLines']==2
+            assert focus_open['scope']=='focus-trace.log;writer-cumulative-after-source-open;not-durability'
+            assert focus_row['copyObservation']['focusTraceWriterBoundary']=='captured-under-writer-lock'
+            assert 'virtualEventOpenV1' not in focus_doc
         path = pathlib.Path(result['writerBoundaryArchive'])
         virtual_checks = []
         lanes = {'virtual-gamepad.log': ('expected-virtual.log', 'virtualGamepadWriterBoundary'),

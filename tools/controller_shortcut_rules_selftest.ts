@@ -16,7 +16,7 @@ import {
   mergeControllerShortcutDraft,
   reconcileControllerShortcutRules,
   shortcutRecordMode,
-  validateControllerShortcutRules,
+  validateControllerShortcutRules, protectMouseShortcuts, standaloneLeftHint,
 } from '../src/bridge/controllerShortcutRules';
 
 import { assertKeyboardActionContract } from './ymcc_sim/global/input-signals/keyboard-contract';
@@ -27,6 +27,27 @@ console.log('keyboard identity contract:', keyboardContract.validMappings, 'mapp
 
 const baseline = newControllerShortcutRule('baseline');
 const defaultMouseSwitch = nativeDefaultRule('mouseToggle');
+const loneLeft = { source: 'mouse' as const, code: 'MouseLeft' };
+const win4Hide = { ...nativeDefaultRule('bDoubleMinimize'), trigger: 'press' as const, holdMs: 2000, inputs: [loneLeft] };
+const beforeProtection = JSON.stringify(win4Hide);
+const [disabledLeft, untouched] = protectMouseShortcuts([win4Hide, baseline]);
+if (disabledLeft.enabled || disabledLeft.inputs[0].code !== 'MouseLeft' || untouched !== baseline ||
+    JSON.stringify(win4Hide) !== beforeProtection || validateControllerShortcutRules([disabledLeft]).length)
+  throw new Error('Win4 stored shortcut must be editable but inert without rewriting the source');
+for (const trigger of ['press','release','double','hold','repeat'] as const) {
+  if (!validateControllerShortcutRules([{ ...win4Hide, trigger }]).includes(standaloneLeftHint))
+    throw new Error('lone left escaped the editor guard: '+trigger);
+}
+for (const inputs of [
+  [loneLeft, { source: 'keyboard' as const, code: 'ShiftLeft' }],
+  [{ source: 'controller' as const, code: 'a' }, loneLeft],
+  [loneLeft, { source: 'mouse' as const, code: 'MouseForward' }],
+  ...['MouseRight','MouseMiddle','MouseBack','MouseForward'].map(code=>[{source:'mouse' as const,code}]),
+]) {
+  const rule = { ...win4Hide, inputs };
+  if (!protectMouseShortcuts([rule])[0].enabled || validateControllerShortcutRules([rule]).length)
+    throw new Error('valid mouse shortcut rejected: '+JSON.stringify(inputs));
+}
 if (defaultMouseSwitch.actionId !== 'mouse.toggle' || defaultMouseSwitch.trigger !== 'hold' ||
     defaultMouseSwitch.inputs.map(input => input.code).sort().join('+') !== 'back+y') throw new Error('legacy mouse switch binding changed');
 const customMouseCycle = { ...baseline, id: 'custom-mouse-cycle', actionId: 'mouse.cycle', params: {} };

@@ -34,6 +34,10 @@ static int decide(HWND,LPCWSTR text,LPCWSTR,unsigned flags){
 // can be touched by this fixture, even when a live session is tested on a PC.
 namespace ymcc::manualdebug {
 struct WakePlatform {
+    static inline bool pluggedIn=true;
+    static inline ULONGLONG sourceRevision=1;
+    static ULONGLONG acRevision(){return pluggedIn?sourceRevision:0;}
+    static bool onAc(){return pluggedIn;}
     static inline int scheme=1,writes=0,applies=0;
     static inline DWORD ac=0,dc=2;
     static inline bool allowed=true,ready=true,failDC=false,unsupported=false,busy=false;
@@ -49,7 +53,8 @@ struct WakePlatform {
     static bool apply(){++applies;return scheme==1;}
     static ULONGLONG now(){return tick;}
     void cancel() noexcept {busy=false;}
-    bool arm(ULONGLONG){return busy=!unsupported;}
+    static inline bool changedDuringArm=false;
+    bool arm(ULONGLONG){if(changedDuringArm)++sourceRevision;return busy=!unsupported;}
     bool pending() const {return busy;}
 };
 }
@@ -62,6 +67,23 @@ struct WakePlatform {
 #undef IsWindowVisible
 #undef IsIconic
 #undef PostMessageW
+namespace ymcc::manualdebug {
+static std::shared_ptr<SleepStudyChannel> makeStudy(std::weak_ptr<Session>,std::shared_ptr<std::atomic<bool>>){
+        struct MockStudy final:SleepStudyPort {
+            State state{19,12,1,{{"retryOnSleepTimeout",true}},{{"retryOnSleepTimeout",true}},true};
+            State read()override{return state;}
+            State apply(const State& before,const J& delta,bool)override{
+                if(before.revision!=state.revision)throw std::logic_error("conflict");
+                state.runtime.update(delta);state.saved=state.runtime;++state.revision;return state;
+            }
+            std::uint64_t now()override{return 1;}
+            std::uint64_t expires()const override{return 20;}
+            std::uint64_t grantId()const override{return 12;}
+            bool active()const override{return true;}
+        };
+    return std::make_shared<SleepStudyChannel>(std::make_shared<MockStudy>());
+}
+}
 using namespace ymcc::manualdebug;
 static int checked=0;
 static void require(bool ok,const char* label){
@@ -123,10 +145,71 @@ static void checkWake(){
     require(!P::writes&&!wakeStatus()["enabled"].get<bool>(),"stale wake prompt");
     P::scheme=0;wakePrompt();require(!P::writes&&response["result"]["reason"]=="wake-plan","wrong scheme");
     P::scheme=1;P::allowed=false;wakePrompt();require(!P::writes&&response["result"]["reason"]=="wake-policy","policy");
+    P::allowed=true;
+    {
+        ymcc::rtcowner::Reservation optimizer;
+        require(optimizer.admit(ymcc::rtcowner::plan,ymcc::rtcowner::setting),"optimizer admission");
+        wakePrompt();
+        require(!P::writes&&response["result"]["reason"]=="wake-power","busy optimizer");
+    }
+    const auto acPrompt=[](){ui("wakeEnable",{{"acOnly",true}});require(pending&&pending->acOnly,"AC prompt scope");confirm(g_hwnd);};
+    P::pluggedIn=false;acPrompt();
+    require(!P::writes&&response["result"]["reason"]=="wake-ac-required","DC must veto AC grant");
+    P::pluggedIn=true;P::failDC=true;acPrompt();
+    const auto staleTimer=acGrantTimer;
+    require(staleTimer&&request("wake",900)["error"]=="wake-window","deadline may not outlast grant");
+    require(request("wake",300)["ok"]==true,"time-bounded alarm");
+    P::tick+=9010000000ULL;
+    require(request("sleepcheck")["error"]=="wake-not-ready","expired grant refused before UI callback");
+    acGrantStart-=WakeGate::acWindowDuration();
+    expireAcGrant(nullptr,0,staleTimer,0);
+    require(!acGrantTimer&&!P::busy&&P::ac==0&&P::dc==2&&!wakeStatus()["enabled"].get<bool>(),"AC expiry rollback");
+    acPrompt();
+    expireAcGrant(nullptr,0,staleTimer,0);
+    require(acGrantTimer&&wakeStatus()["enabled"]==true,"stale timer cannot close replacement");
+    require(P::ac==1&&P::dc==2&&wakeStatus()["acOnly"]==true,"only AC enabled");
+    require(request("wake")["ok"]==true&&request("sleepcheck")["ok"]==true,"AC armed");
+    P::pluggedIn=false;
+    require(request("sleepcheck")["error"]=="wake-not-ready","unplug veto");
+    P::pluggedIn=true;
+    require(!P::busy&&request("sleepcheck")["error"]=="wake-not-ready","replug resurrected old wake");
+    require(request("wake")["ok"]==true,"explicit rearm");
+    P::sourceRevision+=2; // Both edges observed between two pipe calls.
+    require(request("sleepcheck")["error"]=="wake-not-ready"&&!P::busy,"AC round trip invalidates alarm");
+    P::sourceRevision=0;
+    require(request("wake")["error"]=="wake-ac-required"&&!P::busy,"unknown AC owner");
+    P::sourceRevision=4;P::changedDuringArm=true;
+    require(request("wake")["error"]=="wake-not-ready"&&!P::busy,"source changed inside arm");
+    P::changedDuringArm=false;
+    require(request("wake")["ok"]==true,"explicit rearm after AC round trip");
+    ++g_sharedPowerSuspendSerial;
+    ++P::sourceRevision;
+    require(request("sleepcheck")["error"]=="wake-not-ready"&&P::busy,"keep suspended rescue alarm");
+    require(request("cancelwake")["ok"]==true&&!P::busy,"explicit suspended cleanup");
+    require(request("wake")["ok"]==true,"rearm after suspended cleanup");
+    P::dc=1;
+    require(request("sleepcheck")["error"]=="wake-not-ready","external DC drift veto");
+    ui("wakeDisable");
+    require(P::dc==1&&P::ac==0&&!P::busy&&!ymcc::rtcowner::occupied.load(),"never restore unowned DC");
+    P::dc=2;
+    {
+        WakeGate interrupted;
+        interrupted.init(testRoot);
+        require(!interrupted.enable(true)&&P::ac==1&&P::dc==2,"interrupted AC");
+    }
+    P::dc=1;wakeGate.init(testRoot);
+    require(P::ac==0&&P::dc==1&&wakeStatus()["restorePending"]==false,"AC crash recovery preserves DC");
+    P::dc=2;
     P::allowed=true;P::failDC=true;wakePrompt();
     require(P::ac==0&&P::dc==2&&!P::busy&&response["result"]["reason"]=="wake-write","partial rollback");
     P::failDC=false;wakePrompt();
     require(P::ac==1&&P::dc==1&&wakeStatus()["enabled"]==true&&!P::busy,"manual wake enable");
+    {
+        ymcc::rtcowner::Reservation optimizer;
+        GUID other{};
+        require(!optimizer.admit(ymcc::rtcowner::plan,ymcc::rtcowner::setting),"timer overwritten");
+        require(optimizer.admit(other,ymcc::rtcowner::setting)&&optimizer.admit(ymcc::rtcowner::plan,other),"scope too broad");
+    }
     require(request("sleepcheck")["error"]=="wake-not-ready","unarmed gate");
     require(request("wake",29)["error"]=="wake-delay"&&request("wake",3601)["error"]=="wake-delay","bad delays");
     P::unsupported=true;require(request("wake")["error"]=="wake-unsupported"&&!P::busy,"unsupported");
@@ -144,10 +227,12 @@ static void checkWake(){
     P::tick+=100000000;require(!wakeStatus()["armed"].get<bool>()&&!P::busy,"expired timer");
     ui("armWake");ui("wakeDisable");
     require(!P::busy&&P::ac==0&&P::dc==2&&authority.active(),"restore baseline");
+    require(!ymcc::rtcowner::occupied.load(),"timer reservation leaked");
     delivery=false;wakePrompt();delivery=true;
     require(P::ac==0&&P::dc==2&&!wakeStatus()["enabled"].get<bool>(),"lost wake reply");
     wakePrompt();ui("armWake");P::ready=false;ui("wakeDisable");
     require(!P::busy&&wakeStatus()["restorePending"]==true,"failed rollback not visible");
+    require(ymcc::rtcowner::occupied.load(),"pending rollback exposed");
     P::ready=true;ui("wakeDisable");require(P::ac==0&&P::dc==2&&wakeStatus()["restorePending"]==false,"rollback retry");
     wakePrompt();const auto applyBefore=P::applies;P::scheme=0;ui("wakeDisable");
     require(P::applies==applyBefore&&P::dc==2&&P::ac==0,"activated inactive plan");P::scheme=1;
@@ -266,6 +351,27 @@ int wmain(int argc,wchar_t** argv){
         open();require(!!authority.active(),"reopen");
         const auto key=authority.active()->key;
         require(key!=old&&!call({{"op","status"},{"key",old}})["ok"].get<bool>(),"old key");
+        json study={{"key",key},{"op","study.read"}};
+        require(!call(study).at("ok").get<bool>(),"study implicit grant");
+        answer=IDNO;ui("studyEnable");confirm(g_hwnd);
+        require(!call(study).at("ok").get<bool>(),"study declined");
+        answer=IDYES;suspendInPrompt=true;ui("studyEnable");confirm(g_hwnd);suspendInPrompt=false;
+        require(!call(study).at("ok").get<bool>(),"study suspend");
+        ui("studyEnable");confirm(g_hwnd);
+        require(call(study).at("revision")=="1","study read");
+        study.update(json{{"op","study.set"},{"grant","12"},{"revision","1"},{"patch",{{"retryOnSleepTimeout",false}}}});
+        auto bad=study;bad["patch"]["sleep"]=true;
+        require(!call(bad).at("ok").get<bool>(),"study arbitrary action");
+        auto result=call(study);
+        require(result.at("pendingRestore")==true&&result.at("settings").at("retryOnSleepTimeout")==false,"study apply");
+        require(!call(study).at("ok").get<bool>(),"study replay");
+        study.erase("patch");study["op"]="study.restore";study["revision"]="2";
+        result=call(study);
+        require(result.at("pendingRestore")==false&&result.at("settings").at("retryOnSleepTimeout")==true,"study restore");
+        require(studyTimer&&studyLive&&studyLive->load(),"study not armed");
+        studyStarted-=studyDuration;expireStudy(nullptr,0,studyTimer,0);
+        require(!studyTimer&&!studyLive,"study expiry");
+        require(!call(study).at("ok").get<bool>(),"study revoked");
         const auto status=call({{"op","status"},{"key",key}});
         require(!status.contains("remainingMs")&&status.at("permanent")==false,"unexpected time limit");
         require(status.at("version")=="test-1"&&status.at("update").at("percent")==17&&!status.at("update").contains("secret"),"snapshot");
@@ -296,8 +402,30 @@ int wmain(int argc,wchar_t** argv){
             std::string token;std::getline(std::cin,token);
             require(token=="mock-wake","expected mock wake handshake");
             wakePrompt();require(wakeStatus()["enabled"]==true,"mock consent");
+            answer=IDYES;ui("studyEnable");confirm(g_hwnd);
+            require(studyLive&&studyLive->load(),"missing mock study grant");
             std::cout<<"mock-ready"<<std::endl;
             std::getline(std::cin,token);
+            if(token=="mock-ac-only"){
+                require(!WakePlatform::busy,"prior alarm still armed");
+                ui("wakeDisable");
+                const auto dc=WakePlatform::dc;
+                FILETIME observed{};
+                GetSystemTimePreciseAsFileTime(&observed);
+                WakePlatform::tick=(ULONGLONG(observed.dwHighDateTime)<<32)|observed.dwLowDateTime;
+                ui("wakeEnable",{{"acOnly",true}});confirm(g_hwnd);
+                require(wakeStatus()["acOnly"]==true&&WakePlatform::dc==dc,"client AC consent");
+                std::cout<<"mock-ac-ready"<<std::endl;
+                std::getline(std::cin,token);
+                require(token=="mock-unplug"&&WakePlatform::busy,"AC alarm absent");
+                WakePlatform::pluggedIn=false;
+                std::cout<<"mock-on-dc"<<std::endl;
+                std::getline(std::cin,token);
+                require(!WakePlatform::busy&&WakePlatform::dc==dc,"unplug did not cancel or DC changed");
+                WakePlatform::pluggedIn=true;
+                ui("wakeDisable");
+                require(WakePlatform::dc==dc&&!wakeStatus()["restorePending"].get<bool>(),"AC cleanup");
+            }
             require(token=="complete"&&!WakePlatform::busy,"client failed");
         }
         {

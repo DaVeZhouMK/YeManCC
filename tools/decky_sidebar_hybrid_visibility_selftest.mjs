@@ -17,7 +17,7 @@ const model=load('decky-plugin/src/performanceModel.ts');
 const adapter=load('src/bridge/deckyPerformanceActions.ts',{'./performanceControls':bankModel,'../../decky-plugin/src/performanceModel':model});
 const react={Fragment:'Fragment',createElement:(type,props,...children)=>({type,props:props??{},children}),useState:()=>[null,()=>{}],useEffect:()=>{}};
 const widgets=Object.fromEntries(['PanelSectionRow','SliderField','ToggleField','Focusable'].map(k=>[k,k]));
-const {PerformanceControls}=load('decky-plugin/src/PerformanceControls.tsx',{'./performanceModel':model,'./AnchoredDropdown':{AnchoredDropdown:'AnchoredDropdown'}},{SP_REACT:react,DFL:widgets});
+const {PerformanceControls}=load('decky-plugin/src/PerformanceControls.tsx',{'./language':{localizedElement:react.createElement},'./performanceModel':model,'./AnchoredDropdown':{AnchoredDropdown:'AnchoredDropdown'}},{SP_REACT:react,DFL:widgets});
 function view({hybrid=false,mode='auto',side='ac',scope='global',unlimited=false,smt=true}={}) {
   const banks=bankModel.normalizeContinuousControls({ac:{tdp:20,tdpCeiling:35,mode,manual:{unlimited}},dc:{tdp:10,tdpCeiling:20,mode,manual:{unlimited}}});
   return adapter.performanceMirrorView({identity:{scope,side,exe:scope==='dedicated'?'game.exe':'',pid:0,processCreated:'',generation:1,revision:'saved-1'},controls:banks,bank:banks[side],side,hardwareMinimum:5,hardwareMaximum:35,hybrid,smtAvailable:smt,hyperThreadMode:'default',configured:true},'visibility-1');
@@ -33,7 +33,7 @@ check('uniform CPUs omit all three automatic core controls from the rendered pro
   const v=view(),nodes=render(v);assert(coreAuto.every(k=>!keys(v).includes(k)));
   assert(!nodes.some(n=>n.props['data-ymcc-performance-row']==='autoCore'));
   assert(!hasLabel(nodes,'高功耗核心'));assert(!hasLabel(nodes,'低功耗核心'));
-  assert.deepEqual(keys(v),['tdp','mode','bias','saving','hyperThreadMode']);
+  assert.deepEqual(keys(v),['tdp','mode','bias','saving','floatProtection','hyperThreadMode']);
 });
 check('auto core controls retain the owner high-core value but expose only the threshold and low selector',()=>{
   const v=view({hybrid:true}),high=v.controls.find(c=>c.key==='coreHigh');
@@ -83,9 +83,20 @@ check('hardware visibility follows the same rule across AC/DC, global/game and b
     assert(coreKeys.every(k=>keys(v).includes(k)===hybrid));assert.equal(model.validPerformanceMirror(v),true);
   }
 });
-check('saving precedes the core heading and SMT after unsupported core controls are removed',()=>{
+check('automatic CPU guard uses one controlled native toggle, including pending and blocked states',()=>{
+ for(const hybrid of [false,true])for(const side of ['ac','dc']){
+  const v=view({hybrid,side}),calls=[];
+  const toggle=(disabled,draft)=>flatten(PerformanceControls({view:v,disabled,draft,change:(...args)=>calls.push(args)})).filter(n=>n.type==='ToggleField'&&n.props.label==='CPU保护');
+  const rows=toggle(false,{});assert.equal(rows.length,1);
+  const field=rows[0].props;assert(field.controlled&&field.checked&&!field.disabled);assert.equal(calls.length,0);
+  field.onChange(false);assert.deepEqual(calls,[['floatProtection',false]]);
+  const pending=toggle(true,{floatProtection:false})[0].props;assert(!pending.checked&&pending.disabled);pending.onChange(true);assert.equal(calls.length,1);
+  assert(!hasLabel(render(view({hybrid,mode:'manual'})),'CPU保护'));
+ }
+});
+check('saving and CPU guard precede the core heading and SMT after unsupported core controls are removed',()=>{
   const rows=render(view()).filter(n=>n.type==='PanelSectionRow');const saving=rows.findIndex(n=>hasLabel(flatten(n.children),'节能浮动'));
-  const smt=rows.findIndex(n=>hasLabel(flatten(n.children),'超线程'));assert(saving>=0);assert.equal(smt,saving+2);assert.equal(rows[saving+1].children[0].children[0],'核心调度');
+  const smt=rows.findIndex(n=>hasLabel(flatten(n.children),'超线程'));assert(saving>=0);assert(hasLabel(flatten(rows[saving+1].children),'CPU保护'));assert.equal(smt,saving+3);assert.equal(rows[saving+2].children[0].children[0],'核心调度');
 });
 const result={status:'passed',cases:cases.length,results:cases,productionOwnerProjection:true,productionDeckyComponent:true,hardwareWrites:0,physicalControllerTested:false};
 fs.writeFileSync(path.join(validation,'HYBRID-CORE-VISIBILITY.json'),JSON.stringify(result,null,2)+'\n');

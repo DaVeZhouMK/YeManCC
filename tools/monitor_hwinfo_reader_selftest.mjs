@@ -2,14 +2,15 @@
 // also reads the local producer once, without changing any setting.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import {randomUUID} from 'node:crypto';
 import path from 'node:path';
 import {spawnSync} from 'node:child_process';
-import {withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
+import {withFreshFixtureOutput,withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
 import {calibrationFixtureChildEnvironment, calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 
 const parent = process.env.YMCC_HWINFO_READER_OUT;
-const explicit = parent ? path.join(parent, `hw-reader-${randomUUID()}`) : undefined;
+// A caller may retain one receipt. A second run must not overwrite it or
+// allocate another UUID directory. Ordinary runs leave no receipt behind.
+const explicit = parent ? path.join(parent, 'hw-reader-single') : undefined;
 const runReader = receiptDir => withHwinfoFixtureOutput(undefined, 'reader', (out, childEnv) => {
 const env = calibrationFixtureChildEnvironment(out, childEnv);
 for (const name of Object.keys(env)) {
@@ -181,11 +182,13 @@ int main(int argc,char**argv){
                     return monitorReadHWiNFO(primary,nullptr,L"pkp",false,true,0,&match);
                 },[&](const char* s,uint32_t){status=s;++notices;});
         };
-        tick(0,fresh-10);tick(9999,fresh-1);tick(10000,fresh-10);
-        pass("no active work before 10s or while repeating a poll",!scans&&!verifications&&text.empty());
+        // Bind two seconds before the target publication. A repeated poll
+        // must not scan; the first advance must not wait for a ten-second timer.
+        tick(8000,fresh-2);tick(9999,fresh-2);tick(10000,fresh-2);
+        pass("binding and repeated polls perform no active search",!scans&&!verifications&&text.empty());
         tick(10000,fresh);
         const auto packet=json::parse(text,nullptr,false);
-        pass("first 10s refocus skips foreign and stale mappings and recovers real 60 FPS and Low",
+        pass("first new poll at 2s skips foreign and stale mappings and recovers real 60 FPS and Low",
              scans==1&&trace=="0mquc1mquc2mquc"&&packet.is_object()&&packet["fps"]==60&&packet["fps1"]==42&&
              packet["fpsObservedAt"]==fresh*1000&&packet["fpsSource"]=="hwinfo-displayed"&&status=="recovered");
         pass("HUD search never replaces primary sensors or their parse cache",primary.fps==144&&reuse.isBoundTo(0));
@@ -627,17 +630,17 @@ const batch = calibrationToolchainPreamble(vcvars, {boundInheritedPath:true}) + 
 fs.writeFileSync(path.join(out, 'run.cmd'), batch, {flag:'wx'});
 const run = spawnSync('cmd.exe', ['/d','/c','run.cmd'], {...options, cwd:out});
 const log = (run.stdout ?? '') + (run.stderr ?? '');
-if (receiptDir) fs.writeFileSync(path.join(receiptDir, 'RESULT.log'), log, {flag:'wx'});
+if (receiptDir) {
+  assert(Buffer.byteLength(log,'utf8')<=1024*1024,'Reader receipt exceeds 1 MiB');
+  fs.writeFileSync(path.join(receiptDir, 'RESULT.log'), log, {flag:'wx'});
+}
 console.log((receiptDir ?? out) + '\n' + log);
 assert.ifError(run.error);
 assert.equal(run.status, 0);
 });
 
 if (explicit) {
-  withHwinfoFixtureOutput(explicit, 'reader-receipt', receiptDir => {
-    assert.equal(fs.readdirSync(receiptDir).length, 0, 'Reader receipt directory must be empty');
-    runReader(receiptDir);
-  });
+  withFreshFixtureOutput(explicit, runReader, {boundedOutput:true});
 } else {
   runReader(null);
 }

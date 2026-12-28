@@ -9,13 +9,20 @@ from log_frequency_selftest import ROOT, extract
 
 SIGNATURES = [
     'static auto& domainGateRequests(bool enable) noexcept {',
+    'static unsigned long long& domainGateLastPublished() noexcept {',
     'static json domainGateRequestEvidence() {',
     'static json domainGateSaveEvidence() {',
+    'static json domainGateAppliedEvidence() {',
     'static bool domainLogEnabled(const char* domain) {',
     'static bool sensorDetailLoggingGate() {',
     'static bool logGateShouldRecover(bool sectionHasVirtual, bool sectionVirtual, bool flagPresent) {',
     'static bool logSettingExplicitlyEnabled(const json& section, const char* key) {',
     'static bool detailedLogFlagEnabled(const std::wstring& path) {',
+    'static std::atomic<const char*>& domainGateStartupOrigin() noexcept {',
+    'static const char* syncDiagnosticHostFlag(const std::wstring& flag, bool enabled) noexcept {',
+    'static std::atomic<const char*>& inputHostFlagSyncOutcome() noexcept {',
+    'static std::atomic<const char*>& fanHostFlagSyncOutcome() noexcept {',
+    'static void fanDiagnosticsApplyEnabled(bool enabled) {',
     'static void domainLogsLoadConfig() {',
     'static bool domainLogsSaveConfig() {',
     'static std::string exportGateTimelineSection() {',
@@ -67,7 +74,12 @@ static const std::string* inputHostCriticalDiagnosticReplayDomainPayload() noexc
 static const std::string* inputHostCriticalDiagnosticReplayTime() noexcept;
 static void inputHostDeferDomainDiagnostic(const char*,const char*,const json&) noexcept;
 static void inputHostDeferNativeDiagnostic(const char*,json,bool,bool=false) noexcept;
-static void monitorDetailGateChanged(bool){}
+static int gateFault=0;
+static unsigned monitorAttempts=0,flushAttempts=0;
+static void failGateObserver(int which) {
+    if(gateFault==which){gateFault=0;throw std::bad_alloc();}
+}
+static void monitorDetailGateChanged(bool){++monitorAttempts;failGateObserver(2);}
 static std::mutex g_domainLogGateWriteMx;
 static std::atomic<bool> g_exitRequested{false};
 static ymcc::oemShortcutTrace::Buffer g_oemShortcutTrace;
@@ -92,10 +104,11 @@ struct FixtureWriterMutex {
     void unlock(){value.unlock();}
 };
 struct PowerPolicyWriteScope {
-    explicit PowerPolicyWriteScope(const json& args) {
+    explicit PowerPolicyWriteScope(const json& args, const char** = nullptr) {
         if(args.at("powerScope")!=json::array({7,2,11}) || args.at("powerPublicationRevision")!=13)
             throw PowerWriteAdmissionRejected{};
     }
+    const char* publicationFailure() const {return publicationCurrent()?nullptr:"revoked";}
     bool publicationCurrent() const {
         if(onMaintenanceCheck)std::exchange(onMaintenanceCheck,{})();
         return !g_exitRequested.load();
@@ -108,38 +121,62 @@ static json fixturePermit(json args){
 static void flushTdpObservationLogs(bool = false) {}
 namespace fspath = std::filesystem;
 static std::wstring g_fixtureRoot, g_exportRoot;
-static std::wstring yemancc_data_dir() { return g_fixtureRoot; }
+static bool failFanApiRoot=false,failFanPathEncoding=false;
+static std::wstring yemancc_data_dir() {
+    if(failFanApiRoot)throw std::bad_alloc();
+    return g_fixtureRoot;
+}
 static std::wstring fan_host_state_dir() { return g_fixtureRoot; }
-static std::string W2U(const std::wstring& v) { return std::string(v.begin(), v.end()); }
+static std::string W2U(const std::wstring& v) {
+    if(failFanPathEncoding)throw std::bad_alloc();
+    return std::string(v.begin(), v.end());
+}
 static unsigned long long kLogMaxBytes = 5ull * 1024 * 1024;
 static FixtureWriterMutex g_domainLogMx;
 static ymcc::logging::BufferedDomainLog g_domainLogStreams[6];
 static std::atomic<bool> g_domainLogEnabled[2] = {false, false};
 static std::atomic<bool> g_sensorDetailLogging{false}, g_fanLogEnabled{false};
 static std::wstring g_fanLogFile;
+static std::mutex g_fanLogMtx;
 static std::mutex g_domainLogGateTimelineMx;
-static std::vector<std::pair<std::string, ULONGLONG>> g_domainLogGateTimeline;
+struct GateTimelineFixture : std::vector<std::pair<std::string, ULONGLONG>> {
+    void emplace_back(std::string value,ULONGLONG tick) {
+        failGateObserver(5);
+        std::vector<std::pair<std::string, ULONGLONG>>::emplace_back(std::move(value),tick);
+    }
+};
+static GateTimelineFixture g_domainLogGateTimeline;
 static ULONGLONG g_domainLogGateTrimmed = 0;
 static bool g_domainLogGateKnown = false, g_domainLogGateLast = false;
 static json fixtureSettings = json::object(), baseRows = json::array();
 static unsigned settingsWrites = 0;
 static std::string fixtureTime="2000-01-01T00:00:00.000";
-static std::string nativeLifecycleTimestamp() { return fixtureTime; }
-static json ymSettingsSection(const char* name) { return fixtureSettings.value(name, json::object()); }
+static std::string nativeLifecycleTimestamp() { failGateObserver(1);return fixtureTime; }
+static bool fixturePrimaryRead = true;
+static json ymSettingsFields(const char* name, std::initializer_list<const char*>, bool* primary) {
+    *primary=fixturePrimaryRead;
+    return fixtureSettings.value(name, json::object());
+}
+struct SettingsLockTimeout {};
 static int saveFault=0;
 static bool ymSettingsWriteSection(const char* name, json value) {
     ++settingsWrites;
+    if(saveFault==3)throw SettingsLockTimeout{};
     if(saveFault==1)return false;
     if(saveFault==2)throw std::runtime_error("fixture-settings-fault");
     fixtureSettings[name] = std::move(value); return true;
 }
-static void appendNativeLifecycleLog(const char* event, json detail) { detail["event"] = event; baseRows.push_back(std::move(detail)); }
+static void appendNativeLifecycleLog(const char* event, json detail) { failGateObserver(4);detail["event"] = event; baseRows.push_back(std::move(detail)); }
 static bool domainLogsSaveConfig();
 static void domainLogGateRecord(const char* source, bool enabled);
 static void inputHostCostFlagSync();
 static void flushDomainLogs(bool closeStreams = false);
-static void flushNativeLifecycleLogs(bool closeDetail = false) { flushDomainLogs(closeDetail); }
-static void fanDiagnosticsApplyEnabled(bool enabled) { g_fanLogEnabled = enabled; }
+static void flushNativeLifecycleLogs(bool closeDetail = false) { ++flushAttempts;failGateObserver(3);flushDomainLogs(closeDetail); }
+static unsigned fixtureFanWriteFailures=0;
+static void writeFanDiagnosticLog(const std::string& event,const json&) {
+    failGateObserver(6);
+    if(event=="logging-flag-write-failed")++fixtureFanWriteFailures;
+}
 static HRESULT fixtureGetDesktop(int, DWORD, HANDLE, PWSTR* result) {
     *result = new wchar_t[g_exportRoot.size()+1];
     std::copy(g_exportRoot.begin(), g_exportRoot.end(), *result); (*result)[g_exportRoot.size()] = 0;
@@ -242,7 +279,10 @@ int wmain(int argc, wchar_t** argv) {
         check("unbuffered-wrapper-replaces-on-exact-threshold",!fspath::exists(path)&&fspath::file_size(path+L".1")==4);
     }
     const auto priorRequests=domainGateRequestEvidence(); // focus tests share this process
+    const auto startup=[] {return std::string(domainGateStartupOrigin().load());};
+    check("startup-gate-not-yet-observed",startup()=="not-observed");
     reset(root,L"fresh"); domainLogsLoadConfig();
+    check("startup-gate-missing-key",startup()=="primary-key-absent");
     check("unbound-set-clear-export-denied",domainSetHandler({{"domain","virtual"},{"enabled",true}})["ok"]==false &&
           domainClearHandler({{"domain","virtual"}})["ok"]==false && domainExportHandler({{"domain","virtual"}})["ok"]==false &&
           settingsWrites==0 && !g_domainLogEnabled[1]);
@@ -251,8 +291,16 @@ int wmain(int argc, wchar_t** argv) {
     for(int i=0;i<1000;++i) appendDomainLog("virtual","fixture-sample",{{"index",i}});
     check("off-1000-samples-no-file-or-open-stream", !fspath::exists(fspath::path(g_fixtureRoot)/L"virtual-gamepad.log") && !g_domainLogStreams[1].isOpen());
     reset(root,L"explicit-off"); fixtureSettings["domainLogs"]={{"virtual",false},{"gyro",true}}; fixtureSettings["fan"]={{"diagnosticLoggingEnabled",true}}; flag("enabled"); domainLogsLoadConfig();
+    check("startup-gate-primary-off",startup()=="primary-off");
     check("explicit-off-wins-over-stale-gyro-legacy-and-enabled-flag", !g_domainLogEnabled[0] && !g_domainLogEnabled[1] && settingsWrites==0 && !g_sensorDetailLogging && !g_fanLogEnabled);
+    reset(root,L"backup-on"); fixtureSettings["domainLogs"]={{"virtual",true},{"gyro",true}};
+    fixturePrimaryRead=false; flag("enabled"); domainLogsLoadConfig(); fixturePrimaryRead=true;
+    check("startup-gate-fallback-ignored",startup()=="fallback-on-ignored");
+    check("backup-on-is-not-current-opt-in", !g_domainLogEnabled[0] && !g_domainLogEnabled[1] &&
+          !g_sensorDetailLogging && !g_fanLogEnabled && settingsWrites==0 &&
+          !fspath::exists(fspath::path(g_fixtureRoot)/L"input-host-cost-enabled.flag"));
     reset(root,L"explicit-on"); fixtureSettings["domainLogs"]={{"virtual",true},{"gyro",false}};domainLogsLoadConfig();
+    check("startup-gate-primary-on",startup()=="primary-on");
     check("explicit-on-retained-and-unified-after-restart", g_domainLogEnabled[0] && g_domainLogEnabled[1] && g_sensorDetailLogging && g_fanLogEnabled && settingsWrites==0);
     reset(root,L"legacy");fixtureSettings["input"]={{"diagnostics",{{"inputLoggingEnabled",true}}}};domainLogsLoadConfig();
     check("legacy-fields-do-not-enable-unified-detail", !g_domainLogEnabled[0] && !g_domainLogEnabled[1] && settingsWrites==0);
@@ -267,7 +315,10 @@ int wmain(int argc, wchar_t** argv) {
     HANDLE heldFlag=CreateFileW(flagPath.c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);domainLogsLoadConfig();
     check("unreadable-flag-is-not-consent", heldFlag!=INVALID_HANDLE_VALUE && !g_domainLogEnabled[1] && settingsWrites==0);if(heldFlag!=INVALID_HANDLE_VALUE)CloseHandle(heldFlag);
     reset(root,L"explicit-malformed");fixtureSettings["domainLogs"]={{"virtual","true"},{"gyro",true}};flag("enabled");domainLogsLoadConfig();check("malformed-authoritative-key-is-fail-closed", !g_domainLogEnabled[0] && !g_domainLogEnabled[1] && settingsWrites==0);
+    check("startup-gate-malformed",startup()=="primary-key-invalid");
     reset(root,L"setter");
+    fixturePrimaryRead=false; domainLogsLoadConfig(); fixturePrimaryRead=true;
+    check("startup-gate-primary-unconfirmed",startup()=="primary-unconfirmed");
     auto missing=domainSet({{"domain","virtual"}});
     check("setter-missing-enabled-rejected-no-side-effects", missing["ok"]==false && missing["reason"]=="enabled-boolean-required" && !g_domainLogEnabled[1] && settingsWrites==0);
     bool badTypeSafe=true;
@@ -279,6 +330,7 @@ int wmain(int argc, wchar_t** argv) {
     check("setter-unknown-domain-rejected",domainSet({{"domain","unknown"},{"enabled",true}})["ok"]==false && settingsWrites==0);
     check("setter-explicit-on-unifies-derived-gates",domainSet({{"domain","virtual"},{"enabled",true}})["ok"]==true && g_domainLogEnabled[0] && g_domainLogEnabled[1] && g_sensorDetailLogging && g_fanLogEnabled);
     check("setter-explicit-off-unifies-derived-gates",domainSet({{"domain","gyro"},{"enabled",false}})["ok"]==true && !g_domainLogEnabled[0] && !g_domainLogEnabled[1] && !g_sensorDetailLogging && !g_fanLogEnabled && !fspath::exists(fspath::path(g_fixtureRoot)/L"input-host-cost-enabled.flag"));
+    check("runtime-toggle-does-not-rewrite-startup",startup()=="primary-unconfirmed");
     const auto saves=settingsWrites;fanSet(json::object());check("fan-getter-missing-enabled-remains-read-only",settingsWrites==saves && !g_domainLogEnabled[1]);
     const auto counters=domainGateRequestEvidence();
     check("domain-requests-distinguish-rejection-and-applied-directions",
@@ -290,6 +342,7 @@ int wmain(int argc, wchar_t** argv) {
     const auto writesBeforeFault=settingsWrites;
     saveFault=1;
     const auto runtimeOnly=domainSet({{"domain","virtual"},{"enabled",true}});
+    check("same-attempt-save-false",domainGateAppliedEvidence()["enable"]["save"]=="returnedFalse");
     check("domain-save-false-not-success-runtime-on",
         runtimeOnly.value("ok",true)==false && runtimeOnly.value("reason","")=="settings-save-unconfirmed" &&
         runtimeOnly.value("runtimeApplied",false) && runtimeOnly.value("virtual",false) &&
@@ -308,6 +361,12 @@ int wmain(int argc, wchar_t** argv) {
         !fspath::exists(fspath::path(g_fixtureRoot)/L"input-host-cost-enabled.flag") &&
         settingsWrites==writesBeforeFault+3);
     const auto observedSaves=domainGateSaveEvidence();
+    const auto outcomes=domainGateAppliedEvidence();
+    check("outcome-independent-directions",outcomes["disable"]["save"]=="threw" &&
+        outcomes["enable"]["save"]=="returnedTrue" &&
+        outcomes["enable"]["ordinal"]==domainGateRequestEvidence()["enable"]["applied"]);
+    (void)domainSetHandler({{"domain","virtual"},{"enabled",true}});
+    check("refusal-preserves-outcome",domainGateAppliedEvidence()==outcomes);
     check("domain-save-evidence-separates-false-exception-and-success",
         observedSaves["enable"]["returnedTrue"]==savedBeforeFault["enable"]["returnedTrue"].get<unsigned long long>()+1 &&
         observedSaves["enable"]["returnedFalse"]==savedBeforeFault["enable"]["returnedFalse"].get<unsigned long long>()+1 &&
@@ -403,6 +462,32 @@ int wmain(int argc, wchar_t** argv) {
     appendDomainLog("virtual","fixture-sample",{{"tail",true}});domainSet({{"domain","virtual"},{"enabled",false}});
     check("gate-off-flushes-tail-and-closes-all-domains",readRows(fspath::path(g_fixtureRoot)/L"virtual-gamepad.log").size()==1001 && !g_domainLogStreams[0].isOpen() && !g_domainLogStreams[1].isOpen() && !g_domainLogStreams[2].isOpen());
     appendDomainLog("virtual","fixture-sample",{{"afterOff",true}});check("gate-off-never-reopens-or-adds-data",!g_domainLogStreams[1].isOpen() && readRows(fspath::path(g_fixtureRoot)/L"virtual-gamepad.log").size()==1001);
+    {
+        reset(root,L"focus-spill");
+        domainSet({{"domain","virtual"},{"enabled",true}});
+        const auto trace=fspath::path(g_fixtureRoot)/L"focus-trace.log";
+        const auto prior=g_domainLogStreams[2].evidenceSnapshot();
+        appendDomainLog("focus","fixture-anchor",{{"i",0}});
+        appendDomainLog("focus","keyboard-modifier-events",{{"i",1},{"body",std::string(2800,'m')}});
+        appendDomainLog("focus","input-signal-activity",{{"i",2},{"body",std::string(6600,'a')}});
+        const auto after=g_domainLogStreams[2].evidenceSnapshot();
+        std::ifstream reader(trace,std::ios::binary);
+        const std::string visible((std::istreambuf_iterator<char>(reader)),std::istreambuf_iterator<char>());
+        reader.close();
+        std::ofstream(fspath::path(g_fixtureRoot)/L"visible-before-close.bin",std::ios::binary)
+            .write(visible.data(),static_cast<std::streamsize>(visible.size()));
+        check("focus-large-record-visible-with-delimiter-before-close",
+            !visible.empty() && visible.back()=='\n' && std::count(visible.begin(),visible.end(),'\n')==3 &&
+            !g_domainLogStreams[2].pendingRows());
+        check("focus-bounded-batch-counts-all-three-calls",after.batch4096Calls==prior.batch4096Calls+3);
+        flushDomainLogs();
+        const auto saved=readRows(trace);
+        check("focus-large-row-order-and-content",saved.size()==3 && saved[0]["i"]==0 && saved[1]["i"]==1 &&
+            saved[2]["i"]==2 && saved[2]["body"]==std::string(6600,'a'));
+        domainSet({{"domain","virtual"},{"enabled",false}});
+        appendDomainLog("focus","input-signal-activity",{{"i",3}});
+        check("focus-gate-off-no-reopen",!g_domainLogStreams[2].isOpen() && readRows(trace).size()==3);
+    }
     reset(root,L"failure");domainSet({{"domain","virtual"},{"enabled",true}});appendDomainLog("virtual","fixture-sample",{{"ok",true}});appendDomainLog("virtual","fixture-result",{{"ok",false}});
     check("explicit-failure-flushes-itself-and-prior-tail",readRows(fspath::path(g_fixtureRoot)/L"virtual-gamepad.log").size()==2 && g_domainLogStreams[1].pendingRows()==0);
     appendDomainLog("virtual","pipe-timeout",{{"detail","fixture"}});check("error-event-flushes-immediately",readRows(fspath::path(g_fixtureRoot)/L"virtual-gamepad.log").size()==3 && g_domainLogStreams[1].pendingRows()==0);
@@ -611,12 +696,67 @@ int wmain(int argc, wchar_t** argv) {
     check("cli-clean-reads-detail-conflict-resident-and-all-mirrored",
         readRows(cliDir/L"native-detail.log").size()==4 && readRows(cliDir/L"native-lifecycle.log").size()==5 &&
         readRows(cliDir/L"virtual-gamepad.log").size()==5);
+    const auto observerMask=[](){
+        json availability=json::object();
+        ymcc::logging::gateObserver::addEvidence(availability);
+        return availability.at("domainGateObserverFaultsV1").get<unsigned>();
+    };
+    check("gate-observers-clean",observerMask()==0);
+    for(int fault=1;fault<=5;++fault){
+        reset(root,L"gate-observer");
+        monitorAttempts=flushAttempts=0;
+        gateFault=fault;
+        bool applied=false;
+        try {
+            const auto result=domainSet({{"domain","virtual"},{"enabled",true}});
+            applied=result.at("ok")==true && result.at("virtual")==true && result.contains("appliedOrdinalV1");
+        }catch(...){}
+        const bool caught=gateFault==0;
+        check("gate-observer-sticky-fault-mask",observerMask()==(fault<5?(1u<<fault)-1:15u));
+        gateFault=0;
+        check("gate-observer-fault-keeps-reply-and-mirrors",caught && applied && settingsWrites==1 &&
+              fixtureSettings["domainLogs"]["virtual"]==true && g_sensorDetailLogging && g_fanLogEnabled);
+        check("gate-observer-independent-edge-offers",monitorAttempts==1 && flushAttempts==1 &&
+              baseRows.size()==(fault==4?0u:1u));
+        domainSet({{"domain","virtual"},{"enabled",false}});
+        check("gate-observer-next-off-not-lost",!g_sensorDetailLogging && !g_fanLogEnabled &&
+              !baseRows.empty() && baseRows.back().at("gateOrdinalV1")==2 && baseRows.back().at("enabled")==false);
+        if(fault==1 || fault==5){
+            const auto damaged=exportGateTimelineSection();
+            check("gate-clock-hole-explicit",damaged.find("(gate observation unavailable)")!=std::string::npos &&
+                  damaged.find(" off logs.domainSetEnabled ")!=std::string::npos);
+            for(int i=0;i<63;++i)domainLogGateRecord("fixture",i%2==0);
+            const auto restored=exportGateTimelineSection();
+            check("gate-clock-hole-ages-out",restored.find("(gate observation unavailable)")==std::string::npos &&
+                  restored.find("virtualGateTicksV1=1,")!=std::string::npos && baseRows.back().at("gateOrdinalV1")==65);
+        }
+    }
+    reset(root,L"gate-observer-save");
+    saveFault=2;gateFault=4;
+    const auto unsavedObserver=domainSet({{"domain","virtual"},{"enabled",true}});
+    check("gate-observer-preserves-save-failure",unsavedObserver.at("ok")==false &&
+          unsavedObserver.at("runtimeApplied")==true && unsavedObserver.at("reason")=="settings-save-unconfirmed" &&
+          settingsWrites==1 && g_fanLogEnabled && g_sensorDetailLogging && !gateFault);
+    gateFault=1;
+    const auto fanObserver=fanSet({{"enabled",false}});
+    check("gate-observer-fan-off",fanObserver.at("runtimeApplied")==true &&
+          !g_fanLogEnabled && !g_sensorDetailLogging && !gateFault);
+    gateFault=3;
+    const auto commandObserver=commandAfterInputWrite(true,true,true);
+    check("gate-observer-command-on",commandObserver.at("diagnosticGateSaveV1")=="threw" &&
+          g_fanLogEnabled && g_sensorDetailLogging && !gateFault);
+    saveFault=0;
+    check("gate-observer-sticky-after-other-sources",observerMask()==15u);
     reset(root,L"gate-clock");
     check("no-invented-empty-clock",exportGateTimelineSection().find("virtualGateTicksV1=")==std::string::npos);
     for(int i=0;i<65;++i) {
         domainLogGateRecord("fixture",i%2==0);
         domainLogGateRecord("duplicate",i%2==0);
     }
+    bool ordinalOk=baseRows.size()==65;
+    for(std::size_t i=0;ordinalOk && i<baseRows.size();++i)
+        ordinalOk=baseRows[i].value("gateOrdinalV1",0ULL)==i+1;
+    check("gate-ordinal-only-on-change-across-trim",ordinalOk);
     const auto section=exportGateTimelineSection();
     const auto marker=section.find("virtualGateTicksV1=1,");
     check("gate-retains-64-distinct-observations",marker!=std::string::npos &&
@@ -625,6 +765,180 @@ int wmain(int argc, wchar_t** argv) {
     check("gate-one-tick-per-retained-row",marker!=std::string::npos &&
           std::count(section.begin()+marker,section.end(),',')==65);
     reset(root,L"unwritable");g_domainLogEnabled[1]=true;g_fixtureRoot=(root/L"missing-writer-parent"/L"nested").wstring();bool survived=true;try{appendDomainLog("virtual","fixture-sample",{{"x",1}});}catch(...){survived=false;}check("writer-io-failure-never-changes-caller-control-flow",survived && !g_domainLogStreams[1].isOpen());
+    reset(root,L"gate-lock-reply");
+    for(bool enabled:{true,false}){
+        saveFault=3;
+        const auto locked=domainSet({{"domain","virtual"},{"enabled",enabled}});
+        check(enabled?"lock-timeout-on":"lock-timeout-off",locked.value("settingsLockTimeoutV1",false) &&
+            locked.at("ok")==false && locked.at("runtimeApplied")==true && locked.at("virtual")==enabled &&
+            locked.at("gyro")==enabled && !notSaved.contains("settingsLockTimeoutV1") &&
+            !runtimeOnly.contains("settingsLockTimeoutV1") && !explicitOn.contains("settingsLockTimeoutV1"));
+    }
+    saveFault=0;
+    reset(root,L"gate-reply-fault");
+    for(int failure:{0,1,2,3}) {
+        saveFault=failure;
+        const bool enable=failure!=1;
+        const auto before=domainGateRequests(enable).applied.load();
+        bool interrupted=false;
+        try { (void)faultBeforeReply(fixturePermit({{"domain","virtual"},{"enabled",enable}})); }
+        catch(const std::bad_alloc&){interrupted=true;}
+        const auto applied=domainGateAppliedEvidence()[enable?"enable":"disable"];
+        check("gate-publication-survives-reply-allocation",interrupted &&
+              applied.contains("settingsLockTimeoutV1")== (failure==3) &&
+              applied.at("ordinal")==before+1 && applied.at("save")==
+                  (failure==0?"returnedTrue":failure==1?"returnedFalse":"threw") &&
+              domainGateLastPublished()==(((before+1)<<1)|static_cast<unsigned long long>(enable)) &&
+              g_sensorDetailLogging==enable && g_fanLogEnabled==enable);
+    }
+    saveFault=0;
+    reset(root,L"fan-gate-event");
+    const auto fanToken=fspath::path(g_fixtureRoot)/L"fan-logging-enabled.flag";
+    for(bool enable:{true,false}){
+        gateFault=6;
+        const auto response=domainSet({{"domain","virtual"},{"enabled",enable}});
+        check(enable?"fan-event-enable-preserves-token":"fan-event-disable-removes-token",
+              !gateFault && response.at("ok")==true && !response.contains("hostFlagIssueV1") &&
+              g_fanLogEnabled==enable && g_sensorDetailLogging==enable &&
+              fspath::exists(fanToken)==enable && detailedLogFlagEnabled(fanToken.wstring())==enable &&
+              domainGateAppliedEvidence()[enable?"enable":"disable"]["hostIssue"]=="none");
+    }
+    check("fan-event-failure-independent-evidence",observerMask()==31u);
+    reset(root,L"fan-path-independent");
+    const auto cachedToken=fspath::path(g_fixtureRoot)/L"fan-logging-enabled.flag";
+    const auto setupFan=fanSet({{"enabled",true}});
+    check("fan-path-initial-receipt",setupFan.at("enabled")==true && setupFan.at("path").is_string() &&
+          detailedLogFlagEnabled(cachedToken.wstring()));
+    failFanApiRoot=true;
+    const auto independentOff=domainSet({{"domain","virtual"},{"enabled",false}});
+    failFanApiRoot=false;
+    check("fan-cached-off-independent-of-api-root",!g_fanLogEnabled && !fspath::exists(cachedToken) &&
+          independentOff.value("hostFlagIssueV1","")=="input" &&
+          std::string_view(fanHostFlagSyncOutcome().load())=="delete-returned");
+    failFanPathEncoding=true;
+    for(bool write:{true,false}){
+        bool observed=false;
+        try {
+            const auto result=fanSet(write?json{{"enabled",true}}:json::object());
+            observed=result.at("enabled")==true && result.at("path").is_null();
+        }catch(...){}
+        check(write?"fan-write-path-optional":"fan-read-path-optional",observed && settingsWrites==3);
+    }
+    failFanPathEncoding=false;
+    {
+        std::unique_lock<std::mutex> hold(g_domainLogGateWriteMx);
+        json readWhileWriting;
+        std::thread reader([&]{readWhileWriting=fanSet(json::object());});
+        const auto completed=WaitForSingleObject(reader.native_handle(),2000)==WAIT_OBJECT_0;
+        hold.unlock();
+        reader.join();
+        check("fan-read-during-gate-write-does-not-adopt-transient-mirror",
+              completed && readWhileWriting.at("ok")==false && readWhileWriting.at("reason")=="gate-busy" &&
+              !readWhileWriting.contains("enabled") && settingsWrites==3);
+    }
+    reset(root,L"fan-blocked-root");
+    const auto blocker=fspath::path(g_fixtureRoot)/L"blocker";
+    {std::ofstream file(blocker);file<<"not a directory";}
+    g_fixtureRoot=blocker.wstring();
+    bool returned=false;
+    try {
+        const auto reply=domainSet({{"domain","virtual"},{"enabled",true}});
+        returned=reply.at("ok")==true && reply.at("virtual")==true;
+    } catch (...) {}
+    check("fan-path-error-cannot-lose-saved-gate-reply",returned && settingsWrites==1 &&
+          fixtureSettings["domainLogs"]["virtual"]==true && g_fanLogEnabled && g_sensorDetailLogging);
+    bool offReturned=false;
+    try {
+        const auto reply=domainSet({{"domain","virtual"},{"enabled",false}});
+        offReturned=reply.at("ok")==true && reply.at("virtual")==false;
+    } catch (...) {}
+    check("fan-path-error-cannot-block-disable",offReturned && !g_fanLogEnabled && !g_sensorDetailLogging && settingsWrites==2);
+    reset(root,L"fan-blocked-flag");
+    flag("disabled");
+    const auto locked=fspath::path(g_fixtureRoot)/L"fan-logging-enabled.flag";
+    HANDLE busy=CreateFileW(locked.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
+    fixtureFanWriteFailures=0;
+    const auto busyOn=domainSet({{"domain","virtual"},{"enabled",true}});
+    check("existing-flag-is-not-write-success",busy!=INVALID_HANDLE_VALUE && busyOn["ok"]==true &&
+          fixtureFanWriteFailures==1 && !detailedLogFlagEnabled(locked.wstring()) &&
+          detailedLogFlagEnabled((fspath::path(g_fixtureRoot)/L"input-host-cost-enabled.flag").wstring()));
+    const auto syncResult=[] {return std::string(fanHostFlagSyncOutcome().load());};
+    check("fan-locked-open-not-confirmed",syncResult()=="open-failed");
+    check("fan-only-host-issue-reply",busyOn.value("hostFlagIssueV1","")=="fan");
+    check("same-attempt-fan",domainGateAppliedEvidence()["enable"]["hostIssue"]=="fan");
+    gateFault=6;
+    const auto failedEvent=domainSet({{"domain","virtual"},{"enabled",true}});
+    check("fan-warning-event-keeps-specific-open-failure",!gateFault && syncResult()=="open-failed" &&
+          failedEvent.value("hostFlagIssueV1","")=="fan");
+    if(busy!=INVALID_HANDLE_VALUE)CloseHandle(busy);
+    const auto retryOn=domainSet({{"domain","virtual"},{"enabled",true}});
+    check("recovered-gate-reply-has-no-host-warning",!retryOn.contains("hostFlagIssueV1"));
+    check("fan-explicit-reapply-after-release",retryOn["ok"]==true && syncResult()=="write-returned" &&
+          detailedLogFlagEnabled(locked.wstring()) && settingsWrites==3);
+    busy=CreateFileW(locked.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
+    const auto busyOff=domainSet({{"domain","virtual"},{"enabled",false}});
+    check("fan-locked-delete-keeps-distinct-runtime-and-file",busy!=INVALID_HANDLE_VALUE &&
+          busyOff["ok"]==true && !g_fanLogEnabled && !g_sensorDetailLogging &&
+          syncResult()=="delete-failed" && detailedLogFlagEnabled(locked.wstring()) &&
+          !fspath::exists(fspath::path(g_fixtureRoot)/L"input-host-cost-enabled.flag"));
+    if(busy!=INVALID_HANDLE_VALUE)CloseHandle(busy);
+    domainSet({{"domain","virtual"},{"enabled",false}});
+    check("fan-explicit-off-after-release",syncResult()=="delete-returned" && !fspath::exists(locked));
+    domainSet({{"domain","virtual"},{"enabled",false}});
+    check("fan-already-absent",syncResult()=="already-absent" && settingsWrites==6);
+    fspath::create_directory(locked);
+    domainSet({{"domain","virtual"},{"enabled",false}});
+    check("fan-flag-cannot-delete-directory",syncResult()=="delete-failed" && fspath::is_directory(locked));
+    reset(root,L"input-flag-directory");
+    const auto costPath=fspath::path(g_fixtureRoot)/L"input-host-cost-enabled.flag";
+    fspath::create_directory(costPath);
+    const auto dirOff=domainSet({{"domain","virtual"},{"enabled",false}});
+    check("input-flag-off-preserves-same-name-directory",dirOff["ok"]==true && fspath::is_directory(costPath));
+    const auto costResult=[] {return std::string(inputHostFlagSyncOutcome().load());};
+    check("input-cost-directory-delete-failure-reported",costResult()=="delete-failed");
+    reset(root,L"input-flag-sharing");
+    const auto cost=fspath::path(g_fixtureRoot)/L"input-host-cost-enabled.flag";
+    {std::ofstream stale(cost);stale<<"disabled-stale-long-token";}
+    HANDLE reader=CreateFileW(cost.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
+    const auto lockedOn=domainSet({{"domain","virtual"},{"enabled",true}});
+    check("input-only-host-issue-reply",lockedOn.value("hostFlagIssueV1","")=="input");
+    check("input-cost-open-denied-separate-from-fan-and-save",reader!=INVALID_HANDLE_VALUE &&
+          lockedOn["ok"]==true && settingsWrites==1 && costResult()=="open-failed" &&
+          syncResult()=="write-returned" && !detailedLogFlagEnabled(cost.wstring()));
+    if(reader!=INVALID_HANDLE_VALUE) CloseHandle(reader);
+    domainSet({{"domain","virtual"},{"enabled",true}});
+    check("input-cost-reapply-truncates-old-token",costResult()=="write-returned" &&
+          fspath::file_size(cost)==7 && detailedLogFlagEnabled(cost.wstring()));
+    reader=CreateFileW(cost.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
+    auto deniedOff=domainSet({{"domain","virtual"},{"enabled",false}});
+    check("input-only-off-host-issue-reply",deniedOff.value("hostFlagIssueV1","")=="input");
+    check("same-attempt-input",domainGateAppliedEvidence()["disable"]["hostIssue"]=="input");
+    check("input-cost-delete-denied-not-current-gate",reader!=INVALID_HANDLE_VALUE &&
+          costResult()=="delete-failed" && deniedOff["ok"]==true && !g_domainLogEnabled[1] &&
+          !g_sensorDetailLogging && !g_fanLogEnabled && detailedLogFlagEnabled(cost.wstring()));
+    if(reader!=INVALID_HANDLE_VALUE) CloseHandle(reader);
+    domainSet({{"domain","virtual"},{"enabled",false}});
+    check("input-cost-delete-after-release",costResult()=="delete-returned" && !fspath::exists(cost));
+    domainSet({{"domain","virtual"},{"enabled",false}});
+    check("input-cost-absent-not-delete-failure",costResult()=="already-absent" && settingsWrites==5);
+    const auto sentinel=fspath::path(g_fixtureRoot)/L"untouched.txt";
+    {std::ofstream owned(sentinel);owned<<"keep";}
+    const bool linked=CreateHardLinkW(cost.c_str(),sentinel.c_str(),nullptr)!=FALSE;
+    domainSet({{"domain","virtual"},{"enabled",true}});
+    check("input-cost-aliased-file-never-truncated",linked && costResult()=="unsupported-file" &&
+          fspath::file_size(sentinel)==4 && fspath::file_size(cost)==4);
+    reset(root,L"both-host-paths-blocked");
+    fspath::create_directory(fspath::path(g_fixtureRoot)/L"fan-logging-enabled.flag");
+    fspath::create_directory(fspath::path(g_fixtureRoot)/L"input-host-cost-enabled.flag");
+    saveFault=1;
+    const auto both=domainSet({{"domain","virtual"},{"enabled",true}});
+    saveFault=0;
+    const auto combined=domainGateAppliedEvidence()["enable"];
+    check("same-attempt-both-and-save-false",combined["hostIssue"]=="both" &&
+        combined["save"]=="returnedFalse" && combined["ordinal"]==domainGateRequestEvidence()["enable"]["applied"]);
+    check("both-flags-failed-and-save-unconfirmed",both.value("hostFlagIssueV1","")=="both" &&
+          both["runtimeApplied"]==true && both["ok"]==false && both["reason"]=="settings-save-unconfirmed" &&
+          settingsWrites==1 && g_domainLogEnabled[1] && g_fanLogEnabled);
     flushDomainLogs(true);unsigned failures=0;for(const auto& c:checks)if(!c["pass"].get<bool>())++failures;
     std::cout<<json({{"checks",checks},{"failures",failures},{"scope","EXTRACTED_REAL_LOG_STARTUP_IPC_AND_DOMAIN_WRITER_FIXTURE_SETTINGS_AND_PATHS_ONLY"}}).dump(2)<<std::endl;
     return failures?3:0;
@@ -693,6 +1007,14 @@ def main() -> int:
     names={'logs.domainSetEnabled':'domainSet','logs.domainClear':'domainClear','logs.domainExport':'domainExport','fanLog.setEnabled':'fanSet'}
     handler_code='\n'.join('static json '+names[name]+'Handler(const json& a) '+code[code.index('{'):] for name,code in handlers.items())
     handler_code+='\n'+'\n'.join(f'static json {name}(const json& args) {{ return {name}Handler(fixturePermit(args)); }}' for name in names.values())
+    # A second isolated copy faults only at response construction. Keep the
+    # ordinary handler above byte-for-byte for all uninstrumented checks.
+    domain=handlers['logs.domainSetEnabled']
+    body=domain[domain.index('{'):]
+    anchor='json reply={{"ok",saved},'
+    assert body.count(anchor)==1
+    handler_code+='\nstatic json faultBeforeReply(const json& a) '+body.replace(
+        anchor,'throw std::bad_alloc(); '+anchor)+'\n'
     def diag_tail(text):
         command=extract(text,'static void inputCaptureConsumeTestCommandFlag() {')
         start=command.index('const char* diagnosticSave =',command.index('inputCaptureRefreshRealStickSettings(true);'))
@@ -768,6 +1090,16 @@ static json commandAfterInputWrite(bool diagSet,bool diagValue,bool writeOk,bool
     native_flush=extract(source,'static void flushNativeLifecycleLogs(bool closeDetail) {')
     default_checks={
         'diagnostic-command-tail-stable':diag_tail(current)==diag,
+        'host-flag-attempts-exported':all(('availability["'+key+'"]='+fn+'().load(std::memory_order_relaxed);')
+            in export_all for key,fn in [('fanHostFlagSyncV1','fanHostFlagSyncOutcome'),('inputHostFlagSyncV1','inputHostFlagSyncOutcome')]),
+        'domain-startup-origin-exported':all('availability["domainGateStartupV1"]=domainGateStartupOrigin().load(std::memory_order_relaxed);'
+            in extract(text,'ipc_on("logs.exportAll", [](const json& exportArgs) -> json {') for text in (source,current)),
+        'domain-key-at-gate-read':all('g_domainLogGateWriteMx,g_domainLogEnabled,g_fanLogEnabled,&domainGateLastPublished()'
+            in extract(text,'ipc_on("logs.exportAll", [](const json& exportArgs) -> json {') for text in (source,current)),
+        'gate-observer-exported':all('ymcc::logging::gateObserver::addEvidence(availability);' in s
+                                      for s in (source,current)),
+        'domain-outcome-exported':all('availability["domainGateAppliedV1"]=domainGateAppliedEvidence();'
+            in extract(text,'ipc_on("logs.exportAll", [](const json& exportArgs) -> json {') for text in (source,current)),
         'domain-save-evidence-exported':all('availability["domainGateSaveV1"]=domainGateSaveEvidence();'
             in extract(text,'ipc_on("logs.exportAll", [](const json& exportArgs) -> json {') for text in (source,current)),
         'domain-request-evidence-exported':all('availability["domainGateRequestsV1"]=domainGateRequestEvidence();'

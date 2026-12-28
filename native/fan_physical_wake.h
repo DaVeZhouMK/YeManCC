@@ -1,8 +1,89 @@
 #pragma once
 #include <cstdint>
+#include "fan_return_history.h"
 #include <mutex>
 #include <string>
 namespace ymcc::fan_wake {
+// Admission only. Never send a persistent curve for a transient preference.
+// A qualified Host must enforce the expiry and thermal floor without our process.
+struct StandbyMinimum {
+    enum class Phase { Unknown, PrepareSleep, Hibernate, Suspended, Resuming };
+    struct Facts {
+        Phase phase{};
+        bool enabled{}, continuous{}, ownsFan{}, autonomousExpiry{}, thermalOverride{}, nonStalling{};
+        std::uint64_t generation{}, current{}, edgeMs{}, sampleMs{}, nowMs{};
+        unsigned hottestMilliC{}, safeBelowMilliC{};
+    };
+    enum class Decision { ReleaseOnly, RequestOnePercent };
+    // A hardware endpoint must accept an expiring command without blocking
+    // the suspend callback. It must restore automatic control on its own,
+    // including when Windows freezes both Native and Host immediately.
+    struct Request {
+        std::uint64_t generation,edge100ns;
+        // Hidden one-shot profile, never an editable or persisted curve.
+        // The actuator must evaluate the raw thermal trip independently.
+        static constexpr unsigned percent=1,restoreMilliC=90000,hotPercent=100;
+        unsigned maxDurationMs=1000;
+        enum class Target : unsigned { Automatic, Minimum=percent, Maximum=hotPercent };
+        struct State {
+            bool tripped=false,returned=false;
+            std::uint64_t lastAt=0;
+        };
+        Target evaluate(State& state,std::uint64_t currentGeneration,std::uint64_t now100ns,
+                        unsigned rawHottestMilliC,bool validSample,bool systemOwns) const noexcept {
+            if(state.returned||systemOwns||!generation||generation!=currentGeneration||
+               !edge100ns||now100ns<edge100ns||now100ns<state.lastAt||
+               now100ns-edge100ns>=10000000ULL||!validSample||!rawHottestMilliC){
+                state.returned=true;
+                return Target::Automatic;
+            }
+            state.lastAt=now100ns;
+            // A single hot sample wins over smoothing. No low-speed re-entry
+            // after the trip even if the next reading falls below 90 C.
+            if(rawHottestMilliC>=restoreMilliC)state.tripped=true;
+            return state.tripped?Target::Maximum:Target::Minimum;
+        }
+    };
+    struct Endpoint {
+        virtual Facts snapshot(const Request&) noexcept=0;
+        virtual bool trySubmit(const Request&) noexcept=0;
+    };
+    template<class Current,class Clock>
+    static bool prepare(Endpoint* endpoint,std::uint64_t generation,std::uint64_t edge,
+                        std::uint64_t now,bool lease,Current&& current,Clock&& clock) noexcept {
+        if(!endpoint||!lease||!generation||!edge||now<edge||now-edge>=10000000ULL)return false;
+        Request command{generation,edge};
+        command.maxDurationMs-=static_cast<unsigned>((now-edge)/10000ULL);
+        if(!current())return false;
+        auto f=endpoint->snapshot(command);
+        if(f.generation!=generation||f.edgeMs!=edge/10000ULL||f.nowMs<now/10000ULL||
+           f.nowMs<f.edgeMs||f.nowMs-f.edgeMs>=1000)return false;
+        // Snapshot may straddle suspend before resume delivery. Never renew the lease.
+        const auto commitAt=clock();
+        if(commitAt<now||commitAt/10000ULL<f.nowMs||commitAt-edge>=10000000ULL)return false;
+        command.maxDurationMs=static_cast<unsigned>((10000000ULL-(commitAt-edge))/10000ULL);
+        if(!command.maxDurationMs)return false;
+        StandbyMinimum gate;
+        Request::State initial;
+        return gate.claim(f)==Decision::RequestOnePercent&&
+            command.evaluate(initial,f.current,commitAt,f.hottestMilliC,true,false)==Request::Target::Minimum&&
+            current()&&endpoint->trySubmit(command);
+    }
+    // Serialized by the existing close owner. Never retry an expired or failed request.
+    std::uint64_t consumed{};
+    Decision claim(const Facts& f) noexcept {
+        if (!f.generation || f.generation != f.current || f.generation <= consumed)
+            return Decision::ReleaseOnly;
+        consumed=f.generation;
+        if (f.phase!=Phase::PrepareSleep || !f.enabled || !f.continuous || !f.ownsFan ||
+            !f.autonomousExpiry || !f.thermalOverride || !f.nonStalling ||
+            !f.edgeMs || f.edgeMs>f.nowMs || f.nowMs-f.edgeMs>1000 ||
+            !f.sampleMs || f.sampleMs>f.nowMs || f.nowMs-f.sampleMs>1000 ||
+            !f.hottestMilliC || f.hottestMilliC>=f.safeBelowMilliC || f.hottestMilliC>=50000)
+            return Decision::ReleaseOnly;
+        return Decision::RequestOnePercent;
+    }
+};
 // Fan-only physical cycles. Shared policy/generation is never written here.
 // One serialized Close owner retains the newest sleep while an older Close runs.
 class Observation {
@@ -177,8 +258,10 @@ public:
         clearStartupLocked();unpairedStartupUntil_=0;
     }
     CloseAdmission admitClose(std::uint64_t g, bool resumeUnstarted=false, const char* reason=nullptr,
-                             std::uint64_t latestEntry=0) {
+                             std::uint64_t latestEntry=0, std::uint64_t* diagnosticEntry=nullptr, std::uint64_t* preparationEdge=nullptr) {
         std::lock_guard<std::mutex> l(mutex_);
+        if(preparationEdge)*preparationEdge=0;
+        if(diagnosticEntry)*diagnosticEntry=(g==generation_&&!resumeUnstarted&&!wake_&&!finalWakeAt_)?sleep_:0;
         if(!g || g!=generation_ || closed_==g)return CloseAdmission::Ignored;
         if(resumeUnstarted && (closeUnstarted_!=g || supersededWakeLocked(latestEntry) ||
                                (!sharedAwake_ && !physicalLocked())))
@@ -190,6 +273,8 @@ public:
             }
             return CloseAdmission::Ignored;
         }
+        if(preparationEdge&&!resumeUnstarted&&boundary_&&firstRaw_&&!sharedAwake_&&
+           !wake_&&!finalWakeAt_&&sharedBound_==g)*preparationEdge=confirmedAt_;
         closeUnstarted_=0;closeOwner_=g;return CloseAdmission::StartWorker;
     }
     bool beginClose(std::uint64_t g) {return admitClose(g)==CloseAdmission::StartWorker;}

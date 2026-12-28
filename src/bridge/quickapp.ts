@@ -263,7 +263,7 @@ function newerLs(a:number[],b:number[]){
   const index=a.findIndex((n,i)=>n!==b[i]);
   return index>=0&&a[index]>b[index];
 }
-async function selectSteamLs(check:()=>void,legacyFallback:boolean,observe:boolean):Promise<LsResolve|undefined>{
+async function selectSteamLs(check:()=>void,legacyFallback:boolean,observe:boolean,expectedExe?:string):Promise<LsResolve|undefined>{
   const roots=await steamInformation.installationRoots();check();
   if(!roots)throw new Error('Steam 安装信息尚未确认');
   const seen=new Set<string>();
@@ -279,6 +279,7 @@ async function selectSteamLs(check:()=>void,legacyFallback:boolean,observe:boole
       if(seen.has(key))continue;
       seen.add(key);
       const exe=joinPath(base,'steamapps','common','Lossless Scaling','LosslessScaling.exe');
+      if(expectedExe&&normalizeLsPath(exe)!==normalizeLsPath(expectedExe))continue;
       const manifest=joinPath(base,'steamapps','appmanifest_'+LS_APPID+'.acf');
       try {
         const exists=await fs.exists(exe);check();
@@ -685,6 +686,61 @@ let lsSettingsQueue: Promise<void> = Promise.resolve();
 export async function ensureLsProfile(gamePath: string, original: LosslessCheckpoint = () => {}, target?: LosslessReturnTarget): Promise<void> {
   await prepareLsProfile(gamePath,original,target);
 }
+// A retry is a separate explicit ON action, never a timer or automatic replay.
+type SteamRestartOffer={key:string;instance:string;at:number};
+let steamOffer:SteamRestartOffer|undefined;
+const steamActions=new WeakMap<AbortSignal,{key:string;previous?:SteamRestartOffer}>();
+const idleLsButton=(button:string)=>['Scale','缩放','開始縮放','开始缩放'].includes(button);
+type ProfileApproval=LosslessRuntimeReceipt & {steamRecovery?:'idle'|'confirmed'};
+// Native's empty identity serializes creation time as "0". A missing
+// button, a failed scan or a partial old identity never proves exit.
+function lsAbsent(r:LosslessRuntimeReceipt){
+  return r.known===true&&r.running===false&&r.pid===0&&!r.path&&
+    (!r.processCreated||r.processCreated==='0')&&!r.readable&&!r.button&&!r.status&&!r.reason;
+}
+async function requireLsAbsent(check:LosslessCheckpoint){
+  check();
+  invalidateLosslessRuntime();
+  const fresh=await waitForLosslessRead(check,readLosslessRuntime);
+  check();
+  if(!lsAbsent(fresh))throw new Error('小黄鸭运行实例已变化，未写配置');
+  return fresh;
+}
+async function steamIdleProbe(runtime:LosslessRuntimeReceipt,check:LosslessCheckpoint){
+  const state=await waitForLosslessRead(check,()=>losslessRuntime.observe({
+    exe:runtime.path,pid:runtime.pid,processCreated:runtime.processCreated,
+  }));
+  check();
+  if(state.ok&&idleLsButton(state.button))return true;
+  if(state.ok||state.button||state.status)throw new Error('小黄鸭可能正在插帧或倒计时，未关闭');
+  return false;
+}
+async function recoverSteamProfile(runtime:LosslessRuntimeReceipt,check:LosslessCheckpoint):Promise<ProfileApproval>{
+  const action=check.signal&&steamActions.get(check.signal);
+  if(runtime.reason==='scaling-state-unavailable'&&!runtime.button&&!runtime.status&&
+      /[\\/]steamapps[\\/]common[\\/]Lossless Scaling[\\/]LosslessScaling\.exe$/i.test(runtime.path)){
+    const steam=action&&await waitForLosslessRead(check,()=>selectSteamLs(check,false,true,runtime.path)).catch(()=>undefined);
+    check();
+    const verified=steam&&normalizeLsPath(steam.exe)===normalizeLsPath(runtime.path);
+    const idle=verified&&await steamIdleProbe(runtime,check);
+    // Recheck AFTER the last window read, even if Steam metadata is missing.
+    // Path absence alone cannot exclude a second installation or a late launch.
+    const exact=await waitForLosslessRead(check,()=>proc.findExact(runtime.path));
+    check();
+    if(exact.found===false)return requireLsAbsent(check);
+    if(!exact.found||exact.pid!==runtime.pid)throw new Error('小黄鸭运行实例已变化，未写配置');
+    if(action&&verified){
+      if(idle)return {...runtime,steamRecovery:'idle'};
+      const instance=JSON.stringify([runtime.pid,runtime.processCreated,normalizeLsPath(runtime.path),captureLsFileChoice().value]);
+      const previous=action.previous;
+      action.previous=undefined;
+      if(previous?.instance===instance)return {...runtime,steamRecovery:'confirmed'};
+      steamOffer={key:action.key,instance,at:Date.now()};
+      throw Object.assign(new Error('Steam 小黄鸭状态不可读。确认没有其他游戏插帧后，30 秒内再按启动将重启小黄鸭并补配置'),{code:'LOSSLESS_STEAM_RESTART_CONFIRM'});
+    }
+  }
+  throw Object.assign(new Error('状态不可读，请退出小黄鸭后重试'),{code:'LOSSLESS_PROFILE_UNREADABLE'});
+}
 // Only an explicit profile change may wait for a transiently missing WPF
 // button. Each read re-discovers the unique instance and creates a fresh
 // no-focus UIA client. Never retry a write, launch, close or Scale invocation.
@@ -703,14 +759,15 @@ async function confirmLsProfileRuntime(gamePath:string,checkpoint:LosslessCheckp
       invalidateLosslessRuntime();
       runtime=await waitForLosslessRead(checkpoint,readLosslessRuntime);
       checkpoint();
+      if(lsAbsent(runtime))return requireLsAbsent(checkpoint);
       if(!runtime.known||!runtime.running||runtime.pid!==first.pid||runtime.processCreated!==first.processCreated||
          normalizeLsPath(runtime.path)!==normalizeLsPath(first.path))
         throw new Error('小黄鸭运行实例已变化，未写配置');
       if(runtime.readable)break;
     }
-    if(!runtime.readable)throw Object.assign(new Error('状态不可读，请退出小黄鸭后重试'),{code:'LOSSLESS_PROFILE_UNREADABLE'});
+    if(!runtime.readable)return recoverSteamProfile(runtime,checkpoint);
   }
-  if(runtime.readable&&!['Scale','缩放','開始縮放','开始缩放'].includes(runtime.button)){
+  if(runtime.readable&&!idleLsButton(runtime.button)){
     const current=await waitForLosslessRead(checkpoint,()=>getLosslessGameState(gamePath));
     checkpoint();
     if(current.enabled!==true)throw new Error('小黄鸭正在处理另一 EXE 或倒计时未归属，未关闭其它游戏');
@@ -737,7 +794,7 @@ async function prepareLsProfile(gamePath:string,original:LosslessCheckpoint,targ
     }
     const before = await waitForLosslessRead(checkpoint, () => readLsSettingsDocument(file));
     if (matchLsProfile(before.profiles, gamePath)?.enabled) return;
-    const approved=await confirmLsProfileRuntime(gamePath,checkpoint);
+    const approved:ProfileApproval=await confirmLsProfileRuntime(gamePath,checkpoint);
     const ls = await waitForLosslessRead(checkpoint, () => resolveLs(checkpoint));
     if(!ls.exe)throw new Error('未找到所选小黄鸭程序，请检查文件选择');
     const running = await waitForLosslessRead(checkpoint, () => proc.findExact(ls.exe)); checkpoint();
@@ -750,10 +807,13 @@ async function prepareLsProfile(gamePath:string,original:LosslessCheckpoint,targ
     let closedByUs = false;
     try {
       if (running.found) {
+        if(approved.steamRecovery&&before.xml!==await waitForLosslessRead(checkpoint,()=>readLsSettingsDocument(file).then(r=>r.xml)))
+          throw new Error('小黄鸭配置已变化，未关闭');
         await closeOriginalLossless(ls.exe, running.pid, checkpoint, approved);
         closedByUs = true;
       }
-      await ensureLsProfileUnlocked(gamePath, ls.exe, 0, checkpoint, target);
+      await ensureLsProfileUnlocked(gamePath, ls.exe, 0, checkpoint, target,
+        !approved.running&&ls.source==='steam');
       return ls;
     }
     finally {
@@ -767,7 +827,7 @@ async function prepareLsProfile(gamePath:string,original:LosslessCheckpoint,targ
     }
   });
 }
-async function ensureLsProfileUnlocked(gamePath: string, exe: string, attempt = 0, checkpoint: LosslessCheckpoint = () => {}, target?: LosslessReturnTarget): Promise<void> {
+async function ensureLsProfileUnlocked(gamePath: string, exe: string, attempt = 0, checkpoint: LosslessCheckpoint = () => {}, target?: LosslessReturnTarget, verifyAbsent=false): Promise<void> {
   checkpoint();
   const localAppData = await waitForLosslessRead(checkpoint, getLocalAppData);
   const settingsPath = joinPath(
@@ -817,11 +877,13 @@ async function ensureLsProfileUnlocked(gamePath: string, exe: string, attempt = 
       (ending[0].startsWith('<')?newline:'') + xml.slice(ending.index);
   }
   if (xml === original) return;
+  // Steam can start LS independently while we read version/HDR for a new EXE.
+  if(verifyAbsent)await requireLsAbsent(checkpoint);
   // LS itself may have saved while we prepared the profile. Retry from its
   // newer document instead of intentionally overwriting an observed change.
   if (await waitForLosslessRead(checkpoint, () => readLsSettingsText(settingsPath)) !== original) {
     if (attempt >= 2) throw new Error('Lossless Scaling 配置正在变化，请稍后重试');
-    return ensureLsProfileUnlocked(gamePath, exe, attempt + 1, checkpoint, target);
+    return ensureLsProfileUnlocked(gamePath, exe, attempt + 1, checkpoint, target, verifyAbsent);
   }
   await writeLsSettingsTransaction(settingsPath, original, xml, checkpoint);
 }
@@ -1372,19 +1434,26 @@ async function launchOriginalLossless(executable: string, checkpoint: LosslessCh
   }
   return result;
 }
-async function closeOriginalLossless(executable: string, pid: number, original: LosslessCheckpoint, approved?:LosslessRuntimeReceipt): Promise<void> {
+async function closeOriginalLossless(executable: string, pid: number, original: LosslessCheckpoint, approved?:ProfileApproval): Promise<void> {
   const checkpoint = bindLosslessCheckpoint(original);
   const identity = await waitForLosslessRead(checkpoint, () => proc.identity(pid)); checkpoint();
   if (!identity.valid || !identity.processCreated || (approved && identity.processCreated !== approved.processCreated) ||
       normalizeLsPath(identity.path || '') !== normalizeLsPath(executable)) throw new Error('小黄鸭进程身份已变化，未关闭');
   if (approved) {
+    if(approved.steamRecovery){
+      const idle=await steamIdleProbe(approved,checkpoint);
+      if(!idle&&approved.steamRecovery!=='confirmed')throw new Error('小黄鸭状态已变化，未关闭');
+      invalidateLosslessRuntime();
+    }
     // A newer observer receipt can revoke the idle proof while findExact or
     // identity is pending. Never use the previous button for the new session.
     const latest = await waitForLosslessRead(checkpoint,readLosslessRuntime);
     checkpoint();
     if (!latest.known || !latest.running || latest.pid !== pid || latest.processCreated !== identity.processCreated ||
-        normalizeLsPath(latest.path) !== normalizeLsPath(executable) || latest.readable !== approved.readable ||
-        latest.button !== approved.button || latest.status !== approved.status)
+        normalizeLsPath(latest.path) !== normalizeLsPath(executable) || (approved.steamRecovery&&latest.readable
+          ? !idleLsButton(latest.button)
+          : latest.readable !== approved.readable || latest.button !== approved.button || latest.status !== approved.status ||
+            (!!approved.steamRecovery&&latest.reason!==approved.reason)))
       throw new Error('小黄鸭状态已变化，未关闭');
   }
   // One asynchronous WM_CLOSE to the exact WPF main window, including hidden
@@ -1428,10 +1497,20 @@ public static class YmccLosslessClose {
       !ProcessIdToSessionId(pid,out session) || !ProcessIdToSessionId(GetCurrentProcessId(),out currentSession) ||
       session!=currentSession || (ulong)created!=expectedCreated || !String.Equals(image.ToString(),expectedPath,StringComparison.OrdinalIgnoreCase))
     throw new InvalidOperationException("小黄鸭进程身份已变化，未关闭");
-   IntPtr main=IntPtr.Zero;int count=0;
-   WindowVisitor visitor=delegate(IntPtr window,IntPtr state){if(IsMain(window,pid)){main=window;count++;}return true;};
+   IntPtr main=IntPtr.Zero;int count=0;bool output=false;
+   WindowVisitor visitor=delegate(IntPtr window,IntPtr state){
+    uint owner;GetWindowThreadProcessId(window,out owner);
+    if(owner!=pid)return true;
+    if(IsMain(window,pid)){main=window;count++;}
+    else {
+     var cls=new StringBuilder(512);
+     if(GetClassName(window,cls,cls.Capacity)==0 || cls.ToString()=="LosslessScaling")output=true;
+    }
+    return true;
+   };
    if(!EnumWindows(visitor,IntPtr.Zero))throw new Win32Exception(Marshal.GetLastWin32Error());
    GC.KeepAlive(visitor);
+   if(output && ${approved?.steamRecovery?'true':'false'})throw new InvalidOperationException("小黄鸭输出窗口仍在，未关闭");
    if(count!=1)throw new InvalidOperationException("小黄鸭主窗口未唯一确认；未显示窗口、未重复关闭");
    if(WaitForSingleObject(handle,0)==0)return;
    if(!IsMain(main,pid))throw new InvalidOperationException("小黄鸭窗口已变化，未关闭");
@@ -1626,6 +1705,8 @@ function queueLosslessAction(gamePath:string,action:LosslessAction,checkpoint:Lo
   if(!permit?.current())return Promise.reject(new Error('系统电源状态尚未就绪，请在恢复后重试小黄鸭操作'));
   const key=JSON.stringify([normalizeLsPath(gamePath),action,gameTarget?.pid,gameTarget?.processCreated,checkpoint.yOptions,permit.operationKey,permit.wire.powerPublicationRevision]);
   if(losslessAction?.key===key&&!losslessAction.signal.aborted)return losslessAction.task;
+  const offer=steamOffer;
+  steamOffer=undefined;
   const serial=++losslessActionSerial;
   const owner=new AbortController();
   const revoke=()=>owner.abort(new Error('电源状态已变化，小黄鸭操作已结束，请重试'));
@@ -1638,6 +1719,10 @@ function queueLosslessAction(gamePath:string,action:LosslessAction,checkpoint:Lo
     if(serial!==losslessActionSerial)throw new Error('小黄鸭操作已被较新的开关请求替代');
     checkpoint();
   };
+  if(action==='on'&&gameTarget?.pid&&gameTarget.processCreated&&normalizeLsPath(gameTarget.path)===normalizeLsPath(gamePath)){
+    const age=offer?Date.now()-offer.at:-1;
+    steamActions.set(owner.signal,{key,previous:offer?.key===key&&age>=1000&&age<=30000?offer:undefined});
+  }
   check.signal=owner.signal;
   check.permit=permit;
   check.yOptions=checkpoint.yOptions;

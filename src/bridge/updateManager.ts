@@ -120,6 +120,21 @@ function archiveFailure(detail: string): string | undefined {
   }
 }
 
+// Decode only the updater's transport errors. A checksum, local IO error,
+// certificate refusal or arbitrary saved text must not look like a reset.
+function downloadConnectionMessage(detail: unknown): string | undefined {
+  if (typeof detail !== 'string') return;
+  const reason = detail.replace(/^(?:Official|Background) download round exhausted: /, '');
+  const code = /^HTTP request failed \(WinHTTP (12002|12007|12029|12030), phase=(?:send|headers|body)\)$/.exec(reason)?.[1]
+    ?? /^WinHttp(?:Open|Connect|OpenRequest|SendRequest|ReceiveResponse) failed \(WinHTTP\/Win32 (12002|12007|12029|12030)\)$/.exec(reason)?.[1];
+  const timeout = /^HTTP request deadline exceeded \(phase=(?:send|headers|body)\)$/.test(reason) ||
+    reason === 'Download attempt timed out' || reason === 'Download operation deadline expired';
+  if (!code && !timeout) return;
+  const message = timeout || code === '12002' ? '下载连接超时' :
+    code === '12030' ? '下载连接中断' : '暂时无法连接下载服务器';
+  return message + (code ? '（' + code + '）' : '') + '，请稍后点击“继续下载”';
+}
+
 function merge(next: UpdateProgressState): void {
   const incomingId = String(next.operationId || '');
   if (incomingId && activeOperation && incomingId !== activeOperation) return;
@@ -136,6 +151,13 @@ function merge(next: UpdateProgressState): void {
     'lastError', 'message', 'error', 'updatedAt',
   ] as const) {
     if (next[key] !== undefined) updateSnapshot[key] = next[key] as never;
+  }
+  if (next.stage === 'download' && next.phase === 'failed' && next.error) {
+    const message = downloadConnectionMessage(next.error);
+    if (message) {
+      updateSnapshot.lastError = next.error;
+      updateSnapshot.message = updateSnapshot.error = message;
+    }
   }
   if (next.stage === 'install' && next.phase === 'failed' && next.error) {
     const message = archiveFailure(next.error);
@@ -482,6 +504,9 @@ export function prepareUpdate(options: { background?: boolean; cacheOnly?: boole
   const { current } = permit;
   const canDispatch = () => permit.publicationCurrent() &&
     (!options.background || (backgroundAllowed && !backgroundGamePaused));
+  const refreshRoute = !options.background && !options.cacheOnly && updateSnapshot.phase === 'failed' &&
+    updateSnapshot.stage === 'download' && matchesUpdateTarget(updateSnapshot, info) &&
+    !!downloadConnectionMessage(updateSnapshot.lastError || '');
   const generation = maintenanceGeneration;
   backgroundAllowed = options.background === true;
   const task = (async () => {
@@ -575,6 +600,12 @@ export function prepareUpdate(options: { background?: boolean; cacheOnly?: boole
             updateSnapshot.message = '更新连接中断，正在确认后台任务状态';
             void retire().catch(() => {});
           });
+        // A restart loses the in-memory official offer. Refresh it alongside
+        // a manual network retry, never as a prerequisite or a new target.
+        // Only Native can admit a mirror after an exact version + SHA match.
+        if (refreshRoute && !settled && canDispatch()) {
+          void checkUpdate(UPDATE_MANIFEST_URL, false, controller.signal, permit.wire).catch(() => {});
+        }
       });
       if (generation !== maintenanceGeneration) return false;
       await waitForSuccessor();
@@ -609,7 +640,9 @@ export function prepareUpdate(options: { background?: boolean; cacheOnly?: boole
         Object.assign(updateSnapshot,{phase:'interrupted',stage:'download',error:'',message:'下载已暂停，进度已保留'});return false;
       }
       updateSnapshot.phase = 'failed';
-      updateSnapshot.error = '下载失败：' + (error instanceof Error ? error.message : String(error));
+      const detail = error instanceof Error ? error.message : String(error);
+      updateSnapshot.lastError = detail;
+      updateSnapshot.error = downloadConnectionMessage(detail) ?? ('下载失败：' + detail);
       updateSnapshot.message = updateSnapshot.error;
       return false;
     }

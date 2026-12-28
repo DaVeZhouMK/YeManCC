@@ -71,12 +71,52 @@ await check('old EXE input values remain readable and stay out of new performanc
   assert.equal(JSON.stringify(entry), before);
 });
 
+let combinations=0;
+await check('global gyro mirror rejects stale per-game overrides and malformed virtual targets', async () => {
+  const flags=[true,false,1,'true'];
+  for(const persona of ['steamdeck','dualsense-edge','elite','disabled','unknown',undefined])
+  for(const preset of ['fps','racing','custom','steam','legacy'])
+  for(const gyroEnabled of flags)for(const enabled of flags){
+    const settings={outputTarget:{persona,gyroEnabled},gyroMotion:{enabled,preset}};
+    const before=structuredClone(settings);
+    let reads=0;
+    const current=await defaults.readGameMirrorGyroDefaults(async()=>{reads++;return settings;});
+    const view=actions.readGameMirrorGyro({...legacy,gyroOverride:'fps',inputOverrides:{gyroEnabled:true}},current);
+    const supported=['steamdeck','dualsense-edge','elite'].includes(persona);
+    assert.equal(current.padPersona,supported?persona:'disabled');
+    assert.equal(view.enabled,supported&&gyroEnabled===true&&enabled===true);
+    assert.equal(view.preset,preset==='legacy'?'fps':preset);
+    assert.equal(reads,1);
+    assert.deepEqual(settings,before);
+    combinations++;
+  }
+  assert.equal(combinations,480);
+});
+
+await check('out-of-order gyro reads remain transaction-local across controller disable', async () => {
+  let release;
+  const pending=defaults.readGameMirrorGyroDefaults(()=>new Promise(resolve=>{release=resolve;}));
+  const disabled=()=>defaults.readGameMirrorGyroDefaults(async()=>({
+    outputTarget:{persona:'disabled',gyroEnabled:true},gyroMotion:{enabled:true,preset:'steam'}
+  }));
+  const current=await disabled();
+  release(structuredClone(input));
+  const old=await pending;
+  assert.equal(actions.readGameMirrorGyro(legacy,old).enabled,true);
+  assert.notEqual(old.source,current.source);
+  for(const value of [current,await disabled()]){
+    const view=actions.readGameMirrorGyro(legacy,value);
+    assert.equal(view.enabled,false);assert.equal(view.preset,'steam');
+  }
+  await assert.rejects(defaults.readGameMirrorGyroDefaults(async()=>{throw Error('offline input read');}),/offline input read/);
+});
+
 const report = {
-  stage: 'Mainline21', cases: cases.length, results: cases, retiredGameInputControls: true,
+  stage: 'Mainline21', combinations, cases: cases.length, results: cases, retiredGameInputControls: true,
   globalInputOwner: true, realConfigWrites: 0, physicalHardwareWrites: 0, actualSteam: false,
 };
 if (validation) {
-  fs.mkdirSync(validation, {recursive: true});
+  const {writeValidation}=await import('./fixtures/decky_task_paths.mjs');
   displayOwnerDirectory(validation);
   const destination = path.join(validation, 'MAINLINE21-GYRO-ACTIONS.json');
   const existing = fs.lstatSync(destination, {throwIfNoEntry: false});
@@ -84,6 +124,6 @@ if (validation) {
       path.relative(destination, fs.realpathSync.native(destination)))) {
     throw Error('Decky gyro receipt must be an ordinary file');
   }
-  fs.writeFileSync(destination, JSON.stringify(report, null, 2), {flag: existing ? 'w' : 'wx'});
+  writeValidation(destination, JSON.stringify(report, null, 2), {flag: existing ? 'w' : 'wx'});
 }
 console.log(JSON.stringify(report));

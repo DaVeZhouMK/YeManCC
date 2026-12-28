@@ -59,9 +59,17 @@ static std::uint64_t g_gamepadStatusOnlyGeneration=1;
 static std::atomic<unsigned> g_c17aHostStatusPosts{0};
 static bool fakeIconic=true;
 static bool fixtureIconic(HWND){return fakeIconic;}
+static bool fakeVisible=true,fakeWindow=true,g_deferFirstShow=false,fakeCarrier=false;
+static HWND mainUiPresentationWindow(){return fakeCarrier?reinterpret_cast<HWND>(2):g_hwnd;}
+static bool fixtureWindow(HWND h){return fakeWindow&&h==g_hwnd;}
+static bool fixtureVisible(HWND){return fakeVisible;}
+#define IsWindow fixtureWindow
+#define IsWindowVisible fixtureVisible
 #define IsIconic fixtureIconic
 #include "actual-emitter.inc"
 #undef IsIconic
+#undef IsWindowVisible
+#undef IsWindow
 static void check(bool ok,const char* what){if(!ok)throw std::runtime_error(what);std::cout<<"PASS "<<what<<'\n';}
 int main(){try{
     live.generation=4;live.suspendSerial=2;live.observedNotificationSequence=8;live.publicationRevision=30;live.flags=kKnown|kHardwareAllowed;
@@ -115,7 +123,22 @@ int main(){try{
     }
     check(g_c17aHostStatusPosts==4,"counter requires a successful summary post");
     g_gamepadStatusOnlyGeneration=0;check(full(),"retired renderer generation uses full record");g_gamepadStatusOnlyGeneration=1;
-    fakeIconic=false;check(full(),"restore immediately resumes full record");fakeIconic=true;
+    fakeIconic=false;check(full(),"restore immediately resumes full record");
+    const auto fullBytes=delivered.front().second.size()*sizeof(wchar_t);
+    fakeVisible=false;
+    delivered.clear();ipc_emit_owned_gyro_record(slim);
+    check(delivered.size()==1&&json::parse(delivered[0].second)["event"]=="input.hostFrameState"&&
+          g_c17aHostStatusPosts==5,"hidden non-iconic opted-in main receives host flags");
+    std::cout<<"fixture wire bytes full="<<fullBytes<<" hidden="<<delivered.front().second.size()*sizeof(wchar_t)<<'\n';
+    fakeCarrier=true;check(full(),"visible-capable alternate carrier retains full telemetry");fakeCarrier=false;
+    g_deferFirstShow=true;check(full(),"pending first presentation retains full telemetry");g_deferFirstShow=false;
+    fakeWindow=false;check(full(),"stale window never qualifies as hidden");fakeWindow=true;
+    g_webviewReady=false;check(full(),"hidden page not yet ready retains full record");g_webviewReady=true;
+    g_gamepadStatusOnlyV1=false;check(full(),"hidden legacy renderer receives full record");g_gamepadStatusOnlyV1=true;
+    g_gamepadStatusOnlyGeneration=0;check(full(),"hidden replaced renderer receives full record");g_gamepadStatusOnlyGeneration=1;
+    fakeVisible=true;check(full(),"show immediately restores telemetry");fakeVisible=false;
+    for (bool iconic : {false,true}) {
+    fakeIconic=iconic;fakeVisible=iconic;
     g_gyroTelemetryUnobserved=false;check(full(),"gyro and mapping interest retain full wire");
     g_gyroTelemetryUnobserved=true;g_children={{1,&a}};
     delivered.clear();ipc_emit_owned_gyro_record(slim);
@@ -127,4 +150,5 @@ int main(){try{
     diagnostic=false;delivered.clear();ipc_emit_owned_gyro_record(slim);
     check(delivered.empty(),"ordinary uninterested path unchanged");
     diagnostic=true;
+    }
 }catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}}

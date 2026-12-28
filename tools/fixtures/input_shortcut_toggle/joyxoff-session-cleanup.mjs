@@ -7,7 +7,7 @@ import {createHash} from 'node:crypto';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {extract} from '../legion_motion_consumer/extract_main.mjs';
-import {calibrationToolchainPreamble} from '../hc_reviewed_calibration/toolchain.mjs';
+import {calibrationFixtureChildEnvironment,calibrationToolchainPreamble} from '../hc_reviewed_calibration/toolchain.mjs';
 const base=path.dirname(fileURLToPath(import.meta.url));
 const hash=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const pin=file=>({path:file,bytes:fs.statSync(file).size,sha256:hash(file)});
@@ -37,11 +37,12 @@ export async function runJoyXoffSessionCleanup({root,out,mainPath}) {
   const stages=[],compileStarted=Date.now();
   // Run under the existing owner's process-tree budget. This module does not
   // create or reset an owned execution scope, or claim cleanup without its receipt.
-  const compile=spawnSync('cmd.exe',['/d','/c',batch],{cwd:out,encoding:'utf8',timeout:remaining()});
+  const childEnv=calibrationFixtureChildEnvironment(out);
+  const compile=spawnSync('cmd.exe',['/d','/c',batch],{cwd:out,env:childEnv,windowsHide:true,encoding:'utf8',timeout:remaining()});
   stages.push({stage:'compile',wallMs:Date.now()-compileStarted,exitCode:compile.status,error:compile.error?.message??null});
   fs.writeFileSync(path.join(out,'compile.stdout.log'),compile.stdout||'');fs.writeFileSync(path.join(out,'compile.stderr.log'),compile.stderr||'');
   if(compile.error||compile.status!==0){write('RESULT.json',{status:'COMPILE_FAILED_OR_TIMEOUT',testsExecuted:false,stages,before,identityClosureComplete:false});process.exitCode=1;return;}
-  const executeStarted=Date.now(),run=spawnSync(exe,[],{cwd:out,encoding:'utf8',timeout:remaining()});
+  const executeStarted=Date.now(),run=spawnSync(exe,[],{cwd:out,env:childEnv,windowsHide:true,encoding:'utf8',timeout:remaining()});
   stages.push({stage:'fake-only-native-leaf',wallMs:Date.now()-executeStarted,exitCode:run.status,error:run.error?.message??null});
   fs.writeFileSync(path.join(out,'execute.stdout.log'),run.stdout||'');fs.writeFileSync(path.join(out,'execute.stderr.log'),run.stderr||'');
   let body=null,parseError=null;

@@ -102,7 +102,14 @@ internal static class HostCostLog
                         separator = false;
                     }
                     else stream.Seek(0, SeekOrigin.End);
-                    if (separator) stream.WriteByte((byte)'\n');
+                    if (separator)
+                    {
+                        // Do not compact early or displace the new record for a receipt.
+                        long room = Math.Min(recordMaxBytes, fileMaxBytes - size - bytes.Length - 2);
+                        var marker = TailSeparatorMarker(stream, size, room);
+                        stream.WriteByte((byte)'\n');
+                        if (marker is not null) stream.Write(marker);
+                    }
                     stream.Write(bytes); stream.WriteByte((byte)'\n');
                     stream.Flush();
                     return true;
@@ -116,6 +123,37 @@ internal static class HostCostLog
             }
         }
         catch { Interlocked.Increment(ref _ioFailures); return false; }
+    }
+
+    // Recovery only. LF inserted by a later append does not prove the prior
+    // record was complete. Bind the receipt to the bytes before that LF, so
+    // it remains usable when compaction moves the pair. Never reread a file
+    // beyond one bounded record or retry a write.
+    private static byte[]? TailSeparatorMarker(FileStream stream, long size, long room)
+    {
+        const int markerBytes = 112; // fixed ASCII envelope, 64 hex characters and LF
+        const int compactBytes = 62; // same full SHA-256 in Base64, one key and LF
+        if (room < compactBytes) return null;
+        try
+        {
+            int length = (int)Math.Min(size, RecordMaxBytes + 1L);
+            byte[] tail = new byte[length];
+            stream.Position = size - length;
+            stream.ReadExactly(tail);
+            int start = Array.LastIndexOf(tail, (byte)'\n') + 1;
+            if (length - start > RecordMaxBytes || start == length) return null;
+            var hash = SHA256.HashData(tail.AsSpan(start));
+            if (room < markerBytes)
+            {
+                var compact = Utf8.GetBytes("{\"costTailV1\":\"" + Convert.ToBase64String(hash) + "\"}\n");
+                return compact.Length <= room ? compact : null;
+            }
+            var digest = Convert.ToHexString(hash).ToLowerInvariant();
+            var marker = Utf8.GetBytes("{\"event\":\"cost-tail-separated\",\"bodySha256\":\"" + digest + "\"}\n");
+            return marker.Length <= room ? marker : null;
+        }
+        catch { return null; }
+        finally { stream.Position = size; }
     }
 
     private static void CompactNewest(FileStream stream, int cap, int incomingBytes)

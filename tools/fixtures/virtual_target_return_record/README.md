@@ -81,3 +81,5 @@ node tools/virtual_target_return_record_selftest.mjs --out <全新绝对证据�
 
 三类源码语义破坏（放过stale revision、丢重复键检查、跳过刷盘）必须编译并被原业务断言捕获；编译失败或崩溃不算负例通过。静态导入仅KERNEL32，但不冒称实际CRT动态加载或全产品设备调用跟踪。未加载SDK、运行产品/普通Host、接线runtime、操作手柄/服务/驱动/Steam/睡眠、导出或部署。
 103增补夹具完整保留101的84个原场景、每场景断言数与重名场景的出现次数；另测 source-free target witness、缺ACK且无pin往返、两项proof拒绝、精确元组不可改写、最后路径保留target duty、carry OR双向、不正确/过期consume、101真实旧文件缺省false、坏布尔/重复/未知键及空根路径拒绝。独立子进程同时回读原101样本与新增无物理源/无pin目标记录。继续使用原 portable runner 和显式现有工具链，Release/Checked及原3个语义mutant。
+
+日常离线回放：在主线运行 node tools/virtual_target_return_record_selftest.mjs --workspace-msvc，可追加 --storm。复用当前工作区 SDK，不等同旧捕获链。与冷启动用例串行共用 hwinfo-cold-return-single；链接后回收对象，所有消费者退出后回收程序，正常终态清空槽。子进程状态不明时保留现场，禁止强删。上面的显式 --out 仍用于独立留证。

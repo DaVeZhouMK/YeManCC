@@ -57,7 +57,7 @@ from ai_log_reader import LATE_HIDE_STAGE_DEFAULTS_MARKER, late_hide_stage_defau
 from ai_log_reader import screen_menu_output_defaults_projection, screen_menu_route_projection
 from ai_log_reader import (foreground_idle_retry_projection, foreground_refresh_writer_job_projection,
                            restore_win5_guide_slot_defaults)
-from ai_log_reader import (bus_rate_sample_derived_projection, common_hid_read_encoding_state,
+from ai_log_reader import (bus_window_projection, native_bus_rate_scope_supported, common_hid_read_encoding_state,
                            sleep_device_tree_idle_projection, tdp_time_offset_projection)
 from ai_log_reader import monitor_inventory_failure_projection, monitor_inventory_fallback_flags_projection
 from ai_log_reader import native_ui_action_link_projection, system_xinput_disconnected_slots_projection
@@ -351,26 +351,9 @@ def host_signal_writer_evidence(filename, rows):
             'sharedQueueScope': 'cost-and-signal-work;not-attributable-to-signal-rows;no-input-delivery-proof'}
 
 
-from ai_log_reader import MSI_COST_BUDGET_POLICY, MSI_COST_RECORD_MAX
+from ai_log_reader import cost_append_tail_lines, cost_compaction_member_evidence, cost_compacted_tail_lines, _compaction_tail_set
+from ai_log_reader import MSI_COST_BUDGET_POLICY, MSI_COST_RECORD_MAX, msi_cost_deferred_window_identity, msi_pad_cost_payload, msi_pad_sdk_omission, PadWitnessInventory
 MSI_COST_FAILURE_STAGES = ('flag-read', 'runtime-read', 'sdk-read', 'serialize', 'record-budget', 'append')
-MSI_COST_DEFERRED_ROOT_IDENTITY = ('hostInstanceId', 'epoch', 'powerGeneration')
-
-
-def msi_cost_deferred_window_identity(row):
-    """Read a same-row identity projection without changing its source row."""
-    deferred = row.get('msiCostWindowDeferred')
-    if not isinstance(deferred, dict) or type(deferred.get('version')) is not int or deferred['version'] not in (3, 4):
-        return None
-    if any(key in deferred for key in MSI_COST_DEFERRED_ROOT_IDENTITY):
-        return {'state': 'mixed-inline-identity', 'reported': None}
-    if (deferred.get('logBudgetPolicy') != MSI_COST_BUDGET_POLICY or
-            type(deferred.get('recordMaxBytes')) is not int or deferred['recordMaxBytes'] != MSI_COST_RECORD_MAX or
-            'kind' in row or 'event' in row or not isinstance(row.get('hostInstanceId'), str) or
-            any(type(row.get(key)) is not int or not 0 <= row[key] < 1 << 64 for key in MSI_COST_DEFERRED_ROOT_IDENTITY[1:]) or
-            'runId' not in deferred or (deferred['runId'] is not None and not isinstance(deferred['runId'], str)) or
-            row.get('runId') != (deferred['runId'] if deferred['runId'] is not None else '')):
-        return {'state': 'invalid-window-identity', 'reported': None}
-    return {'state': 'reported-same-row-identity', 'reported': {key: row[key] for key in MSI_COST_DEFERRED_ROOT_IDENTITY}}
 
 
 def msi_cost_budget_evidence(filename, rows, *, data=None):
@@ -380,6 +363,9 @@ def msi_cost_budget_evidence(filename, rows, *, data=None):
     retained_bytes = collections.Counter()
     first, largest = {}, {}
     identities = collections.Counter()
+    pad_counts, pad_first = collections.Counter(), {}
+    omissions, omission_first = collections.Counter(), {}
+    pad_witnesses = PadWitnessInventory()
 
     def uint(value, maximum):
         return type(value) is int and 0 <= value <= maximum
@@ -398,16 +384,39 @@ def msi_cost_budget_evidence(filename, rows, *, data=None):
         if size is not None:
             retained_bytes[state] += size
 
+    compacted_tails = cost_compacted_tail_lines(data)
+    append_tails = cost_append_tail_lines(data)
+    unterminated = data.count(b'\n')+1 if data and not data.endswith(b'\n') else None
     measured = ((line, row, None) for line, row in rows) if data is None else _measured_native_low_rows(data, rows)
     for line, row, size in measured:
+        if line in append_tails:
+            record_state('append-partial-tail', size)
+            continue
+        if line in compacted_tails:
+            record_state('retained-partial-tail', size)
+            continue
         identity = msi_cost_deferred_window_identity(row)
-        if identity is not None:
-            identities[identity['state']] += 1
+        # Still validate negative budget evidence, but do not restore a
+        # cost window or a pad observation from an unterminated body.
+        if line != unterminated:
+            if 'padSelectionV1' in row or ('steamDeckPadSubmissions' in row and
+                    type(row.get('windowMs')) is int and row['windowMs']>0 and type(row.get('t')) is int):
+                payload = msi_pad_cost_payload(row)
+                pad_counts[payload] += 1
+                pad_first.setdefault(payload, line)
+            pad_witnesses.observe(row, line)
+            if omission := msi_pad_sdk_omission(row):
+                omissions[omission] += 1
+                omission_first.setdefault(omission, line)
+            if identity is not None:
+                identities[identity['state']] += 1
         kind = row.get('kind')
         summary = kind in ('cost-window-summary', 'cost-window-failed')
         if 'diagnosticBudget' not in row:
             if summary:
                 record_state('missing-budget-receipt', size)
+            elif line == unterminated:
+                record_state('unterminated-source-tail', size)
             elif known_window(row, identity):
                 record_state('window-without-budget-receipt', size)
             continue
@@ -448,6 +457,9 @@ def msi_cost_budget_evidence(filename, rows, *, data=None):
         if not valid:
             record_state('invalid-budget-receipt', size)
             continue
+        if line == unterminated:
+            record_state('unterminated-source-tail', size)
+            continue
         record_state(state, size)
         first.setdefault(state, line)
         if original is not None and (state not in largest or original > largest[state]['originalRecordBytes']):
@@ -460,15 +472,25 @@ def msi_cost_budget_evidence(filename, rows, *, data=None):
                 item = row.get(name)
                 shape = 'object-retained' if isinstance(item, dict) else 'absent' if name not in row else 'non-object'
                 summaries[(name, shape)] += 1
-    if not states and not identities:
+    if not append_tails and not compacted_tails and not states and not identities and not pad_counts and not omissions and not pad_witnesses.slots:
         return None
     return {'schemaVersion': 1, 'rowsByState': dict(states), 'failureStages': dict(stages),
+            **({'compactionTailLinesV1':sorted(compacted_tails)} if compacted_tails else {}),
+            **({'appendTailV1':dict(rows=len(append_tails), firstLine=min(append_tails),
+                                   lastLine=max(append_tails))} if append_tails else {}),
             **({'retainedLineFootprintV1': {
                 'bytesByState': dict(retained_bytes), 'memberBytes': len(data),
                 'bytesOutsideClassifiedRows': len(data) - sum(retained_bytes.values()),
                 'scope': 'physical member bytes including line endings;not original record size or export delta'}}
                 if data is not None else {}),
             **({'deferredWindowIdentityRowsByState': dict(identities)} if identities else {}),
+            **({'padWitnessesV1': pad_witnesses.report()} if pad_witnesses.slots else {}),
+            **({'padSdkOmissionV1': dict(rowsByState=dict(omissions), firstLines=omission_first,
+                scope='SDK observation only. May overlap a captured producer snapshot. Not controller input loss.')}
+               if omissions else {}),
+            **({'padPayloadV1': dict(rowsByState=dict(pad_counts), firstLines=pad_first,
+                scope='Physical member rows only. Not bound to a Deck session, submissions or delivery.')}
+               if pad_counts else {}),
             'firstReceiptLines': first, 'largestReportedOriginalRecords': largest,
             'bulkSummaryShapes': {name: {state: count for (field, state), count in summaries.items() if field == name}
                                   for name in ('usbipTransportSummary', 'steamDeckPadSubmissionSummary')},
@@ -9158,15 +9180,6 @@ class _ForegroundPhaseSnapshots:
                 'original reason,writer settlement,helper diagnostic and outer flags remain separate;no raw private payload or full configuration is copied']}
 
 
-def native_bus_rate_scope_supported(row, is_sample):
-    if 'busRateSampleScope' not in row:
-        return row.get('dispatch') == 'direct-timer-callback'
-    if not is_sample or type(row['busRateSampleScope']) is not int or row['busRateSampleScope'] not in (1, 2, 3, 4, 5):
-        return False
-    return all(key not in row or type(row[key]) is type(value) and row[key] == value for key, value in (
-        ('dispatch', 'direct-timer-callback'), ('highRateThresholdMultiplier', 2)))
-
-
 def native_bus_rate_evidence(members):
     """Summarize retained BUS windows, transitions and interruptions without joining rows."""
     pattern = re.compile(r'native-(lifecycle|detail)(?:\.log(?:\.(?:prev|previous|[0-9]+))?|\.(?:prev|previous|[0-9]+)\.log)')
@@ -9232,55 +9245,14 @@ def native_bus_rate_evidence(members):
             counts['sampleRows' if is_sample else 'boundaryRows' if is_boundary else 'transitionRows'] += 1
             if carrier[1] != ('detail' if is_sample else 'lifecycle'):
                 counts['unexpectedLaneRows'] += 1
-            flags = row.get('rateFlags')
-            required = ('tickCount', 'busySkips', 'windowMs', 'expectedPublishHz')
-            version = row.get('busRateSampleScope') if is_sample else None
-            zero_flags = type(version) is int and version == 5
-            omitted = (() if type(version) is not int else ('busySkips', 'expectedPublishHz') if version in (4, 5)
-                       else ('busySkips',) if version == 3 else ())
-            if (not zero_flags and not uint(flags, 7)) or not all(uint(row.get(key)) for key in required if key not in omitted):
-                rejected['missing-or-invalid-window-fields'] += 1
+            error, projected, reason = bus_window_projection(row)
+            if error:
+                rejected[error] += 1
                 continue
-            if not native_bus_rate_scope_supported(row, is_sample) or not row['windowMs']:
-                rejected['unsupported-window-scope'] += 1
-                continue
-            if type(version) is int and version in (2, 3, 4, 5):
-                projection = bus_rate_sample_derived_projection(row)
-                if projection is None or projection['state'] != 'restored':
-                    rejected['unsupported-window-scope'] += 1
-                    continue
-                row = {**row, **projection['fields']}
-                flags = row['rateFlags']
-            if not row['expectedPublishHz']:
-                rejected['unsupported-window-scope'] += 1
-                continue
-            if (row.get('excessiveCallbackRate') is not bool(flags & 4) or bool(row['busySkips']) != bool(flags & 1)
-                    or (flags & 2 and not row['tickCount'])):
-                rejected['inconsistent-rate-flags'] += 1
-                continue
+            row = projected
+            flags = row['rateFlags']
             kind = 'sample' if is_sample else 'boundary' if is_boundary else 'legacy-transition'
-            reason = row.get('windowInterruption')
             previous_reason = row.get('previousWindowInterruption')
-            if 'previousWindowInterruption' in row and (not is_boundary or previous_reason == reason or
-                    previous_reason not in ('power-context-changed', 'window-too-long')):
-                rejected['invalid-previous-window-interruption'] += 1
-                continue
-            if is_boundary or 'windowInterruption' in row:
-                if ((not is_boundary and not is_sample) or reason not in ('power-context-changed', 'window-too-long')
-                        or (reason == 'window-too-long' and row['windowMs'] <= 2000)):
-                    rejected['invalid-window-interruption'] += 1
-                    continue
-                if is_boundary:
-                    start, end = row.get('startReadyPowerGeneration'), row.get('endReadyPowerGeneration')
-                    if (not uint(start) or not uint(end) or not uint(row.get('previousRateFlags'), 7)
-                            or 'state' in row or (reason == 'power-context-changed' and start and start == end)
-                            or (reason == 'window-too-long' and (not start or start != end))):
-                        rejected['invalid-window-interruption'] += 1
-                        continue
-            elif row.get('powerLifecycle') in ('suspending', 'suspended', 'resuming'):
-                reason = 'legacy-power-not-ready'
-            elif row['windowMs'] > 2000:
-                reason = 'legacy-window-too-long'
             if reason:
                 interruptions[kind, reason] += 1
                 key = ('interruption', kind, reason, previous_reason)
@@ -15052,6 +15024,17 @@ def _hidhide_writer_attempt_id(value):
             re.fullmatch(r'[A-Za-z0-9_{}:.\-]+',value) is not None)
 
 
+def _hidhide_writer_pid(row, *, virtual=False):
+    # The lane's own PID is mandatory. A second field can corroborate, never substitute.
+    primary, secondary = ('writerPid', 'pid') if virtual else ('pid', 'writerPid')
+    pid = row.get(primary)
+    if type(pid) is not int or not 0 < pid < 1 << 32:
+        return None
+    if secondary in row and (type(row[secondary]) is not int or row[secondary] != pid):
+        return None
+    return pid
+
+
 def _hidhide_writer_birth(value):
     return (type(value) is str and 0 < len(value) <= 20 and value[0] != '0' and
             value.isascii() and value.isdecimal() and int(value) < 1 << 64)
@@ -15202,7 +15185,7 @@ class HidHideReadMirrorAudit:
                 self.coverage['invalidOrIncomplete'] += 1
                 continue
             restored, _ = restore_hidhide_cli_receipt(row)
-            pid = row.get('writerPid' if virtual else 'pid')
+            pid = _hidhide_writer_pid(row, virtual=virtual)
             birth = row.get('writerProcessCreation100ns')
             if (type(pid) is not int or pid != restored['parentPid'] or birth != restored['parentBirth']
                     or (virtual and not domain_writer_envelope_record(row)['reportedWriterTupleComplete'])):
@@ -15464,9 +15447,8 @@ def hidhide_failure_writer_links(members):
               (NATIVE_LOW_ROOT_MEMBER.fullmatch(name) or NATIVE_DETAIL_ROOT_MEMBER.fullmatch(name))]
 
     def key(row, field):
-        attempt, pid, birth = row.get(field), row.get('pid'), row.get('writerProcessCreation100ns')
-        if (_hidhide_writer_attempt_id(attempt) and type(pid) is int and 0 < pid < 1 << 32
-                and _hidhide_writer_birth(birth)):
+        attempt, pid, birth = row.get(field), _hidhide_writer_pid(row), row.get('writerProcessCreation100ns')
+        if _hidhide_writer_attempt_id(attempt) and pid is not None and _hidhide_writer_birth(birth):
             return (attempt, pid, birth)
 
     def ref(name, line, meta):
@@ -16821,10 +16803,25 @@ def input_capture_queue_evidence(availability, selection, current_pid, export_wr
                   ('drainCounterSaturated', lambda v: type(v) is bool))
         if 'gyroLastGateOffOrdinalV1' in value:
             specs += (('gyroLastGateOffOrdinalV1',counter),)
+        if 'gyroLastDetailQueuedV1' in value:
+            specs += (('gyroLastDetailQueuedV1',counter),)
+        if 'gyroDetailAppendV1' in value:
+            from ai_log_reader import valid_gyro_detail_append
+            specs += (('gyroDetailAppendV1',lambda v:valid_gyro_detail_append(
+                v,value.get('gyroDetailDecisionV1'),value.get('gyroStatusDueV1'))),)
+        if 'gyroDetailDecisionV1' in value:
+            from ai_log_reader import valid_gyro_detail_decision
+            specs += (('gyroDetailDecisionV1',lambda v:valid_gyro_detail_decision(v,value.get('gyroStatusDueV1'))),)
         if 'gyroStatusDueV1' in value:
             specs += (('gyroStatusDueV1',counter),)
             result['readingRules'].append('gyroStatusDueV1 counts process cadence admissions before append, '
                 'not sensor reads or writes. Queue and domain snapshots are separate.')
+        if 'captureRuntimeV1' in value:
+            def valid_runtime(v):
+                return (isinstance(v,dict) and set(v)=={'oemOnly','ready','initRequested','stopRequested'}
+                        and all(type(flag) is bool for flag in v.values()))
+            specs += (('captureRuntimeV1',valid_runtime),)
+            result['readingRules'].append('captureRuntimeV1: separate flags read after queue unlock, not a BUS history')
         if 'sensorDetailEnabledV1' in value:
             specs += (('sensorDetailEnabledV1',lambda v: type(v) is bool),)
         if 'neptunePackingV1' in value:
@@ -16834,6 +16831,10 @@ def input_capture_queue_evidence(availability, selection, current_pid, export_wr
             specs += (('neptunePackingV1',valid_packing),)
         if 'neptuneTailCopiesV1' in value:
             specs += (('neptuneTailCopiesV1',lambda v: uint(v) and v <= 16),)
+        if 'resetDrainV1' in value:
+            from ai_log_reader import valid_reset_drain
+            specs += (('resetDrainV1',valid_reset_drain),)
+            result['readingRules'].append('resetDrainV1 observes detached batches at startup queue reset, not file delivery.')
         if 'queueStartupResetV1' in value:
             from ai_log_reader import valid_queue_startup_reset
             specs += (('queueStartupResetV1',valid_queue_startup_reset),)
@@ -16880,6 +16881,15 @@ def input_capture_queue_evidence(availability, selection, current_pid, export_wr
         if states[name] == 'recorded':fields[name] = part
     result['unknownRootFields'] = len(value) - sum(name in value for name, _ in specs)
     result['fieldIssues'] = [name + ':' + state for name, state in states.items() if state != 'recorded']
+    # Optional tail telemetry is not a prerequisite for the base queue.
+    if modern and 'neptuneDrainTailsV1' in value and not result['fieldIssues']:
+        from ai_log_reader import neptune_drain_tails
+        bins=value['neptuneDrainTailsV1']
+        tails=neptune_drain_tails(bins,fields)
+        result['neptuneDrainTailsV1']=tails
+        result['unknownRootFields']-=1
+        if tails['state']=='reported':
+            fields['neptuneDrainTailsV1']=bins
     if 'writerPid' in fields:
         result['writerPid'] = str(fields['writerPid'])
         result['currentPidMatch'] = None if current_pid is None else str(fields['writerPid']) == str(current_pid)
@@ -16946,53 +16956,8 @@ INPUT_CAPTURE_FAILURE_STAGES = ('stream-open-or-tail', 'stream-not-ready', 'stre
 
 
 def capture_maintenance_evidence(value, limit):
-    bad = dict(state='unqualified')
-    if not isinstance(value,dict) or set(value) != {
-            'resets','resetFailures','lastReset','lastResetFailure','lastClear'}:
-        return bad
-    total, failures = value['resets'],value['resetFailures']
-    if type(total) is not int or type(failures) is not int or not 0 <= failures <= total <= limit:
-        return bad
-    last, failed, clear = value['lastReset'],value['lastResetFailure'],value['lastClear']
-    reset_state = 'no-reset-observed'
-    if total:
-        if (not isinstance(last,dict) or set(last) != {'tickMs','ok'} or
-                not _control_uint(last['tickMs']) or type(last['ok']) is not bool or
-                (not last['ok'] and not failures) or (last['ok'] and total == failures < limit)):
-            return bad
-        reset_state = ('last-reset-failed' if not last['ok'] else
-                       'reset-after-failure' if failures else 'reset-observed')
-    elif last is not None:
-        return bad
-    if failures:
-        if (not isinstance(failed,dict) or set(failed) != {'tickMs','observedBytes'} or
-                not _control_uint(failed['tickMs']) or failed['tickMs'] > last['tickMs'] or
-                (not last['ok'] and failed['tickMs'] != last['tickMs']) or
-                (failed['observedBytes'] is not None and not _control_uint(failed['observedBytes']))):
-            return bad
-    elif failed is not None:
-        return bad
-    clear_state = 'no-admitted-clear-observed'
-    if clear is not None:
-        keys = {'tickMs','closeFailed','active','previous'}
-        if (not isinstance(clear,dict) or set(clear) not in (keys,keys|{'queueBoundaryApplied'}) or
-                not _control_uint(clear['tickMs']) or type(clear['closeFailed']) is not bool):
-            return bad
-        pair = clear['active'],clear['previous']
-        if (any(item not in ('not-attempted','skipped','error','deleted','missing') for item in pair) or
-                (pair[0]=='not-attempted' and pair[1]!='not-attempted') or
-                (clear['closeFailed'] and pair != ('not-attempted','not-attempted'))):
-            return bad
-        cleared = sum(item in ('deleted','missing') for item in pair)
-        if 'queueBoundaryApplied' in clear and (type(clear['queueBoundaryApplied']) is not bool or
-                                               (clear['queueBoundaryApplied'] and cleared!=2)):
-            return bad
-        clear_state = ('close-failed' if clear['closeFailed'] else 'both-cleared-or-missing' if cleared==2
-                       else 'partial-clear' if cleared else 'neither-cleared')
-    return dict(state='recognized',reported=value,resetState=reset_state,clearState=clear_state,
-                **({'queueBoundaryApplied':clear['queueBoundaryApplied']} if clear and 'queueBoundaryApplied' in clear else {}),
-                countersCapped=total==limit,
-                scope='Latest admitted file clear only; no queue drain, lasting absence or device state inferred.')
+    from ai_log_reader import capture_maintenance_evidence as validate
+    return validate(value,limit)
 
 
 def capture_restart_evidence(value, maintenance, previous):
@@ -17141,8 +17106,21 @@ def capture_io_handoff(availability,selection,pid,operation):
         result['rotation']=capture_rotation_summary(view['rotationV1'])
     if 'rotationRetryV1' in view:
         result['rotationRetryV1']=view['rotationRetryV1']
+    from ai_log_reader import project_rotation_starts
+    project_rotation_starts(result,availability['inputCaptureLogFailureEvidence'],operation)
     if view['exportFlush']['state']=='recognized':
         result['exportFlushOk']=view['exportFlush']['reported']['ok']
+    from ai_log_reader import project_deck_append_failure,project_deck_rotation_sample,project_deck_clear_boundary,project_deck_reset_order
+    project_deck_append_failure(result,availability['inputCaptureLogFailureEvidence'],operation)
+    project_deck_rotation_sample(result,availability['inputCaptureLogFailureEvidence'],operation)
+    project_deck_clear_boundary(result,availability['inputCaptureLogFailureEvidence'])
+    project_deck_reset_order(result,availability['inputCaptureLogFailureEvidence'])
+    io=availability['inputCaptureLogFailureEvidence']
+    if 'deckAppendBatchV1' in io or 'deckRotationBatchV1' in io or 'deckFaultRowsV1' in io:
+        from ai_log_reader import project_deck_failure_batches
+        q=input_capture_queue_evidence(availability,selection,pid,manifest_operation_writer(operation))
+        bound=neptune_queue_snapshot(q,reported,operation)['state']=='observed'
+        project_deck_failure_batches(result,io,q['reported'] if bound else None)
     capture_rotation_timing(result,int(operation['startedTickMs']))
     return result
 
@@ -17825,7 +17803,7 @@ def coordinator_log_failure_evidence(availability, selection, current_pid):
     return view
 
 
-def fan_detail_log_failure_evidence(availability, selection, current_pid):
+def fan_detail_log_failure_evidence(availability, selection, current_pid, *, manifest_operation=None):
     """Original fan-api append only;the shared flush slots have no observation."""
     mapped={};extra=[]
     if isinstance(availability,dict) and 'fanDetailLogFailureEvidence' in availability:
@@ -17856,11 +17834,21 @@ def fan_detail_log_failure_evidence(availability, selection, current_pid):
     if 'readingRules' in view:
         view['reported']['explicitFlushPerformed']=False if not extra else None
         view['reported']['openBoundaryRepairPerformed']=False if not extra else None
-        view['readingRules'].append('only five preparation/open/write stages are observed;flush slots are unobserved,not measured zero;original destructor flush/close and coordinator rewrite are outside scope')
+        view['readingRules'].append('five preparation/open/write buckets are observed;flush slots are unobserved,not measured zero;coordinator rewrite is outside scope')
+        from ai_log_reader import fan_detail_close
+        close=fan_detail_close(availability,view['currentPidMatch'] is True and view['state']=='reported'
+            and manifest_operation is not None and export_operation_record(availability)['reported']==manifest_operation)
+        if close:
+            view['closeAfterWriteV1']=close
+            if close['state']=='invalid':
+                view['state']='reported-with-issues'
+                view['fieldIssues'].append('closeAfterWriteV1:invalid')
+        else:
+            view['readingRules'].append('legacy close outcome unreported')
     return view
 
 
-def fan_lifecycle_log_failure_evidence(availability, selection, current_pid):
+def fan_lifecycle_log_failure_evidence(availability, selection, current_pid, *, manifest_operation=None):
     """Same fixed seven-bucket contract;Fan-owned storage stays separate."""
     mapped={}
     if isinstance(availability,dict) and 'fanLifecycleLogFailureEvidence' in availability:
@@ -17878,6 +17866,17 @@ def fan_lifecycle_log_failure_evidence(availability, selection, current_pid):
     view['scope']='bounded-Fan-lifecycle-failure-observations'
     if view.get('reported',{}).get('scope')=='current-Native-Decky-sidecar-failure-observations':view['reported']['scope']='current-Native-Fan-lifecycle-failure-observations'
     if 'readingRules' in view:view['readingRules'].append('Fan storage is independent;by-value arguments before writer entry,destructor close,rotation internals and Fan-detail are unobserved')
+    if view.get('reported',{}).get('scope')=='current-Native-Fan-lifecycle-failure-observations':
+        from ai_log_reader import fan_lifecycle_close
+        close=fan_lifecycle_close(availability,view['currentPidMatch'] is True and view['state']=='reported'
+            and manifest_operation is not None and export_operation_record(availability)['reported']==manifest_operation)
+        if close:
+            view['closeAfterFlushV1']=close
+            if close['state']=='invalid':
+                view['state']='reported-with-issues'
+                view['fieldIssues'].append('closeAfterFlushV1:invalid')
+        else:
+            view['readingRules'].append('legacy close outcome unreported')
     return view
 
 
@@ -18457,77 +18456,6 @@ def adaptation_store_coverage_evidence(availability, selection):
             item['fieldState'] = ('partial-or-invalid' if errors or any(
                 status != 'recorded' for status in item['fieldStates'].values()) else 'recorded')
     return result
-
-
-def cost_compaction_member_evidence(filename, rows, metadata, data):
-    """Pair only parsed marker IDs within one retained member,never across rotations."""
-    kinds = ('log-retention-begin', 'log-retention-end')
-    groups = {};marker_rows = invalid_ids = untracked = 0;invalid_refs = []
-    def uint(value):return type(value) is int and 0 <= value < (1 << 64)
-    def project(row, line, begin):
-        result = {'line': line, 'reported': {}, 'fieldIssues': []}
-        specs = [('retainedSourceBytes', uint), ('historyComplete', lambda v: v is False)]
-        if begin:
-            specs += [('writerPid', lambda v: type(v) is int and 0 < v < (1 << 32)),
-                ('sourceBytes', uint), ('droppedPrefixBytes', uint),
-                ('policy', lambda v: v == 'newest-lines-single-active-20MB' if isinstance(v, str) else False),
-                ('sourceEndedWithNewline', lambda v: type(v) is bool),
-                ('sourceOrder', lambda v: v == 'retained-file-order;not-process-session-proof' if isinstance(v, str) else False)]
-        else:specs += [('partialTailRetained', lambda v: type(v) is bool), ('newRowsFollow', lambda v: v is True)]
-        for key, valid in specs:
-            if key not in row:result['fieldIssues'].append(key + ':missing')
-            elif valid(row[key]):result['reported'][key] = row[key]
-            else:result['fieldIssues'].append(key + ':invalid-type-or-value')
-        return result
-    for line, row in rows:
-        event = row.get('event')
-        if event not in kinds:continue
-        marker_rows += 1;identifier = row.get('compactionId')
-        if not (isinstance(identifier, str) and len(identifier) == 32 and re.fullmatch('[0-9a-f]{32}', identifier)):
-            invalid_ids += 1
-            if len(invalid_refs) < 4:invalid_refs.append({'line': line, 'event': event, 'reason': 'invalid-compaction-id'})
-            continue
-        if identifier not in groups:
-            if len(groups) >= 16:untracked += 1;continue
-            groups[identifier] = {'compactionId': identifier, 'beginCount': 0, 'endCount': 0, 'begin': None, 'end': None}
-        item = groups[identifier];key = 'begin' if event == kinds[0] else 'end'
-        item[key + 'Count'] += 1
-        if item[key] is None:item[key] = project(row, line, key == 'begin')
-    wanted = {item[key]['line'] for item in groups.values() for key in ('begin', 'end') if item[key] is not None}
-    spans = {};offset = 0;number = 1
-    while wanted and offset < len(data):
-        newline = data.find(b'\n', offset);stop = len(data) if newline < 0 else newline + 1
-        if number in wanted:spans[number] = (offset, stop, newline >= 0);wanted.remove(number)
-        offset = stop;number += 1
-    for item in groups.values():
-        item.update(status='unverified', issues=[], writerPid=None, writerLifetimeKnown=False,
-            retainedRangeBytesConsistent=None, observedBetweenMarkerBytes=None, expectedBetweenMarkerBytes=None)
-        begin, end = item['begin'], item['end']
-        if begin and 'writerPid' in begin['reported']:item['writerPid'] = str(begin['reported']['writerPid'])
-        if item['beginCount'] > 1 or item['endCount'] > 1:item['status'] = 'ambiguous-duplicate-marker-id';continue
-        if begin is None or end is None:item['status'] = 'missing-begin-in-member' if begin is None else 'missing-end-in-member';continue
-        if begin['fieldIssues'] or end['fieldIssues']:item['status'] = 'invalid-marker-fields';continue
-        a, b = begin['reported'], end['reported'];issues = item['issues']
-        if begin['line'] >= end['line']:issues.append('end-not-after-begin')
-        if a['droppedPrefixBytes'] > a['sourceBytes'] or a['retainedSourceBytes'] != a['sourceBytes'] - a['droppedPrefixBytes']:
-            issues.append('source-prefix-retained-bytes-disagree')
-        if a['retainedSourceBytes'] != b['retainedSourceBytes']:issues.append('begin-end-retained-bytes-disagree')
-        separator = a['retainedSourceBytes'] > 0 and not a['sourceEndedWithNewline']
-        if b['partialTailRetained'] != separator:issues.append('partial-tail-flags-disagree')
-        first, last = spans.get(begin['line']), spans.get(end['line'])
-        if first is not None and last is not None and last[0] >= first[1]:
-            item['observedBetweenMarkerBytes'] = last[0] - first[1]
-            item['expectedBetweenMarkerBytes'] = a['retainedSourceBytes'] + int(separator)
-            item['retainedRangeBytesConsistent'] = item['observedBetweenMarkerBytes'] == item['expectedBetweenMarkerBytes']
-            item['endMarkerEndsWithNewline'] = last[2]
-            if not item['retainedRangeBytesConsistent']:issues.append('retained-range-byte-length-disagrees')
-        else:issues.append('marker-byte-range-unavailable')
-        item['status'] = 'inconsistent-marker-evidence' if issues else 'consistent-retained-range'
-    return {'file': filename, **metadata, 'scope': 'parsed-cost-retention-markers-and-retained-byte-spans-in-this-member',
-        'markerRowsObserved': marker_rows, 'invalidIdMarkerRows': invalid_ids, 'invalidIdFirstReferences': invalid_refs,
-        'untrackedMarkerRows': untracked, 'maxTrackedCompactionIds': 16, 'selection': 'first16-valid-distinct-ids',
-        'compactions': list(groups.values()), 'historyCompleteProven': False, 'physicalInputLossInferred': False,
-        'sourceContentOrDurabilityProven': False, 'crossFilePairsMerged': False}
 
 
 class CostCompactionEvidence:
@@ -19412,12 +19340,22 @@ def _stream_time_bounds(stream, row):
     return bounds
 
 
-def stream_birth_evidence(name, data, rows, quality, writer, *, projection_version=3):
+STREAM_BIRTH_PROJECTION_VERSION = 4
+
+
+def stream_birth_evidence(name, data, rows, quality, writer, *, projection_version=STREAM_BIRTH_PROJECTION_VERSION):
     """Partition retained LF spans, not unique events, using only declared wall-clock precision."""
     stream = _BIRTH_STREAM.fullmatch(name)[1]
     markers = set()
+    compacted_tails = set()
+    append_tails = cost_append_tail_lines(data) if projection_version >= 4 and stream == 'input-host-cost' else set()
+    # Earlier reports admitted a parseable final body as a timestamp. Keep
+    # that behavior for replay only; HostCostLog writes LF separately.
+    tail_line = (quality['lineCount'] if projection_version >= 4 and stream == 'input-host-cost'
+                 and data and not data.endswith(b'\n') else None)
     if projection_version >= 3 and stream == 'input-host-cost':
         evidence = cost_compaction_member_evidence(name, rows, {}, data)
+        compacted_tails = _compaction_tail_set(evidence)
         for pair in evidence['compactions']:
             if pair['status'] == 'consistent-retained-range':
                 markers.update((pair['begin']['line'], pair['end']['line']))
@@ -19427,8 +19365,14 @@ def stream_birth_evidence(name, data, rows, quality, writer, *, projection_versi
     latest = None
     measured = 0
     for line, row, size in _measured_native_low_rows(data, rows):
-        bounds = _stream_time_bounds(stream,row)
-        if bounds is None:
+        bounds = None if line == tail_line or line in compacted_tails or line in append_tails else _stream_time_bounds(stream,row)
+        if line in append_tails:
+            key = 'append-partial-tail'
+        elif line == tail_line:
+            key = 'unterminated-source-tail'
+        elif line in compacted_tails:
+            key = 'retained-partial-tail'
+        elif bounds is None:
             key = 'retention-marker' if line in markers and 't' not in row else 'time-unavailable'
         else:
             start, exclusive_end = bounds
@@ -19518,6 +19462,11 @@ def sample_open_delta(snapshot, operation, availability, slot, *, gyro):
     filename = 'gyro-motion-samples.log' if gyro else 'virtual-gamepad-samples.log'
     boundary = 'gyroMotionSamplesWriterBoundary' if gyro else 'virtualGamepadSamplesWriterBoundary'
     return _writer_open_delta(snapshot,operation,availability,slot,key,filename,boundary)
+
+
+def focus_trace_open_delta(snapshot,operation,availability,slot):
+    return _writer_open_delta(snapshot,operation,availability,slot,'focusTraceOpenV1',
+                              'focus-trace.log','focusTraceWriterBoundary')
 
 
 def virtual_event_open_delta(snapshot,operation,availability,slot):
@@ -19744,6 +19693,10 @@ def gyro_export_gate(manifest_gate, manifest_operation, availability, selection)
             receipt = 'operation-unverified'
         elif operation['reported'] != manifest_operation:
             receipt = 'operation-mismatch'
+        elif 'domainGateReadV1' in availability:
+            from ai_log_reader import gate_availability_state
+            receipt = ('gate-busy' if gate_availability_state(availability,True,'gyroDetailEnabled')=='missing'
+                       else 'invalid')
         elif 'gyroDetailEnabled' not in availability:
             receipt = 'missing'
         elif type(value) is not bool:
@@ -24474,7 +24427,8 @@ def canonical_gyro_samples(samples):
     return [(line,row) for line,row in samples if row.get('event')=='gyro-status-second']
 
 
-def gyro_neptune_evidence(samples, export_writer, links=None, name=None, *, observe_selection=None, data=None):
+def gyro_neptune_evidence(samples, export_writer, links=None, name=None, *, observe_selection=None,
+                          observe_unselected=None, data=None):
     groups = {}
     spans = (_native_low_row_spans(data,samples) if data is not None else
              ((line,row,None,None) for line,row in samples))
@@ -24488,6 +24442,11 @@ def gyro_neptune_evidence(samples, export_writer, links=None, name=None, *, obse
         tick = gyro_sample_tick(row)
         state = 'invalid'
         deck = row.get('sourceFamily') == 'neptune-hid'
+        # A competing read can invalidate uniqueness even if this status
+        # cannot establish selection. Never feed it to the positive join.
+        if (observe_unselected is not None and data is not None and bucket=='export-writer' and deck
+                and tick is not None and 'neptuneSampleCurrent' in row and row.get('neptuneNoSampleReadV1') is not None):
+            observe_unselected(row,(name,line,start,memoryview(data)[start:end]))
         label = row.get('neptuneSelectionV1')
         if 'neptuneSelectionV1' not in row:
             label = 'unreported'
@@ -26581,7 +26540,7 @@ def fan_device_gate_refusal_summary(archive):
 
 
 def fan_wake_curve_receipt_evidence(observations):
-    labels = ('transported', 'compat-route-callback-returned-no-scope', 'not-observed')
+    labels = ('transported', 'compat-route-callback-returned-no-scope', 'partial-channel-evidence-not-success', 'not-observed')
     counts = dict.fromkeys((*labels, 'missing', 'unrecognized', 'invalid-receipt'), 0)
     examples = []
     for line, row in observations:
@@ -26595,6 +26554,8 @@ def fan_wake_curve_receipt_evidence(observations):
             continue
         item = dict(line=line, evidence=kind)
         if valid:
+            if row.get('action') in ('published-wake-replay', 'resume-replay'):
+                item['action'] = row['action']
             for key in ('generation', 'intentRevision'):
                 value = row.get(key)
                 if type(value) is int and 0 <= value < 1 << 64:
@@ -30261,6 +30222,8 @@ def frontend_detail_capture_evidence(fields, manifest_selection, availability, a
     issue = any(state in ('ambiguous', 'invalid') for state in states.values())
     gate = ('conflicting' if len(values) > 1 else 'unverified' if issue or not values else
             'reported-on' if True in values else 'reported-off')
+    if manifest_selection.get('domainGateReadV1')=='gate-busy':
+        gate = 'gate-busy'
     counter = (availability or {}).get('frontendTraceDetailSuppressed')
     valid = type(counter) is int and 0 <= counter < 1 << 64
     counter_state = ('receipt-unavailable' if availability_selection['status'] != 'selected' else
@@ -31166,16 +31129,24 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
                 fields.pop(key, None)
             state.update(status='selected-with-ambiguous-fields', ambiguousFieldOccurrences=duplicates)
             result['coverageWarnings'].append({'file': AUDIT_MANIFEST_NAME, 'ambiguousManifestFields': duplicates})
+        from ai_log_reader import gate_manifest_read, GATE_MANIFEST_VALUES
+        gate_read = None
+        if 'domainGateReadV1' in manifest:
+            gate_read,_ = gate_manifest_read([line.removesuffix('\r') for line in manifest.split('\n')])
+            if gate_read:
+                for key in GATE_MANIFEST_VALUES:
+                    fields.pop(key,None)
+                state['domainGateReadV1'] = gate_read
         manifest_mode = ordinary_export_manifest_mode(fields, state)
         result['manifest'] = {key: fields.get(key) for key in AUDIT_MANIFEST_FIELDS}
         result['manifest']['logExportMode'] = manifest_mode['reportedMode']
         gyro_gate = fields.get('domainLogsGyro')
         result['gyroLogGateAtExport'] = dict(
-            state=('ambiguous' if 'domainLogsGyro' in duplicates else
+            state=(gate_read or ('ambiguous' if 'domainLogsGyro' in duplicates else
                    'manifest-unavailable' if manifest_data is None else
                    'missing' if gyro_gate is None else
-                   {'1':'reported-on','0':'reported-off'}.get(gyro_gate,'invalid')),
-            source='domainLogsGyro',
+                   {'1':'reported-on','0':'reported-off'}.get(gyro_gate,'invalid'))),
+            source='domainGateReadV1' if gate_read else 'domainLogsGyro',
             scope='Export-time gyro logging gate only; not sensor activity, gate history or sample coverage.')
         current_pid = fields.get('processId')
         manifest_operation = manifest_export_operation(pairs, current_pid, state['status'])
@@ -33508,9 +33479,9 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
         result['commonEvidence']['deckyLogFailureEvidence']=decky_log_failure_evidence(
             common_availability,selections['log-export-availability.json'],current_pid)
         result['commonEvidence']['fanLifecycleLogFailureEvidence']=fan_lifecycle_log_failure_evidence(
-            common_availability,selections['log-export-availability.json'],current_pid)
+            common_availability,selections['log-export-availability.json'],current_pid,manifest_operation=manifest_operation)
         result['commonEvidence']['fanDetailLogFailureEvidence']=fan_detail_log_failure_evidence(
-            common_availability,selections['log-export-availability.json'],current_pid)
+            common_availability,selections['log-export-availability.json'],current_pid,manifest_operation=manifest_operation)
         result['commonEvidence']['coordinatorLogFailureEvidence']=coordinator_log_failure_evidence(
             common_availability,selections['log-export-availability.json'],current_pid)
         result['commonEvidence']['coordinatorRewriteCommitEvidence']=coordinator_rewrite_commit_evidence(
@@ -38417,7 +38388,7 @@ def main():
 
     report = {'schemaVersion': 7, 'keyFeedbackAssetEvidenceVersion': 1, 'keyFeedbackOutputEvidenceVersion': 2,
               'controllerVetoProjectionVersion': 5,
-              'streamBirthProjectionVersion': 3,
+              'streamBirthProjectionVersion': STREAM_BIRTH_PROJECTION_VERSION,
               'runningNativeBuildProjectionVersion': 1, 'monitorWriterProjectionVersion': 1,
               'periodicSampleProjectionVersion': 4, 'neptuneMotionProjectionVersion': 3,
               'neptuneStreamReplayVersion': 3, 'monitorWriterReplayVersion': 3,

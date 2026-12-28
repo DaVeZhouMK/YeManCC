@@ -1,4 +1,5 @@
 import { invoke } from './ipc';
+import { retireFanDiagnosticBaseline } from './fanDiagnostics';
 import { captureSharedPowerPublicationPermit } from './powerLifecycleState';
 
 export const CURRENT_DIAGNOSTIC_LOG_FILES = [
@@ -126,11 +127,16 @@ export async function deleteCurrentDiagnosticLogs(
   if (inFlight) return { ok: false, status: '', error: '日志删除正在处理中，请勿重复操作', changed: false };
   if (!permit.current()) return { ok: false, status: '未删除日志', error: '电源状态未确认，请在唤醒后重新操作', changed: false };
   inFlight = true;
+  retireFanDiagnosticBaseline();
   try {
     return describeReceipt(readReceipt(await transport('logs.deleteCurrent', permit.wire, { timeoutMs: 30000 })));
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     return { ok: false, status: '删除及原开关恢复结果未能确认，请刷新高频日志状态。',
       error: '日志删除未获确认：' + message, changed: true };
-  } finally { inFlight = false; }
+  } finally {
+    // A partial or unconfirmed deletion may also have removed fan-api.log.
+    retireFanDiagnosticBaseline();
+    inFlight = false;
+  }
 }

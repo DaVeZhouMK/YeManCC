@@ -6,7 +6,7 @@ import {checkStructuredEvidence} from '../../ymcc_sim/global/runner.mjs';
 import {inspectPcDirect,pcDirectOriginalCase,pcDirectScope} from './pc_dead_host_direct_loader.mjs';
 import {inspectPcReturn,pcReturnRecordPath,readPcReturn} from './pc_return_receipt.mjs';
 
-const workspace=path.resolve(import.meta.dirname,'../../../../../../Testing/YMCC/Workspace');
+import {receiptSlot} from './receipt-slot.mjs';
 const virtualRoot=path.join(path.parse(import.meta.dirname).root,'virtual-pc-fixture');
 const assertions=['actual unknown endpoint topology keeps old return debt and forbids replacement Host',
  'dead-Host wake return proof names exact retired tuple and completion names actual new Host',
@@ -393,15 +393,24 @@ test('PC return requires exactly two PREPAREs bound to one numeric case serial',
  }
 });
 
+test('receipt slot refuses reuse and paths outside its own leaf',()=>{
+ const {root,create,check}=receiptSlot('pc-return-record');
+ try{
+  assert.throws(()=>receiptSlot('pc-return-record'),{code:'EEXIST'});
+  assert.throws(()=>create(path.dirname(root)),{code:'ERR_ASSERTION'});
+  assert.deepEqual(fs.readdirSync(root),[]);
+ }finally{check();fs.rmdirSync(root);}
+});
+
 function withPcReturnRecord(t,action){
- const base=fs.realpathSync.native(workspace),root=fs.mkdtempSync(path.join(base,'pc-return-record-'));
+ const {root,create,check}=receiptSlot('pc-return-record');
  const fixture=example(root),ledger=path.dirname(fixture.recordPath),privateDir=path.dirname(ledger);
  t.after(()=>{
-  assert.equal(path.dirname(root),base);assert.equal(fs.realpathSync.native(root),root);
+  check();
   if(fs.existsSync(fixture.recordPath))fs.unlinkSync(fixture.recordPath);
   fs.rmdirSync(ledger);fs.rmdirSync(privateDir);fs.rmdirSync(root);
  });
- fs.mkdirSync(privateDir);fs.mkdirSync(ledger);
+ create(privateDir);create(ledger);
  action(fixture);
 }
 
@@ -448,12 +457,12 @@ test('PC return record refuses a same-length in-place rewrite during read',t=>wi
 }));
 
 test('PC direct consumer requires both producer acceptance and the private OFF record',async t=>{
- const base=fs.realpathSync.native(workspace),root=fs.mkdtempSync(path.join(base,'pc-return-control-'));
+ const {root,create,check}=receiptSlot('pc-return-control');
  const fixture=example(root),{raw,recordPath,terminal}=fixture,ledger=path.dirname(recordPath),privateDir=path.dirname(ledger);
  const observer=path.join(root,'observer.json');
  let ownedFile=false,ownedObserver=false;
  try{
-  fs.mkdirSync(privateDir);fs.mkdirSync(ledger);
+  create(privateDir);create(ledger);
   const producer={status:'PASS',requestedModes:['full-pipe-core'],results:[{result:raw,exitCode:0,originalModeTimeoutMs:90000,timedOut:false}]};
   const observe=()=>inspectPcDirect(producer,raw,root,pcDirectScope());
   assert.deepEqual([observe().status,observe().passed],['FAIL',false]);
@@ -491,7 +500,7 @@ test('PC direct consumer requires both producer acceptance and the private OFF r
   assert.deepEqual([rejected.status,rejected.passed],['FAIL',false]);assert.match(rejected.problem,/PC_DIRECT_PRODUCER_NOT_ACCEPTED/);
   assert.equal(rejected.durableReturn.passed,true);
  }finally{
-  assert.equal(path.dirname(root),base);assert.equal(fs.realpathSync.native(root),root);
+  check();
   if(ownedObserver)fs.unlinkSync(observer);
   if(ownedFile)fs.unlinkSync(recordPath);
   if(fs.existsSync(ledger))fs.rmdirSync(ledger);

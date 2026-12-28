@@ -621,15 +621,43 @@ export const domainLogs = {
     invoke<DomainLogResult>('logs.domainClear', { domain, ...permit.wire }, { timeoutMs: 8000 }),
   export: (domain: DomainLogDomain, permit: NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>) =>
     invoke<DomainLogResult>('logs.domainExport', { domain, ...permit.wire }, { timeoutMs: 8000 }),
-  getEnabled: () => invoke<DomainLogEnabledState>('logs.domainGetEnabled'),
+  async getEnabled(): Promise<DomainLogEnabledState> {
+    const state = await invoke<Partial<DomainLogEnabledState> & { ok?: boolean; reason?: string }>('logs.domainGetEnabled');
+    if ((state?.ok !== undefined && state.ok !== true) || state?.reason !== undefined ||
+        typeof state?.virtual !== 'boolean' || state.gyro !== state.virtual ||
+        ['enabled', 'path', 'gateRetirementV1', 'settingsLockTimeoutV1', 'appliedOrdinalV1', 'runtimeApplied', 'gateRefusalV1', 'gateAdmissionV1', 'hostFlagIssueV1'].some(key => key in state))
+      throw new Error('高频日志状态暂未确认，请稍后刷新');
+    return { gyro: state.gyro, virtual: state.virtual };
+  },
   async setEnabled(domain: DomainLogDomain, enabled: boolean): Promise<DomainLogEnabledState> {
     const permit = captureSharedPowerPublicationPermit();
-    const expired = '电源状态已变化，请在唤醒后重试';
+    const expired = '电源许可未确认，高频日志开关未更改。请稍后刷新状态再试。';
     if (!permit?.current()) throw new Error(expired);
-    const state = await invoke<Partial<DomainLogEnabledState> & { ok?: boolean; reason?: string }>('logs.domainSetEnabled', { domain, enabled, ...permit.wire });
-    if (state.reason === 'power-transition') throw new Error(expired);
-    if (state.ok !== true || typeof state.gyro !== 'boolean' || typeof state.virtual !== 'boolean') {
-      throw new Error(state.reason || '日志设置未能确认保存');
+    const state = await invoke<Partial<DomainLogEnabledState> & {
+      ok?: boolean; reason?: string; runtimeApplied?: boolean; appliedOrdinalV1?: number;
+      gateRefusalV1?: unknown; gateAdmissionV1?: unknown; gateRetirementV1?: unknown; hostFlagIssueV1?: unknown;
+    }>('logs.domainSetEnabled', { domain, enabled, ...permit.wire });
+    if (state?.ok === false && state.reason === 'power-transition' &&
+        state.gateRefusalV1 === 'retired-before-write' && Object.keys(state).length === 4 &&
+        typeof state.gateRetirementV1 === 'string' && ['missing-binding', 'snapshot-unavailable',
+          'scope-changed', 'publication-changed', 'revoked'].includes(state.gateRetirementV1))
+      throw new Error(expired);
+    // The two domain names address one gate. A partial or contradictory
+    // reply must not be returned as a successful write or retried here.
+    if (state && typeof state === 'object' && ('enabled' in state || 'path' in state || 'gateRetirementV1' in state || 'settingsLockTimeoutV1' in state))
+      throw new Error('日志设置未能确认保存，请刷新检查当前开关状态');
+    const ordinal = state?.appliedOrdinalV1;
+    const issue = state?.hostFlagIssueV1;
+    if (state?.ok === false && state.reason === 'power-transition' &&
+        state.gyro === undefined && state.virtual === undefined && state.runtimeApplied === undefined &&
+        ordinal === undefined && issue === undefined) throw new Error(expired);
+    if (state?.ok !== true || state.reason !== undefined ||
+        typeof state.gyro !== 'boolean' || state.gyro !== enabled || state.virtual !== enabled ||
+        state.gateRefusalV1 !== undefined || state.gateAdmissionV1 !== undefined ||
+        (state.runtimeApplied !== undefined && state.runtimeApplied !== true) ||
+        (ordinal !== undefined && (!Number.isSafeInteger(ordinal) || ordinal < 1)) ||
+        (issue !== undefined && issue !== 'fan' && issue !== 'input' && issue !== 'both')) {
+      throw new Error('日志设置未能确认保存，请刷新检查当前开关状态');
     }
     return { gyro: state.gyro, virtual: state.virtual };
   },

@@ -1355,14 +1355,24 @@ static void runRoute(const std::shared_ptr<Control>& c,Pending pending,const jso
     // route already owns an exact UI account + GameID and can ask Steam to
     // reconcile the same live shortcut without any addresses from that layout.
     // Run once after releasing the command intent, never on both routes.
-    if(!legacy&&!originalAlreadyListed&&mayMutate&&decision.recoveryAllowed&&(pending.kind==Trigger::Wake||lossNotice)&&
+    if(!legacy&&mayMutate&&decision.recoveryAllowed&&(pending.kind==Trigger::Wake||lossNotice)&&
        receipt.value("reason",json{})=="native-compatibility-contract"&&receipt.value("status",json{})=="refused"&&
        receipt.value("consumed",json{})==false&&receipt.value("mutationCommitAttempted",json{})==false&&
        receipt.value("publisherCallsKnown",json{})==true&&receipt.value("publisherCalls",json{})==0&&
        tracked.binding.status=="tracked"&&tracked.gameId==boundGameId){
         const auto diagnostic=receipt.find("failureDiagnostic");
         // Disk layout diagnostics never select a UI method or a game.
-        if(diagnostic!=receipt.end()&&ymcc::sleepsteam::flag(*diagnostic,"beforeMemoryRead")){
+        const bool beforeRead=diagnostic!=receipt.end()&&ymcc::sleepsteam::flag(*diagnostic,"beforeMemoryRead");
+        if(beforeRead&&originalAlreadyListed&&pending.kind==Trigger::Wake){
+            // This exact shortcut is healthy now. Yield on a *later* loss only
+            // if this pair still has an independent RunningLost slot. Preview
+            // never consumes the slot. Do not nest the queue and wake locks.
+            bool available=false;
+            {std::lock_guard<std::mutex> lock(c->mx);
+                available=routeAdmission.preview(scope,{Trigger::RunningLost,0,pending.sequence},enabled).accepted;}
+            if(available)SleepRecoveryAuto::noteContactPeer(pending.generation,configEpoch,expectedApp,
+                game.pid,game.processCreated,accountClient,false);
+        }else if(beforeRead&&!originalAlreadyListed){
             const auto power=lossNotice?lossNotice->powerGeneration:pending.generation;
             const auto current=[&]{
                 return power&&currentPowerGeneration()==power&&stillCurrent()&&
@@ -1388,6 +1398,9 @@ static void runRoute(const std::shared_ptr<Control>& c,Pending pending,const jso
                     fallback["reason"]=confirmed?"steam-contact-confirmed":"steam-contact-unconfirmed";
                     if(const auto contract=reply.find("rescopeContract");contract!=reply.end()&&contract->is_object()){
                         fallback["overviewRefresh"]=contract->value("overviewRefresh",json{});
+                        if(!confirmed&&fallback["overviewRefresh"]=="complete"&&reply.value("reason",json{})=="steam-contact-rescope-not-confirmed"&&
+                           ymcc::sleepsteam::flag(reply.value("contactRecovery",json{}),"proofAccepted"))
+                            SleepRecoveryAuto::noteContactPeer(power,configEpoch,expectedApp,game.pid,game.processCreated,accountClient,true);
                         if(contract->contains("overviewTarget"))fallback["overviewTarget"]=contract->at("overviewTarget");
                     }
                 }

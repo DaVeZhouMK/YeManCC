@@ -9,6 +9,8 @@ static class PeakSweep
 {
     const long Ms = TimeSpan.TicksPerMillisecond;
     static readonly int[] WindowWidthsMs = [10, 25, 100, 250];
+    static IEnumerable<int> Widths(bool includeSecond) =>
+        includeSecond ? WindowWidthsMs.Append(1000) : WindowWidthsMs;
     sealed record Slot(long A, long B, TraceProcess Process, int Tid, string ThreadInstance);
     sealed record Unbound(Run Run, string Reason);
     sealed record Peak(long A, long B, long Ticks);
@@ -77,8 +79,8 @@ static class PeakSweep
         return result.ToArray();
     }
 
-    static IEnumerable<(int Width, Peak Peak)> PickWidths(Integral signal, Integral problem, long lo, long hi) =>
-        WindowWidthsMs.SelectMany(width => Pick(signal, problem, lo, hi, width * Ms).Select(peak => (width, peak)));
+    static IEnumerable<(int Width, Peak Peak)> PickWidths(Integral signal, Integral problem, long lo, long hi, bool includeSecond = false) =>
+        Widths(includeSecond).SelectMany(width => Pick(signal, problem, lo, hi, width * Ms).Select(peak => (width, peak)));
 
     static long Maximum(Integral signal, long lo, long hi, long width) =>
         Pick(signal, NoExclusions, lo, hi, width, limit: 1).FirstOrDefault()?.Ticks ?? 0;
@@ -89,12 +91,14 @@ static class PeakSweep
         bool created = false;
         try
         {
+            bool includeSecond = args.Length >= 3 && args[^1] == "--include-1s";
+            if (includeSecond) args = args[..^1];
             bool fullFocusStacks = args.Length == 5 && args[4] == "--focus-all-stacks";
             bool fileIoWithHostStacks = args.Length == 4 && args[2] == "--file-io" && args[3] == "--host-all-stacks";
             bool fullHostStacks = (args.Length == 3 && args[2] == "--host-all-stacks") || fileIoWithHostStacks;
             bool fileIo = (args.Length == 3 && args[2] == "--file-io") || fileIoWithHostStacks;
             if (args.Length != 2 && !fullHostStacks && !fileIo && !((args.Length == 4 || fullFocusStacks) && args[2] == "--focus"))
-                throw new ArgumentException("--peak-sweep <captureRoot> <freshOutputRoot> [--file-io [--host-all-stacks] | --host-all-stacks | --focus <verified-process-receipt.json> [--focus-all-stacks]]");
+                throw new ArgumentException("--peak-sweep <captureRoot> <freshOutputRoot> [--file-io [--host-all-stacks] | --host-all-stacks | --focus <verified-process-receipt.json> [--focus-all-stacks]] [--include-1s]");
             string root = Path.GetFullPath(args[0]); output = Path.GetFullPath(args[1]);
             if (File.Exists(output) || Directory.Exists(output)) throw new InvalidDataException("Output must be fresh.");
             Directory.CreateDirectory(output); created = true;
@@ -141,7 +145,7 @@ static class PeakSweep
                 using var log = new TraceLog(index);
                 if (log.EventsLost != 0 || log.Truncated) throw new InvalidDataException("Incomplete stack index.");
                 var (report, focusStacks) = Analyze(log, model, lo, hi, birth, pid, source.NumberOfProcessors, Program.S(identity, "imagePath"),
-                    args.Length >= 4 && !fileIoWithHostStacks ? Program.Read(args[3]) : null, fullFocusStacks, fullHostStacks, fileIo);
+                    args.Length >= 4 && !fileIoWithHostStacks ? Program.Read(args[3]) : null, fullFocusStacks, fullHostStacks, fileIo, includeSecond);
                 Program.Save(Path.Combine(output, "PEAKS.json"), new { etl, sha256 = sha, eventsLost = source.EventsLost, report });
                 if (focusStacks != null)
                 {
@@ -180,7 +184,7 @@ static class PeakSweep
         return result.ToArray();
     }
 
-    static (object Report, object? FullStacks) Analyze(TraceLog log, Model model, long lo, long hi, long birth, int pid, int cpus, string image, JsonElement? focusReceipt, bool fullFocusStacks, bool fullHostStacks, bool fileIo = false)
+    static (object Report, object? FullStacks) Analyze(TraceLog log, Model model, long lo, long hi, long birth, int pid, int cpus, string image, JsonElement? focusReceipt, bool fullFocusStacks, bool fullHostStacks, bool fileIo = false, bool includeSecond = false)
     {
         long Start(TraceProcess p) => p.StartTime.ToUniversalTime().Ticks;
         long End(TraceProcess p) => p.EndTime.ToUniversalTime().Ticks;
@@ -286,7 +290,7 @@ static class PeakSweep
         var groups = new[] { (Name: "tree", Slots: slots.Where(s => family.Contains(s.Process)).ToList()), (Name: "host", Slots: slots.Where(s => s.Process == target).ToList()),
             (Name: "webview", Slots: slots.Where(s => family.Contains(s.Process) && s.Process.Name.Equals("msedgewebview2", StringComparison.OrdinalIgnoreCase)).ToList()) };
         var selected = groups.SelectMany(g =>
-            PickWidths(new Integral(g.Slots.Select(s => (s.A, s.B))), problem, lo, hi)
+            PickWidths(new Integral(g.Slots.Select(s => (s.A, s.B))), problem, lo, hi, includeSecond)
                 .Select(p => (g.Name, p.Width, p.Peak, g.Slots))).ToArray();
         var focusSlots = focus == null ? new List<Slot>() : slots.Where(s => s.Process == focus).ToList();
         var focusSignal = new Integral(focusSlots.Select(s => (s.A, s.B)));
@@ -385,7 +389,7 @@ static class PeakSweep
         var hostSpans = slots.Where(s => s.Process == target).Select(s => (s.A, s.B)).ToArray();
         var hostSignal = new Integral(hostSpans);
         var hostPossible = unresolved.Length == 0 ? hostSignal : new Integral(hostSpans.Concat(unresolved));
-        var hostPeakBounds = overlappingRuns ? null : WindowWidthsMs.Where(w => w * Ms <= hi-lo).Select(w => new {
+        var hostPeakBounds = overlappingRuns ? null : Widths(includeSecond).Where(w => w * Ms <= hi-lo).Select(w => new {
             windowMs = w,
             lowerScheduledMs = Maximum(hostSignal, lo, hi, w * Ms)/(decimal)Ms,
             upperScheduledMs = Maximum(hostPossible, lo, hi, w * Ms)/(decimal)Ms }).ToArray();
@@ -493,6 +497,18 @@ static class PeakSweep
         Check(ranked[10] == new Peak(101*Ms, 111*Ms, 18*Ms) && ranked[25] == new Peak(31*Ms, 56*Ms, 25*Ms));
         var shortGap = new Integral(new (long,long)[] { (101*Ms, 111*Ms) });
         Check(PickWidths(startup, shortGap, 0, 300*Ms).First().Peak == new Peak(31*Ms, 41*Ms, 10*Ms));
+        // One second is opt-in. Reject even a one-tick hole rather than
+        // combining disjoint slices or inferring residency from sample counts.
+        var full = new Integral(new (long,long)[] { (0, 3200*Ms), (400*Ms, 1400*Ms) });
+        var legacy = PickWidths(full, empty, 0, 3200*Ms).ToArray();
+        var extended = PickWidths(full, empty, 0, 3200*Ms, true).ToArray();
+        Check(legacy.All(x => x.Width != 1000) && legacy.SequenceEqual(extended.Where(x => x.Width != 1000)));
+        Check(extended.First(x => x.Width == 1000).Peak == new Peak(400*Ms, 1400*Ms, 2000*Ms));
+        var gap = new Integral(new (long,long)[] { (500*Ms, 500*Ms+1) });
+        Check(!PickWidths(full, gap, 0, 1000*Ms, true).Any(x => x.Width == 1000));
+        Check(!PickWidths(full, empty, 0, 1000*Ms-1, true).Any(x => x.Width == 1000));
+        Check(PickWidths(full, gap, 0, 1600*Ms, true).Single(x => x.Width == 1000).Peak.A == 500*Ms+1);
+        Check(PickWidths(full, empty, 0, 1000*Ms, true).Single(x => x.Width == 1000).Peak.Ticks == 1600*Ms);
         Console.WriteLine("PASS peak sweep controls: cross-boundary, parallel CPU, gaps, non-overlap, empty intervals, and independent 10/25 ms peaks");
         return 0;
     }

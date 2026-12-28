@@ -55,7 +55,12 @@ function openSimulation(event: MouseEvent) {
 function closeSimulation() {
   simulationFeedbackOrigin = null;
   simulationSettings.value=null;simulationOpen.value=false;
-  void nextTick(()=>focusGamepadElement(document.querySelector<HTMLElement>('.gyro-simulation-open')));
+  void nextTick(()=>{
+    if (!gyroPageActive || simulationOpen.value) return;
+    const launch = gyroSettingsRoot.value?.querySelector<HTMLElement>('.gyro-simulation-open');
+    const modal = topGamepadModal(document);
+    if (launch && (!modal || modal.contains(launch)) && isControlAvailable(launch)) focusGamepadElement(launch);
+  });
 }
 const snapshot = ref<InputSettingsSnapshot | null>(null);
 const busy = ref(false);

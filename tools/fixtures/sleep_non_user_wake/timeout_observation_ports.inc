@@ -8,6 +8,11 @@
 static void sgBluetoothSuspend(ULONGLONG,ULONGLONG) noexcept {}
 // The replay has no battery history writer.
 namespace sleepBatteryHistory {
+[[maybe_unused]] static void liveEntry(ULONGLONG,ULONGLONG,ULONGLONG,ULONGLONG,bool) noexcept {}
+[[maybe_unused]] static void terminalReceipt(ULONGLONG,ymcc::sleeprepair::TerminalResult){
+    throw std::runtime_error("terminal history receipt with fallback disabled");
+}
+[[maybe_unused]] static void displayFact(ULONGLONG,ULONGLONG,bool,const char* = nullptr) noexcept {}
 static void outcome(const char*, ULONGLONG) noexcept {}
 static void retry(ULONGLONG,const char*,bool,ULONGLONG=0,ULONGLONG=0) noexcept {}
 static void noteReturn(ULONGLONG,ULONGLONG,ULONGLONG,ULONGLONG) noexcept {}

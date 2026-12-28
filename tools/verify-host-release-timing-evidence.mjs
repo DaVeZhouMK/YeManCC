@@ -10,15 +10,14 @@ const self = fileURLToPath(import.meta.url);
 const repo = path.resolve(path.dirname(self), '..');
 const workspace = path.resolve(repo, '../../..');
 const validation = path.join(workspace, 'Build/Validation/VirtualInput-Win5-ROG-R101-20261016/helper-validation');
-const out = path.resolve(process.argv[2] ?? validation);
+const scratch = process.argv[2] === '--scratch';
+if (scratch && process.argv.length !== 3) throw Error('--scratch cannot be combined with an output path');
+const out = scratch ? validation : path.resolve(process.argv[2] ?? validation);
 const relative = path.relative(validation, out);
 if (relative.startsWith('..') || path.isAbsolute(relative))
   throw new Error('Output must stay within the R101 helper-validation directory.');
-fs.mkdirSync(out, { recursive: true });
-const run = path.join(out, `run-${new Date().toISOString().replace(/[:.]/g, '')}-${process.pid}`);
-fs.mkdirSync(run);
+import {claimHostValidation,hostValidationEnvironment,hostValidationDotnet,verifyHostCases} from './fixtures/xinput-evidence-slot.mjs';
 const sha = data => crypto.createHash('sha256').update(data).digest('hex');
-const save = (name, data) => fs.writeFileSync(path.join(run, name), JSON.stringify(data, null, 2) + '\n');
 const inputPaths = [path.join(repo, 'InputHost/HostReleaseTimingEvidence.cs'),
   path.join(repo, 'tools/host_release_timing_evidence_selftest.cs'), self];
 const inputs = inputPaths.map(source => {
@@ -28,6 +27,9 @@ const inputs = inputPaths.map(source => {
   if (before.size !== after.size || before.mtimeMs !== after.mtimeMs) throw new Error(`Input changed while reading: ${source}`);
   return { source, bytes: data.length, sha256: sha(data), data };
 });
+function validate(out) {
+const run=claimHostValidation(out);
+const save = (name, data) => fs.writeFileSync(path.join(run, name), JSON.stringify(data, null, 2) + '\n');
 save('source-bindings-before.json', inputs.map(({ data, ...record }) => record));
 for (const [index, name] of [[0, 'HostReleaseTimingEvidence.cs'], [1, 'SelfTest.cs']]) {
   fs.writeFileSync(path.join(run, name), inputs[index].data);
@@ -58,16 +60,19 @@ fs.writeFileSync(project, `<Project Sdk="Microsoft.NET.Sdk">
 const commands = [];
 function execute(name, args) {
   const startedUtc = new Date().toISOString();
-  const result = spawnSync(process.env.DOTNET_EXE ?? 'dotnet', args, {
+  const result = spawnSync(hostValidationDotnet(), args, {
     cwd: run, encoding: 'utf8', timeout: 60_000, windowsHide: true, maxBuffer: 8 * 1024 * 1024,
-    env: { ...process.env, DOTNET_CLI_TELEMETRY_OPTOUT: '1', DOTNET_NOLOGO: '1',
+    env: { ...hostValidationEnvironment(run), DOTNET_CLI_TELEMETRY_OPTOUT: '1', DOTNET_NOLOGO: '1',
       DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1', DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE: 'true' },
   });
   fs.writeFileSync(path.join(run, `${name}.stdout.log`), result.stdout ?? '');
   fs.writeFileSync(path.join(run, `${name}.stderr.log`), result.stderr ?? '');
-  commands.push({ name, executable: process.env.DOTNET_EXE ?? 'dotnet', args, startedUtc,
+  commands.push({ name, executable: hostValidationDotnet(), args, startedUtc,
     finishedUtc: new Date().toISOString(), status: result.status, error: result.error?.message ?? null });
   save('commands.json', commands);
+  if (scratch && (result.error || result.status !== 0)) {
+    throw new Error(name+' failed: '+String(result.error?.message || result.stderr || result.stdout || result.status).slice(0,1600));
+  }
   if (result.error || result.status !== 0) throw new Error(`${name} failed; see ${path.join(run, `${name}.stdout.log`)}`);
   return result.stdout;
 }
@@ -81,8 +86,7 @@ try {
   const output = execute('selftest', [fixture]);
   result = JSON.parse(output.replace(/^\uFEFF/, ''));
   save('selftest-results.json', result);
-  if (result.failed !== 0 || result.pureInjected !== true || result.hostOrHardwareStarted !== false)
-    throw new Error('Unexpected fixture result.');
+  verifyHostCases(result,'timing');
 } catch (error) {
   failure = String(error?.message ?? error);
   // Retain the case-level report even if a fixture exits nonzero.
@@ -106,6 +110,15 @@ const summary = {
   bindings: inputs.map(({ data, ...record }) => record),
 };
 save('validation-summary.json', summary);
-fs.writeFileSync(path.join(out, 'latest-validation.json'), JSON.stringify(summary, null, 2) + '\n');
+fs.writeFileSync(path.join(out, 'latest-validation.json'), JSON.stringify(summary, null, 2) + '\n',{flag:'wx'});
 console.log(JSON.stringify(summary, null, 2));
 process.exitCode = failure ? 1 : 0;
+}
+
+// Opt-in, shared exclusive workspace slot. No persistent validation tree.
+if (scratch) {
+  const {withHwinfoFixtureOutput} = await import('./fixtures/hwinfo_fixture_output.mjs');
+  await withHwinfoFixtureOutput(null, 'standalone-output', dir => validate(dir));
+} else {
+  validate(out);
+}

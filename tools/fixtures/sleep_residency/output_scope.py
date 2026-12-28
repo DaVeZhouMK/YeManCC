@@ -103,21 +103,26 @@ def checked_scratch_prefix(prefix):
     return prefix
 
 
+def _reserve_slot(boundary, workspace, scratch, prefix):
+    # A crash leaves at most one slot. Never adopt, empty or retry
+    # an existing directory, even if it appears to be unused.
+    owned = checked_output(boundary, workspace, scratch/(prefix+'slot'), allow_leaf=True)
+    # Windows may report access denied instead of already exists
+    # for a file occupying the directory name. Never open its data.
+    if os.path.lexists(owned):
+        raise RuntimeError('FIXTURE_STORAGE_PENDING_SCRATCH: '+str(owned))
+    try:
+        owned.mkdir(mode=0o700, exist_ok=False)
+    except FileExistsError as error:
+        raise RuntimeError('FIXTURE_STORAGE_PENDING_SCRATCH: '+str(owned)) from error
+    return owned
+
+
 class _FixtureTemporaryDirectory:
     """Keep the normal context-manager/name/cleanup API, but bind cleanup to the owner."""
     def __init__(self, boundary, workspace, scratch, prefix, *, single_slot=False):
         if single_slot:
-            # A crash leaves at most one slot. Never adopt, empty or retry
-            # an existing directory, even if it appears to be unused.
-            owned = checked_output(boundary, workspace, scratch/(prefix+'slot'), allow_leaf=True)
-            # Windows may report access denied instead of already exists
-            # for a file occupying the directory name. Never open its data.
-            if os.path.lexists(owned):
-                raise RuntimeError('FIXTURE_STORAGE_PENDING_SCRATCH: '+str(owned))
-            try:
-                owned.mkdir(mode=0o700, exist_ok=False)
-            except FileExistsError as error:
-                raise RuntimeError('FIXTURE_STORAGE_PENDING_SCRATCH: '+str(owned)) from error
+            owned = _reserve_slot(boundary, workspace, scratch, prefix)
         else:
             owned = Path(tempfile.mkdtemp(prefix=prefix, dir=scratch))
         self.name = str(owned)
@@ -158,7 +163,8 @@ def fixture_temporary_directory(project, *, prefix, single_slot=False):
 def run_ephemeral(parser,workspace,args,script,prefix,*,output_flag='--output-dir'):
     prefix=checked_scratch_prefix(prefix)
     scratch=scratch_parent(parser,workspace)
-    owned=Path(tempfile.mkdtemp(prefix=prefix,dir=scratch))
+    # No finalizer: an interrupted child wait must leave the slot reserved.
+    owned=_reserve_slot(parser,workspace,scratch,prefix)
     identity=owned.lstat()
     may_remove=True
     try:

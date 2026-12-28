@@ -371,21 +371,108 @@ int wmain(int argc,wchar_t**argv){
      bufferGuide.find("not timed, close or export flushes")!=std::string::npos);
  const auto wire=guide.dump(2)+"\n";
  const auto parsedGuide=json::parse(wire);
+ {
+    struct FakeDispatch { json snapshot() const {return {{"issued",7}};} } g_sleepPowerDispatch;
+    json saved;
+    const auto sgRecordFact=[&](const char*,const json& details){saved=details;};
+    const auto record=[&](bool forwarded,LPARAM l){
+        const ULONG type=7;
+        (void)l;
+        @@POWER_FORWARD@@
+    };
+    record(true,static_cast<LPARAM>(9007199254740993ULL));
+    check("rejected-forwarding-exact-sequence",saved.value("forwardedSequenceV1",0ULL)==9007199254740993ULL&&
+           saved.at("dispatch").at("issued")==7);
+    record(false,123);
+    check("window-ignores-lparam",saved.contains("forwardedSequenceV1")&&saved.at("forwardedSequenceV1").is_null());
+    check("non-applied-guide",parsedGuide.at("sleepFacts").contains("forwardedSequenceV1"));
+    struct Ready { struct { unsigned long long sequence=2,originalWakeFileTime=0; } boundary;
+        unsigned long long ticket=3; const char* originName()const{return "interactive-resume";} } receipt;
+    const unsigned long long generation=10,suspendSerial=1,notification=6,committedTick=9007199254740993ULL;
+    const char* source="native.resume-ready";
+    const bool wakeClassificationGateOpenBeforeCommit=true,restartInput=false,fanOnly=false;
+    @@READY_COMMIT@@
+    check("ready-commit-clock-exact",saved.value("readyCommitTickV1",0ULL)==committedTick&&saved.at("notificationSequence")==6);
+    check("ready-commit-clock-guide",parsedGuide.at("sleepFacts").contains("readyCommitTickV1"));
+    const unsigned long long callbackGeneration=7,eventFileTime=134427286938783152ULL,commitObservedAt=134428520095061111ULL;
+    for(bool replay:{false,true}){
+        (void)commitObservedAt;
+        @@CLASSIC_SAMPLE@@
+        check(replay?"classic-replay-clock":"classic-live-clock",
+              saved.value("preAdmissionFileTime100nsV1",std::string{})=="134428520095061111"&&
+              saved.at("originalFileTime100ns")=="134427286938783152"&&
+              saved.at("admissionSource")== (replay?"original-readback":"live")&&
+              saved.at("powerActionAuthorized")==false&&saved.at("userWakeProven")==false);
+    }
+    check("classic-clock-guide",parsedGuide.at("sleepFacts").contains("preAdmissionFileTime100nsV1"));
+    check("ignored-suspend-key-guide",parsedGuide.at("sleepFacts").contains("ignoredSuspendReceiptV1"));
+ }
+ const auto& pageLimits=parsedGuide.at("fanPageTelemetry").at("limits").get_ref<const std::string&>();
+ check("fan-page-anchor-is-not-retention",pageLimits.find("insertion, close and gate serial")!=std::string::npos&&
+       pageLimits.find("older handlers")!=std::string::npos&&pageLimits.find("not proof")!=std::string::npos);
  const auto gateGuide=parsedGuide.at("detailGateEvidenceV1");
+ const auto& observerFaults=gateGuide.at("domainGateObserverFaultsV1").get_ref<const std::string&>();
+ check("gate-observer-faults-process-not-delivery",
+       observerFaults.find("1 timeline, 2 monitor notification, 4 flush call, 8 lifecycle event, 16 Fan event preparation or call")!=std::string::npos&&
+       observerFaults.find("not counts or tied to the latest switch")!=std::string::npos&&
+       observerFaults.find("Zero is not delivery proof")!=std::string::npos);
  check("gate-guide-separate-renderer-and-native",gateGuide.at("file")=="log-export-availability.json"&&
        gateGuide.at("directions")==json::array({"enable","disable"})&&
        gateGuide.at("renderer").get<std::string>().find("rendererGateStagesV1")!=std::string::npos&&
        gateGuide.at("native").get<std::string>().find("domainGateRequestsV1")!=std::string::npos);
+ check("gate-ordinal-binding",gateGuide.at("gateOrdinalV1").get<std::string>().find("virtualGateTicksV1")!=std::string::npos);
+ check("gate-guide-runtime-only-subset",gateGuide.at("runtimeOnly").get<std::string>().find("rendererGateRuntimeOnlyV1")!=std::string::npos&&
+       gateGuide.at("runtimeOnly").get<std::string>().find("subset of otherRejected")!=std::string::npos);
+ check("gate-guide-blocked-read",gateGuide.at("gateRead").get<std::string>().find("blocked-rejected-proof")!=std::string::npos&&
+       gateGuide.at("gateRead").get<std::string>().find("no gate read was sent")!=std::string::npos);
+ check("gate-guide-busy-sources",gateGuide.at("busy").get<std::string>().find("domainGateReadV1=gate-busy")!=std::string::npos&&
+       gateGuide.at("busy").get<std::string>().find("manifest and availability separately")!=std::string::npos&&
+       gateGuide.at("busy").get<std::string>().find("rendererGateReadV1.lastRead=gate-busy")!=std::string::npos);
  check("gate-recovery-is-not-save-proof",gateGuide.at("recovery").get<std::string>().find("rendererGateRecoveryV1")!=std::string::npos&&
        gateGuide.at("recovery").get<std::string>().find("not save proof")!=std::string::npos);
+ check("gate-guide-fan-write-not-disk",gateGuide.at("fanWrites").get<std::string>().find("rendererFanWritesV1")!=std::string::npos&&
+       gateGuide.at("fanWrites").get<std::string>().find("not disk proof")!=std::string::npos);
+ check("gate-guide-fan-query-not-adoption",gateGuide.at("fanRead").get<std::string>().find("rendererFanGateReadV1")!=std::string::npos&&
+       gateGuide.at("fanRead").get<std::string>().find("gate-busy")!=std::string::npos&&
+       gateGuide.at("fanRead").get<std::string>().find("do not mean off")!=std::string::npos);
  check("gate-guide-renderer-fan-not-host",gateGuide.at("fan").get<std::string>().find("rendererFanGateV1")!=std::string::npos&&
        gateGuide.at("fan").get<std::string>().find("not proof of Fan Host consumption")!=std::string::npos);
+ check("gate-guide-startup-not-current",gateGuide.at("startup").get<std::string>().find("domainGateStartupV1")!=std::string::npos&&
+       gateGuide.at("startup").get<std::string>().find("fallback-on-ignored")!=std::string::npos);
+ check("gate-outcome-guide",gateGuide.at("domainGateAppliedV1").get<std::string>().find("one attempt")!=std::string::npos);
  check("gate-guide-save-call-not-restart",gateGuide.at("save").get<std::string>().find("domainGateSaveV1")!=std::string::npos&&
        gateGuide.at("save").get<std::string>().find("not restart proof")!=std::string::npos);
  check("gate-guide-no-cross-lifetime-or-click-proof",gateGuide.at("perClickJoinAllowed")==false&&
        gateGuide.at("persistenceProven")==false&&
        gateGuide.at("comparison").get<std::string>().find("Never subtract renderer")!=std::string::npos);
+ const auto busKey=parsedGuide.at("virtualGamepadSamplingLane").value("busWindowV1",std::string{});
+ check("bus-window-local",busKey.find("writerProcessCreation100ns")!=std::string::npos&&
+     busKey.find("nondecreasing domainEncodeTickV1")!=std::string::npos&&
+     busKey.find("Missing is unknown")!=std::string::npos);
+ const auto& hostGuide=parsedGuide.at("msiCostWindowScope");
+ const auto hostSection=[&](const char* key){return hostGuide.value(key,std::string{});};
+ const auto costTail=hostSection("costTailV1");
+ check("host-cost-append-separator",costTail.find("Base64")!=std::string::npos&&
+     costTail.find("excluding LF only")!=std::string::npos&&costTail.find("Missing marker is unknown")!=std::string::npos);
+ const auto submittedBits=hostSection("submittedPadBits");
+ check("submitted-pad-bits-local",submittedBits.find("SubmittedPadWitness.PadBitsV1")!=std::string::npos&&
+     submittedBits.find("Missing is unknown")!=std::string::npos&&submittedBits.find("never join")!=std::string::npos);
+ const auto rejectGuide=hostSection("costRejectV1");
+ check("host-cost-reject-pair-not-shared-total",
+     rejectGuide.find("before snapshot, failed post")!=std::string::npos&&
+     rejectGuide.find("non-atomic")!=std::string::npos&&rejectGuide.find("missing is unknown")!=std::string::npos&&
+     rejectGuide.find("DroppedFull")!=std::string::npos);
+ const auto costClock=hostSection("captureAndWorkerClocks");
+ check("host-cost-capture-vs-worker",
+     costClock.find("emittedAtUtc")!=std::string::npos&&costClock.find("requestedSequence")!=std::string::npos&&
+     costClock.find("runtimeWindowMs")!=std::string::npos&&costClock.find("not zero")!=std::string::npos);
+ const auto costSession=hostSection("exportBinding");
+ check("host-cost-session-evidence",
+     costSession.find("virtualGameFeedback")!=std::string::npos&&
+     costSession.find("hostInstanceId, runId, epoch, powerGeneration")!=std::string::npos&&
+     costSession.find("not the logging switch")!=std::string::npos);
  const auto deckGuide=parsedGuide.at("neptuneMotionV1");
+ check("deck-candidate-independent-marker",deckGuide.at("hcMatrixCandidate.deckZeroCandidateV1").get<std::string>().find("positive 0.0")!=std::string::npos);
  const auto& mouseClock=parsedGuide.at("mouseCachedWindow");
  check("mouse-wall-clock-ties",mouseClock.at("wallClockMs")==json::array({"backendObservedAt","observedAt"})&&
        mouseClock.at("equalStampProvesCache")==false);
@@ -421,6 +508,7 @@ int wmain(int argc,wchar_t**argv){
        probeGuide.at("caught")==json::array({"none","winrt-hresult","unknown-exception"})&&
        probeGuide.at("missingMeans")=="unknown"&&probeGuide.at("fallbackOutcomeProven")==false&&
        probeGuide.at("controllerImuLossProven")==false);
+ check("gyro-bus-power-scope",parsedGuide.at("gyroBusPowerV1").get<std::string>().find("neptuneBusPowerV1")!=std::string::npos);
  const auto& ageGuide=parsedGuide.at("windowsAgeGateV1");
  check("windows-age-guide-clock",ageGuide.at("file")=="gyro-motion-samples.log"&&
        ageGuide.at("event")=="gyro-status-second"&&ageGuide.at("field")=="windowsView.windowsAgeGateV1"&&
@@ -545,7 +633,27 @@ int wmain(int argc,wchar_t**argv){
  check("deck-condition-on-same-status",
      statusFlags.find("motionEnabled and hostAlive on that same row")!=std::string::npos&&
      statusFlags.find("other-route")!=std::string::npos&&statusFlags.find("motion-unobserved")!=std::string::npos);
+ const auto& decisionJoin=deckGuide.at("priorDetailDecisionV1").get_ref<const std::string&>();
+ const auto& quietJoin=deckGuide.at("priorDeckFrameQuietV1").get_ref<const std::string&>();
+ check("deck-frame-quiet-scope",quietJoin.find("previous gyroStatusAdmissionV1")!=std::string::npos&&
+     quietJoin.find("<1000 ms")!=std::string::npos&&quietJoin.find("same writer")!=std::string::npos&&
+     quietJoin.find("priorDeckExitV1")!=std::string::npos&&quietJoin.find("Absence unknown")!=std::string::npos);
+ const auto& progressJoin=deckGuide.at("priorDetailProgressV1").get_ref<const std::string&>();
+ check("deck-prior-join-writer-and-route",decisionJoin.find("N-1")!=std::string::npos&&
+     decisionJoin.find("prior Deck status")!=std::string::npos&&decisionJoin.find("same writer")!=std::string::npos&&
+     decisionJoin.find("priorDeckExitV1=true")!=std::string::npos&&
+     decisionJoin.find("Never treat that carrier as a Deck sample")!=std::string::npos&&
+     decisionJoin.find("gyroLastGateOffOrdinalV1 is not the virtual gate")!=std::string::npos);
+ check("deck-prior-progress-same-ordinal",progressJoin.find("gyroDetailAppendV1")!=std::string::npos&&
+     progressJoin.find("same ordinal")!=std::string::npos&&progressJoin.find("conflict")!=std::string::npos&&
+     progressJoin.find("not failure")!=std::string::npos&&progressJoin.find("not durability")!=std::string::npos);
  const auto packing=deckGuide.at("neptunePackingV1").get<std::string>();
+ check("deck-packing-interval-old-tail",packing.find("previous tail")!=std::string::npos&&
+     packing.find("zero new slots")!=std::string::npos&&packing.find("saturated")!=std::string::npos);
+ const auto& retryGuide=gateGuide.at("powerDecision").get_ref<const std::string&>();
+ check("gate-reconcile-is-not-replay",retryGuide.find("same scope")!=std::string::npos&&
+     retryGuide.find("newer publication")!=std::string::npos&&retryGuide.find("read-only")!=std::string::npos&&
+     retryGuide.find("never replay")!=std::string::npos);
  check("archive-run-clock",guide.at("updateArchiveV1").at("event")=="update-archive"&&
      guide.at("updateArchiveV1").at("group").get<std::string>().find("archiveRunV1")!=std::string::npos&&
      guide.at("updateArchiveV1").at("clock").get<std::string>().find("staging")!=std::string::npos);
@@ -568,6 +676,7 @@ int wmain(int argc,wchar_t**argv){
      deckGuide.at("snapshot").get<std::string>().find("exportOperation")!=std::string::npos);
  check("finite-outcome-guide-lists-fourteen-exact-existing-events",guide.contains("finiteNativeOutcomeReceipts")&&guide["finiteNativeOutcomeReceipts"]["schemaVersion"]==1&&guide["finiteNativeOutcomeReceipts"]["events"]==json::array({"shortcut-action-request","shortcut-action-result","msi-claw-return-debt","steam-overlay-startup","process-efficiency-startup","input-module-replay-unverified","hwinfo-recovery-launch","hwinfo-recovery-result-discarded","controller-motion-raw-registration","gyro-power-early-pause-completed","gyro-power-start-current","fxsound-toggle","settings-upgrade-repaired","gamepad-feedback-stop-pending"}));
  const auto& fan=guide["fanLifecycleLogFailures"];
+ check("fan-lifecycle-close-after-explicit-flush",fan["close"].get<std::string>().find("closeAfterFlushV1")!=std::string::npos);
  check("fan-failure-guide-current-export-field",fan["field"]=="availability fanLifecycleLogFailureEvidence");
  check("fan-failure-guide-independent-bounded-counters",fan["scope"].get<std::string>().find("7 independent Fan-owned")!=std::string::npos&&fan["scope"].get<std::string>().find("95B")!=std::string::npos);
  check("fan-failure-guide-excludes-unobserved-destructor-and-argument-preparation",fan["limits"].get<std::string>().find("by-value arguments before entry,destructor close")!=std::string::npos);
@@ -976,7 +1085,19 @@ def finite_outcomes_guide_source():
     for key in ('inputFrameDomainFiles','neptuneInputJoinV1','neptuneFrameReadJoin'):
         statement,=[line for line in source.splitlines() if line.strip().startswith('manifest << "'+key+'=')]
         manifest.append(statement)
-    return PRELUDE+'\n#include <sstream>\n'+hashes+'\n'+FINITE_OUTCOME_GUIDE_TESTS.replace('@@FRAME_MANIFEST@@','\n'.join(manifest))
+    marker='sgRecordFact("power-notification-not-applied",'
+    assert source.count(marker)==1
+    begin=source.index(marker)
+    call=source[begin:source.index(');',begin)+2]
+    marker='sgRecordFact("shared-ready-gate-committed",'
+    assert source.count(marker)==1
+    begin=source.index(marker)
+    ready_call=source[begin:source.index(');',begin)+2]
+    marker='sgRecordFact("sleep-classic-completion-evidence",'
+    assert source.count(marker)==1
+    begin=source.index(marker)
+    classic_call=source[begin:source.index(');',begin)+2]
+    return PRELUDE+'\n#include <sstream>\n'+hashes+'\n'+FINITE_OUTCOME_GUIDE_TESTS.replace('@@FRAME_MANIFEST@@','\n'.join(manifest)).replace('@@POWER_FORWARD@@',call).replace('@@READY_COMMIT@@',ready_call).replace('@@CLASSIC_SAMPLE@@',classic_call)
 
 
 TOUCHPAD_RECOVERY_GUIDE_TESTS=r'''

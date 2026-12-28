@@ -276,7 +276,7 @@ static void run(bool restore,uint64_t token,uint64_t generation,uint64_t serial,
         const auto beforeNext=eventTick||off.sampleTick||(checkedOff&&observed==sequence);
         const char* timing=restore||!evidence.requestTick?"not-applicable":
             beforeNext?"off-observed-before-next-receipt":"unknown";
-        sgRecordFact("sleep-bluetooth",{{"generation",generation},{"cycle",token},
+        const json radioReceipt={{"generation",generation},{"cycle",token},
         {"timingSchema",3},{"offWindowMs",suspendWindowMs},
         {"offWindowEvidence",offWindowEvidence(restore,receiptTick,evidence.requestTick,eventTick,
             off.sampleTick,checkedOff?evidence.readbackTick:0,observed==sequence)},{"selectionPath",selection},{"selectionTopology",topology},
@@ -296,7 +296,10 @@ static void run(bool restore,uint64_t token,uint64_t generation,uint64_t serial,
         {"accessStartedTickMs",evidence.accessTick},{"accessReturnedTickMs",evidence.accessReturnTick},
         {"restoreCanceledConfirmed",evidence.restoreCanceled},{"restoreHandoff",handoffTick!=0},
         {"ownedBeforeOperation",restoreOwned},{"currentOnReturn",current()},
-        {"result",result.is_null()?fail("superseded"):result}});}catch(...){}
+        {"result",result.is_null()?fail("superseded"):result}};
+        sgRecordFact("sleep-bluetooth",radioReceipt);
+        sleepBatteryHistory::radioFact(radioReceipt);
+    }catch(...){}
 }
 static void schedule(bool restore,uint64_t token,uint64_t sequence,uint64_t generation,uint64_t serial,
                      ULONGLONG receiptTick=0,ULONGLONG handoffTick=0) {

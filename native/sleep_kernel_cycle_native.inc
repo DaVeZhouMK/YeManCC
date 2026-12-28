@@ -2,6 +2,9 @@
 
 // Shared Windows evidence owner. These observations never admit power actions.
 static ymcc::sleeppower::KernelCycleObservations g_sgKernelCycles;
+static bool sgProvenDrainContinuation(ULONGLONG generation,ULONGLONG prior,ULONGLONG left,ULONGLONG next) noexcept {
+    return g_sgKernelCycles.pairedSleepContinuation(generation,prior,left,160000ULL,next);
+}
 static bool sgKnownIdleDisplayExit(ULONGLONG at) noexcept {
     // Only the next accepted button intent can bridge the observation epoch.
     // A bare generation change does not transfer the old negative receipt.
@@ -79,7 +82,7 @@ static ymcc::sleeppower::KernelCycleSample sgKernelSleepExit(const json& evidenc
         const bool continuing=inProgress!=values.end()&&inProgress->get<bool>();
         ymcc::sleeppower::KernelCycleSample sample{at,generation,reason,span,continuing,
             inProgress!=values.end()&&!continuing,slept};
-        if(reason==7||reason==8)sample.identity=sgKernelExitIdentity(evidence);
+        if(reason==7||reason==8||reason==55)sample.identity=sgKernelExitIdentity(evidence);
         return sample;
     }catch(...){return {};}
 }

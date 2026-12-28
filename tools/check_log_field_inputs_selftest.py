@@ -1174,7 +1174,7 @@ class FieldInputTests(unittest.TestCase):
         self.assertEqual(volume['inWindowRowsBeyondLimit'], 2)
 
     def setUp(self):
-        directory = fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='ymcc-field-input-')
+        directory = fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='ymcc-field-input-', single_slot=True)
         self.addCleanup(directory.cleanup)
         self.directory = Path(directory.name)
         self.native = hashlib.sha256(b'fixture executable').hexdigest()
@@ -1264,6 +1264,12 @@ class FieldInputTests(unittest.TestCase):
                 self.assertEqual(comp['state'],state)
                 self.assertEqual(comp['references']['local']['pinnedZipV1']['exportBuildId'],c['exportBuildId'])
                 self.assertEqual('logEvidenceCoverageV1' in comp,name=='ok')
+                self.assertEqual('gateReadCoverageV1' in comp,name=='ok')
+                self.assertEqual('gateWriteCoverageV1' in comp,name=='ok')
+                if name=='ok':
+                    self.assertEqual(comp['gateWriteCoverageV1']['local']['refusalPairLiterals'],'unverified')
+                if name=='ok':
+                    self.assertEqual(comp['gateReadCoverageV1']['local']['literals'],'unverified')
             combined=intake_against_exports(inbox/'ok.zip',quick_exports=[('quick',delivery)],
                                             pinned_zips=[('local',package,pin)])
             self.assertEqual(combined['exportComparisonV1']['sameReference'],['quick','local'])
@@ -1337,10 +1343,12 @@ class FieldInputTests(unittest.TestCase):
             self.assertEqual(json.loads(child.stdout),r)
         scan=route_field_returns(inbox,[],sony_exports=[('test',delivery)],check_running_marker=True,scan_running_only=True)
         self.assertIs(scan['deliveries']['test']['motionPackageStringsV1']['present']['neptuneSlotsDroppedV1'],False)
+        self.assertEqual(scan['deliveries']['test']['periodicPackageStringsV1']['present'],
+                         {'domainEncodeTickV1':False,'busWindowV1':False})
         probes=scan['deliveries']['test']['logEvidenceStringsV1']['present']
-        self.assertEqual(set(probes),{'missingSelectionV1','deckTextV1','rendererGatePowerV1','deckZeroAxesV1','rendererGateRecoveryV1','neptuneNoSampleReadV1','rendererFanGateV1','domainGateSaveV1','neptuneReadOmissionV1','rendererGateStagesV1','domainGateRequestsV1','virtualGateTicksV1','logMaintenanceV1','writerSizeClockV1',
+        self.assertEqual(set(probes),{'focusTraceOpenV1','oemBranchSamplesV1','processorV1','deckLaneV1','missingSelectionV1','deckTextV1','rendererGateReadV1','rendererGatePowerV1','deckZeroAxesV1','rendererGateRecoveryV1','neptuneNoSampleReadV1','rendererFanGateV1','inputHostCostFlagV1','domainGateStartupV1','domainGateSaveV1','neptuneReadOmissionV1','rendererGateStagesV1','domainGateRequestsV1','virtualGateTicksV1','logMaintenanceV1','writerSizeClockV1',
                                       'virtualEventOpenV1','gyroStatusAdmissionV1','rotationAtOpenV1','rotationCallsAtOpenV1','modeTransportWindowV1','hintCountsV1',
-                                  'loaderExitKnownV1','loaderStopExitQueryErrorV1','loaderStopHadJobV1','loaderStopJobObservationV1','loaderRetentionV1','manualOpen','readReusedHealthy','motionAdmissionRouteV1','selectorObservationV1','motionRuntimeEnabledV1','controllerEdgeV1','physicalMaskV1','neptuneSelectionV1','neptunePairGateV1','neptuneSourceReadV1','neptuneProcessorPathV1','gyroHostBindingV1','motionTriggerGateV1','outputNeutralPlanV1','busTicksV1','notReadyAxesV1','readAttemptSequenceV1','controllerReadAttemptV1','oemCancelGateV1','windowsAgeGateV1','winrtProbeV1','queuedHintV1','resumeGateV1','desktopIsolationSequenceV1'})
+                                  'loaderExitKnownV1','loaderStopExitQueryErrorV1','loaderStopHadJobV1','loaderStopJobObservationV1','loaderRetentionV1','manualOpen','readReusedHealthy','motionAdmissionRouteV1','selectorObservationV1','motionRuntimeEnabledV1','controllerEdgeV1','physicalMaskV1','neptuneSelectionV1','neptunePairGateV1','neptuneSourceReadV1','neptuneProcessorPathV1','gyroHostBindingV1','motionTriggerGateV1','outputNeutralPlanV1','busTicksV1','notReadyAxesV1','readAttemptSequenceV1','controllerReadAttemptV1','oemCancelGateV1','windowsAgeGateV1','winrtProbeV1','queuedHintV1','resumeGateV1','desktopIsolationSequenceV1','neptuneSubmissionGuardV1','submissionGuardV1','neptuneZeroTailV1','neptuneZeroBatchV1','neptuneZeroClockV1','neptuneUnobservedTailV1','deckImplV1','busPowerV1','neptuneBusPowerV1','neptuneDetailWindowV1','neptuneDetailElapsedMsV1','detailFrameV1','priorDetailDecisionV1','priorDetailProgressV1','priorDeckExitV1','priorDeckFrameQuietV1','busRateTickV1','busRefV1','deckZeroSpacesV1','deckZeroCandidateV1','detailAdmissionV1','gateOrdinalV1','forwardedSequenceV1','preAdmissionFileTime100nsV1','readyCommitTickV1','gyroBusPowerV1','ignoredSuspendReceiptV1','domainGateAppliedV1','domainGateAtReadV1','domainGateObserverFaultsV1','detailRotationOrderV1','detailUnrotatedV1','bareSuspendTailV1','afterModeRead'})
         self.assertFalse(any(probes.values()))
         self.assertNotIn('logEvidenceStringsV1',result['deliveries']['test'])
         strings=scan['deliveries']['test']['updatePackageStringsV1']['present']
@@ -1448,12 +1456,125 @@ class FieldInputTests(unittest.TestCase):
             with patch('route_log_field_returns._verified_deliveries',return_value=(refs,{},{})):
                 return intake_against_exports(z,quick_exports=[('a',self.directory)])['exportComparisonV1']
         zero=read('zero',gyroLastGateOffOrdinalV1=0)['queueFieldCoverageV1']['a']
+        self.assertIn('captureRuntimeV1',zero['packageStringOnly'])
+        tail='neptuneDrainTailsV1'
+        self.assertIn(tail,zero['packageStringOnly'])
+        raw=dict(neptunePackingV1=dict(queuedSlots=2,foldedOffers=0),neptuneDrainTailsV1=[1]+[0]*15)
+        actual=read('tails',**raw)['queueFieldCoverageV1']['a']
+        self.assertIn(tail,actual['reported'])
+        bad=read('tails-inconsistent',**dict(raw,neptuneDrainTailsV1=[3]+[0]*15))['queueFieldCoverageV1']['a']
+        self.assertNotIn(tail,bad['reported'])
+        self.assertEqual(bad['withheldV1'],{tail:'inconsistent'})
+        self.assertNotIn(tail,bad['packageStringOnly'])
+        invalid=read('malformed-tail',**dict(raw,neptuneDrainTailsV1=['private']))['queueFieldCoverageV1']['a']
+        self.assertEqual(invalid['withheldV1'],{tail:'invalid'})
+        self.assertNotIn('private',json.dumps(invalid))
+        self.assertIn('gyroDetailDecisionV1',zero['packageStringOnly'])
+        decision=read('decision',gyroStatusDueV1=3,gyroDetailDecisionV1=[2,'gate-off'])
+        self.assertIn('gyroDetailDecisionV1',decision['queueFieldCoverageV1']['a']['reported'])
+        queued=read('queued',gyroStatusDueV1=3,gyroDetailDecisionV1=[2,'gate-off'],gyroLastDetailQueuedV1=1)
+        self.assertIn('gyroLastDetailQueuedV1',queued['queueFieldCoverageV1']['a']['reported'])
+        for i,bad in enumerate((0,True,2,3,None,'private')):
+            invalid=read('queued-invalid-'+str(i),gyroStatusDueV1=3,gyroDetailDecisionV1=[2,'gate-off'],
+                         gyroLastDetailQueuedV1=bad)
+            self.assertEqual(invalid['queueFieldCoverageV1']['a'],dict(state='snapshot-unverified'))
+        for i,bad in enumerate(([0,'build'],[True,'build'],[2,'private'],[4,'window-closed'],[2,[]],None)):
+            denied=read('decision-invalid-'+str(i),gyroStatusDueV1=3,gyroDetailDecisionV1=bad)
+            self.assertEqual(denied['queueFieldCoverageV1']['a'],dict(state='snapshot-unverified'))
+        flags=dict(oemOnly=True,ready=False,initRequested=False,stopRequested=False)
+        current=read('runtime',captureRuntimeV1=flags)['queueFieldCoverageV1']['a']
+        self.assertIn('captureRuntimeV1',current['reported'])
         self.assertIn(field,zero['reported'])
         self.assertEqual(zero['snapshotOnly'],['sensorDetailEnabledV1'])
         self.assertIn(field,read('legacy')['queueFieldCoverageV1']['a']['packageStringOnly'])
         for tag,kw in [('foreign',dict(writerPid=21)),('invalid',dict(gyroLastGateOffOrdinalV1=2))]:
             self.assertEqual(read(tag,**kw)['queueFieldCoverageV1']['a'],dict(state='snapshot-unverified'))
         self.assertNotIn('queueFieldCoverageV1',read('other','b'))
+
+    def test_resident_package_coverage_separates_binding_from_field_rows(self):
+        from route_log_field_returns import _log_evidence_coverage,_LOG_EVIDENCE_LITERALS
+        package=dict.fromkeys((s.removesuffix('=') for s in _LOG_EVIDENCE_LITERALS),False)
+        def fields(**options):
+            return _log_evidence_coverage({},package,**options)['fields']
+        keys=('gateOrdinalV1','forwardedSequenceV1','readyCommitTickV1','preAdmissionFileTime100nsV1')
+        for k in keys:
+            self.assertEqual(fields()[k],dict(packageString=False,archiveState='row-not-inspected'))
+        power=dict(state='reviewed',forwardedRowsV1=dict(counts={'window':1,'unreported':1}),
+                   readyCommitV1=dict(counts={'clock-unreported':2}),
+                   classicCompletionV1=dict(counts={'live':2,'original-readback':1},
+                                            preAdmissionV1=dict(counts={'reported':2})))
+        gate=dict(state='reviewed',ordinalBindingV1=dict(state='reviewed',counts={'matched':1},unkeyedRows=1))
+        def states():
+            view=fields(power=power,gate=gate)
+            return [view[k]['archiveState'] for k in keys]
+        self.assertEqual(states(),['mixed','mixed','unreported','mixed'])
+        power['classicCompletionV1']['preAdmissionV1']['counts']['reported']=3
+        gate['ordinalBindingV1']['unkeyedRows']=0
+        power['forwardedRowsV1']['counts']={'window':2,'same-sequence-and-code':1}
+        power['readyCommitV1']['counts']={'after-export':1}
+        self.assertEqual(states(),['matched','reported','no-qualified-row','reported'])
+        power['classicCompletionV1'].pop('preAdmissionV1')
+        gate['ordinalBindingV1']['counts']={'duplicate':1}
+        power['forwardedRowsV1']['counts']={'invalid-history':1}
+        power['readyCommitV1']['counts']={'generation-conflict':1}
+        self.assertEqual(states(),['duplicate','invalid-history','generation-conflict','unreported'])
+        power['state']=gate['state']='partial'
+        self.assertEqual(states(),['partial']*4)
+        key='ignoredSuspendReceiptV1'
+        self.assertEqual(fields()[key]['archiveState'],'row-not-inspected')
+        self.assertEqual(fields(power=power)[key]['archiveState'],'partial')
+        power['state']='reviewed'
+        for labels,expected in [(('after-export',),'no-qualified-row'),(('no-key',),'no-key'),
+                (('reported','after-export'),'reported'),(('reported','invalid'),'mixed'),
+                (('unreported',),'unreported'),(('clock-unverified',),'clock-unverified')]:
+            power['ignoredSuspendV1']=dict(counts=dict.fromkeys(labels,1))
+            self.assertEqual(fields(power=power)[key],dict(packageString=False,archiveState=expected))
+
+    def test_outcome_package_binding_preserves_independent_carriers(self):
+        from route_log_field_returns import _log_evidence_coverage,_LOG_EVIDENCE_LITERALS
+        flags=dict.fromkeys((k.removesuffix('=') for k in _LOG_EVIDENCE_LITERALS),False)
+        flags['domainGateAppliedV1']=True
+        motion=dict(exportGatesV1=dict(domainGateAppliedV1=dict(state='reported')),
+                    inputCaptureIoV1=dict(binding='writer-bound',rotationStartsV1=dict(state='reported')))
+        def read(power=None):
+            return _log_evidence_coverage(motion,flags,power=power)
+        fields=read()['fields']
+        self.assertEqual(fields['domainGateAppliedV1'],dict(packageString=True,archiveState='no-outcome'))
+        self.assertEqual(fields['detailRotationOrderV1']['archiveState'],'unreported')
+        self.assertEqual(fields['detailUnrotatedV1']['archiveState'],'unreported')
+        motion['inputCaptureIoV1']['detailUnrotatedV1']=dict(state='reported')
+        self.assertEqual(read()['fields']['detailUnrotatedV1'],dict(packageString=False,archiveState='reported'))
+        self.assertEqual(fields['bareSuspendTailV1']['archiveState'],'row-not-inspected')
+        motion['exportGatesV1']['domainGateAppliedV1']['enable']=dict(ordinal=5)
+        motion['inputCaptureIoV1']['rotationStartsV1']['detailRotationOrderV1']=dict(state='reported')
+        tail=dict(state='reported')
+        power=dict(state='partial',exportSuspendTimingV1=dict(state='REPORTED',recent=[dict(bareSuspendTailV1=tail)]))
+        fields=read(power)['fields']
+        self.assertEqual(fields['domainGateAppliedV1']['archiveState'],'reported')
+        self.assertEqual(fields['detailRotationOrderV1'],dict(packageString=False,archiveState='reported'))
+        self.assertEqual(fields['bareSuspendTailV1']['archiveState'],'reported')
+        self.assertEqual(read(power)['suspendTailSourcesV1'],dict(availability='reported',journal='partial'))
+        self.assertEqual(fields['afterModeRead'],dict(packageString=False,archiveState='unreported'))
+        tail['modeReadV1']=dict(state='reported',throughModeMs=6,remainingMs=2)
+        self.assertEqual(read(power)['fields']['afterModeRead']['archiveState'],'reported')
+        self.assertEqual(read(power)['modeReadSourcesV1'],dict(availability='reported',journal='partial'))
+        power['exportSuspendTimingV1']['recent'].append(dict(bareSuspendTailV1=dict(state='reported')))
+        self.assertEqual(read(power)['fields']['afterModeRead']['archiveState'],'mixed')
+        power['exportSuspendTimingV1']['recent'].pop()
+        for bad in [dict(power,state='byte-limit'),dict(power,state='reviewed',dispatchHistoryV1=dict(state='invalid'))]:
+            self.assertEqual(read(bad)['fields']['bareSuspendTailV1']['archiveState'],'reported')
+        self.assertEqual(read(dict(state='byte-limit'))['fields']['bareSuspendTailV1']['archiveState'],'byte-limit')
+        power.update(state='reviewed',dispatchHistoryV1=dict(state='reviewed',receipts=[
+            dict(timingV1=dict(bareSuspendTailV1=dict(state='conflict')))]))
+        self.assertEqual(read(power)['fields']['bareSuspendTailV1']['archiveState'],'mixed')
+        self.assertEqual(read(power)['modeReadSourcesV1'],dict(availability='reported',journal='unbound'))
+        self.assertEqual(read(power)['fields']['afterModeRead']['archiveState'],'mixed')
+        del power['exportSuspendTimingV1']
+        self.assertEqual(read(power)['fields']['bareSuspendTailV1']['archiveState'],'conflict')
+        motion['inputCaptureIoV1']['binding']='unverified'
+        self.assertEqual(read()['fields']['detailRotationOrderV1']['archiveState'],'unverified')
+        self.assertEqual(read()['fields']['detailUnrotatedV1']['archiveState'],'unverified')
+        self.assertEqual(read(dict(state='reviewed'))['fields']['bareSuspendTailV1']['archiveState'],'no-qualified-row')
 
     def test_router_single_intake_cross_build_and_missing_identity_are_not_matches(self):
         from route_log_field_returns import intake_against_exports,broadcast_summary
@@ -1469,8 +1590,8 @@ class FieldInputTests(unittest.TestCase):
             z=self.make_zip('cross-'+tag,[(EXPORT_MANIFEST_NAME,manifest),(key,json.dumps(doc))])
             with patch('route_log_field_returns._verified_deliveries',return_value=(refs,{},{})):
                 return intake_against_exports(z,sony_exports=[('a',self.directory),('b',self.directory)])
-        fields=('missingSelectionV1','deckTextV1','rendererGatePowerV1','deckZeroAxesV1','rendererGateRecoveryV1','neptuneNoSampleReadV1','rendererFanGateV1','domainGateSaveV1','neptuneReadOmissionV1','rendererGateStagesV1','domainGateRequestsV1','virtualGateTicksV1','logMaintenanceV1','writerSizeClockV1','virtualEventOpenV1','gyroStatusAdmissionV1','rotationAtOpenV1','rotationCallsAtOpenV1','modeTransportWindowV1','hintCountsV1',
-                                  'loaderExitKnownV1','loaderStopExitQueryErrorV1','loaderStopHadJobV1','loaderStopJobObservationV1','loaderRetentionV1','manualOpen','readReusedHealthy','motionAdmissionRouteV1','selectorObservationV1','motionRuntimeEnabledV1','controllerEdgeV1','physicalMaskV1','neptuneSelectionV1','neptunePairGateV1','neptuneSourceReadV1','neptuneProcessorPathV1','gyroHostBindingV1','motionTriggerGateV1','outputNeutralPlanV1','busTicksV1','notReadyAxesV1','readAttemptSequenceV1','controllerReadAttemptV1','oemCancelGateV1','windowsAgeGateV1','winrtProbeV1','queuedHintV1','resumeGateV1','desktopIsolationSequenceV1')
+        fields=('focusTraceOpenV1','oemBranchSamplesV1','processorV1','deckLaneV1','missingSelectionV1','deckTextV1','rendererGateReadV1','rendererGatePowerV1','deckZeroAxesV1','rendererGateRecoveryV1','neptuneNoSampleReadV1','rendererFanGateV1','inputHostCostFlagV1','domainGateStartupV1','domainGateSaveV1','neptuneReadOmissionV1','rendererGateStagesV1','domainGateRequestsV1','virtualGateTicksV1','logMaintenanceV1','writerSizeClockV1','virtualEventOpenV1','gyroStatusAdmissionV1','rotationAtOpenV1','rotationCallsAtOpenV1','modeTransportWindowV1','hintCountsV1',
+                                  'loaderExitKnownV1','loaderStopExitQueryErrorV1','loaderStopHadJobV1','loaderStopJobObservationV1','loaderRetentionV1','manualOpen','readReusedHealthy','motionAdmissionRouteV1','selectorObservationV1','motionRuntimeEnabledV1','controllerEdgeV1','physicalMaskV1','neptuneSelectionV1','neptunePairGateV1','neptuneSourceReadV1','neptuneProcessorPathV1','gyroHostBindingV1','motionTriggerGateV1','outputNeutralPlanV1','busTicksV1','notReadyAxesV1','readAttemptSequenceV1','controllerReadAttemptV1','oemCancelGateV1','windowsAgeGateV1','winrtProbeV1','queuedHintV1','resumeGateV1','desktopIsolationSequenceV1','neptuneSubmissionGuardV1','submissionGuardV1','neptuneZeroTailV1','neptuneZeroBatchV1','neptuneZeroClockV1','neptuneUnobservedTailV1','deckImplV1','busPowerV1','neptuneBusPowerV1','neptuneDetailWindowV1','neptuneDetailElapsedMsV1','detailFrameV1','priorDetailDecisionV1','priorDetailProgressV1','priorDeckExitV1','priorDeckFrameQuietV1','busRateTickV1','busRefV1','deckZeroSpacesV1','deckZeroCandidateV1','detailAdmissionV1','gateOrdinalV1','forwardedSequenceV1','preAdmissionFileTime100nsV1','readyCommitTickV1','gyroBusPowerV1','ignoredSuspendReceiptV1','domainGateAppliedV1','domainGateAtReadV1','domainGateObserverFaultsV1','detailRotationOrderV1','detailUnrotatedV1','bareSuspendTailV1','afterModeRead')
         refs['a']['logEvidenceStringsV1']['present']=dict.fromkeys(fields,True)
         matched=check('joint','a',disk_metadata('a'*64))['exportComparisonV1']
         coverage=matched['logEvidenceCoverageV1']
@@ -1478,15 +1599,20 @@ class FieldInputTests(unittest.TestCase):
         self.assertEqual(set(coverage['a']['fields']),set(fields))
         self.assertEqual(coverage['a']['fields']['gyroStatusAdmissionV1']['archiveState'],'row-not-inspected')
         self.assertEqual(coverage['a']['fields']['domainGateRequestsV1'],dict(packageString=True,archiveState='unverified'))
+        self.assertEqual(coverage['a']['fields']['domainGateAppliedV1']['archiveState'],'unverified')
         cell=dict(missingProof=0,admissionRejected=1,exiting=0,retired=0,applied=1)
         requests=dict(scope='process-domain-set-requests-nonatomic-not-clicks-or-persistence',enable=cell,disable=cell)
         for expected,inv in [('not-reported',{}),('invalid',dict(domainGateRequestsV1={})),
                              ('reported',dict(domainGateRequestsV1=requests))]:
             got=check('requests-'+expected,'a',disk_metadata('a'*64),inventory=inv)['exportComparisonV1']
+            self.assertEqual(got['logEvidenceCoverageV1']['a']['fields']['domainGateAppliedV1']['archiveState'],
+                             'not-reported')
             self.assertEqual(got['logEvidenceCoverageV1']['a']['fields']['domainGateRequestsV1'],
                              dict(packageString=True,archiveState=expected))
         split=check('split','a',disk_metadata('b'*64))['exportComparisonV1']
         self.assertNotIn('logEvidenceCoverageV1',split)
+        self.assertNotIn('gateWriteCoverageV1',split)
+        self.assertEqual(matched['gateWriteCoverageV1']['a']['refusalPairLiterals'],'unverified')
         self.assertEqual((split['state'],split['diskMatches'],split['runningMatches'],split['sameReference']),
                          ('different-references',['b'],['a'],[]))
         self.assertEqual(check('neither','c',disk_metadata('d'*64))['exportComparisonV1']['state'],'neither-matches')
@@ -1900,8 +2026,283 @@ class FieldInputTests(unittest.TestCase):
         sample=dict(kind='sample',inputSource='neptune-hid',imu=dict(imuActive=False),event=event)
         marked=line(**sample)
         baseline=make('axes-prefix',marked)
+        periodic=line(**sample,detailAdmissionV1=5,busTick=2**53+1)
+        malformed=line(**sample,detailAdmissionV1=True,busTick=1)
+        for tag,body,expected in [('ok',periodic,'reported'),('bad',malformed,'invalid'),
+                ('mixed',periodic+malformed,'mixed'),('none',marked,'no-writer-marker'),
+                ('other',line(**sample,detailAdmissionV1=5,busTick=1,writerPid=9),'no-writer-marker'),
+                ('late',line(**sample,detailAdmissionV1=5,busTick=1,t=193),'no-writer-marker'),
+                ('partial',periodic+b'{','partial')]:
+            report=check(make('periodic-marker-'+tag,body),capture_volume=True)
+            probe=report['exportComparisonV1']['logEvidenceCoverageV1']['ref']['fields']['detailAdmissionV1']
+            self.assertEqual(probe,dict(packageString=False,archiveState=expected),tag)
+        lane=dict(deckLaneV1=True,motionTriggered=False,pairProven=False,proofId='pair-unproven-safe-zero')
+        compact=line(**sample,testLane=lane)
+        first_lane=make('lane-prefix',compact)
+        for tag,data,expected in [('ok',compact,'reported'),('foreign',line(**sample,testLane=lane,writerPid=99),'no-writer-marker'),
+                ('late',line(**sample,testLane=lane,t=193),'no-writer-marker'),
+                ('bad',line(**sample,testLane=dict(lane,proofId='private')),'invalid'),
+                ('refresh',line(**sample,testLane=lane,deckContextRefreshV1=True),'invalid'),
+                ('mixed',compact+line(**sample,testLane=dict(lane,pairProven=0)),'mixed'),
+                ('tail',compact+b'{','partial'),('unmarked',marked,'no-writer-marker')]:
+            result=check(make('lane-'+tag,data),previous=first_lane,capture_volume=True)
+            field=result['exportComparisonV1']['logEvidenceCoverageV1']['ref']['fields']['deckLaneV1']
+            self.assertEqual(field,dict(packageString=False,archiveState=expected),tag)
+            rows=result['captureVolumeIntakeV1']['members'][name].get('exportWriterDeckLaneV1',[])
+            self.assertNotIn('private',json.dumps(rows))
+            if tag=='ok':
+                self.assertEqual(rows[0]['region'],'prefix')
+                self.assertEqual(rows[0]['first']['rawLineSha256'],hashlib.sha256(compact).hexdigest())
+            if tag=='late':
+                self.assertEqual(rows[0]['tickVsExportStart'],'after')
+
         capability=dict(schema=1,controllerProvider='neptune-hid',sourceRoute='controller-specific',
             deviceClass='HandheldCompanion.Devices.SteamDeck',deckTextV1=True,controllerSampleObserved=True)
+        from input_capture_recipe import expand_sample_lane,expand_sample_event,expand_sample_capability
+        def combined(**fields):
+            return line(**dict(dict(sample,testLane=lane,hcMatrixCandidate=dict(motionCapability=capability)),**fields))
+        triple=combined()
+        unmarked=line(kind='sample',inputSource='neptune-hid')
+        bad_lane=combined(testLane=dict(lane,proofId='private'))
+        combined_prior=make('triple-prefix',triple,name+'.prev')
+        def combined_view(tag,body):
+            r=check(make('triple-'+tag,body),previous=combined_prior,capture_volume=True)
+            return r['captureVolumeIntakeV1']['deckCompactAccountingV1']
+        data=triple+combined(t=192)+unmarked+combined(t=193)+combined(t=False)+combined(writerPid=7)
+        joint=combined_view('all',data)
+        self.assertEqual(joint['state'],'reviewed')
+        self.assertEqual(sum(g['rows'] for g in joint['groups']),5)
+        self.assertEqual(sum(g['rows'] for g in joint['groups'] if g['region']=='prefix'),1)
+        total=joint['throughStart']
+        self.assertEqual((total['rows'],total['markedRows'],total['invalidRows']),(3,2,0))
+        self.assertEqual(total['rawBytes'],len(triple+combined(t=192)+unmarked))
+        compact_row=json.loads(triple)
+        expanded=dict(compact_row,testLane=expand_sample_lane(compact_row),event=expand_sample_event(compact_row),
+                      hcMatrixCandidate=dict(motionCapability=expand_sample_capability(compact_row)))
+        canonical=lambda r:len(json.dumps(r,separators=(',',':')).encode())
+        self.assertEqual(total['expansionBytes'],2*(canonical(expanded)-canonical(compact_row)))
+        regions=joint['throughStartByRegionV1']
+        self.assertEqual(set(regions),{'prefix','outside-prefix'})
+        self.assertEqual(regions['prefix']['rows'],1)
+        self.assertEqual(regions['prefix']['rawBytes'],len(triple))
+        self.assertEqual(regions['outside-prefix']['rawBytes'],len(combined(t=192)+unmarked))
+        for field in ('rows','markedRows','invalidRows','rawBytes','expansionBytes'):
+            self.assertEqual(sum(r[field] for r in regions.values()),total[field])
+        split=combined_view('split-bad',triple+bad_lane)
+        self.assertNotIn('expansionBytes',split['throughStart'])
+        self.assertNotIn('expansionBytes',split['throughStartByRegionV1']['outside-prefix'])
+        self.assertEqual(split['throughStartByRegionV1']['prefix'],regions['prefix'])
+        self.assertNotIn('throughStartByRegionV1',combined_view('split-truncated',triple+b'{'))
+        self.assertEqual(set(combined_view('split-outside',unmarked)['throughStartByRegionV1']),{'outside-prefix'})
+        self.assertEqual(sum(total['expansionBytesByMarker'].values()),total['expansionBytes'])
+        self.assertEqual(set(total['expansionBytesByMarker']),{'deckTextV1','deckLaneV1','deckZeroAxesV1'})
+        smaller=combined(hcMatrixCandidate=dict(motionCapability=dict(capability,deckImplV1=True)))
+        restored=json.loads(smaller)
+        restored['hcMatrixCandidate']['motionCapability']=expand_sample_capability(restored)
+        restored.update(testLane=expand_sample_lane(restored),event=expand_sample_event(restored))
+        expected=canonical(restored)-canonical(json.loads(smaller))+canonical(expanded)-canonical(compact_row)
+        for index,body in enumerate((triple+smaller,smaller+triple)):
+            mix=combined_view('impl-'+str(index),body)['throughStart']
+            self.assertEqual(mix['expansionBytes'],expected)
+            self.assertGreater(mix['expansionBytesByMarker']['deckImplV1'],0)
+        bad_impl=combined(hcMatrixCandidate=dict(motionCapability=dict(capability,deckImplV1=True,
+                                                                      modelSelectorImplemented=False)))
+        self.assertEqual(combined_view('bad-impl',bad_impl)['throughStart']['invalidRows'],1)
+        from input_capture_recipe import deck_sample_defaults
+        self.assertEqual(deck_sample_defaults(json.loads(bad_impl))['invalidMarkers'],['deckImplV1'])
+        from input_capture_recipe import expand_recipe_receipt
+        recipe=dict(gyro=dict(id=''),accel=dict(id=''),admissionIndependent=True,accelSharedRecipeSchema=2)
+        def with_recipe(value,**patch):
+            return combined(connected=True,hcMatrixCandidate=dict(motionCapability=dict(capability,deckImplV1=True),
+                resolved=False,providerBindingProven=False,recipeReceipt=value),**patch)
+        packed=with_recipe(recipe)
+        value=json.loads(packed)
+        complete=expand_recipe_receipt(recipe)
+        projection=deck_sample_defaults(value)
+        fix=projection['byObject']['hcMatrixCandidate.recipeReceipt']
+        self.assertEqual((fix['removeMarker'],fix['markerValue']),('accelSharedRecipeSchema',2))
+        restored_recipe=json.loads(json.dumps(recipe))
+        del restored_recipe[fix['removeMarker']]
+        for axis,axis_defaults in fix['axisFields'].items():
+            self.assertNotIn('id',axis_defaults)
+            restored_recipe[axis].update(axis_defaults)
+        self.assertEqual(restored_recipe,complete)
+        expanded_row=json.loads(packed)
+        expanded_row['hcMatrixCandidate'].update(recipeReceipt=complete,motionCapability=expand_sample_capability(value))
+        expanded_row.update(testLane=expand_sample_lane(value),event=expand_sample_event(value))
+        all_five=combined_view('recipe-five',packed+with_recipe(recipe,t=193))['throughStart']
+        self.assertEqual((all_five['rows'],all_five['markedRows']),(1,1))
+        self.assertEqual(all_five['expansionBytes'],canonical(expanded_row)-canonical(value))
+        self.assertEqual(all_five['expansionBytesByMarker']['emptyRecipeV2'],canonical(complete)-canonical(recipe))
+        self.assertEqual(all_five['recipeV2VsV1Bytes'],169)
+        # Legacy shared metadata is not a V2 dictionary, but a broken
+        # legacy claim must still veto partial same-row restoration.
+        legacy=dict(recipe,accelSharedRecipeSchema=1,gyro=dict(complete['gyro'],sourcePath='private'))
+        legacy_row=json.loads(with_recipe(legacy))
+        from ai_log_reader import sample_recipe_state
+        self.assertEqual(sample_recipe_state(legacy_row),'matrixOnlyCompact')
+        projection=deck_sample_defaults(legacy_row)
+        self.assertEqual(projection['state'],'restored')
+        self.assertNotIn('hcMatrixCandidate.recipeReceipt',projection['byObject'])
+        self.assertNotIn('private',json.dumps(projection))
+        self.assertEqual(combined_view('legacy-recipe',with_recipe(legacy))['throughStart']['invalidRows'],0)
+        selector=dict(resolved=False,providerBindingProven=False,effectiveRecipeReceipt=expand_recipe_receipt(legacy))
+        paired=json.loads(with_recipe(legacy,hcSelectorCandidate=selector))
+        self.assertEqual(sample_recipe_state(paired),'selectorMatch')
+        self.assertEqual(deck_sample_defaults(paired),projection)
+        for j,(binding_edit,verdict) in enumerate([
+                (dict(hcSelectorCandidate=None),'invalidSelector'),
+                (dict(hcSelectorCandidate=dict(selector,resolved=True)),'matrixMismatch'),
+                (dict(hcSelectorCandidate=dict(selector,effectiveRecipeReceipt=complete)),'recipeMismatch'),
+                (dict(hcMatrixCandidate=dict(legacy_row['hcMatrixCandidate'],resolved=0)),'invalidMatrix'),
+                (dict(hcMatrixCandidate=dict(legacy_row['hcMatrixCandidate'],providerBindingProven=True)),'invalidMatrix')]):
+            disputed=dict(paired,**binding_edit)
+            self.assertEqual(sample_recipe_state(disputed),verdict)
+            self.assertEqual(deck_sample_defaults(disputed),
+                             dict(state='invalid-marker',invalidMarkers=['accelSharedRecipeSchema']))
+            region=combined_view('v1-binding-'+str(j),triple+line(**disputed))['throughStartByRegionV1']
+            self.assertEqual(region['outside-prefix']['invalidRows'],1)
+            self.assertNotIn('expansionBytes',region['outside-prefix'])
+            self.assertNotIn('private',json.dumps(region))
+        for j,broken in enumerate([dict(legacy,gyro={'id':''}),dict(legacy,admissionIndependent=1),
+                dict(legacy,accel=dict(id='',sourcePath='private')),
+                dict(legacy,gyro=dict(legacy['gyro'],legacyFieldOverride=0)),
+                dict(legacy,gyro=dict(legacy['gyro'],sourcePath=None))]):
+            bad=with_recipe(broken)
+            self.assertEqual(sample_recipe_state(json.loads(bad)),'invalidMatrix')
+            self.assertEqual(deck_sample_defaults(json.loads(bad)),
+                             dict(state='invalid-marker',invalidMarkers=['accelSharedRecipeSchema']))
+            view=combined_view('bad-legacy-'+str(j),triple+bad)
+            self.assertEqual(view['throughStart']['invalidRows'],1)
+            self.assertNotIn('expansionBytes',view['throughStart'])
+            self.assertNotIn('private',json.dumps(view))
+        for j,wrong in enumerate([with_recipe(dict(recipe,extra='private')),with_recipe(dict(recipe,accelSharedRecipeSchema=True)),
+                with_recipe(recipe,hcSelectorCandidate={}),with_recipe(recipe,deckContextRefreshV1=True),
+                with_recipe(dict(recipe,accel=dict(id='private')))]):
+            evidence=deck_sample_defaults(json.loads(wrong))
+            self.assertEqual(evidence['state'],'invalid-marker')
+            self.assertNotIn('byObject',evidence)
+            invalid=combined_view('recipe-invalid-'+str(j),packed+wrong)['throughStart']
+            self.assertEqual(invalid['invalidRows'],1)
+            self.assertNotIn('expansionBytes',invalid)
+            self.assertNotIn('recipeV2VsV1Bytes',invalid)
+            self.assertNotIn('private',json.dumps(evidence))
+        self.assertNotIn('throughStart',combined_view('recipe-partial',packed+b'{'))
+        motion=dict(calibrationOwner='neptune-session',sampleObserved=False,processed=False,sourcePairProven=False)
+        space=dict(value,deckZeroSpacesV1=True,controllerMotion=motion)
+        space['hcMatrixCandidate']['motionCapability']['controllerSampleObserved']=False
+        raw_space=line(**space)
+        restored_spaces=deck_sample_defaults(space)['atSample']
+        self.assertEqual(restored_spaces['removeMarker'],'deckZeroSpacesV1')
+        self.assertEqual(restored_spaces['fields'],dict(offset=dict(x=0.0,y=0.0,z=0.0),
+            playerSpace=dict(x=0.0,y=0.0),worldSpace=dict(x=0.0,y=0.0)))
+        delta=canonical(restored_spaces['fields'])-canonical(dict(deckZeroSpacesV1=True))
+        wrong_space=line(**dict(space,worldSpace='private'))
+        previous=name+'.prev'
+        linked=make('six-locator',raw_space+wrong_space,previous)
+        sha=lambda data:hashlib.sha256(data).hexdigest()
+        digest=sha(linked.read_bytes())
+        for i,part in enumerate((raw_space,wrong_space)):
+            result=verify_line(linked,digest,previous,0,i+1,i*len(raw_space),len(part),sha(part),
+                               deck_defaults=True)['deckSampleDefaultsV1']
+            self.assertNotIn('private',json.dumps(result))
+            if i:
+                self.assertEqual(result,dict(state='invalid-marker',invalidMarkers=['deckZeroSpacesV1']))
+            else:
+                self.assertEqual(result['atSample'],restored_spaces)
+                self.assertEqual(result['byObject'],deck_sample_defaults(value)['byObject'])
+        for tag,body,expected in [('ok',raw_space,'reported'),('bad',wrong_space,'invalid'),
+                ('mixed',raw_space+wrong_space,'mixed'),('none',packed,'no-writer-marker'),
+                ('other',line(**dict(space,writerPid=9)),'no-writer-marker'),
+                ('late',line(**dict(space,t=193)),'no-writer-marker'),
+                ('wrong-route',line(**dict(space,inputSource='other')),'invalid'),
+                ('wrong-kind',line(**dict(space,kind='other')),'invalid'),
+                ('partial',raw_space+b'{','partial')]:
+            fields['deckZeroSpacesV1']=tag=='ok'
+            report=check(make('spaces-'+tag,body,previous),capture_volume=True)
+            probe=report['exportComparisonV1']['logEvidenceCoverageV1']['ref']['fields']['deckZeroSpacesV1']
+            self.assertEqual(probe,dict(packageString=tag=='ok',archiveState=expected),tag)
+        six=combined_view('six',raw_space)['throughStart']
+        self.assertEqual(six['markedRows'],1)
+        self.assertEqual(six['expansionBytesByMarker']['deckZeroSpacesV1'],delta)
+        self.assertEqual(six['expansionBytes'],all_five['expansionBytes']+delta)
+        matrix=dict(space['hcMatrixCandidate'],deckZeroCandidateV1=True)
+        compact_candidate=dict(space,matrixAdmission=False,hcMatrixCandidate=matrix)
+        restored=deck_sample_defaults(compact_candidate)['byObject']['hcMatrixCandidate']
+        self.assertEqual(restored,dict(removeMarker='deckZeroCandidateV1',
+            fields=dict(gyro=dict(gx=0.0,gy=0.0,gz=0.0),accel=dict(x=0.0,y=0.0,z=0.0))))
+        seven=combined_view('candidate',line(**compact_candidate))['throughStart']
+        size=canonical(restored['fields'])-canonical(dict(deckZeroCandidateV1=True))
+        self.assertEqual(seven['expansionBytesByMarker']['deckZeroCandidateV1'],size)
+        self.assertEqual(seven['expansionBytes'],six['expansionBytes']+size)
+        for i,edit in enumerate([dict(matrixAdmission=0),dict(matrixAdmission=True),dict(deckZeroSpacesV1=False),
+                *[dict(hcMatrixCandidate=dict(matrix,**patch)) for patch in
+                  (dict(gyro={}),dict(accel={}),dict(resolved=True),dict(deckZeroCandidateV1=1))]]):
+            disputed=dict(compact_candidate,**edit)
+            view=deck_sample_defaults(disputed)
+            self.assertIn('deckZeroCandidateV1',view['invalidMarkers'])
+            self.assertNotIn('byObject',view)
+            bad=combined_view('candidate-invalid-'+str(i),line(**disputed))['throughStart']
+            self.assertEqual(bad['invalidRows'],1)
+            self.assertNotIn('expansionBytes',bad)
+        for i,edits in enumerate([dict(deckZeroSpacesV1=1),dict(connected=False),dict(imu=dict(imuActive=0)),
+                dict(controllerMotion=dict(motion,processed=True)),dict(controllerMotion=dict(motion,sampleObserved=True)),
+                dict(controllerMotion=dict(motion,powerGeneration=5)),dict(deckContextRefreshV1=True),
+                dict(hcSelectorCandidate={}),dict(offset={}),dict(playerSpace='private'),dict(worldSpace=None)]):
+            malformed=dict(space,**edits)
+            projection=deck_sample_defaults(malformed)
+            self.assertEqual(projection['state'],'invalid-marker')
+            self.assertNotIn('atSample',projection)
+            self.assertNotIn('byObject',projection)
+            bad=combined_view('spaces-invalid-'+str(i),line(**malformed))['throughStart']
+            self.assertEqual(bad['invalidRows'],1)
+            self.assertNotIn('expansionBytes',bad)
+        self.assertNotIn('recipeV2VsV1Bytes',combined_view('recipe-late',triple+with_recipe(recipe,t=193))['throughStart'])
+        orphan=dict(capability,deckImplV1=True)
+        del orphan['deckTextV1']
+        orphan=combined(hcMatrixCandidate=dict(motionCapability=orphan))
+        for i,(body,text,impl) in enumerate([
+                (triple,'reported','no-writer-marker'),(smaller,'reported','reported'),
+                (bad_impl,'reported','invalid'),(orphan,'no-writer-marker','invalid'),
+                (bad_impl+smaller,'reported','mixed'),(smaller+b'{','partial','partial'),
+                (combined(writerPid=7,hcMatrixCandidate=dict(motionCapability=dict(capability,deckImplV1=True))),
+                 'no-writer-marker','no-writer-marker')]):
+            intake=check(make('impl-coverage-'+str(i),body),capture_volume=True)
+            fields_view=intake['exportComparisonV1']['logEvidenceCoverageV1']['ref']['fields']
+            self.assertEqual(fields_view['deckImplV1'],dict(packageString=False,archiveState=impl))
+            self.assertEqual(fields_view['deckTextV1']['archiveState'],text)
+        from ai_log_reader import observe_sample_context
+        from collections import Counter
+        marker_counts=Counter()
+        for physical in (bad_impl,orphan,triple,smaller):
+            observe_sample_context(marker_counts,json.loads(physical))
+        self.assertEqual([marker_counts[k] for k in ('deckTextRows','invalidDeckTextRows','deckImplRows','invalidDeckImplRows')],
+                         [3,0,1,2])
+        invalid=combined_view('invalid',triple+bad_lane)
+        self.assertNotIn('private',json.dumps(invalid))
+        self.assertEqual(invalid['throughStart'],dict(rows=2,markedRows=1,invalidRows=1,rawBytes=len(triple+bad_lane)))
+        self.assertNotIn('throughStart',combined_view('tail',triple+b'{'))
+        self.assertEqual(combined_view('after',combined(t=193))['state'],'no-through-start-sample')
+        def windows(tag,body):
+            result=check(make('windows-'+tag,body),previous=combined_prior,capture_volume=True)
+            return result['captureVolumeIntakeV1']['deckSampleWindowsV1']
+        impl_periods=windows('impl',triple+bad_impl+smaller)['windows']['before']
+        self.assertEqual(impl_periods['deckImplV1'],{'unmarked':1,'invalid':1,'reported':1})
+        self.assertEqual(impl_periods['deckTextV1'],{'reported':3})
+        periods=windows('all',data)['windows']
+        self.assertEqual({k:v['rows'] for k,v in periods.items()},
+                         {'before':2,'tied':1,'after':1,'invalid-or-missing':1})
+        for bucket in periods.values():
+            for key,counts in bucket.items():
+                if key!='rows':
+                    self.assertEqual(sum(counts.values()),bucket['rows'])
+        self.assertEqual(periods['before']['region'],{'prefix':1,'outside-prefix':1})
+        for key in ('deckLaneV1','deckTextV1','deckZeroAxesV1'):
+            self.assertEqual(periods['before'][key],{'unmarked':1,'reported':1})
+            self.assertEqual(periods['after'][key],{'reported':1})
+        self.assertNotIn('windows',windows('bad',triple+b'{'))
+        self.assertEqual(windows('foreign',combined(writerPid=7))['state'],'no-writer-deck-sample')
+        self.assertEqual(windows('invalid',bad_lane)['windows']['before']['deckLaneV1'],{'invalid':1})
         def observation(value,cap=capability,**kw):
             return line(**sample,controllerMotion=dict(sampleObserved=value),hcMatrixCandidate=dict(motionCapability=cap),**kw)
         from ai_log_reader import NEPTUNE_NO_SNAPSHOT_REASONS
@@ -1912,6 +2313,162 @@ class FieldInputTests(unittest.TestCase):
             return line(**sample,controllerMotion=motion,hcMatrixCandidate=dict(motionCapability=
                 dict(capability,controllerSampleObserved=motion['sampleObserved'])))
         seven=b''.join(missing(missingSelectionV1=r) for r in NEPTUNE_NO_SNAPSHOT_REASONS)
+        def selected(tag='processed',tick=180,pid=20,**fields):
+            m=dict(sampleObserved=True,processed=True,sourcePairProven=True,orientationFinite=True,
+                   calibrationOwner='neptune-session',physicalIdentity='neptune-hid',powerGeneration=1,
+                   rawGeneration=2,captureEpoch=3,capturedAt=170,seqV1=0)
+            if tag is not None:
+                m['processorV1']=tag
+            m.update(fields)
+            return line(**sample,controllerMotion=m,t=tick,writerPid=pid)
+        def power_line(body,**patch):
+            return line(**dict(dict(json.loads(body),connected=True,busTick=3),**patch))
+        bus=power_line(selected(busPowerV1=1))
+        rejected=power_line(missing(busPowerV1=2,missingSelectionV1='submission-check-rejected',
+                                    submissionClockV1=[170,50],rejectedReportV1=[1,3,4,5]))
+        power_prior=make('bus-power-prior',bus,name+'.prev')
+        for tag,row,expected in [
+                ('rejected-same',power_line(missing(busPowerV1=1,missingSelectionV1='submission-check-rejected',
+                    submissionClockV1=[170,50],rejectedReportV1=[1,3,4,5])),'rejected-same'),
+                ('future',power_line(missing(busPowerV1=1,missingSelectionV1='submission-check-rejected',
+                    submissionClockV1=[181,50],rejectedReportV1=[1,3,4,5])),'unqualified'),
+                ('mixed-identity',power_line(selected(busPowerV1=1,rejectedReportV1=[1,3,4,5])),'unqualified'),
+                ('bad-power',power_line(selected(busPowerV1=1,powerGeneration=True)),'unqualified'),
+                ('no-processor',power_line(selected(None,busPowerV1=1)),'unqualified'),
+                ('missing-bus',power_line(bus,busTick=True),'unqualified')]:
+            view=windows('bus-'+tag,row)['windows']['before']
+            self.assertEqual(view['busPowerV1'],{'reported':1})
+            self.assertEqual(view['busPowerRelationV1'],{expected:1},tag)
+        for tag,body,expected in [('same',bus,'reported'),('diff',rejected,'reported'),
+                ('legacy',power_line(selected()),'absent'),('zero',power_line(selected(busPowerV1=0)),'unknown'),
+                ('invalid',power_line(selected(busPowerV1=True)),'invalid'),
+                ('off',power_line(bus,connected=False),'conflict'),('mixed',bus+power_line(selected()),'mixed'),
+                ('late',power_line(bus,t=193),'no-eligible-sample'),('partial',bus+b'{','partial'),
+                ('foreign',power_line(bus,writerPid=7),'no-eligible-sample')]:
+            result=check(make('bus-power-'+tag,body),capture_volume=True)
+            field=result['exportComparisonV1']['logEvidenceCoverageV1']['ref']['fields']['busPowerV1']
+            self.assertEqual(field,dict(packageString=False,archiveState=expected),tag)
+        body=(bus+rejected+power_line(selected(busPowerV1=2))+power_line(missing(busPowerV1=1))+
+              power_line(selected(busPowerV1='private'))+power_line(bus,t=192)+power_line(bus,t=193)+
+              power_line(bus,t=False)+power_line(bus,writerPid=7))
+        result=check(make('bus-power-all',body),previous=power_prior,capture_volume=True)['captureVolumeIntakeV1']
+        w=result['deckSampleWindowsV1']['windows']
+        self.assertEqual(w['before']['busPowerV1'],{'reported':4,'invalid':1})
+        self.assertEqual(w['before']['busPowerRelationV1'],{'selected-same':1,'selected-different':1,
+            'rejected-different':1,'no-selection':1,'unavailable':1})
+        for period in ('tied','after','invalid-or-missing'):
+            self.assertEqual(w[period]['busPowerV1'],{'reported':1})
+        groups=result['members'][name]['exportWriterDeckBusPowerV1']
+        self.assertEqual(sum(g['rows'] for g in groups),8)
+        self.assertNotIn('private',json.dumps(groups))
+        self.assertEqual(sum(g['rows'] for g in groups if g['region']=='prefix'),1)
+        for g in groups:
+            ref=g['first']
+            raw=body[ref['byteOffset']:][:ref['byteLength']]
+            self.assertEqual(hashlib.sha256(raw).hexdigest(),ref['rawLineSha256'])
+        def repeats(tag,active,prior):
+            k,doc=availability(compiledMarker=NATIVE_BUILD_PREFIX+'a'*64)
+            manifest='processId=20\nappVersion=0.0.54\n'+disk_metadata('a'*64)+'exportOperation='+json.dumps(OPERATION)+'\n'
+            path=self.make_zip('repeats-'+tag,[(EXPORT_MANIFEST_NAME,manifest),(k,json.dumps(doc)),
+                (name,active),(name+'.prev',prior)])
+            return check(path,capture_volume=True)['captureVolumeIntakeV1']['deckSampleRepeatsV1']
+        first=selected()
+        legacy=json.loads(selected(None))
+        del legacy['controllerMotion']['seqV1']
+        old=json.dumps(legacy).encode()+b'\n'
+        other=selected('reused',181)
+        rotated=repeats('all',first*3+other+old+selected(seqV1=1)+selected(pid=21)+selected(tick=False),
+                        first*2+other+selected(tick=192)+selected(tick=193)+selected('private'))
+        self.assertNotIn('private',json.dumps(rotated))
+        periods=rotated['windows']
+        self.assertEqual(periods['before'],dict(rows=10,lineDigests=5,crossMemberDigests=2,
+            crossMemberExcessRows=3,withinMemberRepeatRows=3,
+            fullKeys=dict(distinct=2,lineDigests=3,withDifferentLines=1),
+            legacyPrefixes=dict(distinct=1,lineDigests=1,withDifferentLines=0)))
+        for period in ('tied','after','invalid-or-missing'):
+            self.assertEqual(periods[period]['rows'],1)
+        self.assertNotIn('fullKeys',periods['invalid-or-missing'])
+        self.assertEqual(repeats('ending',first,first[:-1]+b'\r\n')['windows']['before']['lineDigests'],2)
+        self.assertNotIn('windows',repeats('partial',first+b'{',first))
+        with patch('route_log_field_returns._DeckSampleRepeats.limit',1):
+            self.assertEqual(repeats('exact',first,first)['state'],'reviewed')
+            capped=repeats('limit',first,other)
+            self.assertEqual(capped['state'],'index-limit')
+            self.assertNotIn('windows',capped)
+        guards=windows('submission-guards',b''.join(missing(missingSelectionV1='submission-check-rejected',
+            submissionGuardV1=v) for v in ('raw','lifecycle',['private']))+selected(submissionGuardV1='power'))
+        self.assertEqual(guards['windows']['before']['submissionGuardV1'],
+                         {'raw':1,'lifecycle':1,'invalid':1,'conflict':1})
+        self.assertNotIn('private',json.dumps(guards))
+        checked=windows('report-guard',b''.join(missing(missingSelectionV1='submission-check-rejected',
+            submissionClockV1=[t,50],submissionGuardV1=tag) for t,tag in
+            [(130,'report-revision'),(129,'report-expired'),(130,'report-expired'),(129,'report')]))
+        self.assertEqual(checked['windows']['before']['submissionGuardV1'],
+                         {'report-revision':1,'report-expired':1,'conflict':1,'report':1})
+        def guard_coverage(tag,body):
+            r=check(make('guard-coverage-'+tag,body),capture_volume=True)
+            return r['exportComparisonV1']['logEvidenceCoverageV1']['ref']['fields']['submissionGuardV1']
+        denial=dict(missingSelectionV1='submission-check-rejected')
+        valid=missing(**denial,submissionGuardV1='raw')
+        def guard_row(label,tick,power,raw):
+            return missing(**denial,submissionGuardV1=label,submissionClockV1=[tick,50],
+                           rejectedReportV1=[power,raw,5,4])
+        contradictions=[guard_row(tag,129,1,2) for tag in
+                        ('source-age','power','raw','topology','identity','stopping','lifecycle')]
+        contradictions.extend([guard_row('raw',130,0,1),guard_row('topology',130,1,0)])
+        body=b''.join(contradictions)
+        self.assertEqual(guard_coverage('first-failure',body)['archiveState'],'conflict')
+        ordered=windows('ordered',body+guard_row('power',130,0,0)+guard_row('raw',130,1,0)+
+                        guard_row('family',0,0,0)+guard_row('identity',130,True,1)+
+                        guard_row('power',False,1,1))
+        self.assertEqual(ordered['windows']['before']['submissionGuardV1'],
+                         dict(conflict=9,power=1,raw=1,family=1,invalid=2))
+        self.assertEqual(guard_coverage('ok',valid+selected(tick=193,submissionGuardV1='private')),
+                         dict(packageString=False,archiveState='reported'))
+        self.assertEqual(guard_coverage('none',selected())['archiveState'],'no-eligible-sample')
+        self.assertEqual(guard_coverage('absent',missing(**denial))['archiveState'],'absent')
+        self.assertEqual(guard_coverage('mixed',valid+missing(**denial))['archiveState'],'mixed')
+        self.assertEqual(guard_coverage('bad',selected(submissionGuardV1='power'))['archiveState'],'conflict')
+        timed=windows('clock',seven+missing(missingSelectionV1='submission-check-rejected',
+            submissionClockV1=[129,50])+missing(missingSelectionV1='submission-check-rejected',
+            submissionClockV1=[130,50])+selected(submissionClockV1=[170,50]))
+        self.assertEqual(timed['windows']['before']['submissionClockV1'],
+            {'not-applicable':6,'unreported':1,'over-limit':1,'within-window':1,'conflict':1})
+        rejected=windows('rejected',b''.join(missing(missingSelectionV1='submission-check-rejected',
+            submissionClockV1=[130,50],rejectedReportV1=key) for key in
+            ([1,2,3,0],[1,0,3,1],[1,2,3,False],['private'])))
+        self.assertEqual(rejected['windows']['before']['rejectedReportV1'],
+                         {'keyed':1,'zero-generation':1,'invalid':2})
+        self.assertNotIn('private',json.dumps(rejected))
+        self.assertEqual(rejected['windows']['before']['rejectionConditionsV1'],
+                         {'within-window:nonzero':1,'within-window:raw-zero':1,'within-window:invalid':2})
+        self.assertEqual(timed['windows']['before']['rejectionConditionsV1'],
+                         {'unreported:unreported':1,'within-window:unreported':1,'over-limit:unreported':1})
+        paths=windows('paths',seven+selected()+selected('reused',192)+selected('private',193))
+        self.assertNotIn('private',json.dumps(paths))
+        self.assertEqual(paths['windows']['before']['missingSelectionV1'],
+                         dict(dict.fromkeys(NEPTUNE_NO_SNAPSHOT_REASONS,1),**{'not-applicable':1}))
+        self.assertEqual(paths['windows']['before']['processorV1'],{'processed':1,'not-applicable':7})
+        self.assertEqual(paths['windows']['tied']['processorV1'],{'reused':1})
+        self.assertEqual(paths['windows']['after']['processorV1'],{'invalid':1})
+        for key,body,expected in [
+                ('valid',selected()+selected('reused',192),'reported'),
+                ('legacy',selected(None),'absent'),('mix',selected(None)+selected(),'mixed'),
+                ('invalid',selected('private'),'invalid'),('bool',selected(seqV1=True),'invalid'),
+                ('epoch',selected(captureEpoch=0),'invalid'),('power',selected(powerGeneration=0),'invalid'),
+                ('wrong-source',selected(physicalIdentity='private'),'conflict'),
+                ('rejected-report',selected(rejectedReportV1=[1,2,3,0]),'conflict'),
+                ('rejected-clock',selected(None,submissionClockV1=[100,50]),'conflict'),
+                ('future',selected(capturedAt=181),'invalid'),('malformed',selected()+b'{','partial'),
+                ('foreign',selected(pid=21),'no-eligible-processor-row'),
+                ('late',selected(tick=193),'no-eligible-processor-row'),
+                ('unselected',missing(),'no-eligible-processor-row'),
+                ('contradiction',missing(processorV1='processed'),'conflict')]:
+            comparison=check(make('processor-'+key,body),capture_volume=True)
+            field=comparison['exportComparisonV1']['logEvidenceCoverageV1']['ref']['fields']['processorV1']
+            self.assertEqual(field,dict(packageString=False,archiveState=expected),key)
+            self.assertNotIn('private',json.dumps(comparison['captureVolumeIntakeV1']))
+
         for tag,data,state in [('all',seven,'reported'),('legacy',missing(),'absent'),
                 ('wrong',missing(missingSelectionV1=['private']),'invalid'),
                 ('seq',missing(seqV1=0,missingSelectionV1='motion-unobserved'),'conflict'),
@@ -2428,6 +2985,9 @@ class FieldInputTests(unittest.TestCase):
         self.assertNotIn('neptuneStatusIntakeV1',intake_receipt(now))
         view=intake_receipt(now,previous=prior,neptune_status=True)['neptuneStatusIntakeV1']['frameKeysV1']
         self.assertEqual(view['state'],'reported')
+        inventory=view['readMultiplicityV1']
+        self.assertEqual((inventory['rows'],inventory['distinctReads'],inventory['extraRows']),(6,1,5))
+        self.assertEqual(inventory['byRead'],{'repeated-same-claim':1})
         volume=view['frameVolumeV1']
         self.assertEqual(volume['previousZipSha256'],hashlib.sha256(prior.read_bytes()).hexdigest())
         member=volume['members'][events+'.1']
@@ -2451,6 +3011,290 @@ class FieldInputTests(unittest.TestCase):
         no_lf=make('no-lf',1,100,[(events,old.rstrip())])
         unbound=intake_receipt(now,previous=no_lf,neptune_status=True)['neptuneStatusIntakeV1']['frameKeysV1']
         self.assertEqual(unbound['frameVolumeV1']['members'][events]['matchedPrefixBytes'],0)
+        def suppressed(raw,**edits):
+            item=json.loads(raw)
+            item.update(hostSubmission='publication-suppressed',publicationReason='virtual-target-disabled')
+            item.update(edits)
+            return json.dumps(item).encode()+b'\n'
+        disabled=suppressed(old,hostActive=False)
+        mixed=dict(json.loads(old)['source'],admittedMask=1)
+        block=(disabled+suppressed(tied)+suppressed(later)+suppressed(frame(190,pid=38))+old+
+               suppressed(old,source=mixed)+suppressed(old,source=dict(mixed,admittedMask=False))+
+               suppressed(old,publicationReason='focus-isolation-host-unavailable')+
+               suppressed(old,hostSubmission='submitted')+suppressed(old,publicationReason=None)+
+               suppressed(old,publicationReason=['bad'])+suppressed(old,hostSubmission='private',publicationReason=None))
+        archive=make('publication',4,200,[(frames,block),(events,suppressed(edge)+suppressed(fail))])
+        pub=intake_receipt(archive,neptune_status=True)['neptuneStatusIntakeV1']['frameKeysV1']['publicationV1']
+        family=pub['members'][frames]
+        self.assertEqual(family['counts'],{'disabled-host-inactive':1,'disabled-host-active':1,
+            'unreported':1,'conflict':1,'suppressed-unspecified':1,'invalid':1,'other':1,
+            'unqualified-mask':2,'suppressed-other':1})
+        self.assertEqual(family['firstByState']['disabled-host-inactive']['rawLineSha256'],hashlib.sha256(disabled).hexdigest())
+        self.assertEqual(pub['members'][events]['counts'],{'disabled-host-active':1,'explicit-failure':1})
+        self.assertNotIn('private',json.dumps(pub))
+        self.assertNotIn(frames+'.1',view['publicationV1']['members'])
+        def ack(marker=2,outcome='frame-accepted',**extras):
+            receipt=dict(tupleCapturedBeforeRequest=True,hostAckAccepted=True,steamConsumptionProven=False,
+                epoch=1,runId='private-session',hostInstanceId='private-instance',commandSequence=7,
+                receiptCompletedTick=79)
+            receipt.update(extras)
+            payload=dict(frameProof=dict(sampleSequence=3,hostReceipt=receipt))
+            if marker is not None:payload['frameCopiesV1']=marker
+            return suppressed(old,hostSubmission=outcome,publicationReason=None,**payload)
+        compact=ack()
+        data=(compact+ack(None,sampleSequence=3)+ack(None,sampleSequence=4)+ack(None)+
+              ack(steamConsumptionProven=True)+ack(hostAckAccepted=1)+ack(commandSequence=0)+
+              ack(runId=' ')+ack(tupleCapturedBeforeRequest=False)+ack(receiptCompletedTick=True)+
+              ack(hostInstanceId=[])+ack(2,receiptCompletedTick=80)+ack(3)+
+              ack(sampleSequence=3)+ack(receiptCompletedTick=81)+ack(epoch=True)+ack(hostAckAccepted=False)+
+              ack(outcome='frame-skipped-context-retired')+ack(outcome='not-admitted-or-failed',hostAckAccepted=False)+
+              suppressed(old,hostSubmission='frame-accepted',publicationReason=None)+disabled)
+        captured=make('ack',5,200,[(events,data)])
+        proof=intake_receipt(captured,neptune_status=True)['neptuneStatusIntakeV1']['frameKeysV1']['hostReceiptV1']
+        self.assertEqual(proof['members'][events]['counts'],{'accepted-copy':2,'accepted-inline':1,
+            'sample-conflict':1,'incomplete':1,'invalid-copy':2,'clock-conflict':1,'invalid':8,
+            'outcome-conflict':2,'reported-not-accepted':1,'accepted-no-receipt':1,'no-receipt':1})
+        self.assertNotIn('private',json.dumps(proof))
+        self.assertEqual(proof['members'][events]['firstByState']['accepted-copy']['rawLineSha256'],
+                         hashlib.sha256(compact).hexdigest())
+        def motion(label,neutral,**edits):
+            item=json.loads(compact)
+            item['frameProof']['motionPairProofId']=label
+            item.update(semanticNeutral=neutral,**edits)
+            return json.dumps(item).encode()+b'\n'
+        zero='pair-unproven-safe-zero'
+        deck='hc-controller-neptune-hid-v1'
+        nonneutral=motion(zero,False)
+        payload=(nonneutral+motion(zero,True)+motion(deck,False)+motion('private-label',0)+
+                 motion([],True)+compact+motion(deck,True,hostActive=False)+motion(deck,True,observedTick=201))
+        case=make('motion-proof',6,200,[(events,payload)])
+        report=intake_receipt(case,neptune_status=True)['neptuneStatusIntakeV1']['frameKeysV1']['hostReceiptV1']
+        section=report['members'][events]
+        self.assertEqual(section['counts'],{'accepted-copy':6,'inactive-host-conflict':1})
+        matrix=section['acceptedMotionV1']
+        self.assertEqual(matrix['counts'],{zero:{'neutral':1,'nonneutral':1},deck:{'nonneutral':1},
+            'other':{'invalid':1},'invalid':{'neutral':1},'unreported':{'unreported':1}})
+        self.assertEqual(matrix['first'][zero]['nonneutral']['rawLineSha256'],hashlib.sha256(nonneutral).hexdigest())
+        self.assertNotIn('private',json.dumps(report))
+        host='input-host-signal.log'
+        native=ack(persona='elite',profileIdentity='xbox-elite-v2')
+        def signal(**edits):
+            req=dict(runId='private-session',hostInstanceId='private-instance',epoch=1,commandSequence=7,
+                commandSequenceSource='actual-command-envelope',command='SUBMIT_FRAME',persona='elite',
+                profileIdentity='xbox-elite-v2',sampleSequence=3,powerGeneration=1,bindingTextTruncated=False)
+            row=dict(schema=1,kind='host-virtual-signal',joinEligible=True,reason='live-frame',outcome='returned',
+                selection='wire-bucket-first-live',wireTickKnown=True,wireMonotonicTick=50,wireSampleSequence=3,
+                sampleBucket=0,tick=60,completedTick=70,request=req,canonical=dict(monotonicTick=50,sampleSequence=3))
+            row.update(edits)
+            return json.dumps(row).encode()+b'\n'
+        def overlap(raw,extra=(),body=native):
+            case=make('overlap',7,200,[(events,body),(host,raw),*extra])
+            item=intake_receipt(case,neptune_status=True)['neptuneStatusIntakeV1']['frameKeysV1']['hostReceiptV1']
+            return item['signalOverlapV1']
+        live=signal()
+        projected=overlap(live)
+        self.assertEqual(projected['counts'],{'returned-projection':1})
+        self.assertNotIn('private',json.dumps(projected))
+        pair=projected['first']['returned-projection']
+        for role,raw in (('native',native),('host',live)):
+            self.assertEqual(pair[role]['rawLineSha256'],hashlib.sha256(raw).hexdigest())
+        self.assertEqual(overlap(live,[(host+'.1',live)])['counts'],{'multiple-host':1})
+        self.assertEqual(overlap(live,body=native*2)['counts'],{'multiple-native':1})
+        self.assertEqual(overlap(signal(completedTick=80))['counts'],{'clock-conflict':1})
+        self.assertEqual(overlap(signal(wireSampleSequence=True))['counts'],{'invalid-host':1})
+        self.assertEqual(overlap(signal(request={}))['counts'],{'no-candidate':1})
+        self.assertEqual(overlap(live+b'bad')['state'],'partial')
+        self.assertEqual(overlap(live+b'bad')['counts'],{})
+        detail='native-detail.log'
+        def wire(**edits):
+            request=dict(json.loads(native)['frameProof']['hostReceipt'],sampleSequence=3,receiptCapturedSampleSequence=3)
+            src=dict(inputSource='neptune-hid',live=True,snapshotKnown=True,readContextStable=True,
+                     readCompletedTick=40,powerGeneration=1)
+            item=dict(event='input-native-signal-window',formatVersion=1,pid=37,writerProcessCreation100ns='134409080606891189',
+                diagnosticOnly=True,observedTick=80,request=request,source=src,wireMonotonicTick=50,wireSampleSequence=3,
+                protocolPowerGeneration=1,powerGeneration=1,sampleBucket=0,wireClockKnown=True,submitAttempted=True,
+                hostAckAccepted=True,semanticNeutral=False)
+            item.update(edits)
+            return json.dumps(item).encode()+b'\n'
+        def cross(body,raw=live,extra=()):
+            case=make('wire',8,200,[(detail,body),(host,raw),*extra])
+            return intake_receipt(case,neptune_status=True)['neptuneStatusIntakeV1']['frameKeysV1']['wireSignalsV1']
+        exact=wire()
+        hit=cross(exact+wire(observedTick=201)+wire(writerProcessCreation100ns='123'))
+        self.assertEqual(hit['counts'],{'returned-wire-key':1})
+        self.assertEqual(hit['excluded'],{'after-export':1,'other-writer':1})
+        self.assertNotIn('private',json.dumps(hit))
+        for role,raw in [('native',exact),('host',live)]:
+            self.assertEqual(hit['first']['returned-wire-key'][role]['rawLineSha256'],hashlib.sha256(raw).hexdigest())
+        self.assertEqual(cross(wire(wireMonotonicTick=51))['counts'],{'wire-conflict':1})
+        self.assertEqual(cross(wire(observedTick=200))['counts'],{'returned-wire-key':1})
+        self.assertEqual(cross(exact,extra=[(detail+'.1',exact)])['counts'],{'multiple-native':1})
+        self.assertEqual(cross(exact,raw=live*2)['counts'],{'multiple-host':1})
+        self.assertEqual(cross(wire(hostAckAccepted=False))['excluded'],{'unqualified':1})
+        self.assertEqual(cross(exact+b'bad')['state'],'partial')
+        src=json.loads(exact)['source']
+        for patch in (dict(live=False),dict(readContextStable=False),dict(readCompletedTick=51),dict(powerGeneration=True)):
+            self.assertEqual(cross(wire(source=dict(src,**patch)))['excluded'],{'unqualified':1})
+        from controller_signal_reverse_audit import CONTROL_MAP
+        left={}
+        right=dict(json.loads(live)['canonical'],hasRawDomain=True)
+        for field,target,kind in CONTROL_MAP:
+            node=left
+            *path,key=field.split('.')
+            for part in path:
+                node=node.setdefault(part,{})
+            node[key]=right[target]=False if kind=='bool' else 0
+        def controls(**updates):
+            return cross(wire(nativeFinalFrame=left),signal(canonical=dict(right,**updates)))['mappedControlsV1']
+        self.assertEqual(controls()['counts'],{'MATCH':1})
+        self.assertEqual(controls(hasRawDomain=False)['unknownFields'],{'hasRawDomain':1})
+        mismatch=controls(buttons=2,imuAdmitted=0)
+        self.assertEqual(mismatch['counts'],{'DIFFERENT':1})
+        self.assertEqual(mismatch['differentFields'],{'buttons':1})
+        self.assertEqual(mismatch['unknownFields'],{'imu.admitted':1})
+        self.assertEqual(controls(rawThumbLX=32768)['counts'],{'UNKNOWN':1})
+        self.assertNotIn('mappedControlsV1',cross(exact,raw=live*2))
+        axes=dict(X=.625,Y=.75,Rx=0,Ry=1,Z=.125,Rz=.25)
+        frame=dict(right,lx=.25,ly=-.5,rx=-1,ry=-1,ltRaw=.125,rtRaw=.25,lt=.8,rt=.9)
+        typed=dict(kind='SubmitState-argument',state=dict(Axes=axes),
+                   encodingScope='HMGamepadState-actual-parameters;encoded-report-unavailable')
+        def sdk(args,canonical=frame,**extra):
+            case=cross(exact,signal(sdkArguments=args,canonical=canonical,**extra))
+            return case['sdkArgumentsV1']
+        self.assertEqual(sdk(typed)['counts'],{'elite-axes-match':1})
+        # Rounding the canonical stick to float before adding one matters near -1.
+        near=dict(typed,state=dict(Axes=dict(axes,X=2**-25)))
+        self.assertEqual(sdk(near,dict(frame,lx=-.99999994))['counts'],{'elite-axes-match':1})
+        self.assertEqual(sdk(typed,dict(frame,lx=1.01))['unknownAxes'],{'X':1})
+        self.assertEqual(sdk(dict(typed,state=dict(Axes=[])))['counts'],{'elite-axes-unknown':1})
+        self.assertNotIn('private',json.dumps(sdk(dict(typed,state=dict(Axes=dict(axes,Z='private'))))))
+        flips=sdk(dict(typed,state=dict(Axes=dict(axes,Y=.25,Z=.8,Rz=True))))
+        self.assertEqual(flips['counts'],{'elite-axes-different':1})
+        self.assertEqual(flips['differentAxes'],{'Y':1,'Z':1})
+        self.assertEqual(flips['unknownAxes'],{'Rz':1})
+        self.assertEqual(sdk(typed,dict(frame,lx=True))['counts'],{'elite-axes-unknown':1})
+        def omitted(**edits):
+            row=json.loads(live)
+            for field in ('canonical','selection','reason','completedTick'):
+                del row[field]
+            row.update(sampleOmitted='line-byte-budget',ordinal=1,window={},
+                       parameterWindow=dict(loss=dict(samplesOmittedForLineBudget=1)),
+                       evidenceScope='SDK-call-only;not-driver/game-delivery')
+            row.update(edits)
+            return json.dumps(row).encode()+b'\n'
+        dropped=omitted()
+        lost=cross(exact,dropped)
+        self.assertEqual(lost['counts'],{'host-budget-omission':1})
+        self.assertEqual(lost['hostOmissionsV1']['counts'],{'live-frame':1})
+        self.assertEqual(lost['hostOmissionScanV1'],'reviewed')
+        self.assertEqual(cross(wire(hostAckAccepted=False),dropped)['hostOmissionScanV1'],'not-needed')
+        self.assertEqual(cross(exact,dropped+b'bad')['hostOmissionScanV1'],'partial')
+        self.assertNotIn('hostOmissionsV1',cross(exact,dropped+b'bad'))
+        self.assertEqual(cross(exact,omitted(window={'x':'x'*8192}))['counts'],{'invalid-host':1})
+        self.assertEqual(cross(exact,omitted(request=dict(json.loads(live)['request'],powerGeneration=2)))['counts'],
+                         {'projection-conflict':1})
+        ctx=wire(request=dict(json.loads(exact)['request'],requestId='A'))
+        self.assertEqual(cross(ctx,omitted(request=dict(json.loads(live)['request'],requestId='B')))['counts'],
+                         {'context-conflict':1})
+        self.assertEqual(lost['hostOmissionsV1']['first']['live-frame']['rawLineSha256'],hashlib.sha256(dropped).hexdigest())
+        self.assertNotIn('sdkArgumentsV1',lost)
+        self.assertNotIn('mappedControlsV1',lost)
+        self.assertEqual(overlap(dropped)['counts'],{'host-budget-omission':1})
+        self.assertEqual(cross(exact,dropped+live)['counts'],{'multiple-host':1})
+        self.assertEqual(cross(exact,omitted(wireMonotonicTick=51))['counts'],{'wire-conflict':1})
+        self.assertEqual(cross(exact,omitted(tick=81))['counts'],{'clock-conflict':1})
+        other=dict(json.loads(live)['request'],command='SUBMIT_NEUTRAL',commandSequence=9)
+        internal=omitted(joinEligible=False,request=other,wireTickKnown=False,
+                         wireMonotonicTick=None,wireSampleSequence=None,sampleBucket=None)
+        mixed=cross(exact,live+internal)
+        self.assertEqual(mixed['counts'],{'returned-wire-key':1})
+        self.assertEqual(mixed['hostOmissionsV1']['counts'],{'non-joinable':1})
+        for bad in (omitted(wireSampleSequence=True),omitted(sampleBucket=1),omitted(ordinal=True),omitted(parameterWindow={}),
+                    omitted(sdkArguments={}),omitted(reason='live-frame'),omitted(sampleOmitted='other'),
+                    signal(sdkArguments=typed,sampleOmitted='budget')):
+            rejected=cross(exact,bad)
+            self.assertEqual(rejected['counts'],{'invalid-host':1})
+            self.assertNotIn('sdkArgumentsV1',rejected)
+        self.assertEqual(sdk(dict(typed,encodingScope='other'))['counts'],{'unverified':1})
+        binary=dict(kind='SubmitRawReport-argument',encodingScope='actual-SDK-byte-array-argument',length=2,
+                    hex='00ff',hexBytes=2,hexTruncated=False,sha256=hashlib.sha256(bytes([0,255])).hexdigest())
+        self.assertEqual(sdk(binary)['counts'],{'raw-hash-verified':1})
+        self.assertEqual(sdk(dict(binary,hex='00fe'))['counts'],{'raw-hash-conflict':1})
+        self.assertEqual(sdk(dict(binary,length=3,hexTruncated=True))['counts'],{'raw-prefix-only':1})
+        self.assertEqual(sdk(dict(binary,hexTruncated=0))['counts'],{'unverified':1})
+        edge=dict(persona='dualsense-edge',profileIdentity='dualsense-edge')
+        def edge_sdk(data,values,**edits):
+            req=dict(json.loads(exact)['request'],**edge)
+            candidate=wire(request=req)
+            hostreq=dict(json.loads(live)['request'],**edge)
+            args=dict(binary,length=len(data),hexBytes=len(data),hex=data.hex(),sha256=hashlib.sha256(data).hexdigest())
+            args.update(edits)
+            return cross(candidate,signal(request=hostreq,sdkArguments=args,canonical=values))['sdkArgumentsV1']
+        data=bytearray(63)
+        data[:6]=bytes([159,191,0,255,32,64])
+        data[7:10]=bytes([0x21,0x0c,0xc5])
+        data[15:21]=bytes([0xff,0x7f,0,0x80,2,0])
+        data[21:23]=bytes([0,0xe0])
+        values=dict(frame,buttons=0x1009,screenButtons=3,backButtons=3,imuAdmitted=True,
+                    gyroX=2049,gyroY=-2049,gyroZ=.15625,accelX=-1,accelY=0,accelZ=0)
+        self.assertEqual(edge_sdk(data,values)['edgeReportV1']['counts'],{'MATCH':1})
+        data[9]|=2
+        self.assertEqual(edge_sdk(data,values)['edgeReportV1']['counts'],{'MATCH':1})
+        data[1]^=1
+        changed=edge_sdk(data,dict(values,gyroX=True,buttons=0x1001))
+        self.assertEqual(changed['counts'],{'raw-hash-verified':1})
+        self.assertEqual(changed['edgeReportV1']['differentFields'],{'ly':1,'hatFace':1})
+        self.assertEqual(changed['edgeReportV1']['unknownFields'],{'gyroX':1})
+        self.assertNotIn('edgeReportV1',edge_sdk(data,values,sha256='0'*64))
+        self.assertEqual(edge_sdk(data[:-1],values)['edgeReportV1']['counts'],{'size-conflict':1})
+        self.assertEqual(edge_sdk(data,dict(values,imuAdmitted=False))['edgeReportV1']['differentFields'],
+                         {'ly':1,'gyroX':1,'gyroY':1,'gyroZ':1,'accelX':1})
+        self.assertNotIn('edgeReportV1',sdk(binary))
+        inactive=dict(Active=False,Click=False,X=0,Y=0,Pressure=0)
+        low=dict(Active=True,Click=True,X=-32768,Y=32767,Pressure=1)
+        high=dict(Active=True,Click=False,X=32767,Y=-32768,Pressure=32767)
+        contacts=dict(values,screenPadsPresent=True,screenPadLeft=low,screenPadRight=high)
+        def touch(blob,pads):
+            return edge_sdk(blob,pads)['edgeTouchV1']['counts']
+        data[32:40]=bytes.fromhex('01000000027f7743')
+        self.assertEqual(touch(data,contacts),{'contacts-match':1})
+        data[9]&=0xfd
+        self.assertEqual(touch(data,contacts),{'click-different':1})
+        data[33]=1
+        self.assertEqual(touch(data,contacts),{'contacts-and-click-different':1})
+        data[9]|=2
+        self.assertEqual(touch(data,contacts),{'contacts-different':1})
+        data[32:40]=bytes.fromhex('8100000082000000')
+        no_pads=dict(values,screenPadsPresent=False,screenPadLeft=inactive,screenPadRight=inactive)
+        self.assertEqual(touch(data,no_pads),{'default-contacts-click-set':1})
+        data[9]&=0xfd
+        self.assertEqual(touch(data,no_pads),{'default-contacts-click-clear':1})
+        self.assertEqual(touch(data,dict(no_pads,screenPadsPresent=True)),{'contacts-match':1})
+        for bad in (dict(low,X=False),dict(low,Pressure=32768),dict(inactive,Click=True),None):
+            self.assertEqual(touch(data,dict(contacts,screenPadLeft=bad)),{'unqualified':1})
+        self.assertEqual(touch(data,dict(no_pads,screenPadLeft=low)),{'unqualified':1})
+        self.assertEqual(touch(data,values),{'unqualified':1})
+        self.assertNotIn('edgeTouchV1',edge_sdk(data[:-1],contacts))
+        self.assertNotIn('edgeTouchV1',edge_sdk(data,contacts,sha256='0'*64))
+        self.assertNotIn('sdkArgumentsV1',cross(exact,raw=live*2))
+        self.assertEqual(cross(exact,raw=live+b'bad')['counts'],{})
+        self.assertEqual(cross(exact,raw=signal(completedTick=81))['counts'],{'clock-conflict':1})
+        self.assertEqual(cross(exact,raw=signal(request=dict(json.loads(live)['request'],powerGeneration=2)))['counts'],
+                         {'projection-conflict':1})
+        req=json.loads(live)['request']
+        for edits in (dict(powerGeneration=2),dict(profileIdentity='other'),dict(persona='other')):
+            self.assertEqual(overlap(signal(request=dict(req,**edits)))['counts'],{'projection-conflict':1})
+        for edits in (dict(epoch=2),dict(runId='other'),dict(hostInstanceId='other'),dict(commandSequence=8)):
+            self.assertEqual(overlap(signal(request=dict(req,**edits)))['counts'],{'no-candidate':1})
+        for edits in (dict(bindingTextTruncated=True),dict(commandSequenceSource='estimated'),
+                      dict(command='SUBMIT_NEUTRAL'),dict(sampleSequence=False)):
+            self.assertEqual(overlap(signal(request=dict(req,**edits)))['counts'],{'invalid-host':1})
+        self.assertEqual(overlap(signal(outcome='threw'))['counts'],{'return-unconfirmed':1})
+        self.assertEqual(overlap(signal(tick=49))['counts'],{'clock-conflict':1})
+        self.assertEqual(overlap(signal(completedTick=79))['counts'],{'returned-projection':1})
+        self.assertEqual(overlap(live,[(host.upper(),live)])['state'],'partial')
+        self.assertEqual(overlap(live,body=compact)['state'],'no-qualified-commands')
+        self.assertEqual(overlap(live+b'{}\n',[(host+'.prev',b'[]\n')])['state'],'partial')
 
     def test_router_neptune_fields_require_same_build_and_writer(self):
         from route_log_field_returns import intake_against_exports,_LOG_EVIDENCE_LITERALS
@@ -2486,9 +3330,158 @@ class FieldInputTests(unittest.TestCase):
         r=check('bound',foreign+good)
         self.assertEqual(coverage(r)['neptuneProcessorPathV1'],dict(packageString=False,archiveState='reported'))
         self.assertEqual(coverage(r)['gyroHostBindingV1']['archiveState'],'reported')
+        self.assertEqual(coverage(r)['priorDetailDecisionV1']['archiveState'],'no-eligible-status')
+        def exit_line(**edits):
+            return line(**dict(dict(sourceFamily='',neptuneSampleCurrent=False,neptuneReceiptV1=None,
+                neptuneSelectionV1='other-route',neptunePairGateV1='other-route',neptuneProcessorPathV1='other-route',
+                gyroStatusAdmissionV1=2,priorDeckExitV1=True,priorDetailDecisionV1=[1,'window-closed']),**edits))
+        for tag,data,state in [('none',good,'no-eligible-status'),('ok',good+exit_line(),'reported'),
+                ('bad',exit_line(priorDeckExitV1=1),'invalid'),('wrong',exit_line(sourceFamily='neptune-hid'),'conflict'),
+                ('ordinal',exit_line(priorDetailDecisionV1=[2,'build']),'conflict'),
+                ('late',good+exit_line(sampleTickMs=193),'no-eligible-status'),
+                ('foreign',good+exit_line(writerPid=21),'no-eligible-status'),
+                ('partial',good+exit_line()+b'{','partial')]:
+            view=coverage(check('exit-marker-'+tag,data))
+            self.assertEqual(view['priorDeckExitV1'],dict(packageString=True,archiveState=state),tag)
+            if tag=='ok':
+                self.assertEqual(view['priorDetailDecisionV1']['archiveState'],'reported')
+        def quiet_line(**edits):
+            return line(**dict(dict(gyroStatusAdmissionV1=2,priorDetailDecisionV1=[1,'window-closed'],
+                                    priorDeckFrameQuietV1=1),**edits))
+        for tag,data,state in [
+                ('first',good,'no-eligible-status'),('legacy',line(gyroStatusAdmissionV1=2),'absent'),
+                ('regular',quiet_line(),'reported'),('exit',exit_line(priorDeckFrameQuietV1=1),'reported'),
+                ('bad-exit',exit_line(priorDeckExitV1=False,priorDeckFrameQuietV1=1),'conflict'),
+                ('missing-decision',line(gyroStatusAdmissionV1=2,priorDeckFrameQuietV1=1),'conflict'),
+                ('bad-type',quiet_line(priorDeckFrameQuietV1=True),'invalid'),
+                ('orphan',quiet_line(priorDeckFrameQuietV1=2),'conflict'),
+                ('route',quiet_line(neptunePairGateV1='admitted'),'conflict'),
+                ('mixed',quiet_line()+exit_line(priorDeckFrameQuietV1=False),'mixed'),
+                ('foreign',good+quiet_line(writerPid=21),'no-eligible-status'),
+                ('late',good+quiet_line(sampleTickMs=193),'no-eligible-status'),
+                ('partial',quiet_line()+b'{','partial')]:
+            result=coverage(check('frame-quiet-'+tag,data))
+            self.assertEqual(result['priorDeckFrameQuietV1'],dict(packageString=True,archiveState=state),tag)
+        for tag,decision,extra,expected in [
+                ('old','build',{},'absent'),('off','gate-off',{},'no-eligible-status'),
+                ('bad','gate-off',dict(priorDetailProgressV1=[1,True,'accepted']),'conflict'),
+                ('good','build',dict(priorDetailProgressV1=[1,False,'unobserved']),'reported')]:
+            body=line(gyroStatusAdmissionV1=2,priorDetailDecisionV1=[1,decision],**extra)
+            self.assertEqual(coverage(check('progress-'+tag,body))['priorDetailProgressV1'],
+                             dict(packageString=True,archiveState=expected))
+        for tag,payload,state in [('old',{},'absent'),('good',dict(priorDetailDecisionV1=[1,'build']),'reported'),
+                ('bad',dict(priorDetailDecisionV1=[2,'build']),'invalid')]:
+            fields_view=coverage(check('prior-coverage-'+tag,line(gyroStatusAdmissionV1=2,**payload)))
+            self.assertEqual(fields_view['priorDetailDecisionV1'],dict(packageString=True,archiveState=state))
         self.assertEqual(coverage(r)['outputNeutralPlanV1']['archiveState'],'absent')
         self.assertEqual(coverage(r)['busTicksV1']['archiveState'],'no-eligible-status')
         self.assertEqual(coverage(r)['neptuneReadOmissionV1']['archiveState'],'missing-carrier')
+        receipt=dict(sequence=0,revision=1,powerGeneration=1,rawGeneration=1,capturedTickMs=170,ageMs=10)
+        def selected_frame(**extra):
+            return line(neptuneSampleCurrent=True,neptuneSelectionV1='current',neptuneReceiptV1=dict(receipt,**extra))
+        marked_frame=selected_frame(detailFrameV1=[171,2**53+1,True,None])
+        for tag,data,state in [('good',marked_frame,'reported'),('old',selected_frame(),'absent'),
+                ('mix',marked_frame+selected_frame(),'mixed'),('other',good,'no-eligible-status'),
+                ('bad',selected_frame(detailFrameV1=[171,False,True,None]),'invalid'),
+                ('wrong',selected_frame(detailFrameV1=[171,1,True,49]),'conflict')]:
+            self.assertEqual(coverage(check('frame-coverage-'+tag,data))['detailFrameV1'],
+                             dict(packageString=True,archiveState=state),tag)
+        self.assertEqual(coverage(r)['neptuneZeroTailV1']['archiveState'],'absent')
+        self.assertEqual(coverage(r)['neptuneZeroBatchV1']['archiveState'],'no-eligible-status')
+        self.assertEqual(coverage(r)['neptuneSubmissionGuardV1']['archiveState'],'no-eligible-status')
+        def conditional(**kw):
+            return line(**dict(dict(neptunePairGateV1='no-snapshot',neptuneProcessorPathV1='no-snapshot',
+                neptuneReceiptV1=None,neptuneNoSampleReadV1=[1,2,3],neptuneMissingBusV1=[170,5]),**kw))
+        flag='neptuneDetailWindowV1'
+        elapsed='neptuneDetailElapsedMsV1'
+        def timing(ms=50,opened=True,**extra):
+            return conditional(**{flag:opened,elapsed:ms},**extra)
+        for tag,body,expected in [
+                ('null',timing(None),('reported','reported')),
+                ('tied',timing(sampleTickMs=192)+timing('private',writerPid=21)+timing(1,sampleTickMs=193),
+                    ('reported','reported')),
+                ('legacy',conditional(),('absent','absent')),
+                ('flag',conditional(neptuneDetailWindowV1=False),('reported','absent')),
+                ('orphan',conditional(neptuneDetailElapsedMsV1=50),('absent','conflict')),
+                ('reverse',timing(49),('conflict','conflict')),
+                ('bad-key',timing(neptuneMissingBusV1=[True,2]),('invalid','invalid')),
+                ('future',timing(neptuneMissingBusV1=[181,2]),('conflict','conflict')),
+                ('invalid',timing(True),('invalid','invalid')),
+                ('mixed',timing()+conditional(),('mixed','mixed')),
+                ('partial',timing()+b'{',('partial','partial'))]:
+            result=check('timing-'+tag,body)
+            pair=coverage(result)
+            self.assertEqual(tuple(pair[k]['archiveState'] for k in (flag,elapsed)),expected,tag)
+            self.assertTrue(all(pair[k]['packageString'] for k in (flag,elapsed)))
+        timed=check('timing-refs',timing(49)+timing(50))
+        evidence=timed['neptuneStatusIntakeV1']['members'][name]['exportWriterFieldsV1']
+        for k in (elapsed,flag):
+            self.assertEqual(evidence[k]['firstByState']['conflict']['rawLineSha256'],hashlib.sha256(timing(49)).hexdigest())
+        power='neptuneBusPowerV1'
+        tagged=conditional(neptuneBusPowerV1=2**53+1,sampleTickMs=192)
+        current=json.loads(selected_frame())
+        def normal(**extra):
+            return line(**dict(current,**extra))
+        windows=line(sourceFamily='windows',neptuneSelectionV1='not-applicable',neptunePairGateV1='other-route',gyroBusPowerV1=9)
+        dual=conditional(neptuneBusPowerV1=2,gyroBusPowerV1=2)
+        for tag,data,state in [('normal',normal(gyroBusPowerV1=2**53+1),'reported'),
+                ('other',windows,'reported'),('both',windows+selected_frame(),'mixed'),
+                ('ambiguous',line(sourceFamily=None,gyroBusPowerV1=3),'unqualified'),
+                ('foreign',normal(gyroBusPowerV1=3,writerPid=21),'no-eligible-status'),
+                ('wrong-gate',normal(gyroBusPowerV1=3,neptunePairGateV1='other-route'),'conflict'),
+                ('old',selected_frame(),'absent'),('no-snapshot',tagged,'no-eligible-status'),
+                ('wrong-route',conditional(gyroBusPowerV1=7),'conflict'),('dual',dual,'conflict'),
+                ('zero',normal(gyroBusPowerV1=0),'unknown'),('bool',normal(gyroBusPowerV1=True),'invalid'),
+                ('after',normal(gyroBusPowerV1=3,sampleTickMs=193),'no-eligible-status'),
+                ('partial',windows+b'{','partial')]:
+            fields_view=coverage(check('gyro-power-'+tag,data))
+            self.assertEqual(fields_view['gyroBusPowerV1'],dict(packageString=True,archiveState=state),tag)
+            if tag=='dual':
+                self.assertEqual(fields_view[power]['archiveState'],'conflict')
+        ignored_power=conditional(writerPid=21,neptuneBusPowerV1='private')+conditional(sampleTickMs=193,neptuneBusPowerV1=True)
+        for tag,body,expected in [('valid',tagged+ignored_power,'reported'),('legacy',conditional(),'absent'),
+                ('ignored',ignored_power,'no-eligible-status'),('zero',conditional(neptuneBusPowerV1=0),'unknown'),
+                ('invalid',conditional(neptuneBusPowerV1=True),'invalid'),
+                ('time',conditional(neptuneBusPowerV1=1,neptuneMissingBusV1=[181,1]),'conflict'),
+                ('no-key',line(neptuneBusPowerV1=1,neptunePairGateV1='no-snapshot',neptuneProcessorPathV1='no-snapshot'),'invalid'),
+                ('mixed',conditional()+tagged,'mixed'),('partial',tagged+b'{','partial')]:
+            result=check('periodic-bus-'+tag,body)
+            self.assertEqual(coverage(result)[power],dict(archiveState=expected,packageString=True),tag)
+        groups=check('bus-read',tagged)['neptuneStatusIntakeV1']['members'][name]['exportWriterGroups']
+        hit=groups[0][power]['different']
+        self.assertEqual(hit['first']['rawLineSha256'],hashlib.sha256(tagged).hexdigest())
+        tail=dict(neptuneZeroTailV1=[1,2,0,160])
+        zero=conditional(**tail,neptuneZeroBatchV1='single')
+        clock='neptuneZeroClockV1'
+        stamped=conditional(**tail,neptuneZeroClockV1=1)
+        for tag,data,state in [('equal',stamped,'reported'),('legacy',zero,'absent'),
+                ('missing-tail',conditional(neptuneZeroClockV1=1),'conflict'),
+                ('bad',conditional(**tail,neptuneZeroClockV1=True),'invalid'),
+                ('noncanonical',conditional(**tail,neptuneZeroClockV1=[160,160]),'invalid'),
+                ('disagree',conditional(**tail,neptuneZeroClockV1=[158,159]),'conflict'),
+                ('mixed',stamped+zero,'mixed'),('cut',stamped+b'{','partial'),
+                ('foreign',conditional(**tail,writerPid=21,neptuneZeroClockV1=1),'no-writer-status'),
+                ('late',zero+conditional(**tail,sampleTickMs=193,neptuneZeroClockV1=True),'absent')]:
+            self.assertEqual(coverage(check('zero-stamps-'+tag,data))[clock],
+                             dict(packageString=True,archiveState=state),tag)
+        deny=dict(neptuneSelectionV1='submission-check-rejected')
+        rejected=conditional(**deny,neptuneSubmissionGuardV1='report-expired',sampleTickMs=192)
+        ignored=conditional(writerPid=21,neptuneZeroBatchV1='private')+conditional(sampleTickMs=193,
+            neptuneSubmissionGuardV1='private')
+        current=coverage(check('deck-conditional',zero+ignored+rejected))
+        for key in ('neptuneZeroTailV1','neptuneZeroBatchV1','neptuneSubmissionGuardV1'):
+            self.assertEqual(current[key],dict(archiveState='reported',packageString=True))
+        self.assertEqual(current['submissionGuardV1']['archiveState'],'row-not-inspected')
+        missing=coverage(check('deck-omitted',conditional(**tail)+conditional(**deny)))
+        self.assertEqual(missing['neptuneZeroBatchV1']['archiveState'],'absent')
+        self.assertEqual(missing['neptuneSubmissionGuardV1']['archiveState'],'absent')
+        mixed=coverage(check('deck-rotation',zero,events=conditional(**tail)))
+        self.assertEqual(mixed['neptuneZeroBatchV1']['archiveState'],'mixed')
+        invalid=coverage(check('deck-conflict',conditional(neptuneZeroBatchV1='single',
+            neptuneZeroTailV1=[1,2,0,190],neptuneSubmissionGuardV1='raw')))
+        for key in ('neptuneZeroTailV1','neptuneZeroBatchV1','neptuneSubmissionGuardV1'):
+            self.assertEqual(invalid[key]['archiveState'],'conflict')
+        self.assertEqual(coverage(check('deck-partial',zero+b'{'))['neptuneZeroTailV1']['archiveState'],'partial')
         frame_name='virtual-gamepad-frames.log'
         def frame(reason=None,source_patch=None,**extra):
             source=dict(live=True,inputSource='neptune-hid',readContextStable=True,snapshotKnown=True,
@@ -2514,6 +3507,80 @@ class FieldInputTests(unittest.TestCase):
             return line(**dict(dict(neptuneNoSampleReadV1=[1,1,2],neptunePairGateV1='no-snapshot',
                 neptuneProcessorPathV1='no-snapshot'),**extra))
         unselected=rejected()
+        def frame_tail(value):
+            return frame('motion-unobserved',dict(neptuneUnobservedTailV1=value))
+        claimed=conditional(neptuneNoSampleReadV1=[1,1,2],**tail)
+        exact=frame_tail([1,2,0,160])
+        for tag,clock,expected in [('ok',1,'equal-tail'),('bool',True,'invalid'),('raw','private','invalid'),
+                ('same',[160,160],'noncanonical'),('later',[161,161],'capture-before-window'),
+                ('earlier',[159,159],'capture-after-window'),('window',[159,161],'capture-in-nonzero-window'),
+                ('reversed',[161,159],'out-of-order'),('future',[193,193],'out-of-order')]:
+            tagged_tail=conditional(neptuneNoSampleReadV1=[1,1,2],neptuneZeroClockV1=clock,**tail)
+            join=no_sample('zero-clock-'+tag,tagged_tail,exact)
+            self.assertEqual(join['zeroClockV1']['rows'],{expected:1})
+            self.assertEqual(join['byRead'],{'same-omission' if tag=='ok' else 'clock-conflict':1})
+            self.assertNotIn('private',json.dumps(join))
+        solo=no_sample('clock-without-frame',conditional(neptuneNoSampleReadV1=[1,1,2],neptuneZeroClockV1=1,**tail),other)
+        self.assertEqual(solo['byRead'],{'no-observed-frame':1})
+        self.assertEqual(solo['zeroClockV1']['rows'],{'equal-tail':1})
+        def at(n,**opts):
+            return frame('motion-unobserved',dict(readAttemptSequence=n,**opts))
+        for tag,carrier,expected in [('no-eligible',other,'no-eligible-frame'),
+                ('other-context',at(1,topologyGeneration=2)+at(3,powerGeneration=2),'other-context-only'),
+                ('below',at(3)+other,'below-range'),('above',at(1)+at(3,topologyGeneration=2),'above-range'),
+                ('inside',at(3)+at(1)+at(3),'inside-range')]:
+            view=no_sample('bound-'+tag,claimed,carrier)['unmatchedCoverageV1']
+            self.assertEqual(view['counts'],{expected:1})
+            example=view['first'][expected]
+            self.assertEqual(example['status']['rawLineSha256'],hashlib.sha256(claimed).hexdigest())
+            if tag=='inside':
+                self.assertEqual([example[k]['line'] for k in ('minFrame','maxFrame')],[2,1])
+        omitted=check('without-carrier',claimed)['neptuneStatusIntakeV1']['frameKeysV1']['noSampleJoinV1']
+        self.assertEqual(omitted['state'],'missing-carrier')
+        self.assertNotIn('byRead',omitted)
+        for tag,body,carrier in [('matched',claimed,exact),('dup',claimed*2,at(3)),('partial',claimed,at(1)+b'{')]:
+            self.assertNotIn('unmatchedCoverageV1',no_sample('excluded-'+tag,body,carrier))
+        self.assertEqual(no_sample('zero-clock-legacy',claimed,exact)['zeroClockV1']['rows'],{'unreported':1})
+        self.assertEqual(no_sample('zero-clock-unbound',rejected(neptuneZeroClockV1=1),exact)
+                         ['zeroClockV1']['rows'],{'unbound':1})
+        for tag,start,end,expected in [('equal',160,160,'same-omission'),('earlier',159,159,'clock-conflict'),
+                ('later',161,161,'clock-conflict'),('spans',159,161,'clock-conflict')]:
+            timed=frame('motion-unobserved',dict(neptuneUnobservedTailV1=[1,2,0,160],
+                readStartedTick=start,readCompletedTick=end,readCompletionAgeMs=192-end))
+            join=no_sample('tail-clock-'+tag,claimed,timed)
+            self.assertEqual(join['byRead'],{expected:1})
+            self.assertEqual('tailJoinV1' in join,expected=='same-omission')
+        # The frame clock and status tail describe the same attempt even
+        # when an older frame omits its own optional Neptune tail.
+        for tag,status in [('compact',conditional(
+                neptuneNoSampleReadV1=[1,1,2],neptuneZeroClockV1=1,**tail)),('legacy',claimed)]:
+            for tick in (159,160,161):
+                for own in (False,True):
+                    source=dict(readStartedTick=tick,readCompletedTick=tick,readCompletionAgeMs=192-tick)
+                    if own:
+                        source['neptuneUnobservedTailV1']=[1,2,0,tick]
+                    join=no_sample(f'cross-clock-{tag}-{tick}-{own}',status,frame('motion-unobserved',source))
+                    expected='same-omission' if tick==160 else 'clock-conflict'
+                    self.assertEqual(join['byRead'],{expected:1})
+                    self.assertEqual('tailJoinV1' in join,tick==160)
+        for tag,body,carrier,state in [
+                ('same',claimed,exact,'same'),('different',claimed,frame_tail([1,2,1,160]),'different'),
+                ('legacy-status',unselected,exact,'frame-only'),('legacy-frame',claimed,omit,'status-only'),
+                ('zero',claimed,frame_tail([0,2,0,160]),'invalid'),
+                ('clock',claimed,frame_tail([1,2,0,193]),'invalid'),
+                ('malformed',claimed,frame_tail([1,2,True,160]),'invalid')]:
+            pair=no_sample('tail-'+tag,body,carrier)['tailJoinV1']
+            self.assertEqual(pair['byRead'],{state:1},tag)
+            for field,content in [('status',body),('frame',carrier)]:
+                self.assertEqual(pair['firstByState'][state][field]['rawLineSha256'],hashlib.sha256(content).hexdigest())
+        for tag,body,carrier in [('duplicate',claimed,exact*2),('partial',claimed,exact+b'{'),
+                ('repeat',claimed*2,exact),('both-legacy',unselected,omit),('other-read',zero,exact)]:
+            self.assertNotIn('tailJoinV1',no_sample('tail-'+tag,body,carrier))
+        invalid_tail=frame(source_patch=dict(neptuneReadV1=[1,160,2,0],neptuneUnobservedTailV1=[1,2,0,160]))
+        view=check('tail-inventory',good,frames=[(frame_name,exact+frame_tail('private')+invalid_tail)])
+        inventory=view['neptuneStatusIntakeV1']['frameKeysV1']['unobservedTailV1']
+        self.assertEqual(inventory['rows'],dict(keyed=1,invalid=1,conflict=1))
+        self.assertNotIn('private',json.dumps(inventory))
         selected_same=line(neptuneSampleCurrent=True,neptuneSelectionV1='current',
             neptuneReceiptV1=dict(sequence=1,revision=3,powerGeneration=1,rawGeneration=2,
                                  capturedTickMs=170,ageMs=10,frameReadV1=dict(topology=1,attempt=2)))
@@ -2589,6 +3656,50 @@ class FieldInputTests(unittest.TestCase):
                 witness=lane['firstByState']['omitted:motion-unobserved']
                 self.assertEqual((witness['line'],witness['byteOffset'],witness['rawLineSha256']),
                                  (4,len(other+key),hashlib.sha256(omit).hexdigest()))
+        def multiplicity(tag,active,previous=b''):
+            parts=[(frame_name,active),(frame_name+'.1',previous)]
+            v=check('read-multiplicity-'+tag,good,frames=parts)
+            return v['neptuneStatusIntakeV1']['frameKeysV1']['readMultiplicityV1']
+        for i,value in enumerate(([2,2,0,160],[1,3,0,160],[1,2,1,160],[1,2,0,161],None)):
+            alt=frame_tail(value)
+            for j,(left,right) in enumerate(((exact,alt),(alt,exact))):
+                result=multiplicity('tail-%d-%d'%(i,j),left+left,right)
+                self.assertEqual(result['byRead'],{'different-claims':1})
+                pair=result['firstByState']['different-claims']
+                self.assertEqual({v['rawLineSha256'] for v in pair},
+                                 {hashlib.sha256(line).hexdigest() for line in (exact,alt)})
+        self.assertEqual(multiplicity('tail-repeat',exact,exact)['byRead'],{'repeated-same-claim':1})
+        self.assertEqual(multiplicity('tail-legacy',exact,omit)['byClaim'],{'mixed':1})
+        for i,(body,expected) in enumerate(((exact,'reported'),(omit,'unreported'),(exact+omit,'mixed'),
+                (key,'no-eligible-frame'),(invalid_tail,'conflict'),(frame_tail([0,2,1,160]),'zero-generation'),
+                (frame_tail([1,2,1,193]),'clock-conflict'),(frame_tail('private'),'invalid'),
+                (exact+b'{','partial'),(exact+other,'reported'))):
+            checked=check('tail-probe-%d'%i,good,frames=[(frame_name,body)])
+            self.assertEqual(coverage(checked)['neptuneUnobservedTailV1'],
+                             dict(packageString=True,archiveState=expected))
+        self.assertEqual(coverage(check('tail-no-files',good))['neptuneUnobservedTailV1']['archiveState'],'missing-carrier')
+        changed=frame(source_patch=dict(neptuneReadV1=[2,180,3,1]))
+        another=frame(source_patch=dict(topologyGeneration=2))
+        third=frame(source_patch=dict(readAttemptSequence=3))
+        for i,(left,right) in enumerate(((key+key+another,changed+third),(changed+third,key+key+another))):
+            hit=multiplicity(str(i),left+other,right)
+            self.assertEqual(hit['byRead'],{'single':2,'different-claims':1})
+            self.assertEqual(hit['byClaim'],{'unreported':2,'mixed':1})
+            self.assertEqual((hit['rows'],hit['distinctReads'],hit['extraRows']),(5,3,2))
+            pair_refs=hit['firstByState']['different-claims']
+            self.assertEqual({v['rawLineSha256'] for v in pair_refs},
+                             {hashlib.sha256(r).hexdigest() for r in (key,changed)})
+        self.assertEqual(multiplicity('omitted',omit,absent)['byClaim'],{'mixed':1})
+        self.assertEqual(multiplicity('masked',key,frame(source_patch=dict(admittedMask=1)))['byClaim'],{'mixed':1})
+        self.assertNotIn('private',json.dumps(multiplicity('invalid',frame('private'),omit)))
+        with patch('route_log_field_returns._DeckFrameReads.limit',1):
+            self.assertEqual(multiplicity('exact',key,key)['distinctReads'],1)
+            limited=multiplicity('limit',key,another)
+            self.assertEqual(limited['state'],'index-limit')
+            self.assertNotIn('distinctReads',limited)
+        partial=multiplicity('partial',key+b'{',omit)
+        self.assertEqual(partial['state'],'partial')
+        self.assertNotIn('byRead',partial)
         alias=check('omit-alias',good,frames=[(frame_name,omit),(frame_name.upper(),omit)])
         self.assertEqual(coverage(alias)['neptuneReadOmissionV1']['archiveState'],'partial')
         self.assertNotIn('logEvidenceCoverageV1',check('omit-other',good,'c',frames=[(frame_name,omit)])['exportComparisonV1'])
@@ -2598,6 +3709,29 @@ class FieldInputTests(unittest.TestCase):
             receipt.update(changes)
             return line(neptuneSampleCurrent=True,neptuneSelectionV1='current',neptuneReceiptV1=receipt)
         stamped=bus(busTicksV1=[171,172])
+        def phases(tag,body,frames):
+            v=check('sampling-'+tag,body,frames=[(frame_name,frames)])
+            return v['neptuneStatusIntakeV1']['frameKeysV1']['samplingV1']
+        phase=phases('stable',selected_same*2+stamped+unselected,other+key*2+third)
+        self.assertEqual(phase['distinctReadKeys'],dict(statusOnly=1,frameOnly=1,both=1))
+        self.assertEqual(phase['selectedStatusTicks'],dict(rows=3,distinctResidues=1,
+            top=[dict(ms=180,rows=3)]))
+        self.assertEqual(phase['frameTicks']['top'],[dict(ms=192,rows=3)])
+        self.assertEqual(phase['firstShared']['status']['line'],1)
+        self.assertEqual(phase['firstShared']['frame']['line'],3)
+        disjoint=phases('same-clock',stamped,frame(observedTick=180))
+        self.assertEqual(disjoint['distinctReadKeys'],dict(statusOnly=1,frameOnly=1,both=0))
+        self.assertNotIn('firstShared',disjoint)
+        self.assertEqual(phases('legacy',good,omit)['state'],'no-selected-read')
+        for tag,body,frames in [('status',stamped+b'{',key),('frame',stamped,key+b'{')]:
+            result=phases(tag,body,frames)
+            self.assertEqual(result['state'],'partial')
+            self.assertNotIn('distinctReadKeys',result)
+        for cls in ('_NoSampleReads','_DeckFrameReads'):
+            with patch('route_log_field_returns.'+cls+'.limit',1):
+                capped=phases(cls,selected_same+stamped,key+third)
+                self.assertEqual(capped['state'],'index-limit')
+                self.assertNotIn('distinctReadKeys',capped)
         for tag,body,expected in [('valid',stamped,'reported'),('legacy',bus(),'absent'),
                 ('mixed',stamped+bus(),'mixed'),('bad',bus(busTicksV1=[True,172]),'invalid'),
                 ('time',bus(busTicksV1=[170,181]),'out-of-order'),
@@ -2826,6 +3960,1494 @@ class FieldInputTests(unittest.TestCase):
                  evidenceScope='discovery-before-snapshot-not-packed-byte-proof')
         return doc
 
+    def test_neptune_drain_tails_require_writer_and_consistent_bounds(self):
+        from route_log_field_returns import intake_receipt
+        manifest=self.manifest()
+        op=json.loads(manifest.decode('utf-8-sig').split('exportOperation=')[1].splitlines()[0])
+        bins=[2,1]+[0]*13+[1]
+        def read(tag,values,**changes):
+            doc=self._router_queue_doc(op)
+            doc['inputCaptureQueueEvidence'].update(neptuneDrainTailsV1=values,**changes)
+            doc['inputCaptureQueueEvidence'].setdefault('neptunePackingV1',dict(queuedSlots=4,foldedOffers=16))
+            path=self.make_zip('tails-'+tag,[(EXPORT_MANIFEST_NAME,manifest),
+                ('log-export-availability.json',json.dumps(doc))])
+            return intake_receipt(path)['detailGatesV1'].get('neptuneDrainTailsV1')
+        view=read('reported',bins)
+        self.assertEqual(view['state'],'reported')
+        self.assertEqual((view['tails'],view['offers'],view['singletons'],view['full']),(4,20,2,1))
+        self.assertEqual(view['byCopies'],{'1':2,'2':1,'16':1})
+        self.assertIsNone(read('foreign',bins,writerPid=88))
+        for j,bad in enumerate([[],bins+[0],[True]+bins[1:],[-1]+bins[1:],['private']+bins[1:]]):
+            self.assertEqual(read(str(j),bad),dict(state='invalid'))
+        for j,(slots,folds) in enumerate([(3,16),(4,15),(4,17)]):
+            self.assertEqual(read('bound'+str(j),bins,neptunePackingV1=dict(queuedSlots=slots,foldedOffers=folds)),
+                             dict(state='inconsistent'))
+        self.assertEqual(read('batches',[21]+[0]*15,neptunePackingV1=dict(queuedSlots=21,foldedOffers=0)),
+                         dict(state='inconsistent'))
+
+    def test_single_row_batch_bounds(self):
+        from itertools import product
+        from ai_log_reader import _single_row_bounds,_drain_row_mix
+        for capacity in range(1,5):
+            for starts in range(5):
+                for limit in range(starts+1):
+                    feasible={}
+                    for schedule in product(range(capacity+1),repeat=starts):
+                        if schedule.count(0)<=limit:
+                            feasible.setdefault(sum(schedule),set()).add(schedule.count(1))
+                    for rows in range(capacity*starts+2):
+                        result=_single_row_bounds(starts,rows,limit,capacity)
+                        if rows not in feasible:
+                            self.assertEqual(result,dict(state='inconsistent'))
+                        else:
+                            self.assertEqual(result,dict(state='bounded',minimum=min(feasible[rows]),
+                                                         maximum=max(feasible[rows])))
+        def window(**delta):
+            return dict(comparison='later',previousOrdinal=3,elapsedMs=5,delta=delta)
+        view=window(drainBatchesStarted=5,rowsTakenByDrains=5,evictionsTakenByDrains=3)
+        balance=window(neptuneSlots=6,otherSlots=3)
+        balance['evictionSourcesV1']=window(neptuneSlots=2,otherSlots=1)
+        view.update(slotBalanceV1=balance,queueClearV1=window(),queueStartupResetV1=window(),
+                    neptunePackingV1=window(),evictionBatchesV1=window(affected=1))
+        before=dict(queuedRows=0)
+        after=dict(queuedRows=1,neptuneTailCopiesV1=2,capacityRows=4)
+        mix=_drain_row_mix(before,after,view)
+        self.assertEqual((mix['minimum'],mix['maximum']),(3,5))
+        deck=mix['neptuneV1']
+        self.assertEqual((deck['minimum'],deck['maximum'],deck['rowsMin'],deck['rowsMax']),(1,3,3,3))
+        after['neptuneTailCopiesV1']=0
+        deck=_drain_row_mix(before,after,view)['neptuneV1']
+        self.assertEqual((deck['minimum'],deck['rowsMin'],deck['rowsMax']),(2,4,4))
+        del after['neptuneTailCopiesV1']
+        deck=_drain_row_mix(before,after,view)['neptuneV1']
+        self.assertEqual((deck['rowsMin'],deck['rowsMax']),(3,4))
+        balance['evictionSourcesV1']['previousOrdinal']=1
+        self.assertNotIn('neptuneV1',_drain_row_mix(before,after,view))
+        view['evictionBatchesV1']['elapsedMs']=6
+        self.assertEqual(_drain_row_mix(before,after,view)['minimum'],0)
+
+    def test_fan_power_suffix_keeps_physical_scope(self):
+        from route_log_field_returns import intake_receipt
+        name='fan-host-fault.log'
+        def row(event,**patch):
+            host='a'*32
+            body=dict(processId=89,hostInstanceId=host,runId='fan-host:89:'+host,
+                schemaVersion=2,diagnosticSchemaVersion=1,eventName=event,
+                details=dict(state='entered',repeatCount=1,secret='private'))
+            return json.dumps(dict(body,**patch)).encode()+b'\r\n'
+        def packet(tag,n,items):
+            manifest=self.manifest(ordinal=str(n),tick=str(200+n))
+            op=json.loads(manifest.decode('utf-8-sig').split('exportOperation=')[1].splitlines()[0])
+            return self.make_zip('fan-ledger-'+tag,[(EXPORT_MANIFEST_NAME,manifest),
+                ('log-export-availability.json',json.dumps(dict(exportOperation=op))),*items])
+        prefix=row('private')
+        prior=packet('prior',1,[(name,prefix),(name+'.prev',prefix*2)])
+        def read(tag,raw,enabled=True):
+            curr=packet(tag,2,[(name,raw)])
+            return intake_receipt(curr,previous=prior,power_evidence=enabled).get('fanLedgerSuffixV1')
+        fresh=row('oem.power-boundary')
+        self.assertIsNone(read('off',prefix+fresh,False))
+        self.assertIsNone(read('unmatched',fresh))
+        self.assertEqual(read('same',prefix)['state'],'identical-bytes')
+        report=read('tie',prefix*2+fresh+row('private')+row('oem.power-boundary-sample'))
+        self.assertEqual(report['priorMembers'],[name+'.prev'])
+        self.assertEqual(report['hostLabels'],1)
+        self.assertEqual(set(report['groups']),{'first-boundary','explicit-repeat-sample','other'})
+        ref=report['groups']['first-boundary']['first']
+        self.assertEqual((ref['line'],ref['byteOffset'],ref['rawLineSha256']),
+                         (3,len(prefix)*2,hashlib.sha256(fresh).hexdigest()))
+        self.assertNotIn('private',json.dumps(report))
+        boundary='oem.power-boundary'
+        self.assertEqual(report['boundaryPairsV1'][boundary]['unkeyedRows'],1)
+        def host_event(event,instance):
+            return row(event,hostInstanceId=instance,runId='fan-host:89:'+instance)
+        start=host_event('host.instance-started','b'*32)
+        handoff=row('parent-exit-handoff.recovery-confirmed')
+        parts=[fresh,start,handoff,host_event('private','b'*32),row('parent-exit-handoff.private')]
+        split=read('host-split',prefix+b''.join(parts))
+        owners=split['hostBreakdownV1']
+        self.assertEqual(owners['state'],'reviewed')
+        self.assertNotIn('private',json.dumps(owners))
+        self.assertNotIn('b'*32,json.dumps(owners))
+        left,right=owners['hosts']
+        self.assertEqual((left['rows'],right['rows']),(3,2))
+        self.assertEqual(left['bytes'],sum(map(len,parts[::2])))
+        self.assertEqual(right['bytes'],sum(map(len,parts[1::2])))
+        self.assertEqual(left['events'],{'first-boundary':1,'parent-exit-handoff.recovery-confirmed':1,'other':1})
+        self.assertEqual(right['events'],{'host.instance-started':1,'other':1})
+        self.assertNotIn('firstStart',left)
+        self.assertEqual(right['firstStart']['line'],3)
+        self.assertEqual(right['firstStart']['rawLineSha256'],hashlib.sha256(start).hexdigest())
+        self.assertEqual(left['first']['line'],2)
+        self.assertEqual(left['last']['line'],6)
+        self.assertEqual(right['last']['line'],5)
+        many=read('many-hosts',prefix+b''.join(host_event('private',f'{n:032x}') for n in range(65)))
+        self.assertEqual(many['hostLabels'],65)
+        self.assertEqual(many['hostBreakdownV1'],{'state':'host-limit','limit':64})
+        self.assertEqual(many['groups']['other']['rows'],65)
+        def edge(phase,tick,duration=3,host='a'*32,event=boundary):
+            return row(event,hostInstanceId=host,runId='fan-host:89:'+host,
+                details=dict(state=phase,monotonicTick=tick,durationMs=duration,repeatCount=1,
+                    metadata=dict(fanScope='fan:89:7',operationId='fan:89:7',callSite='private')))
+        enter=edge('entered',10)
+        end=edge('scope-ended',13)
+        def pairs(tag,body):
+            result=read('pair-'+tag,prefix+body)
+            self.assertNotIn('private',json.dumps(result))
+            self.assertNotIn('fan:89:',json.dumps(result))
+            return result['boundaryPairsV1'][boundary]
+        hit=pairs('ok',enter+end)
+        self.assertEqual(hit['firstWitnessLines'],{'paired-in-order':[2,3]})
+        self.assertEqual(hit['pairedTiming']['stateCounts'],{'duration-matches-ticks':1})
+        mismatch=pairs('clock',enter+edge('scope-ended',13,4))
+        self.assertEqual(mismatch['pairedTiming']['stateCounts'],{'duration-exceeds-tick-delta':1})
+        for tag,body,counts in [('reversed',end+enter,{'reversed':1}),
+                ('dup',enter+end+end,{'ambiguous':1}),
+                ('host',enter+edge('scope-ended',13,host='b'*32),{'entered-only':1,'terminal-only':1}),
+                ('lane',enter+edge('scope-ended',13,event='oem.power-boundary-sample'),{'entered-only':1})]:
+            group=pairs(tag,body)
+            self.assertEqual(group['scopeStateCounts'],counts)
+            self.assertNotIn('pairedTiming',group)
+        prior=packet('prior-enter',1,[(name,prefix+enter)])
+        self.assertEqual(pairs('cut',enter+end)['scopeStateCounts'],{'terminal-only':1})
+        prior=packet('prior-restore',1,[(name,prefix)])
+        for tag,tail,state in [('broken',b'{','partial'),('dup',b'{"x":1,"x":2}\n','partial'),
+                ('identity',row('private',runId='private'),'unverified-envelope'),
+                ('limit',b'\n'*4097,'suffix-limit')]:
+            result=read(tag,prefix+fresh+tail)
+            self.assertEqual(result['state'],state)
+            self.assertNotIn('groups',result)
+
+    def test_drain_interval_active_without_reset_group(self):
+        from ai_log_reader import capture_queue_progress
+        from route_log_field_returns import intake_receipt
+        writer=(37,'134409080606891189')
+        def make(n,starts,active):
+            manifest=self.manifest(ordinal=str(n),birth=writer[1],tick=str(200+n))
+            op=json.loads(manifest.decode('utf-8-sig').split('exportOperation=')[1].splitlines()[0])
+            doc=self._router_queue_doc(op)
+            q=doc['inputCaptureQueueEvidence']
+            q.update(snapshotTickMs=300+n,drainBatchesStarted=20+starts,rowsTakenByDrains=600+starts,
+                     activeDrainBatches=active)
+            return self.make_zip('active-'+str(n),[(EXPORT_MANIFEST_NAME,manifest),
+                ('log-export-availability.json',json.dumps(doc))]),q
+        prior,q=make(1,0,2)
+        bad,r=make(2,1,4)
+        _,seen=capture_queue_progress(q,1,writer,{})
+        view,update=capture_queue_progress(r,2,writer,seen)
+        self.assertEqual(view['comparison'],'active-without-start')
+        self.assertFalse(update)
+        rejected=intake_receipt(bad,previous=prior)
+        self.assertEqual(rejected['queueTransferConflictV1']['comparison'],'active-without-start')
+        self.assertNotIn('drainRetirementV1',rejected)
+        for n,starts,active,retired in [(3,0,0,2),(4,1,3,0),(5,4,1,5)]:
+            packet,current=make(n,starts,active)
+            progress,_=capture_queue_progress(current,n,writer,seen)
+            info=intake_receipt(packet,previous=prior)['drainRetirementV1']
+            self.assertEqual(info['previousOrdinal'],1)
+            self.assertEqual(info['batchesRetired'],retired)
+            self.assertEqual(info['batchesStarted'],starts)
+            self.assertEqual(info['previousActive'],2)
+            self.assertEqual(info['currentActive'],active)
+            self.assertEqual(info['previousZipSha256'],hashlib.sha256(prior.read_bytes()).hexdigest())
+            self.assertEqual(progress['drainRetirementV1']['batchesRetired'],retired)
+            self.assertNotIn('resetDrainIntervalV1',progress)
+
+    def test_drain_interval_transfer_bounds(self):
+        from ai_log_reader import capture_queue_progress,capture_drain_problems
+        op={'writerProcessCreation100ns':'134409080606891189'}
+        q=self._router_queue_doc(op)['inputCaptureQueueEvidence']
+        writer=(37,op['writerProcessCreation100ns'])
+        _,seen=capture_queue_progress(q,1,writer,{})
+        def compare(n,batches,rows,evictions):
+            current=dict(q,snapshotTickMs=241+n,drainBatchesStarted=20+batches,
+                rowsTakenByDrains=600+rows,evictionsTakenByDrains=553+evictions)
+            self.assertEqual(capture_drain_problems(current),[])
+            return capture_queue_progress(current,n,writer,seen)
+        for case in [(0,1,0),(0,0,1),(1,257,0),(2,1,0),(3,1,1)]:
+            view,changes=compare(2,*case)
+            self.assertEqual(view['comparison'],'inconsistent-drain-bound',case)
+            self.assertIsNone(view['delta'])
+            self.assertFalse(changes)
+            seen.update(changes)
+        for case in [(0,0,0),(1,0,1),(1,256,0),(2,1,1),(1,1,500)]:
+            view,changes=compare(3,*case)
+            self.assertEqual((view['comparison'],view['previousOrdinal']),('later',1))
+            self.assertTrue(changes)
+
+    def test_neptune_drain_intervals_preserve_pending_tail(self):
+        from route_log_field_returns import intake_receipt
+        from ai_log_reader import neptune_drain_tails
+        def make(tag,ordinal,tick,slots,folds,pending,drains,bins,birth='134409080606891189',rows=None):
+            manifest=self.manifest(ordinal=str(ordinal),birth=birth,tick=str(200+ordinal))
+            op=json.loads(manifest.decode('utf-8-sig').split('exportOperation=')[1].splitlines()[0])
+            doc=self._router_queue_doc(op)
+            q=doc['inputCaptureQueueEvidence']
+            q.update(snapshotTickMs=tick,neptuneTailCopiesV1=pending,queuedRows=int(bool(pending)),
+                pendingSignal=bool(pending),drainBatchesStarted=20+drains,rowsTakenByDrains=600+(drains if rows is None else rows),
+                neptunePackingV1=dict(queuedSlots=slots,foldedOffers=folds))
+            if bins is not None:
+                q['neptuneDrainTailsV1']=[bins.get(i,0) for i in range(1,17)]
+            return self.make_zip('tail-interval-'+tag,[(EXPORT_MANIFEST_NAME,manifest),
+                ('log-export-availability.json',json.dumps(doc))])
+        first=make('first',1,300,4,14,15,0,{1:2})
+        key='neptuneDrainIntervalV1'
+        def read(tag,*args,**kw):
+            return intake_receipt(make(tag,2,310,*args,**kw),previous=first).get(key)
+        # One earlier tail takes one more offer, then drains. No new slot.
+        view=read('carry',4,15,0,1,{1:2,16:1})
+        self.assertEqual((view['comparison'],view['tails'],view['offers']),('later',1,16))
+        self.assertEqual(view['byCopies'],{'16':1})
+        self.assertEqual(view['previousZipSha256'],hashlib.sha256(first.read_bytes()).hexdigest())
+        self.assertEqual(read('mixed',6,17,2,2,{1:2,2:1,16:1})['offers'],18)
+        impossible=intake_receipt(make('over-limit',2,310,4,15,0,1,{1:2,16:1},rows=257),previous=first)
+        self.assertNotIn(key,impossible)
+        self.assertNotIn('neptunePackingIntervalV1',impossible)
+        self.assertEqual(impossible['queueTransferConflictV1'],dict(comparison='inconsistent-drain-bound',
+            previousZipSha256=hashlib.sha256(first.read_bytes()).hexdigest()))
+        self.assertEqual(read('unchanged',4,14,15,0,{1:2})['tails'],0)
+        self.assertEqual(read('regress',4,15,0,1,{1:1,16:1})['comparison'],'counter-regression')
+        self.assertEqual(read('no-drain',4,15,0,0,{1:2,16:1})['comparison'],'inconsistent')
+        self.assertEqual(read('too-small',4,14,0,1,{1:3})['comparison'],'inconsistent')
+        self.assertIsNone(read('legacy',4,15,0,1,None))
+        self.assertIsNone(read('foreign',4,15,0,1,{1:2,16:1},birth='123'))
+        self.assertNotIn(key,intake_receipt(make('tie',2,300,4,15,0,1,{1:2,16:1}),previous=first))
+        q=dict(drainBatchesStarted=10,rowsTakenByDrains=20,neptuneSlotsEvictedV1=2,
+               neptuneEvictedFoldsV1=dict(drained=15,cleared=0,startupReset=0),neptuneExtraCopiesDroppedV1=0,
+               neptunePackingV1=dict(queuedSlots=3,foldedOffers=15))
+        self.assertEqual(neptune_drain_tails([2]+[0]*15,q),dict(state='inconsistent'))
+        self.assertEqual(neptune_drain_tails([1]+[0]*15,q)['state'],'reported')
+        self.assertEqual(neptune_drain_tails([0,1]+[0]*14,q),dict(state='inconsistent'))
+
+    def test_detail_retention_requires_writer_and_ordinal(self):
+        from route_log_field_returns import intake_receipt
+        manifest=self.manifest()
+        op=json.loads(manifest.decode('utf-8-sig').split('exportOperation=')[1].splitlines()[0])
+        name='input-capture.jsonl'
+        def row(n,**patch):
+            item=dict(kind='sample',writerPid=37,writerProcessCreation100ns=op['writerProcessCreation100ns'],
+                      t=120,busTick=2**53+1,detailAdmissionV1=n)
+            return json.dumps(dict(item,**patch)).encode()+b'\r\n'
+        def read(tag,active=None,previous=None,**fields):
+            doc=self._router_queue_doc(op)
+            doc['inputCaptureQueueEvidence'].update(dict(dict(gyroStatusDueV1=6,
+                gyroDetailDecisionV1=[6,'window-closed'],gyroLastDetailQueuedV1=5),**fields))
+            parts=[(EXPORT_MANIFEST_NAME,manifest),('log-export-availability.json',json.dumps(doc))]
+            if active is not None:parts.append((name,active))
+            if previous is not None:parts.append((name+'.prev',previous))
+            path=self.make_zip('detail-retained-'+tag,parts)
+            return intake_receipt(path,capture_volume=True)['captureVolumeIntakeV1'].get('detailRetentionV1')
+        hit=row(5)
+        v=read('both',row(5,writerPid=38)+row(6),row(5,writerProcessCreation100ns='123')+hit)
+        later=read('append',row(4)+hit,gyroDetailAppendV1=[4,'accepted'])
+        targets={r['ordinal']:r for r in later['targets']}
+        self.assertEqual(set(targets),{4,5,6})
+        self.assertEqual(targets[4]['appendResult'],'accepted')
+        self.assertEqual(targets[4]['state'],'retained')
+        self.assertNotIn('appendResult',targets[5])
+        flush=read('flush',hit,gyroDetailAppendV1=[5,'stream-flush'])['targets'][0]
+        self.assertEqual((flush['state'],flush['appendResult']),('retained','stream-flush'))
+        for stage in ('no-path','stream-open-or-tail','stream-not-ready','not-attempted'):
+            target=read('prewrite-'+stage,hit,gyroDetailAppendV1=[5,stage])['targets'][0]
+            self.assertEqual(target['state'],'append-conflict')
+            self.assertEqual(target['first']['rawLineSha256'],hashlib.sha256(hit).hexdigest())
+        from log_lane_audit import CAPTURE_DRAIN_FAILURE_KEYS
+        zero=dict.fromkeys(CAPTURE_DRAIN_FAILURE_KEYS,0)
+        self.assertIsNone(read('failure-zero',hit,gyroDetailAppendV1=[5,'stream-write'],drainFailuresV1=zero))
+        self.assertIsNone(read('accepted-all-failed',hit,gyroDetailAppendV1=[5,'accepted'],
+                               drainFailuresV1=dict(zero,**{'no-path':600})))
+        self.assertIsNone(read('impossible',hit,gyroDetailAppendV1=[6,'accepted']))
+        queued,closed=v['targets']
+        self.assertEqual((queued['state'],queued['rows'],queued['ordinal']),('retained',1,5))
+        self.assertEqual(queued['first']['member'],name+'.prev')
+        self.assertEqual(queued['first']['line'],2)
+        self.assertEqual(queued['first']['rawLineSha256'],hashlib.sha256(hit).hexdigest())
+        self.assertEqual(closed['state'],'decision-conflict')
+        single,=read('same',hit,hit,gyroDetailDecisionV1=[5,'build'])['targets']
+        self.assertEqual((single['state'],single['rows'],single['queued']),('identical-copies',2,True))
+        conflict=read('conflict',hit,row(5,t=121))['targets'][0]
+        self.assertEqual(conflict['state'],'conflicting-copies')
+        self.assertNotEqual(conflict['first']['rawLineSha256'],conflict['other']['rawLineSha256'])
+        for tag,body in [('bool',row(5,busTick=True)),('bad-time',row(5,t=242)),('not-sample',row(5,kind='other'))]:
+            self.assertEqual(read(tag,body)['targets'][0]['state'],'invalid-row')
+        unknown=read('malformed',row(True)+row(2**53-1)+row('private'))
+        self.assertEqual(unknown['invalidOrdinalRows'],3)
+        self.assertNotIn('private',json.dumps(unknown))
+        self.assertEqual(unknown['targets'][0]['state'],'not-observed')
+        self.assertEqual(read('tied',row(5,t=240))['targets'][0]['first']['period'],'tied')
+        self.assertEqual(read('late',row(5,t=241))['targets'][0]['first']['period'],'after')
+        self.assertEqual(read('partial',hit+b'{'),dict(state='partial'))
+        self.assertEqual(read('empty',b''),dict(state='empty-carrier'))
+        self.assertEqual(read('missing'),dict(state='missing-carrier'))
+        self.assertIsNone(read('unbound',hit,writerPid=38))
+
+    def test_deck_status_window_uses_physical_sample_bounds(self):
+        from route_log_field_returns import intake_receipt,_StatusInputIndex
+        manifest=self.manifest(tick='5000')
+        op=json.loads(manifest.decode('utf-8-sig').split('exportOperation=')[1].splitlines()[0])
+        writer=dict(writerPid=37,writerProcessCreation100ns=op['writerProcessCreation100ns'])
+        def line(**kw):
+            return json.dumps(dict(writer,**kw)).encode()+b'\r\n'
+        def sample(t,**kw):
+            return line(**dict(dict(kind='sample',connected=True,inputSource='neptune-hid',t=t,busTick=t+1),**kw))
+        def status(n,**kw):
+            return line(event='gyro-status-second',writerEnvelopeSchema=1,sampleTickMs=n*1000,
+                        gyroStatusAdmissionV1=n,sourceFamily='neptune-hid',neptuneSampleCurrent=False,
+                        processorReady=False,neptuneReceiptV1=None,neptuneSelectionV1='frame-unavailable',**kw)
+        name='input-capture.jsonl'
+        low='gyro-motion-samples.log'
+        parts={name:sample(4000,detailAdmissionV1=4)+sample(5001)+sample(4999,writerPid=38),
+               name+'.prev':sample(2000,detailAdmissionV1=2)+sample(1,connected=False)+sample(1,inputSource='other'),
+               low:status(2,neptuneMissingBusV1=[2000,2001])+status(3)+status(4,neptuneMissingBusV1=[4000,42])+status(5)+status(6),
+               low+'.1':status(1)+status(3)+status(2,writerPid=38)}
+        def read(tag,body,inspect=True):
+            doc=dict(exportOperation=op,schemaVersion=1,files=[],evidenceScope='discovery-before-snapshot-not-packed-byte-proof')
+            p=self.make_zip('deck-range-'+tag,[(EXPORT_MANIFEST_NAME,manifest),
+                ('log-export-availability.json',json.dumps(doc)),*body.items()])
+            return intake_receipt(p,neptune_status=inspect,capture_volume=True)['captureVolumeIntakeV1'].get('deckStatusWindowV1')
+        for i,body in enumerate((parts,dict(reversed(list(parts.items()))))):
+            v=read(str(i),body)
+            self.assertEqual(v['sampleRange'],[2000,4000])
+            legacy_checks=v['exactBusChecksV1']
+            self.assertEqual(legacy_checks['ordinals'],1)
+            self.assertEqual(legacy_checks['window'],{'unreported':1})
+            self.assertEqual(legacy_checks['busPower'],{'unreported':1})
+            self.assertEqual(legacy_checks['observation'],{'incomplete':1})
+            self.assertEqual((v['sampleRows'],v['statusOrdinals']),(2,5))
+            self.assertEqual((v['allStatusThroughStart'],v['excludedOtherOrUnknownFamily'],v['excludedAfterStart']),(5,0,1))
+            self.assertEqual(v['byPeriod'],dict(before=1,within=3,after=1))
+            self.assertEqual({(g['period'],g['link']):g['ordinals'] for g in v['groups']},
+                {('before','no-marker'):1,('within','bus-match'):1,('within','no-marker'):1,
+                 ('within','bus-conflict'):1,('after','no-marker'):1})
+            for ref in v['endpoints']+[g['first']['status'] for g in v['groups']]:
+                raw=body[ref['member']][ref['byteOffset']:][:ref['byteLength']]
+                self.assertEqual(hashlib.sha256(raw).hexdigest(),ref['rawLineSha256'])
+        self.assertIsNone(read('off',parts,False))
+        self.assertEqual(read('partial',dict(parts,**{name:parts[name]+b'{'})),dict(state='partial'))
+        self.assertEqual(read('status-bad',dict(parts,**{low:parts[low]+b'{'})),dict(state='status-unverified'))
+        selected=dict(json.loads(status(1)),neptuneSampleCurrent=True,neptuneSelectionV1='current',
+                      neptuneReceiptV1=dict(sequence=0,revision=2,powerGeneration=3,rawGeneration=1,
+                                            capturedTickMs=995,ageMs=5))
+        for tag,record,details,link in [
+            ('selected',line(**selected),sample(995,detailAdmissionV1=1),'ordinal-only'),
+            ('future',status(1),sample(1001,detailAdmissionV1=1),'clock-conflict'),
+            ('bad-bus',status(1,neptuneMissingBusV1=[True,2]),sample(995,detailAdmissionV1=1),'invalid-bus'),
+            ('copies',status(1),sample(990,detailAdmissionV1=1)+sample(991,detailAdmissionV1=1),'conflicting-copies'),
+            ('other-route',status(1),sample(900)+sample(990,detailAdmissionV1=1,inputSource='other'),'incompatible-sample')]:
+            group,=read(tag,{name:details,low:record})['groups']
+            self.assertEqual(group['link'],link,tag)
+            if tag=='selected':self.assertEqual(group['shape'],'current-with-receipt')
+        selected_row=dict(selected,neptunePairGateV1='no-processor-result',neptuneProcessorPathV1='empty-result')
+        selected_motion=dict(calibrationOwner='neptune-session',sampleObserved=True,processed=False,
+            sourcePairProven=False,orientationFinite=True,processorV1='empty-result',physicalIdentity='neptune-hid',
+            captureEpoch=37,seqV1=0,capturedAt=995,powerGeneration=3,rawGeneration=1)
+        for tag,edits,changes,expected in [
+                ('initial',{},dict(captureEpoch=37),'different-fields'),
+                ('aligned',{}, {},'same-fields'),
+                ('sequence',{},dict(seqV1=1),'different-fields'),
+                ('tick',{},dict(capturedAt=994),'different-fields'),
+                ('power',{},dict(powerGeneration=2**53+1),'different-fields'),
+                ('raw',{},dict(rawGeneration=2),'different-fields'),
+                ('path',{},dict(processorV1='replay-expired'),'processor-conflict'),
+                ('malformed',{},dict(seqV1=True),'invalid-detail'),
+                ('foreign',{},dict(physicalIdentity='private'),'invalid-detail'),
+                ('bad-status',dict(neptuneProcessorPathV1='processed'),{},'invalid-status'),
+                ('legacy',dict(neptuneProcessorPathV1=None),{},'unreported'),
+                ('contradictory',{},dict(sampleObserved=False),'invalid-detail'),
+                ('missing',{},dict(sampleObserved=False),'selection-conflict')]:
+            current=dict(selected_row,**edits)
+            if tag=='legacy':del current['neptuneProcessorPathV1']
+            candidate=dict(dict(selected_motion,captureEpoch=2),**changes)
+            if tag=='missing':
+                for field in ('seqV1','captureEpoch','capturedAt','powerGeneration','rawGeneration','physicalIdentity','processorV1'):
+                    del candidate[field]
+            detail=sample(996,detailAdmissionV1=1,controllerMotion=candidate)
+            record=line(**current)
+            linked=read('selected-'+tag,{name:detail,name+'.prev':detail,low:record})
+            self.assertEqual(linked['groups'][0]['link'],'ordinal-only')
+            self.assertNotIn('exactBusChecksV1',linked)
+            checks=linked['selectedChecksV1']
+            self.assertEqual(checks['byState'],{expected:1},tag)
+            ref=checks['first'][expected]
+            self.assertEqual(ref['sample']['rawLineSha256'],hashlib.sha256(detail).hexdigest())
+            self.assertEqual(ref['status']['rawLineSha256'],hashlib.sha256(record).hexdigest())
+            if expected=='different-fields':
+                self.assertEqual(ref['differences'],['revision' if tag=='initial' else tag])
+            self.assertNotIn('private',json.dumps(checks))
+        for tag,details in [('later',sample(1001,detailAdmissionV1=1)),('foreign',sample(996,detailAdmissionV1=1,writerPid=38)),
+                            ('duplicate',detail+sample(997,detailAdmissionV1=1))]:
+            self.assertNotIn('selectedChecksV1',read('exclude-'+tag,{name:details,low:record}))
+        from route_log_field_returns import _DeckSampleRepeats
+        with patch.object(_DeckSampleRepeats,'limit',0):
+            self.assertEqual(read('key-limit',{name:sample(996),low:line(**selected)})['selectedKeyContextV1'],
+                             dict(state='index-limit'))
+        qualified=dict(selected_motion,captureEpoch=2,processed=True,sourcePairProven=True)
+        del qualified['processorV1']
+        clean=sample(996,controllerMotion=qualified)
+        for tag,details,state in [
+                ('match',clean,'present'),
+                ('other-seq',sample(996,controllerMotion=dict(qualified,seqV1=1)),'not-found'),
+                ('other-rev',sample(996,controllerMotion=dict(qualified,captureEpoch=37)),'not-found'),
+                ('no-seq',sample(996,controllerMotion={k:v for k,v in qualified.items() if k!='seqV1'}),'not-found'),
+                ('late',sample(5001,controllerMotion=qualified),'not-found'),
+                ('wrong',sample(996,writerPid=38,controllerMotion=qualified),'not-found'),
+                ('offline',sample(996,connected=False,controllerMotion=qualified),'not-found')]:
+            result=read('report-key-'+tag,{name:sample(999)+details,name+'.prev':details,low:line(**selected)})
+            context=result['selectedKeyContextV1']
+            self.assertEqual(context['byState'],{state:1},tag)
+            self.assertNotIn('selectedChecksV1',result)
+            self.assertEqual(result['groups'][0]['link'],'unmarked-carrier')
+            if state=='present':
+                self.assertEqual(context['first'][state]['sample']['rawLineSha256'],hashlib.sha256(clean).hexdigest())
+            else:
+                self.assertNotIn('sample',context['first'][state])
+        axes=dict(x=0.0,y=0,z=1)
+        def imu(**kw):
+            return line(**dict(dict(kind='controller-family-imu',family='neptune-hid',powerGeneration=3,
+                rawGeneration=1,capturedAt=995,neptuneRevSeqV1=[2,0],sampleAgeMs=1,t=996,dps=axes,g=axes),**kw))
+        for tag,body,expected in [
+                ('both',imu(neptuneCopiesV1=3),'consistent-axes'),
+                ('conflict',imu()+imu(dps=dict(axes,x=-0.0)),'conflicting-axes'),
+                ('invalid',imu(g='private'),'invalid-axes'),('after',imu(t=5001),'only-after-start'),
+                ('other-seq',imu(neptuneRevSeqV1=[2,1]),'no-retained-key'),
+                ('writer',imu(writerPid=38),'no-retained-key'),('tied',imu(t=5000),'consistent-axes')]:
+            context=read('carriers-'+tag,{name:clean+sample(1000),name+'.prev':body,low:line(**selected)})['selectedKeyContextV1']
+            group,=context['byCarrierV1']
+            self.assertEqual((group['period'],group['detail'],group['imu'],group['ordinals']),
+                             ('within','present',expected,1),tag)
+            self.assertNotIn('private',json.dumps(group))
+            self.assertNotIn('dps',json.dumps(group))
+            for key,ref in group['first'].items():
+                data={name:clean+sample(1000),name+'.prev':body,low:line(**selected)}[ref['member']]
+                raw=data[ref['byteOffset']:][:ref['byteLength']]
+                self.assertEqual(ref['rawLineSha256'],hashlib.sha256(raw).hexdigest(),key)
+            self.assertEqual('imu' in group['first'],expected not in ('no-retained-key','only-after-start'))
+            self.assertEqual('after' in group['first'],expected=='only-after-start')
+            self.assertEqual('conflict' in group['first'],expected=='conflicting-axes')
+        context=read('imu-alone',{name:sample(1001)+imu(),low:line(**selected)})['selectedKeyContextV1']
+        group,=context['byCarrierV1']
+        self.assertEqual((group['period'],group['detail'],group['imu']),('before','not-found','consistent-axes'))
+        self.assertNotIn('sample',group['first'])
+        for tag,frame,expected in [
+                ('prior',[996,997,True,None],'open'),('boundary',[996,997,True,50],'open'),
+                ('closed',[996,997,False,49],'closed-with-detail'),
+                ('regress',[996,997,False,-1],'closed-with-detail'),
+                ('elapsed',[996,997,True,49],'conflict'),('bool',[996,True,True,50],'invalid'),
+                ('wrong-bus',[996,998,True,51],'bus-conflict'),('wrong-time',[997,997,True,50],'bus-conflict'),
+                ('before-report',[994,997,True,50],'conflict'),('after-status',[1001,997,True,50],'conflict'),
+                ('invalid',['private',1,True,None],'invalid')]:
+            rec=dict(selected_row,neptuneReceiptV1=dict(selected_row['neptuneReceiptV1'],detailFrameV1=frame))
+            body={name:sample(996,detailAdmissionV1=1,controllerMotion=dict(selected_motion,captureEpoch=2)),low:line(**rec)}
+            view=read('selected-frame-'+tag,body)['selectedFrameV1']
+            self.assertEqual(view['byState'],{expected:1},tag)
+            self.assertNotIn('private',json.dumps(view))
+            self.assertIn('sample',view['first'][expected])
+        rec['neptuneReceiptV1']['detailFrameV1']=[996,997,False,49]
+        view=read('selected-frame-no-marker',{name:clean,low:line(**rec)})['selectedFrameV1']
+        self.assertEqual(view['byState'],{'closed-no-marker':1})
+        self.assertNotIn('sample',view['first']['closed-no-marker'])
+        # A rotated IMU-only carrier still has useful independent evidence.
+        for tag,extra,expected in [('none',b'','closed-no-marker'),
+                ('other',sample(996,writerPid=38),'closed-no-marker'),
+                ('late',sample(5001,detailAdmissionV1=1),'clock-conflict'),
+                ('offline',sample(996,connected=False,detailAdmissionV1=1),'incompatible-sample')]:
+            view=read('no-range-'+tag,{name:extra+imu(),low:line(**rec)})
+            self.assertEqual(view['state'],'no-deck-sample')
+            for field in ('sampleRange','endpoints','byPeriod','groups','selectedChecksV1','exactBusChecksV1'):
+                self.assertNotIn(field,view)
+            self.assertEqual(view['selectedFrameV1']['byState'],{expected:1})
+            group,=view['selectedKeyContextV1']['byCarrierV1']
+            self.assertEqual((group['period'],group['detail'],group['imu']),('no-detail-range','not-found','consistent-axes'))
+            self.assertNotIn('sample',group['first'])
+            self.assertEqual(group['first']['imu']['rawLineSha256'],hashlib.sha256(imu()).hexdigest())
+        self.assertEqual(read('no-range-partial',{name:imu()+b'{',low:line(**rec)}),dict(state='partial'))
+        self.assertEqual(read('no-range-reused',{name:imu(),low:line(**rec)+status(1)}),dict(state='status-unverified'))
+        prior=status(1,neptuneMissingBusV1=[996,997],neptunePairGateV1='no-snapshot',
+                     neptuneProcessorPathV1='no-snapshot',neptuneDetailWindowV1=True,neptuneDetailElapsedMsV1=50)
+        closed=prior.replace(b'"neptuneDetailWindowV1": true',b'"neptuneDetailWindowV1": false').replace(
+            b'"neptuneDetailElapsedMsV1": 50',b'"neptuneDetailElapsedMsV1": 49')
+        for tag,source,claim,body,expected in [
+                ('good',prior,[1,'build'],sample(996,detailAdmissionV1=1),'build-with-marker'),
+                ('absent',prior,[1,'build'],sample(999),'build-no-marker'),
+                ('off',prior,[1,'gate-off'],sample(999),'gate-off'),
+                ('shut',closed,[1,'window-closed'],sample(999),'window-closed'),
+                ('off-hit',prior,[1,'gate-off'],sample(996,detailAdmissionV1=1),'marker-conflict'),
+                ('wrong',prior,[1,'window-closed'],sample(999),'window-conflict'),
+                ('closed-build',closed,[1,'build'],sample(999),'window-conflict'),
+                ('bad',prior,[True,'build'],sample(999),'invalid'),
+                ('label',prior,[1,'private'],sample(999),'invalid'),
+                ('self',prior,[2,'build'],sample(999),'invalid'),
+                ('gap',b'',[1,'build'],sample(999),'prior-not-retained')]:
+            carrier=status(2,priorDetailDecisionV1=claim)
+            window=read('prior-'+tag,{name:body,low:carrier,low+'.1':source+carrier})['priorDecisionsV1']
+            self.assertEqual(window['byState'],{expected:1},tag)
+            self.assertNotIn('private',json.dumps(window))
+            grouped=window['byPriorStatusV1']
+            label='no-current-sample' if source and expected!='invalid' else 'unqualified'
+            self.assertEqual(grouped['counts'],{label:{expected:1}},tag)
+            first=window['first'][expected]
+            self.assertEqual(grouped['first'][label][expected],first)
+            self.assertEqual(first['carrier']['rawLineSha256'],hashlib.sha256(carrier).hexdigest())
+            if source and expected!='invalid':
+                self.assertEqual(first['prior']['rawLineSha256'],hashlib.sha256(source).hexdigest())
+        def exit_status(**edits):
+            return line(**dict(dict(event='gyro-status-second',writerEnvelopeSchema=1,sampleTickMs=2000,
+                gyroStatusAdmissionV1=2,sourceFamily='',neptuneSampleCurrent=False,neptuneReceiptV1=None,
+                neptuneSelectionV1='other-route',neptunePairGateV1='other-route',neptuneProcessorPathV1='other-route',
+                priorDeckExitV1=True,priorDetailDecisionV1=[1,'build'],priorDetailProgressV1=[1,True,'accepted']),**edits))
+        exit_sample=sample(996,detailAdmissionV1=1)
+        exited=read('deck-exit',{name:exit_sample,low:prior+exit_status()})['priorDecisionsV1']
+        self.assertEqual(exited['byState'],{'build-with-marker':1})
+        self.assertEqual(exited['progressV1'][0]['append'],'accepted')
+        self.assertEqual(exited['exitCarrierV1']['byState'],{'build-with-marker':1})
+        self.assertNotIn('frameQuietV1',exited)
+        for tag,source,carrier,want in [
+                ('regular',prior,status(2,priorDetailDecisionV1=[1,'build'],priorDeckFrameQuietV1=1),'no-current-sample'),
+                ('exit',prior,exit_status(priorDeckFrameQuietV1=1),'no-current-sample'),
+                ('selected',line(**selected),exit_status(priorDeckFrameQuietV1=1),'current-with-receipt'),
+                ('gap',b'',status(2,priorDetailDecisionV1=[1,'build'],priorDeckFrameQuietV1=1),'unqualified'),
+                ('wrong',prior,exit_status(priorDeckFrameQuietV1=2),'invalid'),
+                ('bool',prior,exit_status(priorDeckFrameQuietV1=True),'invalid'),
+                ('bad',prior,exit_status(priorDeckFrameQuietV1='private'),'invalid'),
+                ('missing-decision',prior,status(2,priorDeckFrameQuietV1=1),'unqualified')]:
+            quiet=read('quiet-'+tag,{name:exit_sample,low:carrier,low+'.1':source})['priorDecisionsV1']['frameQuietV1']
+            self.assertEqual(quiet['counts'],{want:1},tag)
+            self.assertEqual(quiet['first'][want]['carrier']['rawLineSha256'],hashlib.sha256(carrier).hexdigest())
+            self.assertNotIn('private',json.dumps(quiet))
+        normal=status(2,priorDetailDecisionV1=[1,'build'])
+        for tag,source,carrier,expected in [
+                ('prior-route',status(1,neptunePairGateV1='other-route'),normal,'prior-not-qualified'),
+                ('carrier-route',prior,status(2,priorDetailDecisionV1=[1,'build'],neptuneProcessorPathV1='processed'),
+                 'carrier-not-qualified')]:
+            invalid=read('normal-'+tag,{name:exit_sample,low:source+carrier})['priorDecisionsV1']
+            self.assertEqual(invalid['byState'],{expected:1})
+            self.assertNotIn('sample',invalid['first'][expected])
+        for tag,source in [('wrong-pair',status(1,neptunePairGateV1='other-route')),
+                           ('wrong-processor',status(1,neptuneProcessorPathV1='processed'))]:
+            malformed=read('exit-'+tag,{name:exit_sample,low:source+exit_status()})['priorDecisionsV1']
+            self.assertEqual(malformed['exitCarrierV1']['byState'],{'prior-not-qualified':1})
+            self.assertNotIn('sample',malformed['first']['prior-not-qualified'])
+        for i,edits in enumerate([dict(priorDeckExitV1=1),dict(neptuneSampleCurrent=True),
+                dict(neptunePairGateV1='no-snapshot'),dict(neptuneReceiptV1={}),dict(writerPid=38),
+                dict(sampleTickMs=5001),dict(neptuneProcessorPathV1='processed'),dict(neptuneSelectionV1='current'),
+                dict(priorDetailDecisionV1=[2,'build']),dict(sourceFamily=None)]):
+            bad_exit=read('deck-exit-bad-'+str(i),{name:exit_sample,low:prior+exit_status(**edits)})
+            self.assertNotIn('priorDecisionsV1',bad_exit)
+        selected_source=line(**dict(selected_row,neptuneReceiptV1=dict(selected_row['neptuneReceiptV1'],
+            detailFrameV1=[996,997,True,50])))
+        carrier=status(2,priorDetailDecisionV1=[1,'build'],priorDetailProgressV1=[1,True,'accepted'])
+        match=dict(selected_motion,captureEpoch=2)
+        missing=dict(calibrationOwner='neptune-session',sampleObserved=False,processed=False,
+                     sourcePairProven=False,orientationFinite=True,busPowerV1=2**53+1)
+        power_prior=line(**dict(json.loads(prior),neptuneBusPowerV1=2**53+1))
+        def bounds(tag,body,source=prior,carried=carrier):
+            deck=read('build-bounds-'+tag,{name:body,low:carried,low+'.1':source+carried})
+            return deck['priorDecisionsV1'].get('unmarkedBuildBoundsV1')
+        for tag,body,expected in [('before',sample(999),'before'),('after',sample(995),'after'),
+                ('tied',sample(996),'within'),('inside',sample(990)+sample(998),'within'),
+                ('excluded',sample(990,writerPid=38)+sample(999)+sample(5001),'before'),
+                ('none',sample(999,connected=False),'no-sample-range')]:
+            row,=bounds(tag,body)['groups']
+            self.assertEqual((row['framePeriod'],row['ordinals'],row['append']),(expected,1,'accepted'))
+            self.assertEqual(row['first']['frameTickMs'],996)
+            self.assertEqual(row['first']['prior']['ordinal'],1)
+            self.assertEqual(row['first']['carrier']['ordinal'],2)
+        selected_group,=bounds('selected',sample(999),selected_source)['groups']
+        self.assertEqual(selected_group['framePeriod'],'before')
+        no_clock,=bounds('no-clock',sample(999),status(1))['groups']
+        self.assertEqual(no_clock['framePeriod'],'no-frame-clock')
+        self.assertNotIn('frameTickMs',no_clock['first'])
+        self.assertIsNone(bounds('retained',sample(996,detailAdmissionV1=1)))
+        self.assertIsNone(bounds('wrong',sample(999),closed))
+        unreported,=bounds('no-progress',sample(999),prior,status(2,priorDetailDecisionV1=[1,'build']))['groups']
+        self.assertEqual(unreported['append'],'absent')
+        from log_lane_audit_selftest import AuditTests
+        def rotation_frames(tag,starts,source=prior,physical=None,carried=carrier,compare=False,**edits):
+            doc=AuditTests.capture_failure_receipt()
+            doc.update(exportOperation=op,schemaVersion=1,files=[],evidenceScope='discovery-before-snapshot-not-packed-byte-proof')
+            io=doc['inputCaptureLogFailureEvidence']
+            io.update(schema='ymcc.input-capture-log-failures/2',writerLifetimeKnown=True,
+                      writerProcessCreation100ns=op['writerProcessCreation100ns'],snapshotTickMs=5200,
+                      rotationStartsV1=starts,rotationV1=dict(replaced=2,closeFailures=0,replaceFailures=0,
+                      lastAttemptFailed=False,lastFailure=None))
+            io.update(edits)
+            if starts is None:
+                del io['rotationStartsV1']
+            path=self.make_zip('rotation-frames-'+tag,[(EXPORT_MANIFEST_NAME,manifest),
+                ('log-export-availability.json',json.dumps(doc)),(low,source+carried),*(physical or [(name,sample(999))])])
+            if physical is not None:
+                volume=intake_receipt(path,capture_volume=True)['captureVolumeIntakeV1']
+                if 'detailUnrotatedV1' in edits:
+                    return volume.get('unrotatedCarriersV1')
+                return volume['rotationCarriersV1']
+            if compare=='status-only':
+                return intake_receipt(path,neptune_status=True)['neptuneStatusIntakeV1']['priorDecisionsV1']
+            packet=intake_receipt(path,neptune_status=True,capture_volume=True)
+            deck=packet['captureVolumeIntakeV1']['deckStatusWindowV1']
+            if compare:
+                return deck['priorDecisionsV1'].get('rotationAcceptanceChecksV1')
+            return deck['priorDecisionsV1']['unmarkedBuildBoundsV1'].get('rotationFramesV1')
+        for starts in (None,[999,1500]):
+            check,=rotation_frames('active-'+str(bool(starts)),starts,compare=True,detailUnrotatedV1=[1])
+            self.assertEqual((check['state'],check['laterReplacements'],check['snapshotTickMs']),('match','none',5200))
+            self.assertEqual(check['detailState'],'build-no-marker')
+        both=rotation_frames('both-sets',[999,1500],detailRotationOrderV1=[[8,1]],detailUnrotatedV1=[1])
+        self.assertEqual(both['writerOrderV1']['counts'],{'none-at-snapshot':1})
+        check,=rotation_frames('active-repeat',None,compare=True,detailUnrotatedV1=[1,1])
+        self.assertEqual(check['state'],'duplicate-key')
+        self.assertIsNone(rotation_frames('invalid-union',[999],compare=True,
+                          detailUnrotatedV1=[1],detailRotationOrderV1=[[1,1]]))
+        for tag,fields,later in [('active',dict(detailUnrotatedV1=[1]),'none'),
+                                 ('old',dict(detailRotationOrderV1=[[1,1]]),'one')]:
+            summary=rotation_frames('no-capture-'+tag,[999],compare='status-only',**fields)
+            check,=summary['rotationAcceptanceChecksV1']
+            self.assertEqual((check['state'],check['laterReplacements']),('match',later))
+            self.assertEqual(check['detailState'],'build-not-compared')
+            self.assertNotIn('unmarkedBuildBoundsV1',summary)
+        check,=rotation_frames('active-early',None,compare=True,detailUnrotatedV1=[1],
+            carried=status(2,priorDetailDecisionV1=[1,'build'],priorDetailProgressV1=[1,True,'unobserved']))
+        self.assertEqual(check['state'],'append-unobserved')
+        def compare_order(tag,decision='build',stage=None,entries=None,starts=(999,1500),source=prior):
+            fields=dict(priorDetailDecisionV1=[1,decision])
+            if stage is not None:
+                fields['priorDetailProgressV1']=[1,True,stage]
+            return rotation_frames('compare-'+tag,list(starts),source,carried=status(2,**fields),
+                                   compare=True,detailRotationOrderV1=entries or [[1,2]])
+        for stage,expected in [('accepted','match'),('unobserved','append-unobserved'),
+                               ('stream-flush','append-conflict'),('not-attempted','append-conflict'),
+                               ('no-path','append-conflict'),(None,'progress-absent')]:
+            check,=compare_order(str(stage),stage=stage)
+            self.assertEqual((check['ordinal'],check['state']),(1,expected))
+            self.assertEqual(check['carrier']['ordinal'],2)
+        for decision,source in [('gate-off',prior),('window-closed',closed)]:
+            check,=compare_order(decision,decision,source=source)
+            self.assertEqual(check['state'],'decision-conflict')
+        self.assertIsNone(compare_order('unrelated',entries=[[2,1]]))
+        self.assertIsNone(compare_order('post',starts=(999,5001)))
+        self.assertEqual(compare_order('invalid',stage='private-stage')[0]['state'],'progress-invalid')
+        self.assertNotIn('private-stage',json.dumps(compare_order('invalid2',stage='private-stage')))
+        self.assertEqual(compare_order('tie',stage='accepted',starts=(996,1500))[0]['state'],'match')
+        self.assertIsNone(compare_order('foreign',entries=[[True,1]]))
+        self.assertEqual(compare_order('repeat',entries=[[1,2],[1,1]])[0]['state'],'duplicate-key')
+        self.assertEqual(compare_order('clock',stage='accepted',starts=(990,1500))[0]['state'],'clock-conflict')
+        for tag,starts,expected in [('earlier',[997,1500],['before','before']),
+                ('equal',[996,996],['tied','tied']),('between',[990,997],['after','before']),
+                ('last',[990],['after']),('cut',[996,5000],['tied','before'])]:
+            projection=rotation_frames(tag,starts)
+            self.assertEqual([x['startTickMs'] for x in projection['starts']],starts)
+            for obs,label in zip(projection['starts'],expected):
+                self.assertEqual(obs['counts'],{label:1})
+                self.assertEqual(obs['first'][label]['frameTickMs'],996)
+        self.assertIsNone(rotation_frames('foreign',[998],writerProcessCreation100ns='123'))
+        self.assertIsNone(rotation_frames('reversed',[999,998]))
+        self.assertIsNone(rotation_frames('late',[5001]))
+        self.assertEqual(len(rotation_frames('straddle',[999,5001])['starts']),1)
+        self.assertIsNone(rotation_frames('missing-clock',[999],status(1)))
+        def ordered(tag,order,starts=(999,1500),**edits):
+            result=rotation_frames('ordered-'+tag,list(starts),detailRotationOrderV1=order,**edits)
+            return result.get('writerOrderV1') if result else None
+        for tag,order,expected in [('two',[[1,2],[4,1]],'at-least-two'),('once',[[1,1]],'one'),
+                                  ('older',[[7,2],[1,1]],'one'),('different',[[5,1]],'not-listed'),
+                                  ('repeat',[[1,2],[1,1]],'duplicate')]:
+            observed=ordered(tag,order)
+            self.assertEqual(observed['counts'],{expected:1})
+            self.assertEqual(observed['first'][expected]['prior']['ordinal'],1)
+        self.assertEqual(ordered('clock',[[1,2]],(990,1500))['counts'],{'clock-conflict':1})
+        self.assertEqual(ordered('tie',[[1,2]],(996,1500))['counts'],{'at-least-two':1})
+        self.assertIsNone(ordered('post',[[1,2]],(999,5001)))
+        for i,bad in enumerate([[],[[1,True]],[[True,1]],[[1,0]],[[1,3]],[[1,1],[2,2]],
+                [[2**53-1,1]],[[1,2,3]],[[1,1]]*33,'private-label']):
+            self.assertIsNone(ordered('bad'+str(i),bad))
+        self.assertIsNone(ordered('one-start',[[1,2]],(999,)))
+        def physical(tag,files,order):
+            return rotation_frames('physical-'+tag,[999,1500],physical=files,detailRotationOrderV1=order)
+        marker=sample(996,detailAdmissionV1=2)
+        def current(tag,keys,starts=None,body=marker,**extra):
+            return rotation_frames('current-'+tag,starts,physical=[(name,body)],detailUnrotatedV1=keys,**extra)
+        self.assertEqual(current('before-first',[2,3])['counts'],{'retained':1,'no-retained-key':1})
+        self.assertEqual(current('after',[2],[999],detailRotationOrderV1=[[1,1]])['byOrdinal']['2']['laterReplacements'],'none')
+        self.assertEqual(current('late',[2],body=sample(5201,detailAdmissionV1=2))['counts'],{'clock-conflict':1})
+        self.assertEqual(current('duplicate',[2,2])['counts'],{'duplicate-key':1})
+        for j,bad in enumerate([[],[True],[0],[2**53-1],['private'],[1]*33]):
+            self.assertIsNone(current('invalid'+str(j),bad))
+        self.assertIsNone(current('overlap',[2],[999],detailRotationOrderV1=[[2,1]]))
+        self.assertIsNone(current('overflow',list(range(1,33)),[999],detailRotationOrderV1=[[33,1]]))
+        self.assertIsNone(current('foreign',[2],writerProcessCreation100ns='123'))
+        self.assertIsNone(current('malformed',[2],[999,998]))
+        files=[(name+'.prev',marker),(name,sample(1600,detailAdmissionV1=3)+sample(998,detailAdmissionV1=1,writerPid=38))]
+        linked=physical('ok',files,[[1,2],[2,1],[3,1]])
+        self.assertEqual(linked['counts'],{'no-retained-key':1,'retained':1,'clock-conflict':1})
+        self.assertEqual(linked['byOrdinal']['2']['first']['rawLineSha256'],hashlib.sha256(marker).hexdigest())
+        self.assertEqual(linked['byOrdinal']['1']['laterReplacements'],'at-least-two')
+        self.assertEqual(physical('copies',[(name,marker+marker)],[[2,1]])['counts'],{'identical-copies':1})
+        self.assertEqual(physical('multiple',files,[[2,2],[2,1]])['counts'],{'duplicate-key':1})
+        self.assertEqual(physical('conflict',[(name,marker+sample(997,detailAdmissionV1=2))],[[2,1]])['counts'],
+                         {'conflicting-copies':1})
+        self.assertEqual(physical('tail',[(name,marker+b'bad')],[[2,1]]),{'state':'partial'})
+        for tag,source,t,motion_value,expected in [
+                ('unselected-bus',prior,995,missing,'bus-conflict'),
+                ('selected-bus',selected_source,995,match,'bus-conflict'),
+                ('revision',selected_source,996,selected_motion,'report-conflict'),
+                ('processor',selected_source,996,dict(match,processorV1='replay-expired'),'report-conflict'),
+                ('selected-missing',selected_source,996,missing,'selection-conflict'),
+                ('partial-selected',selected_source,996,dict(sampleObserved=False),'selection-conflict'),
+                ('partial-missing',prior,996,dict(sampleObserved=True),'selection-conflict'),
+                ('type',prior,996,dict(sampleObserved=1),'unqualified-marker'),
+                ('missing-selected',prior,996,match,'selection-conflict'),
+                ('power',power_prior,996,dict(missing,busPowerV1=2**53),'power-conflict'),
+                ('unknown',power_prior,996,dict(missing,busPowerV1=0),'build-with-marker'),
+                ('bad-power',power_prior,996,dict(missing,busPowerV1=True),'unqualified-marker'),
+                ('good-power',power_prior,996,missing,'build-with-marker'),
+                ('selected-ok',selected_source,996,match,'build-with-marker')]:
+            body=sample(t,detailAdmissionV1=1,controllerMotion=motion_value)
+            result=read('progress-context-'+tag,{name:body,low:carrier,low+'.1':source})['priorDecisionsV1']
+            self.assertEqual(result['byState'],{expected:1},tag)
+            shape='current-with-receipt' if source==selected_source else 'no-current-sample'
+            self.assertEqual(result['byPriorStatusV1']['counts'],{shape:{expected:1}},tag)
+            group,=result['progressV1']
+            if expected=='build-with-marker':
+                self.assertEqual(group['append'],'accepted')
+            else:
+                self.assertEqual(group['state'],'unqualified')
+                self.assertNotIn('append',group)
+                self.assertNotIn('queueReturned',group)
+            for key,raw in [('prior',source),('carrier',carrier),('sample',body)]:
+                self.assertEqual(group['first'][key]['rawLineSha256'],hashlib.sha256(raw).hexdigest())
+        for tag,progress,marker,expected in [
+                ('absent',None,False,'absent'),('queued',[1,True,'unobserved'],False,'reported'),
+                ('early',[1,False,'accepted'],True,'reported'),('drained',[1,True,'accepted'],False,'reported'),
+                ('open',[1,True,'stream-open-or-tail'],False,'reported'),
+                ('flush',[1,True,'stream-flush'],True,'reported'),('clear',[1,True,'not-attempted'],True,'append-conflict'),
+                ('wrong',[2,True,'accepted'],False,'invalid'),('bool',[True,True,'accepted'],False,'invalid'),
+                ('flag',[1,1,'accepted'],False,'invalid'),('text',[1,True,'private'],False,'invalid')]:
+            carrier=status(2,priorDetailDecisionV1=[1,'build'],**(
+                {} if progress is None else {'priorDetailProgressV1':progress}))
+            body=sample(996,detailAdmissionV1=1) if marker else sample(999)
+            result=read('progress-'+tag,{name:body,low:carrier,low+'.1':prior+carrier})['priorDecisionsV1']
+            group,=result['progressV1']
+            self.assertEqual((group['state'],group['ordinals']),(expected,1),tag)
+            self.assertEqual(group['first']['carrier']['rawLineSha256'],hashlib.sha256(carrier).hexdigest())
+            if expected in ('reported','append-conflict'):
+                self.assertEqual((group['queueReturned'],group['append']),tuple(progress[1:]))
+            self.assertNotIn('private',json.dumps(result))
+        def status_only(tag,body,capture=False):
+            doc=dict(exportOperation=op,schemaVersion=1,files=[],evidenceScope='discovery-before-snapshot-not-packed-byte-proof')
+            path=self.make_zip('status-only-'+tag,[(EXPORT_MANIFEST_NAME,manifest),
+                ('log-export-availability.json',json.dumps(doc)),*body.items()])
+            return intake_receipt(path,neptune_status=True,capture_volume=capture)
+        legacy_status=selected.copy()
+        del legacy_status['gyroStatusAdmissionV1']
+        old=line(**legacy_status)
+        def legacy_context(tag,body):
+            packet=status_only('legacy-imu-'+tag,body,True)
+            return packet['captureVolumeIntakeV1'].get('legacySelectedImuV1')
+        for tag,body,state in [
+                ('match',imu(neptuneCopiesV1=3),'consistent-axes'),
+                ('missing',sample(996,controllerMotion=qualified),'no-retained-key'),
+                ('other',imu(writerPid=38),'no-retained-key'),
+                ('birth',imu(writerProcessCreation100ns='12'),'no-retained-key'),
+                ('sequence',imu(neptuneRevSeqV1=[2,1]),'no-retained-key'),
+                ('revision',imu(neptuneRevSeqV1=[3,0]),'no-retained-key'),
+                ('bad',imu(dps='private'),'invalid-axes'),
+                ('conflict',imu()+imu(dps=dict(axes,x=-0.0)),'conflicting-axes'),
+                ('late',imu(t=5001),'only-after-start')]:
+            result=legacy_context(tag,{low:old,low+'.1':old,name:body})
+            self.assertEqual((result['statusRows'],result['distinctKeys']),(2,1))
+            self.assertEqual(result['byKey'],{state:1},tag)
+            self.assertEqual(result['byRow'],{state:2},tag)
+            first=result['first'][state]
+            self.assertEqual(first['status']['rawLineSha256'],hashlib.sha256(old).hexdigest())
+            self.assertEqual('imu' in first,state not in ('no-retained-key','only-after-start'))
+            self.assertNotIn('private',json.dumps(result))
+        copies=legacy_context('multiplicity',{low:old+old,name:imu()*3+imu(t=5001),
+            name+'.prev':imu(neptuneCopiesV1=3)+imu(writerPid=38)})
+        self.assertEqual((copies['statusRows'],copies['distinctKeys'],copies['matchedImuRows'],
+                          copies['matchedImuOffers'],copies['matchedKeys']),(2,1,4,6,1))
+        self.assertEqual(copies['peakImuRowsV1']['rows'],4)
+        self.assertEqual(copies['peakImuRowsV1']['offers'],6)
+        self.assertEqual(copies['peakImuRowsV1']['status']['rawLineSha256'],hashlib.sha256(old).hexdigest())
+        extra=line(**dict(legacy_status,neptuneReceiptV1=dict(legacy_status['neptuneReceiptV1'],sequence=1)))
+        with patch.object(_StatusInputIndex,'limit',1):
+            self.assertEqual(legacy_context('limit',{low:old+extra,name:imu()}),dict(state='index-limit'))
+        self.assertEqual(legacy_context('partial',{low:old,name:imu()+b'{'}),dict(state='partial'))
+        for tag,body in [('mixed',old+line(**selected)),('bad',old+b'{'),
+                         ('foreign',line(**dict(legacy_status,writerPid=38))),
+                         ('invalid',line(**dict(legacy_status,gyroStatusAdmissionV1=True))),
+                         ('clock',line(**dict(legacy_status,sampleTickMs=5001))),
+                         ('schema',line(**dict(legacy_status,writerEnvelopeSchema=True)))]:
+            self.assertIsNone(legacy_context(tag,{low:body,name:imu()}),tag)
+        for tag,raw in [('accepted',[1,True,'accepted']),('malformed',[1,False,'private']),('null',None)]:
+            orphan=status(2,priorDetailProgressV1=raw)
+            for capture in (True,False):
+                packet=status_only('orphan-'+tag+str(capture),
+                    {low:orphan,low+'.1':prior+orphan,name:sample(996,detailAdmissionV1=1)},capture)
+                owner=(packet['captureVolumeIntakeV1']['deckStatusWindowV1'] if capture
+                       else packet['neptuneStatusIntakeV1'])
+                summary=owner['priorDecisionsV1']
+                self.assertEqual(summary['byState'],{'missing-decision':1})
+                group,=summary['progressV1']
+                self.assertEqual((group['state'],group['ordinals']),('conflict',1))
+                self.assertEqual(set(group['first']),{'carrier'})
+                self.assertEqual(group['first']['carrier']['rawLineSha256'],hashlib.sha256(orphan).hexdigest())
+                self.assertNotIn('queueReturned',group)
+                self.assertNotIn('append',group)
+                self.assertNotIn('private',json.dumps(summary))
+        legacy=status_only('legacy-no-prior',{low:status(2),low+'.1':prior})
+        self.assertNotIn('priorDecisionsV1',legacy['neptuneStatusIntakeV1'])
+        def append_check(tag,stage,ordinal=1,pid=37,with_detail=False):
+            doc=self._router_queue_doc(op)
+            doc['inputCaptureQueueEvidence'].update(writerPid=pid,snapshotTickMs=5100,gyroStatusDueV1=2,
+                gyroDetailDecisionV1=[2,'build'],gyroLastDetailQueuedV1=2,gyroDetailAppendV1=[ordinal,'accepted'])
+            carried=status(2,priorDetailDecisionV1=[1,'build'],priorDetailProgressV1=[1,True,stage])
+            members=[(EXPORT_MANIFEST_NAME,manifest),('log-export-availability.json',json.dumps(doc)),
+                     (low,carried),(low+'.1',prior+carried)]
+            if with_detail:
+                members.append((name,sample(996,detailAdmissionV1=1)))
+            path=self.make_zip('append-check-'+tag,members)
+            packet=intake_receipt(path,neptune_status=True,capture_volume=with_detail)
+            owner=(packet['captureVolumeIntakeV1']['deckStatusWindowV1'] if with_detail
+                   else packet['neptuneStatusIntakeV1'])
+            return owner['priorDecisionsV1'].get('appendCheckV1')
+        for detail in (False,True):
+            for stage,state in [('accepted','match'),('stream-flush','conflict')]:
+                result=append_check(stage+str(detail),stage,with_detail=detail)
+                self.assertEqual(result['state'],state)
+                self.assertEqual((result['ordinal'],result['queueAppend'],result['statusAppend']),(1,'accepted',stage))
+                self.assertEqual(result['snapshotTickMs'],5100)
+                self.assertEqual(result['carrier']['ordinal'],2)
+        self.assertIsNone(append_check('pending','unobserved'))
+        self.assertIsNone(append_check('advanced','stream-flush',ordinal=2))
+        self.assertIsNone(append_check('foreign','stream-flush',pid=38))
+        self.assertIsNone(append_check('bad','private'))
+        def late_check(tag,claim='window-closed',decision='window-closed',previous=status(5),
+                       second=b'',snapshot=5100,detail=False,queue_fields=None,exit_route=False,**changes):
+            doc=self._router_queue_doc(op)
+            doc['inputCaptureQueueEvidence'].update(snapshotTickMs=snapshot,gyroStatusDueV1=5,
+                gyroDetailDecisionV1=[5,decision],**(queue_fields or {}))
+            if exit_route:
+                attrs=dict(gyroStatusAdmissionV1=6,sampleTickMs=6000,priorDetailDecisionV1=[5,claim])
+                if 'priorDetailProgressV1' not in changes:
+                    attrs['priorDetailProgressV1']=[5,True,'accepted']
+                carried=exit_status(**dict(attrs,**changes))
+            else:
+                carried=status(6,priorDetailDecisionV1=[5,claim],**changes)
+            path=self.make_zip('late-decision-'+tag,[(EXPORT_MANIFEST_NAME,manifest),
+                ('log-export-availability.json',json.dumps(doc)),(low,carried),(low+'.1',previous+carried+second)])
+            result=intake_receipt(path,neptune_status=True,capture_volume=detail)['neptuneStatusIntakeV1']
+            self.assertNotIn('priorDecisionsV1',result)
+            return result.get('lateQueueDecisionV1')
+        for detail in (False,True):
+            late=late_check('good'+str(detail),detail=detail)
+            self.assertEqual((late['state'],late['decision'],late['ordinal']),('match','window-closed',5))
+            self.assertEqual(late['carrier']['member'],low)
+            self.assertEqual(late['prior']['rawLineSha256'],hashlib.sha256(status(5)).hexdigest())
+            self.assertEqual(late['carrier']['ordinal'],6)
+        self.assertEqual(late_check('mismatch',claim='gate-off')['state'],'conflict')
+        def late_progress(tag,stage,queue_stage=None,key=5,queued=False,**kwargs):
+            fields={} if queue_stage is None else dict(gyroDetailAppendV1=[key,queue_stage])
+            return late_check('progress-'+tag,'build','build',queue_fields=fields,
+                              priorDetailProgressV1=[5,queued,stage],**kwargs)
+        for detail in (False,True):
+            for tag,stage,old,key,relation in [
+                    ('same','accepted','accepted',5,'match'),('failure','stream-write','stream-write',5,'match'),
+                    ('different','stream-flush','accepted',5,'conflict'),
+                    ('unknown','unobserved','accepted',5,'status-unobserved'),
+                    ('earlier','accepted','stream-open-or-tail',4,'no-same-key'),
+                    ('absent','not-attempted',None,5,'no-same-key')]:
+                late=late_progress(tag+str(detail),stage,old,key,detail=detail)
+                self.assertEqual(late['state'],'match')
+                check=late['carriedProgressV1']
+                self.assertEqual((check['appendComparison'],check['statusAppend'],check['queueReturned']),
+                                 (relation,stage,False))
+                self.assertEqual(check.get('queueAppend'),old if key==5 else None)
+        for detail in (False,True):
+            exited=late_progress('exit'+str(detail),'accepted','stream-write',detail=detail,exit_route=True)
+            self.assertIsNotNone(exited)
+            self.assertIs(exited['exitCarrierV1'],True)
+            self.assertEqual(exited['state'],'match')
+            self.assertEqual(exited['carriedProgressV1']['appendComparison'],'conflict')
+            self.assertEqual(exited['prior']['ordinal'],5)
+            self.assertEqual(exited['carrier']['ordinal'],6)
+        for i,changes in enumerate([dict(snapshot=6000),dict(writerPid=38),dict(priorDeckExitV1=1),
+                dict(neptuneSampleCurrent=True),dict(neptunePairGateV1='admitted'),dict(neptuneNoSampleReadV1=[1,1,2]),
+                dict(previous=status(4)),dict(second=status(6))]):
+            self.assertIsNone(late_progress('exit-bad'+str(i),'accepted',exit_route=True,**changes))
+        self.assertIsNone(late_progress('deck-cannot-exit','accepted',priorDeckExitV1=True))
+        self.assertTrue(late_progress('returned','accepted',queued=True)['carriedProgressV1']['queueReturned'])
+        self.assertIsNone(late_progress('invalid','private'))
+        self.assertIsNone(late_progress('tie','accepted',snapshot=6000))
+        self.assertIsNone(late_progress('writer','accepted',writerPid=38))
+        self.assertNotIn('carriedProgressV1',late_check('legacy-build','build','build'))
+        conflict=late_check('denied','build','gate-off',priorDetailProgressV1=[5,True,'accepted'])
+        self.assertNotIn('carriedProgressV1',conflict)
+        self.assertIsNone(late_progress('duplicate','accepted',second=status(6,priorDetailDecisionV1=[5,'build'],
+                          priorDetailProgressV1=[5,True,'stream-flush'])))
+        self.assertIsNone(late_check('gap',previous=status(4)))
+        self.assertIsNone(late_check('tie',snapshot=6000))
+        self.assertIsNone(late_check('wrong-route',previous=status(5,neptunePairGateV1='other-route')))
+        incompatible=status(5,neptunePairGateV1='no-snapshot',neptuneProcessorPathV1='no-snapshot',
+                            neptuneMissingBusV1=[4995,77],neptuneDetailWindowV1=True,neptuneDetailElapsedMsV1=50)
+        self.assertEqual(late_check('opposite-window',previous=incompatible)['state'],'window-conflict')
+        self.assertIsNone(late_check('bad',claim='private-label'))
+        self.assertIsNone(late_check('foreign',writerPid=88))
+        self.assertIsNone(late_check('truncated',second=b'{'))
+        self.assertIsNone(late_check('collision',second=status(6,priorDetailDecisionV1=[5,'build'])))
+        def decision_check(tag,decision,claim,**fields):
+            doc=self._router_queue_doc(op)
+            doc['inputCaptureQueueEvidence'].update(snapshotTickMs=5100,gyroStatusDueV1=2,
+                gyroDetailDecisionV1=decision,**fields)
+            carried=status(2,priorDetailDecisionV1=[1,claim])
+            path=self.make_zip('decision-check-'+tag,[(EXPORT_MANIFEST_NAME,manifest),
+                ('log-export-availability.json',json.dumps(doc)),(low,carried),(low+'.1',prior+carried)])
+            return intake_receipt(path,neptune_status=True)['neptuneStatusIntakeV1']['priorDecisionsV1']
+        for tag,decision,claim,fields,sources,expected in [
+                ('direct',[1,'gate-off'],'gate-off',{},['decision'],'match'),
+                ('mismatch',[1,'gate-off'],'build',{},['decision'],'conflict'),
+                ('older-return',[2,'build'],'gate-off',dict(gyroLastDetailQueuedV1=1),['queue-return'],'conflict'),
+                ('older-append',[2,'window-closed'],'gate-off',dict(gyroDetailAppendV1=[1,'stream-write']),
+                 ['append'],'conflict'),
+                ('combined',[1,'build'],'build',dict(gyroLastDetailQueuedV1=1,gyroDetailAppendV1=[1,'accepted']),
+                 ['decision','queue-return','append'],'match')]:
+            result=decision_check(tag,decision,claim,**fields)
+            check,=result['decisionChecksV1']
+            self.assertEqual((check['state'],check['sources'],check['ordinal']),(expected,sources,1))
+            self.assertEqual(check['statusDecision'],claim)
+            self.assertEqual(check['carrier']['ordinal'],2)
+            if expected=='conflict':
+                self.assertEqual(result['byState'],{'queue-decision-conflict':1})
+        for tag,fields in [('other',dict(gyroLastDetailQueuedV1=2)),('gyro-only',dict(gyroLastGateOffOrdinalV1=1)),
+                           ('foreign',dict(writerPid=38,gyroLastDetailQueuedV1=1))]:
+            self.assertNotIn('decisionChecksV1',decision_check(tag,[2,'build'],'gate-off',**fields))
+        # Three independent watermarks, not three votes for the latest decision.
+        doc=self._router_queue_doc(op)
+        doc['inputCaptureQueueEvidence'].update(snapshotTickMs=5100,gyroStatusDueV1=4,
+            gyroDetailDecisionV1=[3,'gate-off'],gyroLastDetailQueuedV1=2,gyroDetailAppendV1=[1,'accepted'])
+        rows=prior+status(2,priorDetailDecisionV1=[1,'build'],priorDetailProgressV1=[1,True,'accepted'])
+        rows+=status(3,priorDetailDecisionV1=[2,'gate-off'])+status(4,priorDetailDecisionV1=[3,'gate-off'])
+        path=self.make_zip('decision-check-three',[(EXPORT_MANIFEST_NAME,manifest),
+            ('log-export-availability.json',json.dumps(doc)),(low,rows),(name,sample(996,detailAdmissionV1=1))])
+        packet=intake_receipt(path,neptune_status=True,capture_volume=True)
+        summary=packet['captureVolumeIntakeV1']['deckStatusWindowV1']['priorDecisionsV1']
+        self.assertEqual([(v['ordinal'],v['state'],v['sources']) for v in summary['decisionChecksV1']],
+                         [(1,'match',['append']),(2,'conflict',['queue-return']),(3,'match',['decision'])])
+        self.assertEqual(summary['appendCheckV1']['state'],'match')
+        self.assertEqual(summary['byState'],{'build-with-marker':1,'queue-decision-conflict':1,'gate-off':1})
+        carried_build=status(2,priorDetailDecisionV1=[1,'build'],priorDetailProgressV1=[1,True,'no-path'])
+        for tag,streams,scope in [('unchecked',{name:sample(996,detailAdmissionV1=1)},'not-inspected'),
+                ('missing',{},'missing-carrier'),('empty',{name:b''},'empty-carrier'),
+                ('partial',{name:sample(996,detailAdmissionV1=1)+b'{'},'partial')]:
+            packet=status_only(tag,{low:carried_build,low+'.1':prior,**streams},tag!='unchecked')
+            summary=packet['neptuneStatusIntakeV1']['priorDecisionsV1']
+            self.assertEqual(summary['captureState'],scope)
+            self.assertEqual(summary['byState'],{'build-not-compared':1})
+            group,=summary['progressV1']
+            self.assertEqual((group['queueReturned'],group['append']),(True,'no-path'))
+            self.assertNotIn('sample',group['first'])
+            if tag=='unchecked':
+                self.assertNotIn('captureVolumeIntakeV1',packet)
+            else:
+                self.assertEqual(packet['captureVolumeIntakeV1']['deckStatusWindowV1'],dict(state=scope))
+        for tag,body in [('partial',prior+carried_build+b'{'),('reuse',prior+status(1)+carried_build)]:
+            self.assertNotIn('priorDecisionsV1',status_only(tag,{low:body})['neptuneStatusIntakeV1'])
+        complete=status_only('complete',{low:prior+carried_build,name:sample(996,detailAdmissionV1=1)},True)
+        self.assertNotIn('priorDecisionsV1',complete['neptuneStatusIntakeV1'])
+        self.assertEqual(complete['captureVolumeIntakeV1']['deckStatusWindowV1']['priorDecisionsV1'][
+            'progressV1'][0]['state'],'append-conflict')
+        next_status=status(2,priorDetailDecisionV1=[1,'window-closed'])
+        carried=read('prior-selected',{name:clean,low:line(**rec)+next_status})
+        self.assertEqual(carried['priorDecisionsV1']['byState'],{'window-closed':1})
+        self.assertNotIn('priorDecisionsV1',read('prior-foreign',{name:clean,low:prior+
+            status(2,writerPid=38,priorDetailDecisionV1=[1,'build'])+status(6,priorDetailDecisionV1=[5,'build'])}))
+        large=2**53+1
+        base=dict(neptuneMissingBusV1=[995,996],neptunePairGateV1='no-snapshot',
+                  neptuneProcessorPathV1='no-snapshot',neptuneBusPowerV1=large,
+                  neptuneDetailWindowV1=True,neptuneDetailElapsedMsV1=50)
+        motion=dict(calibrationOwner='neptune-session',busPowerV1=large,sampleObserved=False,
+                    processed=False,sourcePairProven=False,orientationFinite=True)
+        for tag,edits,other,window,power,observation in [
+                ('same',{}, {},'open','same','no-snapshot'),
+                ('closed',dict(neptuneDetailWindowV1=False,neptuneDetailElapsedMsV1=49),{},
+                 'closed-with-detail','same','no-snapshot'),
+                ('mismatch',dict(neptuneDetailElapsedMsV1=49),dict(busPowerV1=large-1),
+                 'conflict','different','no-snapshot'),
+                ('null',dict(neptuneDetailElapsedMsV1=None),dict(busPowerV1=0),'open','unknown','no-snapshot'),
+                ('bad',dict(neptuneBusPowerV1=True),dict(sampleObserved='private'),'open','invalid','invalid-flags'),
+                ('selected',{},dict(sampleObserved=True),'open','same','selection-conflict'),
+                ('bad-owner',{},dict(calibrationOwner='private'),'open','invalid','no-snapshot')]:
+            detail=sample(995,detailAdmissionV1=1,controllerMotion=dict(motion,**other))
+            record=status(1,**dict(base,**edits))
+            result=read('cross-'+tag,{name:detail,name+'.prev':detail,low:record})
+            cross=result['exactBusChecksV1']
+            self.assertEqual(cross['ordinals'],1)
+            for key,expected in [('window',window),('busPower',power),('observation',observation)]:
+                self.assertEqual(cross[key],{expected:1},tag)
+                witness=cross['first'][key][expected]
+                self.assertEqual(witness['sample']['rawLineSha256'],hashlib.sha256(detail).hexdigest())
+                self.assertEqual(witness['status']['rawLineSha256'],hashlib.sha256(record).hexdigest())
+            self.assertNotIn('private',json.dumps(cross))
+        self.assertNotIn('exactBusChecksV1',read('bus-different',{name:detail,low:status(1,neptuneMissingBusV1=[995,997])}))
+        self.assertEqual(read('reused',dict(parts,**{low:parts[low]+status(1,neptuneMissingBusV1=[9,1])})),
+                         dict(state='status-unverified'))
+        other=json.loads(status(1))
+        other['sourceFamily']=''
+        family=read('family',{name:sample(1000),low:line(**other)+status(2)})
+        self.assertEqual((family['allStatusThroughStart'],family['excludedOtherOrUnknownFamily'],family['statusOrdinals']),(2,1,1))
+        legacy=read('legacy',{name:sample(1000),low:status(1)})
+        self.assertEqual(legacy['groups'][0]['link'],'unmarked-carrier')
+        self.assertEqual(read('wrong',{name:sample(1000,writerPid=38),low:status(1)}),dict(state='no-deck-sample'))
+        with patch.object(_StatusInputIndex,'limit',1):
+            self.assertEqual(read('limit',parts),dict(state='index-limit'))
+
+    def test_detail_admissions_include_older_retained_rows(self):
+        from route_log_field_returns import intake_receipt,_DetailRetention
+        manifest=self.manifest(tick='5000')
+        op=json.loads(manifest.decode('utf-8-sig').split('exportOperation=')[1].splitlines()[0])
+        writer=dict(writerPid=37,writerProcessCreation100ns=op['writerProcessCreation100ns'])
+        def line(**kw):
+            return json.dumps(dict(writer,**kw)).encode()+b'\r\n'
+        def sample(n,t,**kw):
+            return line(kind='sample',detailAdmissionV1=n,t=t,busTick=2**53+1,**kw)
+        def status(n,t):
+            return line(event='gyro-status-second',writerEnvelopeSchema=1,sampleTickMs=t,
+                        gyroStatusAdmissionV1=n,sourceFamily='neptune-hid',neptuneSampleCurrent=False,
+                        processorReady=False,neptuneReceiptV1=None,neptuneSelectionV1='frame-unavailable')
+        name='input-capture.jsonl'
+        low='gyro-motion-samples.log'
+        first=sample(1,999)
+        rows={name:first+sample(2,2000)+sample(3,3001)+sample(4,4100)+sample(6,5001)+sample(8,5000),
+              name+'.prev':first+sample(4,4099)+sample(1,890,writerPid=38)+line(kind='sample',t=10,busTick=11),
+              low:status(2,2000)+status(3,3000)+status(6,6000),low+'.1':status(1,1000)}
+        def read(tag,body,inspect=True):
+            doc=dict(exportOperation=op,schemaVersion=1,files=[],evidenceScope='discovery-before-snapshot-not-packed-byte-proof')
+            p=self.make_zip('all-detail-'+tag,[(EXPORT_MANIFEST_NAME,manifest),
+                ('log-export-availability.json',json.dumps(doc)),*body.items()])
+            r=intake_receipt(p,neptune_status=inspect,capture_volume=True)['captureVolumeIntakeV1']
+            return r['detailAdmissionsV1']
+        for i,body in enumerate((rows,dict(reversed(list(rows.items()))))):
+            v=read(str(i),body)
+            self.assertEqual(v['state'],'reviewed')
+            self.assertEqual((v['physicalRows'],v['distinctOrdinals']),(8,6))
+            self.assertEqual(v['byState'],{'before':2,'tied':1,'clock-conflict':1,'conflicting-copies':1,'no-status':1})
+            self.assertEqual(v['identicalExtraRows'],1)
+            self.assertEqual(v['byExportTime'],{'before':6,'tied':1,'after':1})
+            for label,hit in v['firstByState'].items():
+                for key in ('sample','status','other'):
+                    if key not in hit:continue
+                    ref=hit[key]
+                    raw=body[ref['member']][ref['byteOffset']:][:ref['byteLength']]
+                    self.assertEqual(hashlib.sha256(raw).hexdigest(),ref['rawLineSha256'])
+                    self.assertEqual(json.loads(raw)['gyroStatusAdmissionV1' if key=='status' else 'detailAdmissionV1'],hit['ordinal'])
+            self.assertEqual(v['firstByState']['before']['ordinal'],1)
+        self.assertEqual(read('off',rows,False)['byState']['not-inspected'],5)
+        self.assertEqual(read('missing',{name:first})['byState'],{'status-unverified':1})
+        self.assertEqual(read('gap',dict(rows,**{low:rows[low]+b'{'}))['byState']['status-unverified'],5)
+        self.assertEqual(read('tail',{name:first+b'{' }),dict(state='partial'))
+        self.assertEqual(read('legacy',{name:line(kind='sample',t=0,busTick=1)})['state'],'no-writer-marker')
+        bad=read('bad',{name:sample(True,1)+sample(2**53-1,1)+sample(1,True)+sample('private',2)})
+        self.assertEqual(bad['invalidOrdinalRows'],3)
+        self.assertEqual(bad['byState'],{'invalid-row':1})
+        self.assertNotIn('private',json.dumps(bad))
+        with patch.object(_DetailRetention,'limit',1):
+            self.assertEqual(read('limit',rows),dict(state='index-limit'))
+
+    def test_new_neptune_slot_bounds_require_ordered_same_writer(self):
+        from route_log_field_returns import intake_receipt
+        def make(tag,n,clock,slots,folds,tail,depth=None,**kw):
+            manifest=self.manifest(ordinal=str(n),tick=str(200+n),**kw)
+            op=json.loads(manifest.decode('utf-8-sig').split('exportOperation=')[1].splitlines()[0])
+            doc=self._router_queue_doc(op)
+            doc['inputCaptureQueueEvidence'].update(snapshotTickMs=clock,queuedRows=1,pendingSignal=True,
+                neptuneTailCopiesV1=tail,neptunePackingV1=dict(queuedSlots=slots,foldedOffers=folds))
+            if depth is not None:
+                from log_lane_audit import CAPTURE_DRAIN_FAILURE_KEYS
+                doc['inputCaptureQueueEvidence'].update(queuedRows=depth,
+                    drainFailuresV1=dict.fromkeys(CAPTURE_DRAIN_FAILURE_KEYS,0),
+                    queueClearV1=dict(clears=0,queuedRowsRemoved=0,queuedEvictionsRemoved=0,
+                                      takenRowsSkipped=0,takenDropNoticesSkipped=0),
+                    queueStartupResetV1=dict(resets=0,queuedRowsRemoved=0,queuedEvictionsRemoved=0,
+                                             contextSlotsRemoved=0))
+            return self.make_zip('packing-progress-'+tag,[(EXPORT_MANIFEST_NAME,manifest),
+                ('log-export-availability.json',json.dumps(doc))])
+        first=make('first',1,300,1,14,15)
+        last=make('last',2,310,2,30,16)
+        key='neptunePackingIntervalV1'
+        view=intake_receipt(last,previous=first)[key]
+        self.assertEqual(view['previousZipSha256'],hashlib.sha256(first.read_bytes()).hexdigest())
+        self.assertEqual(view['foldOriginsV1']['priorTailMin'],1)
+        self.assertEqual(view['newSlotBoundsV1']['fullSlots'],dict(minimum=1,maximum=1))
+        # The same counters are impossible if no physical push occurred.
+        prior=make('balanced',1,300,1,14,15,1)
+        impossible=make('no-push',2,310,2,30,16,1)
+        self.assertNotIn(key,intake_receipt(impossible,previous=prior))
+        possible=make('one-push',2,310,2,30,16,2)
+        self.assertEqual(intake_receipt(possible,previous=prior)[key]['newSlotBoundsV1'],view['newSlotBoundsV1'])
+        for old in (None,last,make('other',1,300,1,14,15,birth='123'),
+                    make('tied',1,310,1,14,15),make('regression',1,300,3,31,16)):
+            self.assertNotIn(key,intake_receipt(last,previous=old))
+
+    def test_periodic_queue_progress_requires_ordered_same_writer(self):
+        from route_log_field_returns import intake_receipt
+        def make(tag,n,clock,decision,queued,append,birth=None):
+            kw=dict(ordinal=str(n),tick=str(200+n))
+            if birth:kw['birth']=birth
+            manifest=self.manifest(**kw)
+            op=json.loads(manifest.decode('utf-8-sig').split('exportOperation=')[1].splitlines()[0])
+            doc=self._router_queue_doc(op)
+            q=doc['inputCaptureQueueEvidence']
+            q.update(snapshotTickMs=clock,gyroStatusDueV1=6)
+            if decision:q['gyroDetailDecisionV1']=decision
+            if queued:q['gyroLastDetailQueuedV1']=queued
+            if append:q['gyroDetailAppendV1']=append
+            return self.make_zip('detail-progress-'+tag,[(EXPORT_MANIFEST_NAME,manifest),
+                ('log-export-availability.json',json.dumps(doc))])
+        first=make('first',1,300,[5,'build'],4,[4,'accepted'])
+        second=make('second',2,310,[5,'build'],5,[5,'stream-write'])
+        result=intake_receipt(second,previous=first)['detailProgressV1']
+        self.assertEqual(result['previousZipSha256'],hashlib.sha256(first.read_bytes()).hexdigest())
+        self.assertEqual(result['decision']['comparison'],'unchanged')
+        self.assertEqual(result['queued']['comparison'],'advanced')
+        self.assertEqual(result['append']['comparison'],'advanced')
+        self.assertEqual(result['append']['elapsedMs'],10)
+        next_one=make('contradiction',3,320,[6,'window-closed'],5,[5,'accepted'])
+        changed=intake_receipt(next_one,previous=second)['detailProgressV1']
+        self.assertEqual(changed['append']['comparison'],'changed-outcome')
+        self.assertEqual(changed['append']['previousOutcome'],'stream-write')
+        for old in (second,make('legacy',1,300,None,None,None),
+                    make('other',1,300,[5,'build'],4,None,'123'),
+                    make('tied',1,310,[5,'build'],4,[4,'accepted'])):
+            self.assertNotIn('detailProgressV1',intake_receipt(second,previous=old))
+
+    def test_retained_detail_status_has_an_independent_upper_clock(self):
+        from route_log_field_returns import intake_receipt
+        manifest=self.manifest()
+        op=json.loads(manifest.decode('utf-8-sig').split('exportOperation=')[1].splitlines()[0])
+        writer=dict(writerPid=37,writerProcessCreation100ns=op['writerProcessCreation100ns'])
+        def read(tag,t,status_tick,damage=b'',other=None):
+            doc=self._router_queue_doc(op)
+            doc['inputCaptureQueueEvidence'].update(gyroStatusDueV1=5,gyroDetailDecisionV1=[5,'build'],
+                                                     gyroLastDetailQueuedV1=5)
+            sample=dict(writer,kind='sample',t=t,busTick=8,detailAdmissionV1=5)
+            status=dict(writer,event='gyro-status-second',writerEnvelopeSchema=1,sampleTickMs=status_tick,
+                        gyroStatusAdmissionV1=5,sourceFamily='neptune-hid',neptuneSampleCurrent=False,
+                        processorReady=False,neptuneReceiptV1=None,neptuneSelectionV1='frame-unavailable')
+            raw=json.dumps(status).encode()+b'\n'
+            parts=[(EXPORT_MANIFEST_NAME,manifest),('log-export-availability.json',json.dumps(doc)),
+                   ('input-capture.jsonl',json.dumps(sample)+'\n'),('gyro-motion-samples.log.1',raw+damage)]
+            if other is not None:
+                parts.append(('gyro-motion-samples.log',json.dumps(dict(status,sampleTickMs=other))+'\n'))
+            path=self.make_zip('status-bound-'+tag,parts)
+            v=intake_receipt(path,neptune_status=True,capture_volume=True)
+            cell,=v['captureVolumeIntakeV1']['detailRetentionV1']['targets']
+            if 'statusJoinV1' in cell:
+                ref=cell['statusJoinV1']['row']
+                self.assertEqual(ref['rawLineSha256'],hashlib.sha256(raw).hexdigest())
+                self.assertEqual(ref['member'],'gyro-motion-samples.log.1')
+            return cell
+        for tag,t,stamp,relation in [('before',110,111,'before'),('tie',111,111,'tied'),
+                                     ('reversed',112,111,'clock-conflict'),('late',240,241,'before')]:
+            cell=read(tag,t,stamp)
+            self.assertEqual(cell['state'],'retained')
+            self.assertEqual(cell['statusJoinV1']['sampleVsStatus'],relation)
+        self.assertNotIn('statusJoinV1',read('partial',111,111,b'{'))
+        self.assertNotIn('statusJoinV1',read('copies',111,111,other=113))
+        self.assertNotIn('statusJoinV1',read('snapshot',111,242))
+
+    def test_router_capture_other_writer_queue_balance(self):
+        from route_log_field_returns import intake_receipt,broadcast_summary
+        manifest=self.manifest()
+        op=json.loads(manifest.decode('utf-8-sig').split('exportOperation=')[1].splitlines()[0])
+        def check(tag,**changes):
+            doc=self._router_queue_doc(op)
+            q=doc['inputCaptureQueueEvidence']
+            from log_lane_audit import CAPTURE_DRAIN_FAILURE_KEYS
+            q.update(drainFailuresV1=dict.fromkeys(CAPTURE_DRAIN_FAILURE_KEYS,0),
+                     sensorDetailEnabledV1=True,gyroStatusDueV1=0,drainBatchesStarted=0,rowsTakenByDrains=0,
+                     evictionsTakenByDrains=0,queueStartupResetV1=dict(resets=0,queuedRowsRemoved=0,
+                         queuedEvictionsRemoved=0,contextSlotsRemoved=0),
+                     queueClearV1=dict(clears=0,queuedEvictionsRemoved=0,queuedRowsRemoved=0,
+                         takenRowsSkipped=0,takenDropNoticesSkipped=0),
+                     neptunePackingV1=dict(queuedSlots=0,foldedOffers=0))
+            q.update(changes)
+            if tag=='legacy':del q['queueStartupResetV1']
+            row=dict(kind='sample',writerPid=38,writerProcessCreation100ns=op['writerProcessCreation100ns'],t=120)
+            path=self.make_zip('other-queue-'+tag,[(EXPORT_MANIFEST_NAME,manifest),
+                ('input-capture.jsonl',json.dumps(row)+'\n'),('log-export-availability.json',json.dumps(doc))])
+            receipt=intake_receipt(path,capture_volume=True)
+            capture=receipt['captureVolumeIntakeV1']
+            self.assertEqual(capture['retainedWriterStateV1'],'other-writers-only')
+            self.assertEqual('\u7d2f\u8ba1\u5165\u961f\u69fd\u4f4d\u4e3a\u96f6' in broadcast_summary(receipt)['message'],tag in ('zero','oem','pending','stop','mixed'),tag)
+            self.assertEqual('OEM ' in broadcast_summary(receipt)['message'],tag=='oem',tag)
+            if tag in ('zero','drained','legacy','foreign','saturated'):
+                self.assertEqual('zeroQueueStagesV1' in capture,tag=='zero',tag)
+            self.assertNotIn('private',json.dumps(capture))
+            return capture.get('queueSlotBalanceV1',{}).get('totals',{}).get('physicalPushes')
+        self.assertEqual(check('zero'),0)
+        flags=dict(oemOnly=True,ready=False,initRequested=False,stopRequested=False)
+        for tag,patch in [('oem',{}),('pending',dict(initRequested=True)),('stop',dict(stopRequested=True)),('mixed',dict(ready=True))]:
+            self.assertEqual(check(tag,captureRuntimeV1=dict(flags,**patch)),0)
+        for tag,value in [('numeric',dict(flags,ready=0)),('extra',dict(flags,hidden='private')),('absent',{}),('null',None)]:
+            self.assertIsNone(check(tag,captureRuntimeV1=value))
+        self.assertEqual(check('off',sensorDetailEnabledV1=False),0)
+        self.assertEqual(check('drained',drainBatchesStarted=1,rowsTakenByDrains=7),7)
+        self.assertEqual(check('reset',queueStartupResetV1=dict(resets=1,queuedRowsRemoved=2,
+            queuedEvictionsRemoved=0,contextSlotsRemoved=0)),2)
+        self.assertIsNone(check('legacy'))
+        self.assertIsNone(check('foreign',writerPid=38))
+        self.assertIsNone(check('saturated',drainCounterSaturated=True,rowsTakenByDrains=2**53-1,drainBatchesStarted=2**53-1))
+
+    def test_focus_integrity_separates_process_batch_from_physical_rows(self):
+        from route_log_field_returns import intake_receipt,_focus_batch_policy
+        manifest=self.manifest()
+        op=json.loads(manifest.decode('utf-8-sig').split('exportOperation=')[1].splitlines()[0])
+        name='focus-trace.log'
+        activity=dict(calls=3,streamAcceptedLines=2,batch4096Calls=3,
+                      scope='writer-instance-cumulative;before-flush;not-durability-or-retained-rows')
+        slot=dict(file=name,failureObservations=0,counterSaturated=False,pendingRows=0,
+                  streamOpen=True,streamGood=True,first=None,last=None,appendActivityV1=activity)
+        wrapper=dict(schemaVersion=1,writerPid=37,counterLimit=2**53-1,domainSnapshotTickMs='250',
+                     evidenceScope='current-Native-owned-buffer-slots;not-file-write-or-whole-history-proof',
+                     snapshotAtomicAcrossSinks=False,fileWriteProof=False,sinks=[slot])
+        doc=dict(exportOperation=op,schemaVersion=1,files=[],bufferedNativeLogEvidence=wrapper,
+                 evidenceScope='discovery-before-snapshot-not-packed-byte-proof')
+        def policy(**changes):
+            return _focus_batch_policy(dict(doc,bufferedNativeLogEvidence=dict(wrapper,**changes)),op)
+        self.assertEqual(policy()['state'],'all')
+        self.assertEqual(policy(writerPid=38)['state'],'wrapper-unverified')
+        self.assertEqual(policy(domainSnapshotTickMs='239')['state'],'clock-unverified')
+        self.assertEqual(policy(sinks=[slot,dict(slot,file=name.upper())])['state'],'ambiguous-slot')
+        for value,state in [(True,'invalid-fields'),(4,'invalid-fields'),(0,'none'),(2,'partial')]:
+            report=policy(sinks=[dict(slot,appendActivityV1=dict(activity,batch4096Calls=value))])
+            self.assertEqual(report['state'],state)
+        def make(tag,files):
+            return self.make_zip('focus-integrity-'+tag,[(EXPORT_MANIFEST_NAME,manifest),
+                ('log-export-availability.json',json.dumps(doc)),*files])
+        good=json.dumps(dict(writerPid=37,writerProcessCreation100ns=op['writerProcessCreation100ns'])).encode()+b'\n'
+        old=b'{"writerPid":38,"writerProcessCreation100ns":"123"}\r\n'
+        bad=b'{"writerPid":37,"private":\n'
+        prior=make('old',[(name,old)])
+        data=old+bad+good+b'{"x":1,"x":2}\n'+b'[]\n'+good.rstrip()
+        path=make('new',[(name+'.1',data),(name,b'')])
+        self.assertNotIn('captureVolumeIntakeV1',intake_receipt(path))
+        def read(p):
+            return intake_receipt(p,previous=prior,capture_volume=True)['captureVolumeIntakeV1']['focusIntegrityV1']
+        view=read(path)
+        self.assertEqual(view['activeComparisonV1']['qualifiedRows'],0)
+        self.assertEqual(view['activeComparisonV1']['state'],'open-unverified')
+        def compare(tag,data,accepted,**patch):
+            observation=dict(schema=1,scope='original-shared-copy-calls-only',stage='copied',
+                 copyComplete=True,sourceSizeKnown=True,sourceBytesAtOpen=len(data),successfulReadBytes=len(data),
+                 successfulWriteBytes=len(data),readCalls=1,writeCalls=1,destinationCreated=True,
+                 sourceStabilityProven=False,durableWriteProven=False,resourceReturnProven=False,
+                 focusTraceWriterBoundary='captured-under-writer-lock')
+            opening=dict(schema=1,listIndex=0,tickMs='270',calls=accepted+1,streamAcceptedLines=accepted,
+                         flushReturned=True,scope=name+';writer-cumulative-after-source-open;not-durability')
+            opening.update(patch)
+            snap=dict(archiveAttemptContext=dict(schema=1,attempt=1,maxAttempts=2,exportOperation=op,
+                scope='ordinary-export-staging-attempt;diagnostic-only'),schemaVersion=1,
+                evidenceScope='actual-staged-files',focusTraceOpenV1=opening,
+                files=[dict(entry=name,bytes=len(data),listIndex=0,copyObservation=observation)])
+            return read(make('compare-'+tag,[(name,data),(name+'.1',valid*2),
+                        ('log-export-snapshot.json',json.dumps(snap))]))['activeComparisonV1']
+        def encode(**patch):
+            return json.dumps(dict(json.loads(good),**patch)).encode()+b'\n'
+        valid=encode(writerEnvelopeSchema=1,event='fixture')
+        for count,state in [(2,'above-open-count'),(3,'equal-at-open'),(4,'below-open-count')]:
+            result=compare(str(count),old+valid*3,count)
+            self.assertEqual(result['state'],state)
+            self.assertEqual(result['qualifiedRows'],3)
+            self.assertEqual(result['additionalStreamAcceptedLines'],count-2)
+        for i,unresolved in enumerate([good,bad,valid.rstrip(),encode(event='fixture',writerEnvelopeSchema=True),
+                                       encode(writerEnvelopeSchema=1,event=' '),b'{}\n']):
+            result=compare('unknown'+str(i),old+valid*3+unresolved,3)
+            self.assertEqual(result['state'],'unresolved-rows')
+            self.assertEqual(result['unresolvedRows'],1)
+        self.assertEqual(compare('failed-flush',valid*3,3,flushReturned=False)['state'],'open-unverified')
+        from route_log_field_returns import broadcast_summary
+        draft=broadcast_summary(intake_receipt(path,previous=prior,capture_volume=True))['message']
+        self.assertIn(name+'.1 \u7b2c 2 \u884c',draft)
+        self.assertNotIn('private',draft)
+        same=broadcast_summary(intake_receipt(path,previous=path,capture_volume=True))
+        self.assertEqual(same['state'],'withheld-duplicate')
+        broken=make('broken',[(name,bad)])
+        extended=make('extended',[(name,bad+good)])
+        self.assertNotIn(name+' \u7b2c 1 \u884c',broadcast_summary(
+            intake_receipt(extended,previous=broken,capture_volume=True))['message'])
+        self.assertEqual(view['writerBatchV1'],dict(state='all',calls=3,batch4096Calls=3))
+        self.assertEqual(view['members'][name]['state'],'empty')
+        groups=view['members'][name+'.1']['groups']
+        self.assertEqual(sum(g['bytes'] for g in groups),len(data))
+        self.assertEqual([(g['state'],g['writer']) for g in groups],[
+            ('object','other-writer'),('invalid-json','not-attributed'),('object','export-writer'),
+            ('invalid-json','not-attributed'),('non-object','not-attributed'),('unterminated-tail','not-attributed')])
+        self.assertEqual(groups[0]['region'],'prefix')
+        self.assertTrue(all(g['region']=='outside-prefix' for g in groups[1:]))
+        self.assertEqual(groups[1]['first']['rawLineSha256'],hashlib.sha256(bad).hexdigest())
+        self.assertEqual(groups[1]['first']['byteOffset'],len(old))
+        self.assertNotIn('private',json.dumps(view))
+        self.assertEqual(read(make('alias',[(name,good),(name.upper(),good)]))['state'],'partial')
+        self.assertEqual(read(make('large',[(name,b' '*1024**2+b'\n')]))['state'],'partial')
+
+    def test_performance_intake_shares_stream_and_keeps_digest_checks(self):
+        from route_log_field_returns import _performance_intake
+        import io
+        name='virtual-gamepad-samples.log'
+        op=dict(writerPid=37,writerProcessCreation100ns='123',startedTickMs=30)
+        base=dict(event='input-idle-window',writerPid=37,writerProcessCreation100ns='123',
+                  virtualTargetEnabled=True,windowStartTick=10,windowEndTick=20,windowMs=10,
+                  hostAcceptedContent=dict(meaningfulFrames=3),note='private')
+        def line(**fields):
+            return json.dumps(dict(base,**fields)).encode()+b'\n'
+        def read(parts,stages=False,corrupt=False):
+            inventory=dict(byRole={},physicalByMemberV1={})
+            with zipfile.ZipFile(io.BytesIO(),'w') as z:
+                for member,data in parts.items():
+                    z.writestr(member,data)
+                    inventory['physicalByMemberV1'][member]=dict(bytes=len(data),
+                        sha256='bad' if corrupt else hashlib.sha256(data).hexdigest())
+                opened=[]
+                original=z.open
+                def counted(member):
+                    opened.append(member)
+                    return original(member)
+                z.open=counted
+                view=_performance_intake(z,inventory,op,None,stages)
+                self.assertCountEqual(opened,parts.keys())
+                self.assertNotIn('private',json.dumps(view))
+                return view
+        good=line()
+        with zipfile.ZipFile(io.BytesIO(),'w') as z:
+            for expected,empty in [('missing-carrier',[]),('empty-carrier',[name])]:
+                inventory=dict(byRole=dict(periodic=dict(empty=empty)),physicalByMemberV1={})
+                idle=_performance_intake(z,inventory,op,None,False)['nativeIdleActivityV1']
+                self.assertEqual((idle['state'],idle['emptyMembers']),(expected,empty))
+        view=read({name:good,name+'.1':good})
+        self.assertNotIn('zeroQueueStagesV1',view)
+        self.assertEqual(view['nativeIdleActivityV1']['enabled']['meaningfulFrames'],3)
+        conflict=read({name:good,name+'.1':line(virtualTargetEnabled=False)})['nativeIdleActivityV1']
+        self.assertNotIn('enabled',conflict)
+        excluded=conflict['coverage']['enabledIntegrityV1']['excluded']
+        self.assertEqual(excluded['target-conflict']['windows'],1)
+        partial=read({name:good,name+'.1':good.rstrip()})['nativeIdleActivityV1']
+        self.assertEqual(partial['state'],'partial')
+        self.assertNotIn('coverage',partial)
+        invalid=line(windowEndTick=False)
+        data={name:invalid+line(event='input-capture-tick-cost'),name+'.1':good}
+        view=read(data,True)
+        self.assertEqual(view['nativeIdleActivityV1']['state'],'invalid-activity')
+        self.assertEqual(view['nativeIdleActivityV1']['firstFailure']['rawLineSha256'],hashlib.sha256(invalid).hexdigest())
+        self.assertEqual(view['zeroQueueStagesV1']['members'][name]['groups'][0]['rows'],1)
+        with self.assertRaisesRegex(ValueError,'performance member changed'):
+            read(data,True,True)
+
+    def test_zero_queue_stage_readback_is_writer_clock_and_prefix_bound(self):
+        from route_log_field_returns import _zero_queue_stages
+        import io
+        name='virtual-gamepad-samples.log'
+        manifest=self.manifest()
+        op=json.loads(manifest.decode('utf-8-sig').split('exportOperation=')[1].splitlines()[0])
+        stages=dict(preambleOemPumpsUs=dict(n=125),preambleHostReconcileUs=dict(n=0),
+                    preambleFrameSetupUs=dict(n=0),sampleLogUs=dict(n=0))
+        base=dict(event='input-capture-tick-cost',writerPid=37,writerProcessCreation100ns=op['writerProcessCreation100ns'],
+                  writerEnvelopeSchema=1,measurementKindsSchema=1,stages=stages)
+        def line(**kw):
+            return json.dumps(dict(base,**kw)).encode()+b'\n'
+        prefix=line(domainEncodeTickV1=1)
+        rows=[prefix,line(domainEncodeTickV1=2),line(domainEncodeTickV1=3),
+              line(domainEncodeTickV1=240,stages=dict(stages,preambleHostReconcileUs=dict(n=1))),
+              line(domainEncodeTickV1=241,stages=dict(stages,sampleLogUs=dict(n=1))),
+              line(writerPid=38),line(writerProcessCreation100ns='123'),line(writerPid=True),
+              line(measurementKindsSchema=True),line(stages={}),line(stages=dict(stages,sampleLogUs=dict(n=True))),
+              line(domainEncodeTickV1=False),line()]
+        def scan(data,edge=None,**patch):
+            item=dict(bytes=len(data),sha256=hashlib.sha256(data).hexdigest(),
+                      previousActiveV1=dict(state='exact-lf-prefix',suffixBytes=len(data)-len(prefix)))
+            item.update(patch)
+            inventory=dict(byRole={},physicalByMemberV1={name:item})
+            with zipfile.ZipFile(io.BytesIO(),'w') as z:
+                z.writestr(name,data)
+                return _zero_queue_stages(z,inventory,op,edge)
+        data=b''.join(rows)
+        view=scan(data)
+        self.assertEqual(view['state'],'reviewed')
+        m=view['members'][name]
+        self.assertEqual(m['excludedWriters'],{'other-writer':1,'same-pid-other-birth':1,'writer-unresolved':1})
+        groups=m['groups']
+        self.assertEqual([(g['region'],g['rows']) for g in groups[:2]],[('prefix',1),('outside-prefix',2)])
+        self.assertEqual([g['stagesObserved'] for g in groups],
+                         ['oem','oem','oem+host','oem+sample','unqualified-schema','incomplete','invalid','oem','oem'])
+        self.assertEqual([g['encodeVsExportStart'] for g in groups],
+                         ['before','before','tied','after','unknown','unknown','unknown','invalid','unknown'])
+        self.assertEqual(groups[1]['last']['domainEncodeTickV1'],3)
+        self.assertTrue(all(g['encodeVsLastPreExportEdge']=='unbound' for g in groups))
+        edge=dict(tickMs=2,line=4,value='on',sameTickObservations=1)
+        split=scan(data,edge)['members'][name]['groups']
+        self.assertEqual([(g['encodeVsLastPreExportEdge'],g['encodeVsExportStart']) for g in split[:5]],
+            [('before','before'),('tied','before'),('after','before'),('after','tied'),('after','after')])
+        self.assertTrue(all(g['encodeVsLastPreExportEdge']=='unbound' for g in split[5:]))
+        self.assertEqual(split[2]['rows'],1)
+        self.assertEqual(split[2]['first']['line'],3)
+        self.assertTrue(all(g['sampledBranch']=='unreported' for g in groups))
+        preamble=dict(schema=2,tickStride=16)
+        def branch(pair,scope=preamble,**kw):
+            return line(domainEncodeTickV1=3,busPreambleCycles=scope,oemBranchSamplesV1=pair,**kw)
+        records=prefix+branch([0,8])+branch([7,0])+branch([1,6])+branch([0,8],writerPid=38)
+        current=scan(records,edge)
+        self.assertEqual(current['branchCoverageV1'],'mixed')
+        self.assertEqual(current['afterOnBeforeExportCoverageV1'],'reported')
+        witnesses=current['afterOnBranchWitnessV1']
+        self.assertEqual(witnesses['oemReturn']['line'],2)
+        self.assertEqual(witnesses['continued']['line'],3)
+        self.assertEqual(witnesses['continued']['rawLineSha256'],hashlib.sha256(branch([7,0])).hexdigest())
+        both=scan(prefix+branch([1,6]),edge)['afterOnBranchWitnessV1']
+        self.assertEqual(both['continued'],both['oemReturn'])
+        only=scan(prefix+branch([0,8]),edge)
+        self.assertEqual(set(only['afterOnBranchWitnessV1']),{'oemReturn'})
+        from route_log_field_returns import _gyro_branch_notices
+        def notice(stages,**edits):
+            gates=dict(sensorAtQueueSnapshot='on',gyroStatusDueV1=0)
+            gates.update(edits)
+            return list(_gyro_branch_notices(dict(detailGatesV1=gates,captureVolumeIntakeV1=dict(zeroQueueStagesV1=stages))))
+        self.assertEqual(len(notice(only)),1)
+        self.assertIn('OEM',notice(only)[0])
+        self.assertIn('\u7ee7\u7eed',notice(current)[0])
+        self.assertFalse(notice(only,gyroStatusDueV1=1))
+        self.assertFalse(notice(only,sensorAtQueueSnapshot='off'))
+        for weak in (scan(records),scan(records,dict(edge,sameTickObservations=2)),scan(records+b'{',edge),
+                     scan(prefix+branch([0,8])+branch([0,0]),edge),scan(prefix+branch([0,8],writerPid=38),edge)):
+            self.assertNotIn('afterOnBranchWitnessV1',weak)
+            self.assertFalse(notice(weak))
+        selected=current['members'][name]['groups'][1:]
+        self.assertEqual(scan(records)['afterOnBeforeExportCoverageV1'],'no-pre-export-on-edge')
+        self.assertEqual(scan(records,dict(edge,value='off'))['afterOnBeforeExportCoverageV1'],'no-pre-export-on-edge')
+        self.assertEqual(scan(prefix+branch([0,8],writerPid=38),edge)['afterOnBeforeExportCoverageV1'],'no-eligible-encode')
+        for tick in (2,240,241,False):
+            other=line(domainEncodeTickV1=tick,busPreambleCycles=preamble,oemBranchSamplesV1=[0,8])
+            self.assertEqual(scan(prefix+other,edge)['afterOnBeforeExportCoverageV1'],'no-eligible-encode')
+        self.assertEqual(scan(records+b'{',edge)['afterOnBeforeExportCoverageV1'],'partial')
+        repeated=scan(prefix+branch([0,8])+branch([0,7]),edge)['members'][name]['groups'][-1]
+        self.assertEqual(repeated['branchCountsV1'],dict(continued=0,oemReturn=15))
+        self.assertEqual(repeated['first']['oemBranchSamplesV1']['oemReturn'],8)
+        self.assertEqual(repeated['last']['oemBranchSamplesV1']['oemReturn'],7)
+        self.assertEqual(scan(prefix+branch([1,0])+branch([0,0]),edge)['afterOnBeforeExportCoverageV1'],'mixed')
+        self.assertEqual([g['sampledBranch'] for g in selected],['oem-return','continued','both'])
+        self.assertEqual(selected[2]['first']['oemBranchSamplesV1'],dict(continued=1,oemReturn=6))
+        for invalid in ([True,0],[0,0],[1,-1],[1,1<<64],[0,2,1],None,'private',{}):
+            g=scan(prefix+branch(invalid))['members'][name]['groups'][-1]
+            self.assertEqual(g['sampledBranch'],'invalid')
+            self.assertNotIn('oemBranchSamplesV1',g['first'])
+        for bad in (None,{},dict(schema=2,tickStride=True),dict(schema=2,tickStride=8)):
+            g=scan(prefix+branch([1,2],bad))['members'][name]['groups'][-1]
+            self.assertEqual(g['sampledBranch'],'unqualified')
+            self.assertNotIn('oemBranchSamplesV1',g['last'])
+        for g in groups:
+            for ref in (g['first'],g['last']):
+                raw=data[ref['byteOffset']:][:ref['byteLength']]
+                self.assertEqual(hashlib.sha256(raw).hexdigest(),ref['rawLineSha256'])
+        self.assertEqual(scan(data+b'{')['state'],'partial')
+        self.assertEqual(scan(data,bytes=16*1024**2+1)['state'],'partial')
+        with self.assertRaisesRegex(ValueError,'changed since CRC'):
+            scan(data,sha256='0'*64)
+
     def test_router_gyro_gate_off_ordinal_needs_bound_due(self):
         from route_log_field_returns import intake_receipt
         from steamdeck_field_fixture import capture_queue_snapshot
@@ -2891,6 +5513,45 @@ class FieldInputTests(unittest.TestCase):
         self.assertEqual(groups[7]['outcome'],'start-not-completed')
         self.assertEqual([groups[i]['outcome'] for i in range(8,12)],
                          ['unknown','unknown','previous-reader-resources-not-retired','unknown'])
+
+    def test_mouse_policy_receipts_keep_requests_separate_from_readback(self):
+        from route_log_field_returns import intake_receipt
+        manifest=self.manifest()
+        op=json.loads(manifest.decode('utf-8-sig').split('exportOperation=')[1].splitlines()[0])
+        name='native-lifecycle.log'
+        def line(**edits):
+            fields=dict(event='mouse-mode-context',pid=37,writerProcessCreation100ns=op['writerProcessCreation100ns'],
+                mode='auto',scene='desktop',policyReason='desktop_foreground',provider='ymcc',backend='ymcc',
+                requestedOn=True,on=True,ymccOn=True,pending=False,stateKnown=True,controlAllowed=True,ok=True,
+                backendObservedAt=100,backendReadbackFresh=True,verification='backend-state',foregroundImage='private-label')
+            return json.dumps(dict(fields,**edits)).encode()+b'\n'
+        def scan(raw):
+            path=self.make_zip('mouse-policy',[(EXPORT_MANIFEST_NAME,manifest),
+                ('log-export-availability.json',json.dumps(dict(exportOperation=op))),(name,raw)])
+            view=intake_receipt(path,mouse_evidence=True)['mouseModeIntakeV1']
+            self.assertNotIn('private-label',json.dumps(view))
+            return view['members'][name]['groups']
+        first=line()
+        pause=line(scene='unknown',policyReason='power_not_ready',requestedOn=False,on=False,ymccOn=False)
+        owner=line(scene='unknown',policyReason='desktop_input_owner_unconfirmed',requestedOn=False,on=False,
+                   ymccOn=False,backendReadbackFresh=False)
+        groups=scan(first+pause+owner+line(pid=38)+line(backendReadbackFresh=False)+line(ymccOn=False)+
+                    line(policyReason='private-label')+line(scene='unknown')+line(requestedOn=1)+line(kind='other')+line(mode='on'))
+        found={}
+        for group in groups:
+            if group['reportedWriter']!='export-writer':
+                self.assertNotIn('policyReceiptsV1',group)
+            for reason,obs in group.get('policyReceiptsV1',{}).items():
+                found[reason,group['readback']]=obs
+        desktop=found['desktop_foreground','fresh-on']
+        self.assertEqual(desktop['rows'],2)
+        self.assertEqual(desktop['backendAgrees'],1)
+        self.assertEqual(desktop['byMode'],{'auto':2})
+        self.assertEqual(desktop['first']['rawLineSha256'],hashlib.sha256(first).hexdigest())
+        self.assertEqual(found['power_not_ready','fresh-off']['backendAgrees'],1)
+        self.assertEqual(found['desktop_input_owner_unconfirmed','no-fresh-readback']['backendAgrees'],0)
+        self.assertEqual(found['desktop_foreground','no-fresh-readback']['backendAgrees'],0)
+        self.assertEqual(len(found),4)
 
     def test_router_mouse_wall_ties_do_not_prove_cache(self):
         from route_log_field_returns import intake_receipt
@@ -3525,6 +6186,17 @@ class FieldInputTests(unittest.TestCase):
             return line('hint-queued',queuedHintV1=n,**changes)
         def ignored(n,**changes):
             return line('ignored',hint=n,reason='existing-source-preserved',**changes)
+        historical='model-not-onex-windows-source'
+        legacy=links('historical',[queue(1),line('ignored',hint=1,reason=historical),
+            line('ignored',hint=2,reason=historical,writerPid=38),
+            line('ignored',hint=3,reason=historical,hardwareReady=0),
+            line('ignored',hint=4,reason=historical,bindingGeneration=0),
+            line('ignored',hint=5,reason=historical+'-private')])
+        self.assertNotIn('private',json.dumps(legacy))
+        self.assertEqual(sum(g['rows'] for g in legacy['groups'] if g['state']=='legacy-reason'),2)
+        self.assertEqual(sum(g['rows'] for g in legacy['groups'] if g['state']=='invalid'),3)
+        self.assertEqual(legacy['exportWriterLinksV1']['counts'],{'legacy-keyed-row':1,'invalid-keyed-row':3})
+        self.assertTrue(all(g['reason']==historical for g in legacy['groups'] if g['state']=='legacy-reason'))
         records=[ignored(1),queue(1),queue(2),line('discover-missing',hint=2),
                  line('discovery-returned',hint=2,bindingGenerationBefore=4,bindingGeneration=11,
                       winrtGyroObject=False,winrtAccelObject=False,providerRunning=True),
@@ -3680,6 +6352,112 @@ class FieldInputTests(unittest.TestCase):
         self.assertEqual(groups[9]['sensor'],'unclassified')
         self.assertEqual(groups[10]['operation'],'unsubscribe')
 
+    def test_export_suspend_timing_independent_of_rejection_journal(self):
+        from route_log_field_returns import intake_receipt
+        manifest=self.manifest(tick='9000')
+        op=json.loads(manifest.decode('utf-8-sig').split('exportOperation=')[1].splitlines()[0])
+        birth=op['writerProcessCreation100ns']
+        ft=134428520106323695
+        key=dict(code=4,receiptSequence=1,receiptTickMs=5000,receiptFileTime100ns=ft,receiptSource='callback')
+        def fact(event,details):
+            row=dict(event=event,details=details,writerPid=37,writerProcessCreation100ns=birth,
+                writerInstanceId='native:37:'+birth,writerIdentityStatus='pid-and-process-creation-known',
+                factSchemaVersion=2,writerSequence=2,observedTickMs=6000,
+                clockScope='timestampUtc/utcEpochMs=record-creation-wall-clock;observedTickMs=Windows-boot-monotonic;time=legacy-local-label;details-time-is-original-event-evidence',
+                observationScope='journal-record-creation;not-kernel-event-time-or-action-completion')
+            return json.dumps(row).encode()+b'\n'
+        broadcast=fact('power-broadcast',key)
+        ignored=fact('power-suspend-ignored',dict(reason='shared-suspend-duplicate',
+            privateIsolationSuspendAdmitted=False,ignoredSuspendReceiptV1=key))
+        stages=dict(beforePrivateConsumers=5110,beforeSharedSuspendBranch=5110,beforeFanSuspendCall=5120,
+                    afterFanSuspendCall=5140,afterSuspendDiagnostics=5160)
+        def scan(tag,body=None,as_path=False,**patch):
+            entry=dict(type=4,receiptSequence=1,source='callback',status='completed',queryObserveOnly=False,
+                receiptTickMs=5000,receiptFileTime100ns=ft,dispatchStartedTickMs=5100,dispatchWaitMs=100,
+                completedTickMs=5200,handlerElapsedMs=100,suspendStageTicksMs=stages,extra='private-label')
+            snap=dict(schemaVersion=1,issued=1,retainedDeliveryLimit=8,diagnosticHistoryOwnsAuthority=False,
+                clockScope='process-receipt-order-not-original-Windows-event-time',
+                elapsedScope='caller-boot-tick;may-include-suspension;not-CPU-time-or-physical-sleep-proof',
+                recentDeliveries=[dict(entry,**patch)])
+            doc=dict(exportOperation=op,sleepPowerDispatch=snap)
+            files=[(EXPORT_MANIFEST_NAME,manifest),('log-export-availability.json',json.dumps(doc))]
+            if body is not None:files.append(('sleep-facts.log',body))
+            path=self.make_zip('suspend-export-'+tag,files)
+            if as_path:return path
+            self.assertNotIn('residentPowerV1',intake_receipt(path))
+            return intake_receipt(path,power_evidence=True)['residentPowerV1']['exportSuspendTimingV1']
+        bare=scan('bare')
+        self.assertEqual(bare['state'],'REPORTED')
+        self.assertNotIn('broadcastKeysV1',bare)
+        self.assertNotIn('private-label',json.dumps(bare))
+        spans=bare['recent'][0]['checkpointElapsedMs']
+        self.assertEqual((sum(spans.values()),spans['afterDiagnosticsMs']),(100,40))
+        self.assertNotIn('bareSuspendTailV1',bare['recent'][0])
+        tail=dict(afterInput=5161,afterNotification=5170,beforePrepare=5170,afterPrepare=5199)
+        def split(tag,data,**extra):
+            return scan('tail-'+tag,broadcast,bareSuspendTailV1=data,**extra)['recent'][0]
+        report=split('ok',tail)['bareSuspendTailV1']
+        self.assertEqual(report['state'],'reported')
+        self.assertEqual(report['segmentsMs'],dict(throughInput=1,throughNotification=9,
+            untilPrepare=0,preparation=29,afterPrepare=1))
+        self.assertEqual(sum(report['segmentsMs'].values()),40)
+        self.assertNotIn('modeReadV1',report)
+        for tick in (5170,5173,5180):
+            detail=split('mode'+str(tick),dict(tail,beforePrepare=5180,afterModeRead=tick))['bareSuspendTailV1']
+            self.assertEqual(detail['modeReadV1'],dict(state='reported',throughModeMs=tick-5170,
+                                                       remainingMs=5180-tick))
+            self.assertEqual(sum(detail['segmentsMs'].values()),40)
+        for i,bad in enumerate([None,True,'private',5169,5171,0,2**64]):
+            detail=split('mode-bad'+str(i),dict(tail,afterModeRead=bad))['bareSuspendTailV1']
+            self.assertEqual(detail['modeReadV1']['state'],'conflict' if i in (3,4) else 'invalid')
+            self.assertEqual(detail['segmentsMs'],report['segmentsMs'])
+            self.assertNotIn('private',json.dumps(detail))
+        for i,(value,state) in enumerate([(None,'invalid'),({},'incomplete'),(dict(tail,afterInput=True),'invalid'),
+                (dict(tail,beforePrepare=5169),'conflict'),(dict(tail,afterInput=5159),'conflict'),
+                (dict(tail,afterPrepare=5201),'conflict'),(dict(tail,afterPrepare=None),'incomplete')]):
+            bad=split(str(i),value)
+            self.assertEqual(bad['bareSuspendTailV1'],dict(state=state))
+            self.assertEqual(bad['handlerElapsedMs'],100)
+        self.assertEqual(split('parent',tail,suspendStageTicksMs=None)['bareSuspendTailV1'],dict(state='unbound'))
+        self.assertEqual(scan('journal',broadcast)['broadcastKeysV1']['counts'],{'same-key':1})
+        self.assertEqual(scan('ignored',ignored)['ignoredKeysV1']['counts'],{'same-key':1})
+        self.assertEqual(scan('mismatch',broadcast,receiptFileTime100ns=ft+1)['broadcastKeysV1']['counts'],{'key-conflict':1})
+        self.assertNotIn('broadcastKeysV1',scan('partial',broadcast+b'bad'))
+        self.assertNotIn('broadcastKeysV1',scan('missing',broadcast,receiptFileTime100ns=None))
+        self.assertNotIn('broadcastKeysV1',scan('late',broadcast,receiptTickMs=9100,dispatchStartedTickMs=9200,completedTickMs=9300))
+        self.assertIsNone(scan('stage',broadcast,suspendStageTicksMs=dict(stages,beforeFanSuspendCall=5199))['recent'][0]['checkpointElapsedMs'])
+        self.assertEqual(scan('bad',broadcast,receiptSequence=2)['state'],'INVALID_DISPATCH_SNAPSHOT')
+        claimed=scan('claimed',broadcast,status='claimed',completedTickMs=None,handlerElapsedMs=None,suspendStageTicksMs=None)
+        self.assertEqual(claimed['recent'],[])
+        self.assertEqual(claimed['queueOnly'][0]['handlerState'],'CLAIMED')
+        self.assertEqual(claimed['broadcastKeysV1']['counts'],{'same-key':1})
+        self.assertNotIn('broadcastKeysV1',scan('wrong-wait',broadcast,dispatchWaitMs=101))
+        self.assertNotIn('broadcastKeysV1',scan('other-type',broadcast,type=7))
+        def compare(tag,body,prior_body=broadcast,ordinal='2',tick='9100',writer=birth,**patch):
+            first=scan('base-'+tag,prior_body,as_path=True,**patch)
+            new_manifest=self.manifest(ordinal=ordinal,tick=tick,birth=writer)
+            new_op=json.loads(new_manifest.decode('utf-8-sig').split('exportOperation=')[1].splitlines()[0])
+            current=self.make_zip('continuity-'+tag,[(EXPORT_MANIFEST_NAME,new_manifest),
+                    ('log-export-availability.json',json.dumps(dict(exportOperation=new_op))),
+                    ('sleep-facts.log.previous',body)])
+            return intake_receipt(current,previous=first,power_evidence=True)['residentPowerV1'].get('priorSuspendKeysV1')
+        later=compare('rotated',broadcast)
+        self.assertEqual(later['counts'],{'same-key':1})
+        self.assertEqual(later['bySequence']['1']['first']['member'],'sleep-facts.log.previous')
+        self.assertEqual(compare('copies',broadcast*2)['bySequence']['1']['rows'],2)
+        conflict=fact('power-broadcast',dict(key,receiptFileTime100ns=ft+1))
+        self.assertEqual(compare('conflict',conflict)['counts'],{'key-conflict':1})
+        self.assertEqual(compare('ambiguous',broadcast+conflict)['counts'],{'ambiguous-key':1})
+        self.assertEqual(compare('missing',ignored)['counts'],{'no-retained-key':1})
+        self.assertIsNone(compare('prior-conflict',broadcast,conflict))
+        self.assertIsNone(compare('partial',broadcast+b'{'))
+        self.assertIsNone(compare('prior-tail',broadcast,broadcast+b'{'))
+        self.assertIsNone(compare('same-op',broadcast,ordinal='1'))
+        self.assertIsNone(compare('tie',broadcast,tick='9000'))
+        self.assertIsNone(compare('other',broadcast,writer='123'))
+        self.assertIsNone(compare('claimed',broadcast,status='claimed',completedTickMs=None,
+                                  handlerElapsedMs=None,suspendStageTicksMs=None))
+
     def test_router_sd_intervals_use_distinct_admissions_not_neighbor_lines(self):
         from route_log_field_returns import intake_receipt
         manifest=self.manifest(tick='9000')
@@ -3692,8 +6470,8 @@ class FieldInputTests(unittest.TestCase):
                 row['gyroStatusAdmissionV1']=n
             return json.dumps(dict(row,**changes)).encode()+b'\n'
         a,b,c,d,e=line(1,100),line(2,1100),line(3,3100),line(4,6100),line(6,9000)
-        def read(tag,rotation,reverse=False):
-            entries=[(name,a+c+e+line(7,15000)),(name+'.1',rotation)]
+        def read(tag,rotation,reverse=False,extra=()):
+            entries=[(name,a+c+e+line(7,15000)),(name+'.1',rotation),*extra]
             path=self.make_zip('distinct-'+tag,[(EXPORT_MANIFEST_NAME,manifest),
                 ('log-export-availability.json',json.dumps(dict(exportOperation=op))),
                 *(entries[::-1] if reverse else entries)])
@@ -3707,6 +6485,367 @@ class FieldInputTests(unittest.TestCase):
         self.assertEqual((pair['before']['member'],pair['after']['member']),(name,name+'.1'))
         self.assertEqual(pair['before']['rawLineSha256'],hashlib.sha256(c).hexdigest())
         self.assertEqual(pair['after']['byteOffset'],len(b+c))
+        facts='sleep-facts.log'
+        def power(code,tick,observed,**edits):
+            birth=op['writerProcessCreation100ns']
+            row=dict(factSchemaVersion=2,event='power-broadcast',writerPid=37,writerProcessCreation100ns=birth,
+                writerInstanceId='native:37:'+birth,writerIdentityStatus='pid-and-process-creation-known',
+                clockScope='timestampUtc/utcEpochMs=record-creation-wall-clock;observedTickMs=Windows-boot-monotonic;time=legacy-local-label;details-time-is-original-event-evidence',
+                observationScope='journal-record-creation;not-kernel-event-time-or-action-completion',
+                observedTickMs=observed,writerSequence=11,details=dict(receiptSource='callback',
+                    code=code,receiptSequence=5,receiptTickMs=tick),private='private-label')
+            return json.dumps(dict(row,**edits)).encode()+b'\n'
+        def view(tag,body,extra=()):
+            return read(tag,b+c+d,extra=[(facts,body),*extra])['gyroAdmissionIntervalsV1']['powerReceiptsV1']
+        early=power(4,3000,3400)
+        data=early+power(7,6101,6300)+power(7,3100,3100)+power(4,6100,6200)+power(7,6000,6001)
+        data+=power(4,2999,3050)+power(4,3001,3200,writerPid=88)+power(4,3200,3000)+power(7,9200,9201)
+        evidence=view('power',data)
+        self.assertEqual(evidence['state'],'reviewed')
+        self.assertEqual(evidence['excluded'],{'other-writer':1,'invalid':1,'after-export':1})
+        self.assertEqual(evidence['groups']['4']['before']['rows'],2)
+        def windows(tag,body,reverse=False):
+            return read(tag,b+c+d,reverse,extra=[(facts,body)])['gyroAdmissionIntervalsV1']['powerReceiptsV1']
+        extra=power(4,200,200)+power(18,6500,6501)+power(7,9001,9001)+power(6,99,100)
+        multi=windows('windows',data+extra)['longIntervalsV1']
+        self.assertEqual(multi,windows('windows-rev',data+extra,True)['longIntervalsV1'])
+        self.assertEqual((multi['intervals'],multi['withInteriorReceipt']),(2,2))
+        self.assertEqual(multi['rows'],{'inside':3,'tied':2,'outside':1,'ordinal-gap':2,'short':1})
+        self.assertEqual(multi['byCode']['4']['rows'],2)
+        self.assertEqual(multi['byCode']['4']['intervals'],1)
+        loc=multi['byCode']['4']['first']
+        self.assertEqual([loc[side]['ordinal'] for side in ('before','after')],[2,3])
+        self.assertEqual(loc['receipt']['rawLineSha256'],hashlib.sha256(early).hexdigest())
+        self.assertEqual(loc['receipt']['journalTickMs'],3400)
+        self.assertEqual(loc['receipt']['receiptTickMs'],3000)
+        self.assertNotIn('longIntervalsV1',windows('windows-partial',data+b'bad'))
+        self.assertNotIn('private-label',json.dumps(multi))
+        ref=evidence['groups']['4']['before']['example']
+        self.assertEqual((ref['receiptTickMs'],ref['journalTickMs'],ref['journalPeriod']),(3000,3400,'inside'))
+        self.assertEqual(ref['rawLineSha256'],hashlib.sha256(early).hexdigest())
+        self.assertEqual(set(evidence['groups']['7']),{'at-start','inside','after'})
+        self.assertIn('at-end',evidence['groups']['4'])
+        self.assertNotIn('private-label',json.dumps(evidence))
+        self.assertEqual(view('power-bad',early+b'bad')['state'],'partial')
+        self.assertEqual(view('power-dup',early,[(facts.upper(),early)])['state'],'partial')
+        self.assertNotIn('groups',view('power-bad2',early+b'bad'))
+        invalid=power(4,3000,3200,clockScope='wall')+power(True,3000,3200)+power(4,True,3200)+power(7,6100,6300,writerInstanceId='wrong')
+        self.assertEqual(view('power-invalid',invalid)['excluded'],{'invalid':4})
+        rotation=view('power-rotated',early,[(facts+'.1',power(4,3099,3100))])
+        self.assertEqual(rotation['groups']['4']['before']['example']['member'],facts+'.1')
+        self.assertEqual(rotation['groups']['4']['before']['rows'],2)
+        self.assertEqual(series['powerReceiptsV1']['state'],'missing-carrier')
+        delivery=dict(type=7,receiptSequence=1,receiptTickMs=6000,status='received',source='callback')
+        window=dict(delivery,receiptSequence=2,receiptTickMs=6150,status='completed',source='window')
+        def journal(serial,rows=None,**edits):
+            snap=dict(schemaVersion=1,issued=2,retainedDeliveryLimit=8,diagnosticHistoryOwnsAuthority=False,
+                clockScope='process-receipt-order-not-original-Windows-event-time',
+                recentDeliveries=[delivery,window] if rows is None else rows)
+            snap.update(edits)
+            return power(7,6300,6400,event='power-notification-not-applied',writerSequence=serial,
+                         details=dict(dispatch=snap,forwarded=True,code=7))
+        last=journal(14)
+        history=view('history',last+early,[(facts+'.1',journal(13))])
+        def timing(tag,**patch):
+            row=dict(delivery,dispatchStartedTickMs=6100,completedTickMs=6101,dispatchWaitMs=100,
+                     handlerElapsedMs=1,status='completed')
+            row.update(patch)
+            entries=view('timed-'+tag,journal(15,[row,window]))['dispatchHistoryV1']['receipts']
+            self.assertNotIn('timingV1',entries[1])
+            return entries[0]['timingV1']
+        self.assertEqual(timing('ok'),dict(state='completed',dispatchStartedTickMs=6100,
+            completedTickMs=6101,dispatchWaitMs=100,handlerElapsedMs=1,startPeriod='at-end',endPeriod='after'))
+        zero=timing('zero',dispatchStartedTickMs=6000,completedTickMs=6000,dispatchWaitMs=0,handlerElapsedMs=0)
+        self.assertEqual(zero['handlerElapsedMs'],0)
+        empty=dict(dispatchStartedTickMs=None,completedTickMs=None,dispatchWaitMs=None,handlerElapsedMs=None)
+        self.assertEqual(timing('received',status='received',**empty),{'state':'received-only'})
+        def suspend_history(tag,scope=True,**edits):
+            stages=dict(beforePrivateConsumers=6001,beforeSharedSuspendBranch=6010,beforeFanSuspendCall=6020,
+                        afterFanSuspendCall=6030,afterSuspendDiagnostics=6040)
+            tail=dict(afterInput=6050,afterNotification=6070,beforePrepare=6070,afterPrepare=6095)
+            row=dict(delivery,type=4,queryObserveOnly=False,status='completed',dispatchStartedTickMs=6000,
+                     completedTickMs=6100,dispatchWaitMs=0,handlerElapsedMs=100,suspendStageTicksMs=stages,
+                     bareSuspendTailV1=tail)
+            clock='caller-boot-tick;may-include-suspension;not-CPU-time-or-physical-sleep-proof'
+            data=journal(18,[dict(row,**edits),window],elapsedScope=clock if scope else 'private-label')
+            return view('suspend-stages-'+tag,data)['dispatchHistoryV1']['receipts'][0]['timingV1']
+        parent=suspend_history('valid')
+        split=suspend_history('mode',bareSuspendTailV1=dict(afterInput=6050,afterNotification=6070,
+                              afterModeRead=6076,beforePrepare=6088,afterPrepare=6095))
+        self.assertEqual(split['bareSuspendTailV1']['modeReadV1'],dict(state='reported',throughModeMs=6,remainingMs=12))
+        self.assertEqual(parent['checkpointElapsedMs']['afterDiagnosticsMs'],60)
+        self.assertEqual(sum(parent['checkpointElapsedMs'].values()),100)
+        self.assertEqual(parent['bareSuspendTailV1']['segmentsMs'],dict(throughInput=10,
+            throughNotification=20,untilPrepare=0,preparation=25,afterPrepare=5))
+        for i,edits in enumerate([dict(scope=False),dict(queryObserveOnly=True),dict(type=7),dict(handlerElapsedMs=9)]):
+            self.assertNotIn('bareSuspendTailV1',suspend_history(str(i),**edits))
+        bad_stage=suspend_history('no-parent',suspendStageTicksMs={})
+        self.assertEqual(bad_stage['bareSuspendTailV1'],{'state':'unbound'})
+        self.assertEqual(bad_stage['handlerElapsedMs'],100)
+        bad_tail=suspend_history('invalid-tail',bareSuspendTailV1={'private-label':True})
+        self.assertEqual(bad_tail['bareSuspendTailV1'],{'state':'incomplete'})
+        self.assertEqual(bad_tail['checkpointElapsedMs'],parent['checkpointElapsedMs'])
+        self.assertEqual(timing('unclocked',**empty),{'state':'incomplete'})
+        claim=timing('claimed',status='claimed',completedTickMs=None,handlerElapsedMs=None)
+        self.assertEqual(claim['state'],'claimed')
+        self.assertNotIn('handlerElapsedMs',claim)
+        for i,edits in enumerate([dict(status='received'),dict(status='claimed'),dict(dispatchWaitMs=99),
+                dict(handlerElapsedMs=0),dict(completedTickMs=6401,handlerElapsedMs=301),
+                dict(dispatchStartedTickMs=5999),dict(completedTickMs=6099)]):
+            self.assertEqual(timing('conflict'+str(i),**edits),{'state':'conflict'})
+        for i,v in enumerate([True,-1,2**64,'private-label']):
+            self.assertEqual(timing('invalid'+str(i),handlerElapsedMs=v),{'state':'invalid'})
+        chosen=history['dispatchHistoryV1']
+        self.assertEqual(chosen['state'],'reviewed')
+        self.assertEqual(chosen['forwardedV1']['state'],'unreported')
+        stamp=134428520106323695
+        snap=journal(16,[dict(delivery,receiptFileTime100ns=stamp),window])
+        def broadcast(**changes):
+            details=dict(code=7,receiptSequence=1,receiptSource='callback',receiptTickMs=6000,
+                         receiptFileTime100ns=stamp)
+            return power(7,6000,6200,details=dict(details,**changes))
+        def links(tag,data,extra=()):
+            return view('links-'+tag,snap+data,extra)['dispatchHistoryV1']['broadcastKeysV1']
+        exact=broadcast()
+        linked=links('same',exact,[(facts+'.1',exact)])
+        self.assertEqual(linked['counts'],{'same-key':1,'no-retained-key':1})
+        self.assertEqual(linked['bySequence']['1']['rows'],2)
+        self.assertEqual(linked['bySequence']['1']['first']['rawLineSha256'],hashlib.sha256(exact).hexdigest())
+        for i,patch in enumerate([dict(receiptFileTime100ns=stamp+1),dict(receiptTickMs=5999),
+                                  dict(code=18),dict(receiptSource='window')]):
+            mismatch=broadcast(**patch)
+            self.assertEqual(links('conflict'+str(i),mismatch)['bySequence']['1']['state'],'key-conflict')
+            self.assertEqual(links('multiple'+str(i),mismatch+exact)['bySequence']['1']['state'],'ambiguous-key')
+        self.assertEqual(links('missing',broadcast(receiptFileTime100ns=True))['bySequence']['1']['state'],'clock-unverified')
+        self.assertEqual(links('missing-history-clock',broadcast(receiptSequence=2,receiptSource='window',
+            receiptTickMs=6150))['bySequence']['2']['state'],'clock-unverified')
+        self.assertEqual(links('late',exact.replace(b'6200',b'9200'))['counts'],{'no-retained-key':2})
+        self.assertEqual(links('foreign',exact.replace(b'"writerPid": 37',b'"writerPid": 88'))['counts'],{'no-retained-key':2})
+        self.assertNotIn('broadcastKeysV1',view('links-dup',snap+snap+exact)['dispatchHistoryV1'])
+        self.assertNotIn('private-label',json.dumps(linked))
+        ignored_key=dict(receiptSequence=1,receiptTickMs=6000,receiptFileTime100ns=stamp,code=4,receiptSource='callback')
+        ignored_snap=journal(19,[dict(delivery,type=4,receiptFileTime100ns=stamp),window])
+        def ignored(**edits):
+            details=dict(privateIsolationSuspendAdmitted=False,ageMs=123,ageClock='process-receipt',
+                         reason='confirmed-suspend-no-intervening-resume')
+            return power(4,6000,6200,event='power-suspend-ignored',details=dict(details,**edits))
+        marked=ignored(ignoredSuspendReceiptV1=ignored_key)
+        invalid=ignored(ignoredSuspendReceiptV1=dict(ignored_key,code=True))
+        sample=view('ignored',ignored_snap+marked+ignored()+invalid+ignored(ignoredSuspendReceiptV1=None))
+        review=sample['ignoredSuspendV1']
+        self.assertEqual(review['counts'],{'reported':1,'unreported':1,'invalid':1,'no-key':1})
+        self.assertEqual(review['first']['reported']['rawLineSha256'],hashlib.sha256(marked).hexdigest())
+        self.assertEqual(review['dispatchKeysV1']['counts'],{'same-key':1})
+        self.assertEqual(sample['dispatchHistoryV1']['broadcastKeysV1']['counts'],{'no-retained-key':2})
+        self.assertEqual(sample['groups'],{})
+        wrong=ignored(ignoredSuspendReceiptV1=dict(ignored_key,receiptFileTime100ns=stamp+1))
+        self.assertEqual(view('ignored-conflict',wrong+ignored_snap)['ignoredSuspendV1']['dispatchKeysV1']['counts'],
+                         {'key-conflict':1})
+        self.assertNotIn('dispatchKeysV1',view('ignore-legacy',ignored()+ignored_snap)['ignoredSuspendV1'])
+        self.assertNotIn('ignoredSuspendV1',view('ignore-partial',marked+b'bad'))
+        self.assertNotIn('ignoredSuspendV1',view('ignore-foreign',marked.replace(b'"writerPid": 37',b'"writerPid": 88')))
+        from unittest.mock import patch
+        with patch('route_log_field_returns._BroadcastKeys.limit',1):
+            capped=links('cap',exact+broadcast(receiptSequence=3)+exact)
+            self.assertEqual(capped,dict(state='index-limit',limit=1))
+        def sent(**edits):
+            row=json.loads(last)
+            row['details'].update(forwardedSequenceV1=1,**edits)
+            return json.dumps(row).encode()+b'\n'
+        specific=view('forward',sent())['dispatchHistoryV1']['forwardedV1']
+        self.assertEqual(specific,dict(state='same-sequence-and-code',receiptSequence='1',source='callback',status='received'))
+        self.assertEqual(view('wrong-code',sent(code=18))['dispatchHistoryV1']['forwardedV1']['state'],'code-conflict')
+        def resident(tag,entries):
+            return self.make_zip('resident-power-'+tag,[(EXPORT_MANIFEST_NAME,manifest),
+                ('log-export-availability.json',json.dumps(dict(exportOperation=op))),*entries])
+        raw=sent()+early+power(18,9000,9000)+power(7,9100,9200)
+        no_detail=resident('no-detail',[(facts,raw)])
+        self.assertNotIn('residentPowerV1',intake_receipt(no_detail))
+        result=intake_receipt(no_detail,power_evidence=True)
+        standalone=result['residentPowerV1']
+        self.assertNotIn('neptuneStatusIntakeV1',result)
+        self.assertEqual(standalone['groups']['4']['before-export']['rows'],1)
+        self.assertEqual(standalone['groups']['18']['at-export']['rows'],1)
+        self.assertEqual(standalone['excluded'],{'after-export':1})
+        self.assertEqual(standalone['dispatchHistoryV1']['forwardedV1'],specific)
+        def classic(observed=6400,pid=37,**changes):
+            details=dict(eventId=107,sleepMode='S3',callbackGeneration=7,originalFileTime100ns='134425106380505777',
+                admissionSource='live',powerActionAuthorized=False,userWakeProven=False,mandatoryEvidence=True,
+                detailLogsRequired=False,private='private-label')
+            return power(7,0,observed,event='sleep-classic-completion-evidence',writerPowerGeneration=7,
+                         writerPid=pid,details=dict(details,**changes))
+        live=classic()
+        replay=classic(4000,admissionSource='original-readback')
+        invalid=[dict(originalFileTime100ns=v) for v in (0,'0','01','18446744073709551616','9'*100,True)]
+        invalid.extend([dict(userWakeProven=0),dict(powerActionAuthorized=True),dict(admissionSource='private-label'),
+                        dict(eventId=107.0),dict(callbackGeneration=True),dict(detailLogsRequired=True)])
+        mixed=live+live+classic(pid=88)+classic(9100)+classic(callbackGeneration=8)
+        mixed+=b''.join(classic(**edits) for edits in invalid)
+        s3=view('classic',mixed,[(facts+'.1',replay)])['classicCompletionV1']
+        self.assertEqual(s3['counts'],{'live':2,'original-readback':1,'generation-conflict':1,
+                                       'after-export':1,'invalid':len(invalid)})
+        self.assertEqual(s3['first']['live']['originalFileTime100ns'],'134425106380505777')
+        self.assertEqual(s3['first']['live']['journalPeriod'],'after')
+        self.assertEqual(s3['first']['original-readback']['journalPeriod'],'inside')
+        self.assertEqual(s3['first']['original-readback']['rawLineSha256'],hashlib.sha256(replay).hexdigest())
+        self.assertNotIn('originalFileTime100ns',s3['first']['generation-conflict'])
+        self.assertNotIn('private-label',json.dumps(s3))
+        self.assertNotIn('classicCompletionV1',view('classic-broken',live+b'bad'))
+        off=intake_receipt(resident('classic-off',[(facts,live)]),power_evidence=True)['residentPowerV1']
+        self.assertEqual(off['classicCompletionV1']['first']['live']['journalPeriod'],'before-export')
+        def wall(tag,stamp,utc):
+            row=json.loads(power(4,3101,3200,utcEpochMs=utc))
+            row['details']['receiptFileTime100ns']=stamp
+            return view('wall-'+tag,json.dumps(row).encode()+b'\n')['groups']['4']['inside']['example']
+        stamp=134425106380509999
+        native_ms=1798037038050
+        receipt=wall('negative',stamp,native_ms-1)['wallLabelsV1']
+        self.assertEqual(receipt['receiptFileTime100ns'],str(stamp))
+        self.assertEqual(receipt['receiptUtcEpochMs'],native_ms)
+        self.assertEqual(receipt['journalMinusReceiptLabelMs'],-1)
+        self.assertEqual(wall('equal',stamp,native_ms)['wallLabelsV1']['journalMinusReceiptLabelMs'],0)
+        for index,value in enumerate([True,str(stamp),116444735999999999,1<<64,None]):
+            self.assertNotIn('wallLabelsV1',wall(str(index),value,native_ms))
+        for index,value in enumerate([False,'1',None,-1,1<<64]):
+            self.assertNotIn('wallLabelsV1',wall('journal'+str(index),stamp,value))
+        original=json.loads(live)
+        original['utcEpochMs']=native_ms+123321000
+        item=view('original-label',json.dumps(original).encode()+b'\n')['classicCompletionV1']['first']['live']
+        self.assertEqual(item['wallLabelsV1']['originalUtcEpochMs'],native_ms)
+        self.assertEqual(item['wallLabelsV1']['journalMinusOriginalLabelMs'],123321000)
+        self.assertEqual(item['wallLabelsV1']['journalUtcEpochMs'],original['utcEpochMs'])
+        self.assertNotIn('wallLabelsV1',s3['first']['live'])
+        def admission(value,**edits):
+            row=json.loads(classic(preAdmissionFileTime100nsV1=value,**edits))
+            row['utcEpochMs']=native_ms+1
+            return json.dumps(row).encode()+b'\n'
+        sample=admission('134425106380520001')
+        clock_rows=live+sample+admission('134425106380505777',admissionSource='original-readback')
+        clock_rows+=admission('134425106380505776')+admission('134425106380520001',callbackGeneration=8)
+        clock_rows+=b''.join(admission(v) for v in (True,None,stamp,'01','18446744073709551616','private-label'))
+        evidence=view('pre-admission',clock_rows)['classicCompletionV1']
+        self.assertNotIn('preAdmissionV1',s3)
+        clocks=evidence['preAdmissionV1']
+        self.assertEqual(clocks['counts'],{'reported':2,'before-original':1,'invalid':6})
+        ex=clocks['first']['reported']
+        self.assertEqual(ex['rawLineSha256'],hashlib.sha256(sample).hexdigest())
+        self.assertEqual(ex['preAdmissionFileTime100nsV1'],'134425106380520001')
+        self.assertEqual(ex['sampleMinusOriginalLabelMs'],2)
+        self.assertEqual(ex['journalMinusSampleLabelMs'],-1)
+        self.assertNotIn('sampleMinusOriginalLabelMs',clocks['first']['before-original'])
+        self.assertNotIn('private-label',json.dumps(clocks))
+        self.assertNotIn('classicCompletionV1',view('pre-admission-partial',clock_rows+b'bad'))
+        def ready(observed=6400,**edits):
+            details=dict(generation=7,suspendSerial=1,notificationSequence=6,sleepBoundarySequence=2,
+                readyTicket=1,readyReceiptOrigin='interactive-resume',mandatoryEvidence=True,source='private-label')
+            return power(7,0,observed,event='shared-ready-gate-committed',writerPowerGeneration=7,details=dict(details,**edits))
+        committed=ready(readyCommitTickV1=5900)
+        sample=committed+ready()+ready(readyCommitTickV1=6401)+ready(readyCommitTickV1=True)+ready(generation=6)+ready(9100)
+        result_ready=view('ready',sample)['readyCommitV1']
+        self.assertEqual(result_ready['counts'],{'reported':1,'clock-unreported':1,'clock-conflict':1,
+            'invalid':1,'generation-conflict':1,'after-export':1})
+        ref=result_ready['first']['reported']
+        self.assertEqual((ref['commitPeriod'],ref['journalPeriod'],ref['journalMinusCommitMs']),('inside','after',500))
+        self.assertEqual(ref['rawLineSha256'],hashlib.sha256(committed).hexdigest())
+        self.assertNotIn('commitPeriod',result_ready['first']['clock-unreported'])
+        self.assertNotIn('private-label',json.dumps(result_ready))
+        resident_ready=intake_receipt(resident('ready-off',[(facts,ready(9000,readyCommitTickV1=9000))]),
+                                      power_evidence=True)['residentPowerV1']['readyCommitV1']
+        self.assertEqual(resident_ready['first']['reported']['commitPeriod'],'at-export')
+        self.assertNotIn('readyCommitV1',view('ready-broken',committed+b'bad'))
+        self.assertNotIn('private-label',json.dumps(standalone))
+        both=resident('both',[(facts,raw),(name,b+c+d)])
+        from unittest.mock import patch
+        import route_log_field_returns as router
+        with patch.object(router,'_scan_deck_signals',wraps=router._scan_deck_signals) as observed:
+            merged=intake_receipt(both,power_evidence=True,neptune_status=True)
+        self.assertEqual(sum(call.args[2]==facts for call in observed.call_args_list),1)
+        self.assertEqual(merged['residentPowerV1'],standalone)
+        self.assertEqual(merged['neptuneStatusIntakeV1']['gyroAdmissionIntervalsV1']['powerReceiptsV1']['groups']['4']['before']['rows'],1)
+        broken=resident('broken',[(facts,raw),(name,b+b'bad')])
+        self.assertEqual(intake_receipt(broken,power_evidence=True,neptune_status=True)['residentPowerV1'],standalone)
+        self.assertEqual(intake_receipt(resident('missing',[]),power_evidence=True)['residentPowerV1']['state'],'missing-carrier')
+        cmd=[sys.executable,'-B',str(Path(__file__).with_name('route_log_field_returns.py')),
+             '--intake',str(no_detail),'--power-evidence']
+        child=subprocess.run(cmd,capture_output=True)
+        self.assertEqual(child.returncode,0,child.stderr)
+        self.assertEqual(json.loads(child.stdout),result)
+        physical=view('mixed-seq',sent()+journal(13))['forwardedRowsV1']
+        self.assertEqual(physical['counts'],{'same-sequence-and-code':1,'unreported':1})
+        self.assertEqual(physical['first']['unreported']['ref']['line'],2)
+        evicted=json.loads(journal(14,[dict(delivery,receiptSequence=i) for i in range(2,10)],issued=9))
+        evicted['details']['forwardedSequenceV1']=1
+        self.assertEqual(view('evict',json.dumps(evicted).encode()+b'\n')['dispatchHistoryV1']['forwardedV1']['state'],
+                         'outside-history')
+        self.assertEqual(view('not-forwarded',sent(forwarded=False))['dispatchHistoryV1']['forwardedV1']['state'],'invalid')
+        for i,(flag,n,label) in enumerate(((False,None,'window'),(True,True,'invalid'),(True,0,'invalid'),
+                                        (True,3,'above-issued'),(True,2,'same-sequence-and-code'))):
+            item=json.loads(last)
+            item['details'].update(forwarded=flag,forwardedSequenceV1=n)
+            got=view('seq'+str(i),json.dumps(item).encode()+b'\n')['dispatchHistoryV1']['forwardedV1']
+            self.assertEqual(got['state'],label)
+        self.assertEqual(chosen['ref']['rawLineSha256'],hashlib.sha256(last).hexdigest())
+        self.assertEqual([(x['source'],x['period'],x['status']) for x in chosen['receipts']],
+                         [('callback','inside','received'),('window','after','completed')])
+        self.assertEqual(set(history['groups']),{'4'})
+        self.assertNotIn('private-label',json.dumps(history))
+        self.assertEqual(view('dup-snapshot',last+last)['dispatchHistoryV1']['state'],'duplicate-sequence')
+        for j,broken in enumerate((journal(15,[delivery,delivery]),journal(15,issued=True),
+                  journal(15,[delivery,dict(window,receiptTickMs=6500)]),journal(15,clockScope='private-label'),
+                  journal(15,[delivery,dict(window,type=True)]),journal(15,[delivery]*9))):
+            v=view('history-invalid'+str(j),last+broken)['dispatchHistoryV1']
+            self.assertEqual(v['state'],'invalid')
+            self.assertNotIn('receipts',v)
+        self.assertNotIn('dispatchHistoryV1',view('bad-tail',last+b'bad'))
+        def boundary(tag,left,right):
+            path=self.make_zip('power-ends-'+tag,[(EXPORT_MANIFEST_NAME,manifest),
+                ('log-export-availability.json',json.dumps(dict(exportOperation=op))),
+                (name,line(1,100,**left)+line(2,4100,**right))])
+            return intake_receipt(path,neptune_status=True)['neptuneStatusIntakeV1']['gyroAdmissionIntervalsV1']['longestConsecutive']['busPowerV1']
+        first=dict(gyroBusPowerV1=2**53+1)
+        self.assertEqual(boundary('changed',first,dict(gyroBusPowerV1=2**53+2)),
+                         dict(before=str(2**53+1),after=str(2**53+2),state='different'))
+        self.assertEqual(boundary('same',first,first)['state'],'same')
+        self.assertEqual(boundary('legacy',{},first)['state'],'unreported')
+        self.assertEqual(boundary('unknown',first,dict(gyroBusPowerV1=0))['state'],'unknown')
+        for i,invalid in enumerate([True,-1,2**64,'1',None]):
+            self.assertEqual(boundary(str(i),first,dict(gyroBusPowerV1=invalid))['state'],'invalid')
+        self.assertEqual(boundary('mixed',first,dict(first,neptuneBusPowerV1=1))['state'],'conflict')
+        self.assertEqual(boundary('misplaced',first,dict(first,neptuneMissingBusV1=[100,2]))['state'],'conflict')
+        self.assertEqual(boundary('missing-deck',first,dict(first,sourceFamily='neptune-hid',
+                         neptuneSampleCurrent=False))['state'],'conflict')
+        self.assertNotIn('busPowerV1',pair)
+        self.assertNotIn('busPowerIntervalsV1',series)
+        def power_series(tag,head,tail,reverse=False):
+            entries=[(name,head),(name+'.1',tail)]
+            path=self.make_zip('power-series-'+tag,[(EXPORT_MANIFEST_NAME,manifest),
+                ('log-export-availability.json',json.dumps(dict(exportOperation=op))),
+                *(entries[::-1] if reverse else entries)])
+            return intake_receipt(path,neptune_status=True)['neptuneStatusIntakeV1'].get('gyroAdmissionIntervalsV1',{})
+        def bus(n,t,power):
+            return line(n,t,gyroBusPowerV1=power,neptuneSampleCurrent=False,neptunePairGateV1='other-route')
+        large=2**53+1
+        prior=bus(1,100,large)
+        changed=bus(2,1100,large+1)
+        head=changed+bus(3,4100,large+1)+bus(5,6100,9)+bus(6,7100,0)+bus(7,8100,True)+bus(8,9100,7)
+        tail=prior+changed+bus(2,1100,large+1)
+        series_power=power_series('multi',head,tail)
+        self.assertEqual(series_power,power_series('ordered',head,tail,True))
+        self.assertEqual(series_power['longestConsecutive']['busPowerV1']['state'],'same')
+        distribution=series_power['busPowerIntervalsV1']
+        self.assertEqual(distribution['byCadence'],{'1toUnder2s':{'different':1,'unknown':1,'invalid':1},
+                                                     'atLeast2s':{'same':1}})
+        delta=distribution['first']['different']
+        self.assertEqual(delta['deltaMs'],1000)
+        self.assertEqual(delta['before']['rawLineSha256'],hashlib.sha256(prior).hexdigest())
+        self.assertEqual(delta['after']['member'],name)
+        self.assertEqual(delta['busPowerV1'],dict(state='different',before=str(large),after=str(large+1)))
+        self.assertFalse(power_series('ambiguous',head,tail+bus(2,1100,97)))
+        self.assertNotIn('busPowerIntervalsV1',power_series('across-gap',prior,bus(3,3100,1)))
+        missing=power_series('missing',prior,line(2,1100)+line(3,2100))
+        self.assertEqual(missing['busPowerIntervalsV1']['byCadence'],{'1toUnder2s':{'unreported':2}})
+        self.assertNotIn('powerReceiptsV1',read('power-gyro-bad',b'{',extra=[(facts,early)]))
+
         self.assertEqual(read('gap',a)['gyroAdmissionIntervalsV1']['counts'],{'ordinalGap':2})
         self.assertNotIn('longestConsecutive',read('gaps-only',a)['gyroAdmissionIntervalsV1'])
         for tag,tail in [('partial',b'{'),('conflict',line(3,3101)),('invalid',line(True,8100)),
@@ -4402,6 +7541,172 @@ class FieldInputTests(unittest.TestCase):
             self.assertEqual(meta['guideState'],'no-input-contract')
         self.assertEqual(broadcast_summary(receipt,brief=True),broadcast_summary(intake_receipt(path),brief=True))
 
+    def test_router_update_writer_runs_do_not_cross_lifetimes(self):
+        from route_log_field_returns import intake_receipt
+        manifest=self.manifest()
+        op=json.loads(manifest.decode('utf-8-sig').split('exportOperation=')[1].splitlines()[0])
+        name='native-lifecycle.log'
+        def line(**fields):
+            row=dict(pid=37,writerProcessCreation100ns=op['writerProcessCreation100ns'],
+                event='update-transfer',background=False,transferRunV1=1,private='private-label')
+            return json.dumps(dict(row,**fields)).encode()+b'\r\n'
+        def make(tag,entries):
+            return self.make_zip('transfers-'+tag,[(EXPORT_MANIFEST_NAME,manifest),
+                ('log-export-availability.json',json.dumps(dict(exportOperation=op))),*entries])
+        def scan(path):
+            return intake_receipt(path,update_evidence=True)['updateTransfersV1']
+        attempt=dict(outcome='switch-proxy',route=0,proxyMode='automatic',status=0,code=12030,
+                     attempt=1,elapsedMs=50,resumeBytes=0)
+        end=dict(outcome='failed',cacheOnly=False,attemptsStartedV1=1,transferStageV1='attempt-result')
+        first=line(pid=88,**attempt)
+        data=line(**end)+line(pid=88,**end)+line(writerProcessCreation100ns='123',**attempt)+line(pid=True,**attempt)
+        path=make('mixed',[(name,data),(name+'.1',first),('nested/'+name,first),('native-detail.log',first)])
+        self.assertNotIn('updateTransfersV1',intake_receipt(path))
+        view=scan(path)
+        self.assertNotIn('private-label',json.dumps(view))
+        self.assertEqual(view['rowsByWriter'],{'export-writer':1,'other-writer':2,'same-pid-other-birth':1,'writer-unresolved':1})
+        runs={w['relation']:w['runs'][0] for w in view['writers']}
+        self.assertEqual(runs['other-writer']['attemptCoverageV1']['state'],'all-observed')
+        self.assertEqual(runs['same-pid-other-birth']['attemptCoverageV1']['state'],'no-end')
+        self.assertEqual(runs['export-writer']['attemptCoverageV1']['state'],'gaps')
+        self.assertEqual(runs['other-writer']['attempts'][0]['first']['ref']['rawLineSha256'],hashlib.sha256(first).hexdigest())
+        partial=scan(make('partial',[(name,first+line(pid=88,**end)+b'bad')]))
+        self.assertEqual(partial['writers'][0]['runs'][0]['attemptCoverageV1']['state'],'incomplete')
+        full=scan(make('bound',[(name,b''.join(line(pid=i,**attempt) for i in range(100,110))+line(**attempt))]))
+        self.assertEqual((len(full['writers']),full['omittedRows']),(9,2))
+        self.assertIn('export-writer',[w['relation'] for w in full['writers']])
+        duplicate=scan(make('repeat',[(name,first+line(pid=88,**end)),(name+'.prev',first)]))
+        self.assertEqual(duplicate['writers'][0]['runs'][0]['attemptCoverageV1']['state'],'repeated-attempt')
+        invalid=scan(make('bad',[(name,line(**dict(attempt,outcome=['private-label']))+
+            line(kind='private-label',**attempt)+line(transferRunV1=True,**attempt)+line(**end))]))
+        self.assertEqual(invalid['writers'][0]['invalidRows'],2)
+        self.assertEqual(invalid['writers'][0]['rowsByBinding']['invalid'],1)
+        self.assertEqual(invalid['writers'][0]['runs'][0]['attemptCoverageV1']['state'],'run-unverified')
+        self.assertNotIn('private-label',json.dumps(invalid))
+        ambiguous=scan(make('ambiguous',[(name,first),(name.upper(),first)]))
+        self.assertEqual((ambiguous['state'],ambiguous['writers']),('partial',[]))
+        self.assertEqual(scan(make('absent',[]))['state'],'missing-carrier')
+        cmd=[sys.executable,'-B',str(Path(__file__).with_name('route_log_field_returns.py')),
+             '--intake',str(path),'--update-evidence']
+        child=subprocess.run(cmd,capture_output=True)
+        self.assertEqual(child.returncode,0,child.stderr)
+        self.assertEqual(json.loads(child.stdout)['updateTransfersV1'],view)
+        def manifest_line(start,**edits):
+            v=dict(pid=88,writerProcessCreation100ns=op['writerProcessCreation100ns'],request=1,attempt=1,
+                   background=False,route='raw',proxyMode='default',private='private-label')
+            v.update(dict(event='update-manifest-start',elapsedMs=0,budgetMs=4500) if start else
+                     dict(event='update-manifest',elapsedMs=641,code=0,outcome='accepted',
+                          manifestCodeDomainV1='none',manifestPhaseV1=None))
+            return json.dumps(dict(v,**edits)).encode()+b'\n'
+        start=manifest_line(True)
+        accepted=manifest_line(False)
+        both=make('manifest',[(name,data+accepted+manifest_line(True,pid=37)+manifest_line(False,pid=37,
+            writerProcessCreation100ns='123')),(name+'.1',first+start)])
+        result=intake_receipt(both,update_evidence=True)
+        manifest_view=result['updateManifestsV1']
+        self.assertNotIn('private-label',json.dumps(manifest_view))
+        self.assertEqual(result['updateTransfersV1'],view)
+        groups={w['relation']:w['requests'][0] for w in manifest_view['writers']}
+        self.assertEqual(groups['other-writer']['pairsV1'],[dict(attempt=1,state='paired',elapsedDeltaMs=641)])
+        self.assertEqual(groups['other-writer']['starts'][0]['firstRow']['rawLineSha256'],hashlib.sha256(start).hexdigest())
+        self.assertEqual(groups['export-writer']['pairsV1'][0]['state'],'start-only')
+        self.assertEqual(groups['same-pid-other-birth']['pairsV1'][0]['state'],'outcome-only')
+        def manifests(tag,raw):
+            return intake_receipt(make(tag,[(name,raw)]),update_evidence=True)['updateManifestsV1']
+        broken=manifests('broken',start+accepted+b'bad')
+        self.assertEqual(broken['writers'][0]['requests'][0]['pairsV1'][0]['state'],'incomplete')
+        bad=manifests('invalid',manifest_line(False,kind='test')+manifest_line(True,request=True)+
+                      manifest_line(False,manifestCodeDomainV1='private-label'))
+        self.assertEqual(bad['writers'][0]['invalidRows'],3)
+        self.assertEqual(bad['writers'][0]['requests'],[])
+        many=manifests('cap',b''.join(manifest_line(True,pid=i) for i in range(100,110))+manifest_line(True,pid=37))
+        self.assertEqual((many['omittedRows'],len(many['writers'])),(2,9))
+
+    def test_router_fps_snapshot_keeps_active_separate_from_packet(self):
+        from route_log_field_returns import intake_receipt
+        manifest=self.manifest()
+        op=json.loads(manifest.decode('utf-8-sig').split('exportOperation=')[1].splitlines()[0])
+        name='monitor-export-state.json'
+        summary=dict(schemaVersion=2,evidenceScope='bounded-export-metadata-only-raw-snapshots-in-detailed-log',
+            hardwareProbes=False,newCollectionDemand=False,rawSnapshotIncluded=False,historicalSamplesIncluded=False,
+            cacheAndSettingsAtomic=False,cacheAgeMs=606,observedAtMs=1000,private='private-label')
+        gap=dict(packet='not-present',presented='foreign-target',displayed='foreign-target')
+        snap=dict(available=True,fpsActive=True,fpsPresent=False,fpsBytes=0,collectedAt=394,frameEvidenceV1=gap)
+        def scan(sample=snap,*,extra=(),present=True,body=None,**edits):
+            raw=body if body is not None else json.dumps(dict(summary,snapshot=sample,**edits)).encode()
+            availability=dict(exportOperation=op,files=[dict(name=name,present=present)])
+            path=self.make_zip('fps-cache',[(EXPORT_MANIFEST_NAME,manifest),
+                ('log-export-availability.json',json.dumps(availability)),(name,raw),*extra])
+            view=intake_receipt(path,fps_evidence=True)['fpsRefocusV1']['cacheV1']
+            self.assertNotIn('private-label',json.dumps(view))
+            return view
+        absent=scan()
+        self.assertEqual(absent['state'],'payload-absent')
+        self.assertTrue(absent['reportedFpsActive'])
+        self.assertEqual(absent['frameEvidenceV1'],gap)
+        self.assertEqual(absent['reportedCacheAgeMs'],606)
+        self.assertEqual(scan(dict(snap,fpsActive=False))['packetState'],'invalid-context')
+        self.assertEqual(scan(dict(snap,fpsBytes=1))['state'],'presence-byte-conflict')
+        self.assertEqual(scan(dict(snap,frameEvidenceV1=dict(gap,presented='private-label')))['packetState'],'invalid-context')
+        self.assertEqual(scan(extra=[(name.upper(),'{}')])['state'],'ambiguous-member')
+        self.assertEqual(scan(present=False)['state'],'availability-unverified')
+        self.assertEqual(scan(body=b'{"a":1,"a":2}')['state'],'invalid-json')
+        self.assertEqual(scan(body=b'x'*32769)['state'],'byte-limit')
+        self.assertEqual(scan(summaryOmitted=True)['state'],'summary-omitted')
+        self.assertEqual(scan(rawSnapshotIncluded=True)['state'],'unverified-summary')
+        self.assertEqual(scan(summaryOmitted=1)['state'],'unverified-summary')
+        self.assertEqual(scan(dict(snap,fpsBytes=True))['state'],'presence-unverified')
+        self.assertEqual(scan(dict(snap,fpsBytes=2**64,fpsPresent=True))['state'],'presence-unverified')
+        self.assertEqual(scan(dict(snap,frameEvidenceV1=dict(gap,displayed=[])))['packetState'],'invalid-context')
+        self.assertEqual(scan(dict(snap,frameEvidenceV1=dict(packet='not-present')))['packetState'],'not-present')
+        self.assertEqual(scan(dict(snap,available=False))['packetState'],'invalid-context')
+        self.assertNotIn('reportedCacheAgeMs',scan(cacheAgeMs=607))
+        avg=dict(hasValue=True,source='pm-displayed',window='within')
+        packet=dict(packet='parsed',avg=avg,low=dict(avg,source='pm-display-low',window='expired'))
+        filled=dict(snap,fpsPresent=True,fpsBytes=226,frameEvidenceV1=packet)
+        self.assertEqual(scan(filled)['frameEvidenceV1'],packet)
+        self.assertEqual(scan(dict(filled,frameEvidenceV1=dict(packet,low=avg)))['packetState'],'invalid-context')
+        self.assertEqual(scan(dict(filled,frameEvidenceV1=gap))['packetState'],'invalid-context')
+        self.assertEqual(scan(dict(filled,fpsBytes=65537,frameEvidenceV1=dict(packet='byte-limit')))['packetState'],'byte-limit')
+
+    def test_router_fps_refocus_separates_writers_and_retained_states(self):
+        from route_log_field_returns import intake_receipt
+        manifest=self.manifest()
+        op=json.loads(manifest.decode('utf-8-sig').split('exportOperation=')[1].splitlines()[0])
+        name='native-lifecycle.log'
+        def line(**fields):
+            row=dict(pid=37,writerProcessCreation100ns=op['writerProcessCreation100ns'],
+                     event='monitor-fps-refocus',status='no-matching-row',private='private-label')
+            return json.dumps(dict(row,**fields)).encode()+b'\r\n'
+        def make(tag,entries):
+            return self.make_zip('fps-'+tag,[(EXPORT_MANIFEST_NAME,manifest),
+                ('log-export-availability.json',json.dumps(dict(exportOperation=op))),*entries])
+        first=line()
+        last=line(status='recovered')
+        data=first+line(pid=88)+line(writerProcessCreation100ns='111')+line(pid=True)+last+last
+        path=make('refocus',[(name,data),(name+'.1',line(status='private-label')+line(status=None)+b'bad\n'+first[:-1]),
+                             ('native-detail.log',line()),('nested/'+name,line())])
+        self.assertNotIn('fpsRefocusV1',intake_receipt(path))
+        receipt=intake_receipt(path,fps_evidence=True)
+        view=receipt['fpsRefocusV1']
+        self.assertEqual(view['state'],'partial')
+        self.assertNotIn('private-label',json.dumps(view))
+        m=view['members'][name]
+        self.assertEqual(m['rowsByWriter'],{'export-writer':3,'other-writer':1,'same-pid-other-birth':1,'writer-unresolved':1})
+        groups=m['exportWriterStatuses']
+        self.assertEqual(groups['recovered']['rows'],2)
+        self.assertEqual(groups['recovered']['last']['line'],6)
+        self.assertEqual(groups['no-matching-row']['first']['rawLineSha256'],hashlib.sha256(first).hexdigest())
+        self.assertEqual(set(view['members'][name+'.1']['exportWriterStatuses']),{'other','invalid'})
+        self.assertEqual(intake_receipt(make('missing',[]),fps_evidence=True)['fpsRefocusV1']['state'],'missing-carrier')
+        self.assertEqual(intake_receipt(make('ambiguous',[(name,data),(name.upper(),data)]),
+            fps_evidence=True)['fpsRefocusV1']['state'],'partial')
+        command=[sys.executable,'-B',str(Path(__file__).with_name('route_log_field_returns.py')),
+                 '--intake',str(path),'--fps-evidence']
+        child=subprocess.run(command,capture_output=True)
+        self.assertEqual(child.returncode,0,child.stderr)
+        self.assertEqual(json.loads(child.stdout),receipt)
+
     def test_router_neptune_source_receipts_are_not_motion_delivery(self):
         from route_log_field_returns import intake_receipt,broadcast_summary
         from measure_log_zip_delta import measure_snapshot
@@ -4646,6 +7951,30 @@ class FieldInputTests(unittest.TestCase):
             self.assertEqual(batch['state'],expected)
             if value==21:
                 self.assertEqual(batch['rows']['peakConflict'],1)
+        def paired(n,dropped,slots,copies,t=200):
+            return json.dumps(dict(json.loads(line(dropped,n)),neptuneSlotsDroppedV1=slots,
+                neptuneExtraCopiesDroppedV1=copies,t=t)).encode()+b'\n'
+        def notice_result(tag,current,previous=b'',affected=1):
+            q=self._router_queue_doc(op)
+            q['inputCaptureQueueEvidence'].update(evictionBatchesV1=dict(affected=affected,peakSlots=20),
+                                                   evictionsTakenByDrains=20+10*(affected-1))
+            path=self.make_zip('paired-loss-'+tag,[(EXPORT_MANIFEST_NAME,manifest),
+                ('log-export-availability.json',json.dumps(q)),(name,current),(name+'.prev',previous)])
+            result=intake_receipt(path,capture_volume=True)
+            self.assertNotIn('折叠副本',broadcast_summary(result,brief=True)['message'])
+            return result['captureVolumeIntakeV1']['noticeBatchesV1'],broadcast_summary(result)['message']
+        loss=paired(1,20,3,17)
+        batch,msg=notice_result('ok',loss,loss)
+        self.assertEqual(batch['neptunePairedLossV1']['offers'],20)
+        self.assertIn('其中 SD IMU 占 3 个槽位，含 17 个折叠副本，共 20 次日志提交',msg)
+        batch,msg=notice_result('partial',loss,b'{')
+        self.assertEqual(batch['neptunePairedLossV1'],dict(state='partial-carrier'))
+        self.assertNotIn('折叠副本',msg)
+        for tag,data in [('bad',paired(1,20,1,17)),('zero',paired(1,20,0,0)),('later',paired(2,20,3,17,t=250))]:
+            self.assertNotIn('折叠副本',notice_result(tag,data)[1])
+        batch,msg=notice_result('mismatch',loss,paired(2,10,9,30),2)
+        self.assertEqual(batch['neptunePairedLossV1']['peak']['ordinal'],2)
+        self.assertNotIn('折叠副本',msg)
         prior=make('prior',[(name,line(20))])
         for tag,other,blocked in [('same',line(20),False),('different',line(40),True),
                                   ('distinct',line(40,2),False),('foreign',line(40,1,38),False),
@@ -4714,6 +8043,431 @@ class FieldInputTests(unittest.TestCase):
         for tag,data in [('same',prefix),('bad',prefix+bad),('foreign',prefix+foreign)]:
             result=intake_receipt(make(tag,[(rot,data)]),previous=prior,capture_volume=True)
             self.assertNotIn('\u4e2a\u69fd\u4f4d',broadcast_summary(result)['message'])
+
+    def test_capture_gate_clock_separates_row_and_imu_time(self):
+        from route_log_field_returns import intake_receipt
+        name='input-capture.jsonl'
+        history=timeline('2026-12-24T12:00:05.000 on test pid=37')
+        manifest=self.manifest(detail=ON_FIELDS+history+b'virtualGateTicksV1=0,250,200\n')
+        op=json.loads(manifest.decode('utf-8-sig').split('exportOperation=')[1].splitlines()[0])
+        doc=dict(exportOperation=op,schemaVersion=1,files=[],detailEnabled=True,
+                 evidenceScope='discovery-before-snapshot-not-packed-byte-proof')
+        def make(tag,body):
+            return self.make_zip('gate-clock-'+tag,[(EXPORT_MANIFEST_NAME,manifest),
+                ('log-export-availability.json',json.dumps(doc)),(name,body)])
+        def row(t,**patch):
+            base=dict(kind='sample',inputSource='neptune-hid',writerPid=37,
+                      writerProcessCreation100ns=op['writerProcessCreation100ns'],t=t,extra='private')
+            return json.dumps(dict(base,**patch)).encode()+b'\n'
+        def imu(t,captured):
+            return row(t,kind='controller-family-imu',family='neptune-hid',powerGeneration=1,
+                       rawGeneration=2,capturedAt=captured,sampleAgeMs=0)
+        old=row(201)
+        body=old+row(200)+row(215)+row(210)+row(239)+row(240)+row(241)+row(False)+row(205,writerPid=8)
+        body+=imu(220,199)+imu(220,200)+imu(220,201)+imu(220,221)+imu(241,220)
+        prior=make('prior',old)
+        def view(tag,data):
+            return intake_receipt(make(tag,data),previous=prior,capture_volume=True)['captureVolumeIntakeV1']['captureGateClockV1']
+        result=view('fresh',body)
+        self.assertEqual(result['state'],'reviewed')
+        self.assertEqual(result['edge']['tickMs'],200)
+        self.assertNotIn('private',json.dumps(result))
+        groups=result['groups']
+        self.assertEqual(sum(g['rows'] for g in groups),13)
+        self.assertEqual([g['rows'] for g in groups if g['region']=='prefix'],[1])
+        samples={g['rowPeriod']:g for g in groups if g['kind']=='deck-sample' and g['region']=='outside-prefix'}
+        self.assertEqual(set(samples),{'strictly-between','edge-tied','export-tied','after-export','invalid-or-missing'})
+        group=samples['strictly-between']
+        self.assertEqual((group['rows'],group['first']['tick'],group['minTick']['tick'],group['maxTick']['tick']),(3,215,210,239))
+        self.assertNotIn('minTick',samples['invalid-or-missing'])
+        periods={g['capturePeriod'] for g in groups if g['kind']=='deck-imu' and g['rowPeriod']=='strictly-between'}
+        self.assertEqual(periods,{'before-edge','edge-tied','strictly-between','invalid-clock-or-generation'})
+        self.assertTrue(any(g['rowPeriod']=='after-export' and g['capturePeriod']=='strictly-between' for g in groups))
+        self.assertEqual(view('tail',body+b'{')['state'],'partial')
+        def selection(t,observed,confirmed,**fields):
+            motion=dict(dict(calibrationOwner='neptune-session',sampleObserved=observed,processed=False,
+                             sourcePairProven=False,orientationFinite=True),**fields)
+            return row(t,controllerMotion=motion,hcMatrixCandidate=dict(motionCapability=dict(
+                controllerSampleObserved=confirmed)))
+        def delayed(t,age):
+            return row(t,kind='controller-family-imu',family='neptune-hid',powerGeneration=1,
+                       rawGeneration=2,capturedAt=190,sampleAgeMs=age)
+        selected=selection(212,True,True)+selection(211,False,False,missingSelectionV1='frame-ineligible')
+        selected+=selection(229,False,True,missingSelectionV1='frame-ineligible')+selection(207,True,True)
+        selected+=selection(241,False,False)+selection(212,False,False,missingSelectionV1='private')
+        selected+=delayed(220,9)+delayed(220,10)+delayed(220,11)+delayed(220,31)
+        selected+=delayed(242,50)+delayed(242,51)
+        detail=view('selection',selected)['deckSelectionV1']
+        self.assertNotIn('private',json.dumps(detail))
+        self.assertEqual(sum(g['bytes'] for g in detail['groups']),len(selected))
+        samples={g['missingSelection']:g for g in detail['groups'] if g['kind']=='deck-sample'}
+        self.assertEqual(set(samples),{'not-applicable','frame-ineligible','conflict','unreported','invalid'})
+        hit=samples['not-applicable']
+        self.assertEqual((hit['rows'],hit['minTick']['tick'],hit['maxTick']['tick']),(2,207,212))
+        self.assertEqual((hit['motionFlags'],hit['observation']),('no-processor-result','BothTrue'))
+        self.assertEqual(samples['conflict']['observation'],'Conflict')
+        from ai_log_reader import controller_motion_key
+        paths=['processed','reused','session-reset','submission-check-rejected','replay-expired',
+               'session-select-failed','calibration-mode-failed','empty-result']
+        def selected_path(path,ready):
+            return selection(211,True,True,processorV1=path,processed=ready,sourcePairProven=ready,
+                             physicalIdentity='neptune-hid',powerGeneration=1,rawGeneration=2,
+                             capturedAt=210,captureEpoch=3,seqV1=0)
+        results=[selected_path(path,i<2) for i,path in enumerate(paths)]
+        results.extend([selected_path('private',True),selected_path('empty-result',True),
+                        selected_path('reused',False),selection(213,False,False,processorV1='processed')])
+        processor_view=view('processor',b''.join(results))['deckSelectionV1']
+        self.assertEqual({g['processor'] for g in processor_view['groups']},set(paths)|{'invalid','conflict'})
+        self.assertNotIn('private',json.dumps(processor_view))
+        self.assertEqual(controller_motion_key(json.loads(results[1])),(1,2,210,3,0))
+        self.assertEqual(controller_motion_key(json.loads(results[-4])),'invalid')
+        self.assertEqual(controller_motion_key(json.loads(results[-3])),'conflictingFlags')
+        self.assertEqual(hit['processor'],'unreported')
+        self.assertEqual(samples['unreported']['rowPeriod'],'after-export')
+        clocks={g['selectionPeriod']:g for g in detail['groups'] if g['kind']=='deck-imu'}
+        self.assertEqual(set(clocks),{'before-edge','edge-tied','strictly-between','invalid-clock-or-generation',
+                                      'export-tied','after-export'})
+        self.assertEqual(clocks['strictly-between']['first']['selectionTick'],201)
+        self.assertNotIn('selectionTick',clocks['invalid-clock-or-generation']['first'])
+        self.assertEqual(result['deckImuKeysV1']['rowsByIdentity'],{'legacy-no-key':1})
+        self.assertEqual(view('tail-keys',body+b'{')['deckImuKeysV1']['state'],'partial')
+        def keyed(seq,axis=0.0,**patch):
+            xyz=dict(x=axis,y=0,z=1)
+            fields=dict(kind='controller-family-imu',family='neptune-hid',powerGeneration=1,
+                        rawGeneration=2,capturedAt=210,sampleAgeMs=10,neptuneRevSeqV1=[3,seq],dps=xyz,g=xyz)
+            return row(patch.pop('tick',220),**dict(fields,**patch))
+        first=keyed(1)
+        other=keyed(1,-0.0)
+        payload=other+keyed(2,neptuneCopiesV1=5)+keyed(3,g=None)+keyed(4,neptuneCopiesV1=True)
+        payload+=keyed(2,axis=2,tick=240)+keyed(2,axis=4,capturedAt=200)+keyed(2,axis=6,writerPid=8)
+        payload+=keyed(2,tick=225)+keyed(1,rawGeneration=3)+keyed(1,powerGeneration=2)
+        def repeated(tag):
+            path=self.make_zip('deck-key-'+tag,[(EXPORT_MANIFEST_NAME,manifest),
+                ('log-export-availability.json',json.dumps(doc)),(name+'.prev',first),(name,payload)])
+            intake=intake_receipt(path,previous=baseline,capture_volume=True)['captureVolumeIntakeV1']
+            return intake['captureGateClockV1']['deckImuKeysV1']
+        baseline=make('key-prefix',first)
+        report=repeated('copies')
+        self.assertEqual(report['rowsByIdentity'],{'keyed':6,'keyed-packed':1,'invalid-copies':1})
+        self.assertEqual((report['distinctKeys'],report['repeatedKeys'],report['keyedOffers']),(5,2,11))
+        self.assertEqual(report['axisStates'],{'consistent':3,'incomplete':1,'conflict':1})
+        self.assertEqual(report['regions'],{'both':1,'outside-only':4})
+        self.assertEqual(report['extraRowsV1']['counts'],dict(identicalBytes=0,differentClock=1,
+                         sameClockOtherBytes=0,unresolvedAxes=1))
+        def compare_rows(tag,rows):
+            path=make(tag,b''.join(rows))
+            v=intake_receipt(path,capture_volume=True)['captureVolumeIntakeV1']
+            return v['captureGateClockV1']['deckImuKeysV1']
+        prior_run=make('run-prefix',first*2)
+        split=intake_receipt(make('run-whole',first*5),previous=prior_run,capture_volume=True)
+        pieces=split['captureVolumeIntakeV1']['captureGateClockV1']['deckImuKeysV1']['adjacentImuV1']['groups']
+        self.assertEqual({g['region']:g['extraRows'] for g in pieces},{'prefix':1,'outside-prefix':2})
+        self.assertNotIn('private',json.dumps(pieces))
+        folded=keyed(2,neptuneCopiesV1=4)
+        excluded=keyed(1,writerPid=8)
+        repeated_rows=[first,first,excluded,first,folded,folded,folded,keyed(2,g=None),keyed(2,g=None),first]
+        for tag,rows in [('runs',repeated_rows),('reversed-runs',repeated_rows[::-1])]:
+            runs=compare_rows(tag,rows)['adjacentImuV1']
+            group,=runs['groups']
+            self.assertEqual((group['runs'],group['extraRows'],group['extraOffers']),(2,3,9))
+            self.assertEqual(group['extraRowsByCopiesV1'],{'1':1,'4':2})
+            self.assertEqual(group['extraBytes'],len(first)+2*len(folded))
+            peak=group['peak']
+            self.assertEqual((peak['rows'],peak['offers']),(3,12))
+            self.assertEqual(peak['last']['line']-peak['first']['line'],2)
+            for loc in (peak['first'],peak['last']):
+                raw=b''.join(rows)[loc['byteOffset']:][:loc['byteLength']]
+                self.assertEqual(hashlib.sha256(raw).hexdigest(),loc['rawLineSha256'])
+                self.assertEqual(raw,folded)
+        for tag,rows in [('age-gap',[first,keyed(1,sampleAgeMs=9),first]),('signed-zero',[first,other]),
+                         ('unqualified',[first,keyed(1,neptuneCopiesV1=True),first]),
+                         ('late-gap',[first,keyed(1,tick=241),first]),('other-writer',[first,excluded,first])]:
+            self.assertEqual(compare_rows(tag,rows)['adjacentImuV1']['groups'],[],tag)
+        self.assertEqual(report['adjacentImuV1']['groups'],[])
+        variants=[first,first,keyed(1,tick=221),keyed(1,sampleAgeMs=9),keyed(1,neptuneCopiesV1=3),
+                  keyed(2,g=None),keyed(2),keyed(2,-0.0)]
+        for tag,rows in [('forward',variants),('backward',variants[::-1])]:
+            v=compare_rows(tag,rows)
+            self.assertEqual(v['extraRowsV1']['counts'],dict(identicalBytes=1,differentClock=2,
+                             sameClockOtherBytes=1,unresolvedAxes=2))
+            self.assertEqual(v['keyedOffers'],10)
+            self.assertEqual({ref['rawLineSha256'] for ref in v['firstConflict']},
+                             {hashlib.sha256(x).hexdigest() for x in variants[-2:]})
+        with patch('route_log_field_returns._DeckGateKeys.variant_limit',1):
+            v=compare_rows('variant-cap',variants)
+            self.assertEqual(v['extraRowsV1'],dict(state='limit-exceeded',limit=1))
+            self.assertEqual(v['distinctKeys'],2)
+        self.assertEqual({r['rawLineSha256'] for r in report['firstConflict']},
+                         {hashlib.sha256(r).hexdigest() for r in (first,other)})
+        self.assertNotIn('private',json.dumps(report))
+        with patch('route_log_field_returns._DeckGateKeys.limit',2):
+            limited=repeated('limit')
+        self.assertEqual(limited['state'],'limit-exceeded')
+        self.assertEqual(limited['keyedOffers'],11)
+        self.assertNotIn('distinctKeys',limited)
+        self.assertNotIn('axisStates',limited)
+        self.assertNotIn('adjacentImuV1',limited)
+        no_clock=self.make_zip('deck-no-clock',[(EXPORT_MANIFEST_NAME,self.manifest()),
+            ('log-export-availability.json',json.dumps(doc)),(name,first+other+keyed(2,tick=240)+
+             keyed(3,tick=241)+keyed(4,capturedAt=221)+keyed(5,writerPid=8))])
+        volume=intake_receipt(no_clock,capture_volume=True)['captureVolumeIntakeV1']
+        self.assertEqual(volume['captureGateClockV1']['deckImuKeysV1']['state'],'no-pre-export-edge')
+        fallback=volume['deckImuKeysThroughExportV1']
+        self.assertEqual((fallback['keyedOffers'],fallback['distinctKeys'],fallback['repeatedKeys']),(3,2,1))
+        self.assertEqual(fallback['axisStates'],{'conflict':1,'consistent':1})
+        post=keyed(9,tick=260,capturedAt=250,neptuneCopiesV1=4)
+        tied=keyed(9,tick=260,capturedAt=240)
+        early=keyed(9,tick=260,capturedAt=230)
+        partial=keyed(9,tick=260,capturedAt=250,g=None)
+        outside=keyed(9,tick=260,capturedAt=250,writerPid=99)
+        bad=keyed(9,tick=260,capturedAt=250,neptuneCopiesV1=True)
+        body=post*3+tied*2+early*2+partial*2+post+outside+post+bad*2
+        def post_view(tag,body,history=manifest,previous=None):
+            z=self.make_zip('post-'+tag,[(EXPORT_MANIFEST_NAME,history),
+                ('log-export-availability.json',json.dumps(doc)),(name,body)])
+            return intake_receipt(z,previous=previous,capture_volume=True)['captureVolumeIntakeV1']
+        for j,history in enumerate([manifest,self.manifest()]):
+            data=post_view(str(j),body,history)
+            late=data['deckPostStartImuV1']
+            self.assertEqual((late['rows'],late['offers'],late['bytes']),(5,20,5*len(post)))
+            group,=late['groups']
+            self.assertEqual((group['extraRows'],group['extraOffers'],group['extraBytes']),(2,8,2*len(post)))
+            self.assertEqual(group['extraRowsByCopiesV1'],{'4':2})
+            self.assertEqual(group['peak']['last']['line'],3)
+            self.assertNotIn('private',json.dumps(late))
+        self.assertNotIn('deckPostStartImuV1',post_view('before',first+tied+early))
+        self.assertEqual(post_view('tail',post*2+b'{')['deckPostStartImuV1'],dict(state='partial'))
+        divided=post_view('prefix',post*5,previous=make('prefix-post',post*2))
+        def anchor(t,bus,seq,**changes):
+            motion=dict(calibrationOwner='neptune-session',physicalIdentity='neptune-hid',
+                powerGeneration=1,rawGeneration=2,capturedAt=250,captureEpoch=3,seqV1=seq,
+                processed=True,sampleObserved=True,sourcePairProven=True,orientationFinite=True)
+            return row(t,connected=True,busTick=bus,controllerMotion=dict(motion,**changes))
+        left=post+anchor(260,100,9)
+        endrow=keyed(10,tick=270,capturedAt=250)
+        def bus_window(tag,data,**kw):
+            return post_view('bus-'+tag,data,**kw)['deckPostStartImuV1'].get('busOfferWindowsV1')
+        for bus,relation in [(105,'equal'),(104,'offers-above'),(106,'offers-below')]:
+            report=bus_window(str(bus),left+post+endrow+anchor(270,bus,10))
+            self.assertEqual(report['counts'],{relation:1})
+            witness=report['first'][relation]
+            self.assertEqual((witness['offers'],witness['rows'],witness['busDelta']),(5,2,bus-100))
+            self.assertEqual((witness['start']['line'],witness['end']['line']),(2,5))
+            self.assertEqual(witness['keyChanges'],1)
+            self.assertNotIn('private',json.dumps(report))
+        for j,barrier in enumerate([outside,bad,partial,early,tied,old,
+                keyed(9,tick=260,capturedAt=250,rawGeneration=3)]):
+            self.assertIsNone(bus_window('break'+str(j),left+barrier+endrow+anchor(270,101,10)))
+        for j,right in enumerate([anchor(270,101,11),anchor(270,101,10,processed=False),
+                                  anchor(270,100,10),anchor(259,102,10)]):
+            self.assertIsNone(bus_window('anchor'+str(j),left+endrow+right))
+        self.assertIsNone(bus_window('cut',left+endrow+anchor(270,101,10),previous=make('cut-prefix',left)))
+        self.assertIsNone(bus_window('tail',left+endrow+anchor(270,101,10)+b'{'))
+        twice=bus_window('adjacent',left+post+endrow+anchor(270,105,10)+endrow+anchor(270,106,10))
+        self.assertEqual(twice['counts'],{'equal':2})
+        self.assertEqual(twice['totals']['equal'],dict(rows=3,offers=6,busDelta=6,keyChanges=1))
+        self.assertEqual(twice['first']['equal']['end']['line'],5)
+        self.assertEqual(twice['adjacentAxesV1']['equal'],dict(sameKeyPairs=2,axisChanges=0))
+        flipped=keyed(9,-0.0,tick=260,capturedAt=250,neptuneCopiesV1=4)
+        changed=bus_window('signed',left+flipped*2+endrow+anchor(270,109,10))
+        self.assertEqual(changed['adjacentAxesV1']['equal'],dict(sameKeyPairs=2,axisChanges=1,
+            firstChange=dict(member=name,region='outside-prefix',lines=[1,3])))
+        self.assertNotIn('dps',json.dumps(changed))
+        discarded=bus_window('discard',left+flipped+outside+left+post+anchor(270,104,9))
+        self.assertEqual(discarded['adjacentAxesV1']['equal'],dict(sameKeyPairs=1,axisChanges=0))
+        from route_log_field_returns import broadcast_summary
+        packed=keyed(10,tick=300,capturedAt=280,neptuneCopiesV1=16)
+        single=keyed(11,tick=270,capturedAt=250)
+        def multi(tag,active,rotated):
+            z=self.make_zip('multi-'+tag,[(EXPORT_MANIFEST_NAME,manifest),
+                ('log-export-availability.json',json.dumps(doc)),(name,active),(name+'.prev',rotated)])
+            return intake_receipt(z,previous=make('prior-'+tag,post*2),capture_volume=True)
+        packet=multi('regions',packed+single+single,post*4)
+        late=packet['captureVolumeIntakeV1']['deckPostStartImuV1']
+        regions={(v['member'],v['region']):v for v in late['windowsV1']}
+        self.assertEqual(len(regions),3)
+        active=regions[name,'outside-prefix']
+        self.assertEqual(active['rowsByCopies'],{'16':1,'1':2})
+        self.assertEqual((active['firstTickMs'],active['lastTickMs']),(300,270))
+        self.assertEqual((active['minTickMs'],active['maxTickMs']),(270,300))
+        self.assertEqual((active['offers'],active['rows'],active['extraRows']),(18,3,1))
+        for region in ('prefix','outside-prefix'):
+            r=regions[name+'.prev',region]
+            self.assertEqual((r['rows'],r['offers'],r['extraRows']),(2,8,1))
+        for k in ('rows','offers','bytes'):
+            self.assertEqual(sum(r[k] for r in regions.values()),late[k])
+        text=broadcast_summary(packet)['message']
+        self.assertIn('主文件 3 行，分卷 4 行',text)
+        self.assertIn('其中 2 行匹配对照包前缀',text)
+        self.assertNotIn('主文件 3 行',broadcast_summary(packet,brief=True)['message'])
+        partial_packet=multi('partial',packed+single,post*4+b'{')
+        self.assertNotIn('分卷 4 行',broadcast_summary(partial_packet)['message'])
+        self.assertNotIn('private',json.dumps(late))
+        self.assertEqual({v['region']:v['extraRows'] for v in divided['deckPostStartImuV1']['groups']},
+                         {'prefix':1,'outside-prefix':2})
+
+    def test_deck_line_defaults_require_exact_bytes_and_complete_markers(self):
+        name='input-capture.jsonl.prev'
+        cap=dict(schema=1,controllerProvider='neptune-hid',sourceRoute='controller-specific',
+                 deviceClass='HandheldCompanion.Devices.SteamDeck',deckTextV1=True,trace='private')
+        event=dict(deckZeroAxesV1=True,activeBindingGeneration=15,sameBindingGeneration=False,currentBindingGeneration=False)
+        lane=dict(deckLaneV1=True,motionTriggered=False,pairProven=False,proofId='pair-unproven-safe-zero')
+        sample=dict(kind='sample',inputSource='neptune-hid',testLane=lane,event=event,imu=dict(imuActive=False),
+                    hcMatrixCandidate=dict(motionCapability=cap),private='private')
+        def encode(row):
+            return json.dumps(row).encode()+b'\r\n'
+        raw=b'\xef\xbb\xbf'+encode(sample)
+        rows=[raw,encode(dict(sample,testLane=dict(lane,pairProven=0))),encode(dict(sample,deckContextRefreshV1=True)),
+              encode(dict(sample,kind='other')),encode(dict(kind='sample',inputSource='neptune-hid')),
+              b'{"private":1,"private":2}\n',raw,encode(sample).rstrip()]
+        path=self.make_zip('deck-projection',[(name,b''.join(rows))])
+        sha=lambda data:hashlib.sha256(data).hexdigest()
+        digest=sha(path.read_bytes())
+        def verify(i,length=None):
+            part=rows[i][:length]
+            return verify_line(path,digest,name,0,i+1,sum(map(len,rows[:i])),len(part),sha(part),deck_defaults=True)
+        default=verify_line(path,digest,name,0,1,0,len(raw),sha(raw))
+        self.assertNotIn('deckSampleDefaultsV1',default)
+        view=verify(0)['deckSampleDefaultsV1']
+        self.assertEqual(verify(0,-1)['deckSampleDefaultsV1'],view)
+        self.assertNotIn('private',json.dumps(view))
+        self.assertEqual(view['state'],'restored')
+        groups=view['byObject']
+        self.assertEqual(set(groups),{'testLane','event','hcMatrixCandidate.motionCapability'})
+        self.assertIs(groups['testLane']['fields']['selectorBound'],False)
+        self.assertEqual(set(groups['event']['fields']),{'gyro','accel'})
+        self.assertIs(type(groups['event']['fields']['gyro']['hcTimeOfDayMs']),float)
+        self.assertEqual(set(groups['hcMatrixCandidate.motionCapability']['fields']),{'reason','verificationScope'})
+        for i,state in enumerate(['invalid-marker','invalid-marker','not-deck-sample','unmarked',
+                                  'invalid-json','invalid-json','unterminated'],1):
+            result=verify(i)['deckSampleDefaultsV1']
+            self.assertEqual(result['state'],state)
+            self.assertNotIn('byObject',result)
+            self.assertNotIn('private',json.dumps(result))
+        for tag,entries in [('alias',[(name,raw),(name.upper(),raw)]),('duplicate',[(name,raw),(name,raw)])]:
+            ambiguous=self.make_zip('deck-'+tag,entries)
+            with self.assertRaisesRegex(ValueError,'ambiguous'):
+                verify_line(ambiguous,sha(ambiguous.read_bytes()),name,0,1,0,len(raw),sha(raw),deck_defaults=True)
+        with self.assertRaisesRegex(ValueError,'SHA-256 mismatch'):
+            verify_line(path,digest,name,0,1,0,len(raw),'0'*64,deck_defaults=True)
+        with self.assertRaisesRegex(ValueError,'root Deck'):
+            verify_line(path,digest,'nested/'+name,0,1,0,len(raw),sha(raw),deck_defaults=True)
+        cmd=[sys.executable,'-B',str(Path(__file__).with_name('verify_log_line_locator.py')),
+             '--zip',str(path),'--archive-sha256',digest,'--member',name,'--occurrence','0','--deck-sample-defaults']
+        for i,code in ((0,0),(1,3)):
+            response=self.run_cli(cmd+['--line',str(i+1),'--offset',str(sum(map(len,rows[:i]))),
+                '--length',str(len(rows[i])),'--line-sha256',sha(rows[i])],capture_output=True)
+            self.assertEqual(response.returncode,code,response.stderr)
+            self.assertEqual(json.loads(response.stdout),verify(i))
+
+        from ai_log_reader import iter_ai_records
+        def payload(z,**opts):
+            return [r for r in iter_ai_records(z,**opts) if r['record']=='json_record']
+        ordinary=payload(path)
+        annotated=payload(path,include_deck_sample_defaults=True)
+        marker='deckSampleDefaultsV1'
+        self.assertEqual([r.get(marker,{}).get('state') for r in annotated],
+                         ['restored','invalid-marker','invalid-marker',None,'unmarked','unterminated'])
+        self.assertEqual(annotated[0][marker],view)
+        self.assertEqual([{k:v for k,v in r.items() if k!=marker} for r in annotated],ordinary)
+        for tag,entries in [('nested',[('sub/'+name,raw)]),('alias',[(name,raw),(name.upper(),raw)]),
+                            ('duplicate',[(name,raw),(name,raw)]),('wrong',[('native-detail.log',raw)])]:
+            z=self.make_zip('stream-'+tag,entries)
+            self.assertFalse(any(marker in r for r in payload(z,include_deck_sample_defaults=True)))
+        for tag,claimed in [('ok',sha(raw)),('mismatch','0'*64),('missing',None),('invalid',False)]:
+            item=dict(fileId='s',entry=name,archiveEntryOccurrence=0,bytes=len(raw),sha256=claimed)
+            files=[] if claimed is None else [dict(item,record='file_begin'),dict(item,record='file_end')]
+            index=b''.join(encode(r) for r in [dict(record='bundle_begin'),*files,
+                        dict(record='bundle_end',indexComplete=True,indexedFiles=len(files)//2)])
+            z=self.make_zip('stream-index-'+tag,[(name,raw),('ai-log-index.jsonl',index)])
+            retained=payload(z,include_deck_sample_defaults=True,retain_index_mismatches=True)
+            samples=[r for r in retained if r.get('value')==sample]
+            self.assertEqual(len(samples),1)
+            self.assertEqual(marker in samples[0],tag=='ok')
+        config=dict(enabled=False,motionRuntimeEnabled=True,virtualTargetEnabled=True,targetGyroEnabled=False,
+                    motionActionEnabled=True,motionEnabled=True,virtualTargetPersona='private',motionMode='off',
+                    motionTrigger='lt',targetStick='right',gyroProvider='g',accelProvider='a')
+        axis=dict(sourceSha256='',sourceScope='scope',validationScope='test',provider='winrt',legacyFieldOverride=False)
+        recipe=dict(gyro=dict(axis,id='g'),accel=dict(axis,id='a'),admissionIndependent=True)
+        full=dict(kind='sample',inputSource='neptune-hid',deckContextRefreshV1=True,testLaneConfig=config,
+                  hcSelectorCandidate=dict(resolved=True,providerBindingProven=False,effectiveRecipeReceipt=recipe),
+                  hcMatrixCandidate=dict(resolved=True,providerBindingProven=False,recipeReceipt=recipe))
+        refresh=[full,dict(full,deckRefreshReasonV1='gap'),dict(full,deckRefreshReasonV1='gap'),
+                 dict(full,deckRefreshReasonV1='private'),dict(full,testLaneConfig={}),
+                 dict(full,hcSelectorCandidate={}),dict(full,deckContextRefreshV1=1),
+                 dict(kind='sample',inputSource='neptune-hid'),dict(full,deckRefreshReasonV1='revision')]
+        stream=b''.join(map(encode,refresh)).rstrip()
+        context_zip=self.make_zip('deck-refresh-witness',[(name,stream)])
+        contexts=payload(context_zip,include_deck_sample_defaults=True)
+        self.assertEqual([r[marker].get('contextRefreshV1') for r in contexts],
+            ['unreported','gap','gap','invalidRefreshReason','invalidConfig','invalidSelector','invalidMarker',None,None])
+        output=self.directory/'stream-deck.jsonl'
+        def coverage(z):
+            return next(r['deckSampleCoverageV1'] for r in iter_ai_records(z,include_deck_sample_defaults=True)
+                        if r['record']=='file_end' and r['entry']==name)
+        damaged=coverage(path)
+        self.assertEqual(damaged['state'],'partial')
+        self.assertEqual(damaged['unparsedRows'],2)
+        self.assertEqual(damaged['rows'],5)
+        context_group=next(g for g in coverage(context_zip)['groups'] if g['projection']=='unmarked')
+        splits=context_group['contextRefreshV1']
+        self.assertEqual({k:v['rows'] for k,v in splits.items()},
+            dict(unreported=1,gap=2,invalidRefreshReason=1,invalidConfig=1,invalidSelector=1,invalidMarker=1))
+        self.assertEqual(splits['gap']['firstRow']['line'],2)
+        self.assertNotIn('private',json.dumps(splits))
+        def replay(z,loc):
+            self.assertEqual(loc['entry'],name)
+            with zipfile.ZipFile(z) as archive:
+                self.assertEqual(loc['memberSha256'],sha(archive.read(name)))
+            return verify_line(z,sha(z.read_bytes()),loc['entry'],loc['archiveEntryOccurrence'],
+                loc['line'],loc['byteOffset'],loc['byteLength'],loc['rawLineSha256'],
+                deck_defaults=True)['deckSampleDefaultsV1']
+        for k,v in splits.items():
+            self.assertEqual(replay(context_zip,v['firstRow'])['contextRefreshV1'],k)
+        self.assertEqual({g['projection']:g['firstRow']['line'] for g in damaged['groups']},
+                         {'restored':1,'invalid-marker':2,'unmarked':5,'unterminated':8})
+        for g in damaged['groups']:
+            self.assertEqual(replay(path,g['firstRow'])['state'],g['projection'])
+        self.assertNotIn('private',json.dumps(damaged))
+        broken=dict(sample,testLane=dict(lane,pairProven=0),event=dict(event,sameBindingGeneration=True))
+        bad=self.make_zip('deck-many-faults',[(name,rows[1]+encode(broken)+encode(broken))])
+        group,=coverage(bad)['groups']
+        self.assertEqual(group['rows'],3)
+        self.assertEqual({k:(v['rows'],v['firstRow']['line']) for k,v in group['invalidMarkers'].items()},
+                         {'deckLaneV1':(3,1),'deckZeroAxesV1':(2,2)})
+        for k,v in group['invalidMarkers'].items():
+            self.assertIn(k,replay(bad,v['firstRow'])['invalidMarkers'])
+        self.assertEqual(damaged['groups'][0]['tickVsExportStart'],'unbound')
+        def timed(t,**edit):
+            return encode(dict(dict(sample,t=t,writerPid=37,writerProcessCreation100ns='92'),**edit))
+        body=[timed(239),timed(240),timed(241),timed(True),timed(239,writerPid=38),
+              timed(240,writerProcessCreation100ns='91'),timed(241,writerPid=True)]
+        bound=self.make_zip('deck-times',[(EXPORT_MANIFEST_NAME,self.manifest(birth='92')),(name,b''.join(body))])
+        measured=coverage(bound)
+        self.assertEqual(measured['state'],'reviewed')
+        self.assertEqual(measured['rows'],len(body))
+        expected=[('export-writer',k) for k in ('before','tied','after','invalid-or-missing')]+[
+            ('other-writer','unbound'),('same-pid-other-birth','unbound'),('writer-unresolved','unbound')]
+        self.assertEqual({(g['reportedWriter'],g['tickVsExportStart']):g['bytes'] for g in measured['groups']},
+                         dict(zip(expected,map(len,body))))
+        self.assertNotIn('private',json.dumps(measured))
+        for g in measured['groups']:
+            self.assertNotIn('invalidMarkers',g)
+            self.assertEqual(g['firstRow']['line'],1+expected.index((g['reportedWriter'],g['tickVsExportStart'])))
+            self.assertEqual(replay(bound,g['firstRow'])['state'],'restored')
+        self.assertFalse(any('deckSampleCoverageV1' in r for r in iter_ai_records(bound)))
+        no_manifest=self.make_zip('no-deck-time',[(name,body[0])])
+        group,=coverage(no_manifest)['groups']
+        self.assertEqual((group['reportedWriter'],group['tickVsExportStart']),('export-writer-unresolved','unbound'))
+        cli=[sys.executable,'-B',str(Path(__file__).with_name('ai_log_reader.py')),str(path),
+             '--deck-sample-defaults','--output',str(output)]
+        for flag in ['--index-only','--summary-only']:
+            self.assertEqual(self.run_cli(cli+[flag],capture_output=True).returncode,2)
+            self.assertFalse(output.exists())
+        response=self.run_cli(cli,capture_output=True)
+        self.assertIn(response.returncode,(0,3),response.stderr)
+        streamed=[r for l in output.read_bytes().splitlines() if (r:=json.loads(l))['record']=='json_record']
+        self.assertEqual(streamed,annotated)
 
     def test_router_capture_volume_is_optional_writer_bound_and_prefix_safe(self):
         from route_log_field_returns import intake_receipt,broadcast_summary
@@ -4784,6 +8538,224 @@ class FieldInputTests(unittest.TestCase):
         self.assertEqual(single.returncode,0,single.stderr)
         self.assertEqual(json.loads(single.stdout),intake_receipt(now,capture_volume=True))
 
+    def test_periodic_writer_rows_require_explicit_verified_envelopes(self):
+        from route_log_field_returns import intake_receipt
+        manifest=self.manifest()
+        op=json.loads(manifest.decode('utf-8-sig').split('exportOperation=')[1].splitlines()[0])
+        name='virtual-gamepad-frames.log'
+        gyro='gyro-motion-samples.log'
+        def line(**edits):
+            row=dict(writerEnvelopeSchema=1,writerPid=op['writerPid'],
+                writerProcessCreation100ns=op['writerProcessCreation100ns'],event='private-label')
+            return json.dumps(dict(row,**edits)).encode()+b'\n'
+        def make(tag,entries):
+            return self.make_zip('periodic-'+tag,[(EXPORT_MANIFEST_NAME,manifest),
+                ('log-export-availability.json',json.dumps(dict(exportOperation=op))),*entries])
+        path=make('writer',[(name,line()+line(writerPid=99)),(name+'.1',line(writerProcessCreation100ns='333')),
+                 (gyro,line(writerPid=88)),('nested/'+name,line())])
+        self.assertNotIn('writerRowsV1',intake_receipt(path)['periodicRetentionV1'])
+        def scan(path,**opts):
+            receipt=intake_receipt(path,periodic_writers=True,**opts)
+            return receipt['periodicRetentionV1']['writerRowsV1']
+        result=scan(path)
+        self.assertEqual(result,scan(path,neptune_status=True))
+        old=line()+line(writerPid=99)
+        prior=make('prefix-before',[(name,old),(name+'.1',old),(gyro,old)])
+        later=make('prefix-later',[(name+'.1',old+line()),(gyro+'.1',old),(name,line(writerPid=88))])
+        review=scan(later,previous=prior)
+        self.assertEqual(review,scan(later,previous=prior,neptune_status=True))
+        for lane in (name,gyro):
+            family=review['byMember'][lane]
+            prefix=family['matchedPrefixV1']
+            self.assertEqual(prefix['rows'],{'export-writer':1,'other-writer':1})
+            self.assertEqual(prefix['bytes'],len(old))
+            self.assertEqual(prefix['members'],1)
+            self.assertEqual(family['members'][lane+'.1']['writerSpansV1']['export-writer']['matchedPrefixV1'],
+                             dict(rows=1,bytes=len(line())))
+        self.assertNotIn('matchedPrefixV1',result['byMember'][name])
+        self.assertNotIn('matchedPrefixV1',scan(make('unrelated',[(name,line(writerPid=88))]),
+                                               previous=prior)['byMember'][name])
+        self.assertNotIn('matchedPrefixV1',scan(make('bad-tail',[(name,old+b'bad')]),
+                                               previous=prior)['byMember'][name])
+        self.assertNotIn('private-label',json.dumps(result))
+        family=result['byMember'][name]
+        self.assertEqual(family['state'],'mixed-writers')
+        from route_log_field_returns import broadcast_summary
+        def draft(z,brief=False):
+            return broadcast_summary(intake_receipt(z,periodic_writers=True),brief=brief)['message']
+        self.assertIn('\u865a\u62df\u5e27 \u540c\u6e90 1',draft(path))
+        self.assertIn('\u9640\u87ba\u4eea \u4ec5\u5176\u4ed6\u5199\u5165\u8005 1',draft(path))
+        self.assertNotIn('\u5468\u671f\u65e5\u5fd7\u7559\u5b58',draft(path,True))
+        self.assertNotIn('\u5468\u671f\u65e5\u5fd7\u7559\u5b58',broadcast_summary(intake_receipt(path))['message'])
+        partial_path=make('partial-notice',[(gyro,line(writerPid=88)+b'bad\n'),(name,line()+b'tail')])
+        self.assertNotIn('\u4ec5\u5176\u4ed6\u5199\u5165\u8005',draft(partial_path))
+        self.assertNotIn('\u540c\u6e90 1',draft(partial_path))
+        self.assertNotIn('private-label',draft(path))
+        self.assertEqual(family['rows'],{'export-writer':1,'other-writer':1,'same-pid-other-birth':1})
+        self.assertEqual(family['bytesByWriterV1'],{'export-writer':len(line()),'other-writer':len(line(writerPid=99)),
+            'same-pid-other-birth':len(line(writerProcessCreation100ns='333'))})
+        first=b'\xef\xbb\xbf'+line()[:-1]+b'\r\n'
+        middle=b'bad\n'+line(writerPid=99)
+        last=line()
+        data=first+middle+last+last[:-1]
+        mixed=scan(make('mixed-bytes',[(name,data)]))['byMember'][name]
+        self.assertEqual(mixed['state'],'partial')
+        self.assertEqual(sum(mixed['bytesByWriterV1'].values()),len(first+middle+last))
+        self.assertEqual(mixed['bytesByWriterV1']['writer-unresolved'],4)
+        spans=mixed['members'][name]['writerSpansV1']
+        own=spans['export-writer']
+        self.assertEqual((own['bytes'],own['runs']),(len(first+last),2))
+        for role,n,offset,raw in [('first',1,0,first),('last',4,len(first+middle),last)]:
+            ref=own[role]
+            self.assertEqual((ref['line'],ref['byteOffset'],ref['byteLength']),(n,offset,len(raw)))
+            self.assertEqual(ref['rawLineSha256'],hashlib.sha256(raw).hexdigest())
+        self.assertNotIn('last',spans['writer-unresolved'])
+        for tag,lane in enumerate((name,gyro,'virtual-gamepad-samples.log')):
+            mixed=scan(make('bom'+str(tag),[(lane,first+first+last)]))['byMember'][lane]
+            self.assertEqual(mixed['rows'],{'export-writer':2,'writer-unresolved':1})
+            self.assertEqual(mixed['members'][lane]['rejectedOrNonObjectLines'],1)
+            self.assertEqual(mixed['members'][lane]['writerSpansV1']['export-writer']['runs'],2)
+        self.assertEqual(result['byMember'][gyro]['state'],'other-writers-only')
+        self.assertEqual(result['byMember']['virtual-gamepad-samples.log']['state'],'no-retained-rows')
+        for n,extra in enumerate([line(writerEnvelopeSchema=True),b'bad\n',line().rstrip(),line(writerPid=True)]):
+            damaged=scan(make(str(n),[(name,line()+extra)]))['byMember'][name]
+            self.assertEqual(damaged['state'],'partial')
+            self.assertEqual(damaged['rows']['export-writer'],1)
+        tick=int(op['startedTickMs'])
+        samples='virtual-gamepad-samples.log'
+        event='input-capture-ui-cost'
+        periodic=dict(event='input-host-frame-evidence',diagnosticOnly=True,formatVersion=2,
+                      frameScopeSchema=1,snapshotReason='periodic',diagnosticRecoveryReoffer=False)
+        values=[line(event=event,domainEncodeTickV1=tick-1),line(event=event,domainEncodeTickV1=tick),
+                line(event=event,domainEncodeTickV1=tick+1),line(event=event,domainEncodeTickV1=True),
+                line(event=event,windowEndTick=tick),line(event='input-idle-window',windowEndTick=tick+1),
+                line(writerPid=99,event=event,domainEncodeTickV1=tick+1),line(domainEncodeTickV1=tick)]
+        clocks=scan(make('periods',[(samples,b''.join(values)),(name,line(**periodic,observedTick=tick)),
+            (gyro,line(event='gyro-status-second',sampleTickMs=tick-1))]))
+        def phases(base):
+            span=clocks['byMember'][base]['members'][base]['writerSpansV1']['export-writer']
+            groups=span['exportBoundaryV1']['groups']
+            self.assertEqual(sum(g['bytes'] for g in groups),span['bytes'])
+            return {g['first']['line']:(g['clock'],g['relation']) for g in groups}
+        self.assertEqual(phases(samples),{1:('domainEncodeTickV1','before'),2:('domainEncodeTickV1','tied'),
+            3:('domainEncodeTickV1','after'),4:('domainEncodeTickV1','invalid'),5:('domainEncodeTickV1','missing'),
+            6:('windowEndTick','after'),8:('none','unclassified')})
+        self.assertEqual(phases(name),{1:('observedTick','tied')})
+        self.assertEqual(phases(gyro),{1:('sampleTickMs','before')})
+        self.assertNotIn('private-label',json.dumps(clocks))
+        self.assertNotIn('exportBoundaryV1',clocks['byMember'][samples]['members'][samples]['writerSpansV1']['other-writer'])
+        def idle(a,b,c,d,*,duration=None,**edits):
+            native=dict(schemaVersion=1,pid=op['writerPid'],processCreation100ns=int(op['writerProcessCreation100ns']),
+                cpuStatus='observed',cpuRateAvailable=True,cpuCounterAvailable=True,
+                cpuCounterSource='GetProcessTimes',cpuCounterUnit='100ns',
+                intervalBeginTick=tick+c,sampleTick=tick+d,intervalMs=d-c)
+            native.update(edits)
+            return line(event='input-idle-window',windowStartTick=tick+a,windowEndTick=tick+b,
+                        windowMs=b-a if duration is None else duration,nativeProcessCost=native)
+        bodies=[idle(-2,2,-2,2),idle(-2,2,1,3),idle(-2,0,-1,1),idle(0,1,0,1),
+            idle(1,2,-2,-1),idle(-2,2,-2,2,processCreation100ns=1),idle(-2,2,0,1,duration=True),
+            idle(1,1,1,2,intervalMs=True),idle(-2,-1,-2,-1,cpuRateAvailable=False),
+            idle(1,2,1,2,counterMetadataV1=1),idle(1,2,1,2,intervalMs=9),
+            line(event='input-idle-window',windowEndTick=tick+1)]
+        area=scan(make('idle-span',[(samples,b''.join(bodies))]))['byMember'][samples]
+        span=area['members'][samples]['writerSpansV1']['export-writer']
+        bins=span['idleIntervalsV1']['groups']
+        self.assertEqual(sum(g['bytes'] for g in bins),sum(map(len,bodies)))
+        self.assertEqual(sum(g['rows'] for g in bins),len(bodies))
+        self.assertEqual({g['first']['line']:(g['idle'],g['native'],g['alignment']) for g in bins},{
+            1:('crosses','crosses','same'),2:('crosses','after','different'),3:('ends-at','crosses','different'),
+            4:('starts-at','starts-at','same'),5:('after','before','different'),6:('crosses','unverified','unknown'),
+            7:('invalid','starts-at','unknown'),8:('invalid','invalid','unknown'),
+            9:('before','unverified','unknown'),10:('after','unverified','unknown'),
+            11:('after','invalid','unknown'),12:('missing','missing','unknown')})
+        collision=scan(make('duplicate',[(name,line()),(name.upper(),line())]))
+        def cost(role,n,**edits):
+            attrs=dict(event='input-capture-'+role+'-cost',windowMs=1007,busWindowV1=n,domainEncodeTickV1=tick)
+            return line(**dict(attrs,**edits))
+        def pairs(active,rotation=b''):
+            parts=[(samples,active)]
+            if rotation:parts.append((samples+'.1',rotation))
+            return scan(make('bus'+str(len(active)),parts))['byMember'][samples]['busCostPairsV1']
+        serial=2**53+1
+        first=cost('tick',serial)
+        data=(cost('ui',serial)+cost('ui',1)+cost('tick',2)+cost('ui',2,windowMs=1008)+
+              cost('tick',3)+cost('ui',3)+cost('tick',3)+cost('tick',4)+cost('ui',4,domainEncodeTickV1=tick-1)+
+              cost('tick',5)+cost('ui',5,windowMs=True)+cost('tick',True)+cost('tick',1,writerPid=98)+
+              line(event='input-capture-ui-cost',windowMs=1007))
+        joined=pairs(data,first)
+        for bad in (dict(ok=False),dict(success=False),dict(kind='x'),dict(eventName='x')):
+            self.assertEqual(pairs(first+cost('ui',serial,**bad))['counts'],{'invalid-keyed-row':1})
+        self.assertEqual(pairs(first+first)['counts'],{'duplicate-role':1})
+        self.assertEqual(pairs(first)['counts'],{'tick-only':1})
+        def counters(n,s,r,**edits):
+            return line(**dict(dict(event='input-capture-tick-cost',tickCount=n,
+                skipped=dict(suppressed=s),gpRead=dict(bus=dict(n=r))),**edits))
+        witness=counters(125,125,126)
+        block=(witness+counters(1,1,0)+counters(3,1,2)+counters(2,0,1)+counters(0,0,0)+
+               counters(1,2,3)+counters(True,1,1)+counters(1,1,True)+counters(1,1,1,ok=False)+
+               counters(1,1,1,writerPid=98)+counters(1,1,1,writerProcessCreation100ns='333')+
+               counters(1,1,1,event='input-capture-ui-cost')+first)
+        stats=scan(make('publication',[(samples,block),(samples+'.1',witness)]))['byMember'][samples]['publicationCountersV1']
+        self.assertEqual(stats['counts'],{'equal-positive':3,'between':1,'zero-suppressed':1,
+            'both-zero':1,'above-ticks':1,'invalid':3,'missing':1})
+        self.assertEqual(stats['busReadScopesByRelation']['equal-positive'],{'positive':2,'zero':1})
+        ref=stats['firstByRelation']['equal-positive']
+        self.assertEqual((ref['tickCount'],ref['suppressed'],ref['busReadScopes']),('125','125','126'))
+        self.assertEqual(ref['rawLineSha256'],hashlib.sha256(witness).hexdigest())
+        self.assertEqual(joined['counts'],{'paired':1,'ui-only':1,'duration-conflict':1,'duplicate-role':1,
+            'encode-regression':1,'invalid-keyed-row':1})
+        self.assertEqual((joined['invalidKeys'],joined['unkeyedRows']),(1,1))
+        matched=joined['firstByState']['paired']
+        self.assertEqual(joined['encodeBoundaryV1']['counts'],{'tied':1})
+        intervals=[(-2,-1),(-1,0),(-1,1),(0,0),(0,1),(1,2)]
+        raw=b''.join(cost('tick',i,domainEncodeTickV1=tick+lo)+cost('ui',i,domainEncodeTickV1=tick+hi)
+                     for i,(lo,hi) in enumerate(intervals,1))
+        boundary=pairs(raw)['encodeBoundaryV1']
+        self.assertEqual(boundary['counts'],dict(before=1,endsAtStart=1,straddles=1,tied=1,startsAtStart=1,after=1))
+        self.assertEqual(boundary['startedTickMs'],str(tick))
+        self.assertEqual(boundary['first']['straddles']['ordinal'],'3')
+        self.assertEqual(boundary['first']['after']['ui']['line'],12)
+        self.assertEqual(matched['ordinal'],str(serial))
+        self.assertEqual(matched['tick']['rawLineSha256'],hashlib.sha256(first).hexdigest())
+        self.assertEqual(matched['ui']['member'],samples)
+        self.assertEqual(matched['tick']['member'],samples+'.1')
+        self.assertEqual(pairs(first+cost('ui',serial)+b'bad\n')['state'],'partial')
+        self.assertEqual(pairs(b''.join(cost('tick',n+1) for n in range(4097)))['state'],'index-limit')
+
+        self.assertEqual(collision['byMember'][name]['state'],'partial')
+        self.assertFalse(collision['byMember'][name]['rows'])
+        with patch('measure_log_zip_delta.measure_snapshot',return_value={'archiveSha256':'0'*64}):
+            self.assertNotEqual(intake_receipt(path,periodic_writers=True)['state'],'operation-matched')
+
+    def test_periodic_retention_separates_prior_bytes_and_writer_activity(self):
+        from route_log_field_returns import _periodic_retention, intake_receipt
+        name='virtual-gamepad-frames.log'
+        def make(tag,n,files):
+            manifest=self.manifest(str(n),tick=str(200*n))
+            op=json.loads(manifest.decode('utf-8-sig').split('exportOperation=')[1].splitlines()[0])
+            return self.make_zip('physical-'+tag,[(EXPORT_MANIFEST_NAME,manifest),
+                ('log-export-availability.json',json.dumps(dict(exportOperation=op))),*files])
+        rows=[(name,b'x\ny\n'),(name+'.1',b'z\n')]
+        prior=make('prior',1,rows)
+        before=intake_receipt(prior)['evidenceFilesV1']
+        before['zipSha256']=hashlib.sha256(prior.read_bytes()).hexdigest()
+        def check(tag,data,accepts=0):
+            current=intake_receipt(make(tag,2,data),previous=prior)
+            self.assertEqual(current['periodicRetentionV1']['byMember'][name]['writerAtOpen'],'unverified')
+            writer=dict(writerState='reported',member='listed',sourceOpenV1=dict(state='reported',acceptedAtSourceOpen=accepts))
+            return _periodic_retention(current['evidenceFilesV1'],{name:writer},before)['byMember'][name]
+        same=check('same',rows)
+        self.assertEqual((same['priorSlots'],same['writerAtOpen'],same['physicalLF']),('identical','zero',3))
+        self.assertEqual(check('fewer',rows,8)['acceptsVsLF'],'above')
+        self.assertEqual(check('equal',rows,3)['acceptsVsLF'],'equal')
+        self.assertEqual(check('more',rows,1)['acceptsVsLF'],'below')
+        self.assertEqual(check('bad',rows,False)['writerAtOpen'],'unverified')
+        self.assertEqual(check('tail',rows[:1]+[(name+'.1',b'z')])['acceptsVsLF'],'unverified')
+        self.assertEqual(check('swapped',[(name,b'z\n'),(name+'.1',b'x\ny\n')])['priorSlots'],'different')
+        self.assertEqual(check('missing',rows[:1])['priorSlots'],'different')
+        self.assertEqual(check('ambiguous',rows+[(name.upper(),b't')])['priorSlots'],'unverified')
+        self.assertEqual(intake_receipt(prior)['periodicRetentionV1']['byMember'][name]['priorSlots'],'unverified')
+
     def test_router_single_intake_physical_prefix_no_second_lane_read(self):
         from route_log_field_returns import intake_receipt
         name='gyro-motion-samples.log'
@@ -4829,6 +8801,11 @@ class FieldInputTests(unittest.TestCase):
             report=intake_receipt(last,previous=first)
         self.assertEqual(opened.count(name+'.1'),2)
         files=report['evidenceFilesV1']['physicalByMemberV1']
+        ranked=report['evidenceFilesV1']['suffixRankingV1']['byRole']['periodic']
+        self.assertEqual(ranked['unchanged'],[name+'.1'])
+        self.assertEqual(ranked['unmatched'],[])
+        self.assertEqual(ranked['rankedSuffixes'],[dict(member=name,priorMembers=[name+'.prev',name+'.previous'],
+            prefixBytes=len(complete),suffixBytes=4,suffixLF=0,endsLF=False)])
         for current,extra in [(name,4),(name+'.1',0)]:
             item=files[current]
             self.assertEqual(item['previousActiveV1']['suffixLF'],2)
@@ -4837,6 +8814,18 @@ class FieldInputTests(unittest.TestCase):
             self.assertEqual([m.get('suffixBytes',0) for m in hits],[extra,extra,extra+2,len(complete)+extra-2])
             self.assertEqual(hits[0]['state'],'exact-lf-prefix' if extra else 'identical-bytes')
             self.assertEqual(hits[2]['suffixLF'],1)
+        alt='virtual-gamepad-samples.log'
+        third='virtual-gamepad-frames.log'
+        old=make('rank-old',1,b'a\n',[(alt,b'b\n'),(third,b'no-lf')])
+        now=make('rank-new',2,b'a\n1\n',[(alt,b'b\nlonger\n'),(third,b'no-lf'+b'x'*1000),
+                 (name+'.1',b'a\n2\n'),(name+'.prev',b''),(other,b'x'),(other.upper(),b'y')])
+        inventory=intake_receipt(now,previous=old)['evidenceFilesV1']
+        ranked=inventory['suffixRankingV1']['byRole']
+        self.assertEqual([v['member'] for v in ranked['periodic']['rankedSuffixes']],[alt,name,name+'.1'])
+        self.assertEqual(ranked['periodic']['unmatched'],[third])
+        self.assertEqual(ranked['periodic']['empty'],[name+'.prev'])
+        self.assertEqual(ranked['eventsOrLegacyMixed']['ambiguous'],[other])
+        self.assertNotIn('suffixRankingV1',intake_receipt(now)['evidenceFilesV1'])
         first=make('lf-no-active-match',1,b'unrelated',[(name+'.1',b'a'),(name+'.prev',b'b\n')])
         last=make('lf-partial-match',2,b'a\nmore\n',[(name+'.previous',b'a')])
         files=intake_receipt(last,previous=first)['evidenceFilesV1']['physicalByMemberV1']
@@ -4850,6 +8839,7 @@ class FieldInputTests(unittest.TestCase):
             last=make('lf-large-new'+str(i),2,large+tail)
             msg=broadcast_summary(intake_receipt(last,previous=first))['message']
             self.assertIn(name+'.1',msg)
+            if tail:self.assertIn('5 B',msg)
             self.assertIn('\u76f8\u540c' if not tail else '\u4f59 1 \u4e2a LF',msg)
         base=make('lf-truncated',1,b'a')
         for tag,data,state in [('same',b'a','identical-bytes'),('tail',b'a\n','previous-tail-unterminated')]:
@@ -4864,7 +8854,7 @@ class FieldInputTests(unittest.TestCase):
 
     def test_router_gate_request_deltas_require_ordered_matching_process(self):
         from route_log_field_returns import intake_receipt
-        def make(tag,ordinal,tick,enable,disable,*,birth='92'):
+        def make(tag,ordinal,tick,enable,disable,*,birth='92',outcome=None,faults=None):
             manifest=self.manifest(str(ordinal),tick=str(tick),birth=birth)
             op=json.loads(manifest.decode('utf-8-sig').split('exportOperation=')[1].splitlines()[0])
             doc=dict(schemaVersion=1,exportOperation=op,files=[],
@@ -4876,6 +8866,10 @@ class FieldInputTests(unittest.TestCase):
                 doc['domainGateRequestsV1']=dict(scope='process-domain-set-requests-nonatomic-not-clicks-or-persistence',
                     enable=dict(missingProof=0,admissionRejected=enable,exiting=0,retired=1,applied=ordinal),
                     disable=dict(missingProof=0,admissionRejected=0,exiting=0,retired=disable,applied=2))
+            if faults is not None:
+                doc['domainGateObserverFaultsV1']=faults
+            if outcome is not None:
+                doc['domainGateAppliedV1']=dict(enable=outcome,disable=None)
             return self.make_zip('gate-delta-'+tag,[(EXPORT_MANIFEST_NAME,manifest),
                 ('log-export-availability.json',json.dumps(doc))])
         before=make('before',1,100,2,1)
@@ -4890,6 +8884,9 @@ class FieldInputTests(unittest.TestCase):
         self.assertIn('配置写入两快照增量，非点击数）：返回失败 2',notice)
         self.assertNotIn('发生异常',notice)
         self.assertEqual(receipt['domainGateSaveDeltaV1']['enable'],dict(returnedTrue=0,returnedFalse=2,threw=0))
+        self.assertIn('高频开启两快照增量：Native 应用 1，配置写入返回成功 0',notice)
+        other_baseline=dict(receipt,domainGateSaveDeltaV1=dict(receipt['domainGateSaveDeltaV1'],previousZipSha256='0'*64))
+        self.assertNotIn('高频开启两快照增量',broadcast_summary(other_baseline)['message'])
         view=receipt[key]
         self.assertEqual(view['state'],'reported')
         self.assertEqual(view['previousZipSha256'],intake_receipt(before)['zipSha256'])
@@ -4903,10 +8900,109 @@ class FieldInputTests(unittest.TestCase):
             result=check[key]
             self.assertEqual(result['state'],state,tag)
             self.assertNotIn('enable',result)
+            self.assertEqual('regressedFieldsV1' in result,state=='counter-regression')
+        down=intake_receipt(after,previous=make('both-back',1,100,6,3))
+        self.assertEqual(down[key]['regressedFieldsV1'],dict(enable=['admissionRejected'],disable=['retired']))
+        self.assertEqual(down['domainGateSaveDeltaV1']['regressedFieldsV1'],dict(enable=['returnedFalse'],disable=['threw']))
+        body=broadcast_summary(down)['message']
+        self.assertIn('Native 请求计数低于对照包（开启、关闭）',body)
+        self.assertIn('配置写入计数低于对照包（开启、关闭）',body)
+        self.assertNotIn('两快照增量',body)
+        self.assertNotIn('计数低于对照包',broadcast_summary(down,brief=True)['message'])
         for other in [after,make('foreign',1,100,2,1,birth='93'),make('later',1,300,2,1),
                       make('ordinal',2,100,2,1)]:
             self.assertNotIn(key,intake_receipt(after,previous=other))
         self.assertNotIn(key,intake_receipt(after))
+        fault_key='domainGateObserverComparisonV1'
+        self.assertNotIn(fault_key,receipt)
+        base=make('observed',1,100,2,1,faults=3)
+        for tag,mask,state in [('same',3,'same-set'),('more',7,'current-superset'),
+                ('less',1,'previous-superset'),('different',5,'incompatible'),('zero',0,'previous-superset'),
+                ('missing',None,'not-reported'),('invalid',True,'invalid')]:
+            path=make('fault-'+tag,2,200,4,1,faults=mask)
+            result=intake_receipt(path,previous=base)
+            view=result[fault_key]
+            self.assertEqual(view['state'],state)
+            self.assertEqual(view['previousZipSha256'],intake_receipt(base)['zipSha256'])
+            message=broadcast_summary(result)['message']
+            self.assertEqual('仅本包见开关诊断异常：日志刷新' in message,state=='current-superset')
+            self.assertEqual('异常标记互不包含' in message,state=='incompatible')
+            self.assertEqual('本包开关异常标记少于对照包' in message,state=='previous-superset')
+            self.assertNotIn('曾捕获异常',message)
+            self.assertNotIn('开关诊断异常',broadcast_summary(result,brief=True)['message'])
+            if state=='current-superset':
+                self.assertEqual(view['currentOnly'],['flush'])
+                self.assertEqual(view['shared'],['timeline','monitor'])
+        for tag,old in [('foreign',make('other-writer',1,100,2,1,faults=0,birth='91')),
+                         ('reverse',make('reverse',3,300,2,1,faults=0)),('duplicate',base)]:
+            self.assertNotIn(fault_key,intake_receipt(base,previous=old),tag)
+        def paired(tag,n,save='returnedFalse',host='both',**edits):
+            return make('outcome-'+tag,2,200,4,1,outcome=dict(ordinal=n,save=save,hostIssue=host),**edits)
+        first=make('first-outcome',1,100,2,1,outcome=dict(ordinal=1,save='returnedFalse',hostIssue='both'))
+        pair_key='domainGateOutcomeComparisonV1'
+        for tag,path,state in [('advanced',paired('later',2),'advanced'),('same',paired('same',1),'unchanged'),
+                ('conflict',paired('conflict',1,host='input'),'same-ordinal-conflict'),
+                ('invalid',paired('invalid',True),'invalid'),('missing',after,'not-reported')]:
+            packet=intake_receipt(path,previous=first)
+            self.assertEqual(packet[pair_key]['enable']['state'],state,tag)
+            notice=broadcast_summary(packet)['message']
+            self.assertEqual('\u540c\u4e00\u6b21\u5e94\u7528' in notice,state=='advanced',tag)
+            self.assertNotIn('\u540c\u4e00\u6b21\u5e94\u7528',broadcast_summary(packet,brief=True)['message'])
+        def first_snapshot(tag,side,later,*,save='threw',issue='none',birth='92',applied=1,saved=1):
+            manifest=self.manifest('2' if later else '1',tick='200' if later else '100',birth=birth)
+            op=json.loads(manifest.decode('utf-8-sig').split('exportOperation=')[1].splitlines()[0])
+            def counters(scope,names):
+                return dict(scope=scope,enable=dict.fromkeys(names.split(),0),disable=dict.fromkeys(names.split(),0))
+            doc=dict(schemaVersion=1,exportOperation=op,files=[],
+                evidenceScope='discovery-before-snapshot-not-packed-byte-proof',
+                domainGateAppliedV1=dict(enable=None,disable=None),
+                domainGateSaveV1=counters('process-domain-set-settings-call-nonatomic-not-restart-proof',
+                    'returnedTrue returnedFalse threw'),
+                domainGateRequestsV1=counters('process-domain-set-requests-nonatomic-not-clicks-or-persistence',
+                    'missingProof admissionRejected exiting retired applied'))
+            if later:
+                cell=dict(ordinal=1,save=save,hostIssue=issue)
+                if save=='threw':cell['settingsLockTimeoutV1']=True
+                doc['domainGateAppliedV1'][side]=cell
+                doc['domainGateSaveV1'][side][save]=saved
+                doc['domainGateRequestsV1'][side]['applied']=applied
+            return self.make_zip('first-published-'+tag+side,[(EXPORT_MANIFEST_NAME,manifest),
+                    ('log-export-availability.json',json.dumps(doc))])
+        for side in ('enable','disable'):
+            baseline=first_snapshot('prior',side,False)
+            for tag,opts,notice in [('lock',{},'等待配置锁超时'),('failed',dict(save='returnedFalse'),'配置写入返回失败'),
+                    ('flag',dict(save='returnedTrue',issue='fan'),'风扇宿主标志同步异常'),
+                    ('normal',dict(save='returnedTrue'),None),('foreign',dict(birth='93'),None),
+                    ('no-applied',dict(applied=0),None),('no-save',dict(saved=0),None)]:
+                fresh=first_snapshot(tag,side,True,**opts)
+                item=intake_receipt(fresh,previous=baseline)
+                body=broadcast_summary(item)['message']
+                positive='高频'+('开启' if side=='enable' else '关闭')+'两快照增量：Native 应用 1，配置写入返回成功 1'
+                self.assertEqual(positive in body,tag in ('flag','normal'))
+                self.assertNotIn(positive,broadcast_summary(item,brief=True)['message'])
+                if tag!='foreign':
+                    self.assertEqual(item[pair_key][side]['state'],'no-baseline')
+                self.assertEqual('对照包无同方向结果' in body,notice is not None,tag)
+                if notice:
+                    self.assertIn(notice,body)
+                    self.assertIn('不能确定发生时间',body)
+                else:
+                    self.assertNotIn('等待配置锁超时',body)
+                self.assertNotIn('对照包无同方向结果',broadcast_summary(item,brief=True)['message'])
+        prior=make('prior-higher',1,100,2,1,outcome=dict(ordinal=3,save='returnedTrue',hostIssue='none'))
+        self.assertEqual(intake_receipt(paired('back',2),previous=prior)[pair_key]['enable']['state'],'ordinal-regression')
+        same=paired('foreign',2,birth='93')
+        self.assertNotIn(pair_key,intake_receipt(same,previous=first))
+        self.assertNotIn('\u540c\u4e00\u6b21\u5e94\u7528',broadcast_summary(intake_receipt(same,previous=first))['message'])
+        self.assertIn('\u540c\u4e00\u6b21\u5e94\u7528',broadcast_summary(intake_receipt(first))['message'])
+        self.assertNotIn(pair_key,intake_receipt(after,previous=before))
+        no_baseline=make('no-baseline',1,100,2,1,outcome=dict(ordinal=1,save='returnedTrue',hostIssue='none'))
+        comparison=intake_receipt(paired('baseline',2),previous=no_baseline)[pair_key]
+        self.assertEqual(comparison['disable']['state'],'no-outcome')
+        regressed=make('counts-back',2,200,0,1,outcome=dict(ordinal=2,save='threw',hostIssue='input'))
+        check=intake_receipt(regressed,previous=first)
+        self.assertEqual(check['domainGateSaveDeltaV1']['state'],'counter-regression')
+        self.assertNotIn('\u540c\u4e00\u6b21\u5e94\u7528',broadcast_summary(check)['message'])
 
     def test_router_single_intake_previous_health_requires_two_bound_archives(self):
         from route_log_field_returns import intake_receipt
@@ -5112,23 +9208,54 @@ class FieldInputTests(unittest.TestCase):
             self.assertNotIn('utc100ns',json.dumps(v))
             return v
         v=read('good')
-        from route_log_field_returns import _log_evidence_coverage
-        package=dict.fromkeys(('missingSelectionV1','deckTextV1','rendererGatePowerV1','deckZeroAxesV1','rendererGateRecoveryV1','neptuneNoSampleReadV1','rendererFanGateV1','domainGateSaveV1','neptuneReadOmissionV1','rendererGateStagesV1','domainGateRequestsV1','virtualGateTicksV1','logMaintenanceV1','writerSizeClockV1',
-                               'virtualEventOpenV1','gyroStatusAdmissionV1','rotationAtOpenV1','rotationCallsAtOpenV1','modeTransportWindowV1','hintCountsV1',
-                                  'loaderExitKnownV1','loaderStopExitQueryErrorV1','loaderStopHadJobV1','loaderStopJobObservationV1','loaderRetentionV1','manualOpen','readReusedHealthy','motionAdmissionRouteV1','selectorObservationV1','motionRuntimeEnabledV1','controllerEdgeV1','physicalMaskV1','neptuneSelectionV1','neptunePairGateV1','neptuneSourceReadV1','neptuneProcessorPathV1','gyroHostBindingV1','motionTriggerGateV1','outputNeutralPlanV1','busTicksV1','notReadyAxesV1','readAttemptSequenceV1','controllerReadAttemptV1','oemCancelGateV1','windowsAgeGateV1','winrtProbeV1','queuedHintV1','resumeGateV1','desktopIsolationSequenceV1'),True)
+        from route_log_field_returns import _log_evidence_coverage,_LOG_EVIDENCE_LITERALS
+        package=dict.fromkeys((key.removesuffix('=') for key in _LOG_EVIDENCE_LITERALS),True)
         motion=dict(sourceCutsV1=v,queueSnapshotV1=dict(gyroStatusDueV1=12),
                     exportGatesV1=dict(virtualTimeline=dict(observationClockV1=dict(state='reported')),
                                        maintenanceV1=dict(state='ambiguous')),
                     virtualEventWriterV1=dict(sourceOpenV1=dict(state='size-clock-conflict')))
         fields=_log_evidence_coverage(motion,package)['fields']
+        def tick_state(*periods,state='reviewed'):
+            def group(period,**opts):
+                return dict(dict(reportedWriter='export-writer',expectedLane=True,
+                                 region='outside-prefix',tickVsExportStart=period),**opts)
+            groups=[group('before',region='prefix'),group('before',expectedLane=False),
+                    group('unbound',reportedWriter='other-writer')]+[group(p) for p in periods]
+            native=dict(members={'native.log':dict(state=state,busRateRowsV1=groups)})
+            return _log_evidence_coverage(motion,package,native=native)['fields']['busRateTickV1']
+        for periods,expected in [((),'no-eligible-row'),(('before','tied','after'),'reported'),
+                                 (('unreported',),'unreported'),(('invalid',),'invalid'),
+                                 (('unbound',),'unbound'),(('before','unreported'),'mixed')]:
+            self.assertEqual(tick_state(*periods),dict(packageString=True,archiveState=expected))
+        self.assertEqual(tick_state('before',state='partial')['archiveState'],'partial')
+        def coverage(*refs,state='reviewed'):
+            def entry(ref,**opts):
+                g=dict(event='input-capture-bus-rate-sample',reportedWriter='export-writer',
+                       region='outside-prefix',expectedLane=True,tickVsExportStart='before',**opts)
+                if ref is not None:
+                    g['referenceByLowTickV1']={ref:{'225-consistent':1}}
+                return g
+            groups=[dict(entry('invalid'),region='prefix'),dict(entry('invalid'),reportedWriter='other-writer'),
+                    dict(entry('invalid'),expectedLane=False)]+[entry(ref) for ref in refs]
+            native=dict(members={'native-detail.log':dict(state=state,busRateRowsV1=groups)})
+            return _log_evidence_coverage(motion,package,native=native)['fields']['busRefV1']
+        for refs,expected in [((),'no-eligible-row'),(('refresh','owner-stored'),'reported'),
+                (('invalid',),'invalid'),(('unreported',),'unreported'),((None,),'row-not-inspected'),
+                (('refresh','unreported'),'mixed'),(('invalid','refresh'),'mixed')]:
+            self.assertEqual(coverage(*refs),dict(packageString=True,archiveState=expected))
+        self.assertEqual(coverage('refresh',state='partial')['archiveState'],'partial')
         self.assertEqual({k:f['archiveState'] for k,f in fields.items()},dict(
-            missingSelectionV1='row-not-inspected',deckTextV1='row-not-inspected',rendererGatePowerV1='unverified',deckZeroAxesV1='row-not-inspected',rendererGateRecoveryV1='unverified',neptuneNoSampleReadV1='row-not-inspected',rendererFanGateV1='unverified',domainGateSaveV1='unverified',neptuneReadOmissionV1='row-not-inspected',rendererGateStagesV1='unverified',domainGateRequestsV1='unverified',virtualGateTicksV1='reported',logMaintenanceV1='ambiguous',writerSizeClockV1='reported',
+            focusTraceOpenV1='unverified',oemBranchSamplesV1='row-not-inspected',processorV1='row-not-inspected',deckLaneV1='row-not-inspected',missingSelectionV1='row-not-inspected',deckTextV1='row-not-inspected',rendererGateReadV1='unverified',rendererGatePowerV1='unverified',deckZeroAxesV1='row-not-inspected',rendererGateRecoveryV1='unverified',neptuneNoSampleReadV1='row-not-inspected',rendererFanGateV1='unverified',inputHostCostFlagV1='unverified',domainGateStartupV1='unverified',domainGateSaveV1='unverified',neptuneReadOmissionV1='row-not-inspected',rendererGateStagesV1='unverified',domainGateRequestsV1='unverified',virtualGateTicksV1='reported',logMaintenanceV1='ambiguous',writerSizeClockV1='reported',
             virtualEventOpenV1='size-clock-conflict',gyroStatusAdmissionV1='row-not-inspected',
+            gateOrdinalV1='row-not-inspected',forwardedSequenceV1='row-not-inspected',
+            gyroBusPowerV1='row-not-inspected',ignoredSuspendReceiptV1='row-not-inspected',
+            domainGateAppliedV1='unverified',domainGateAtReadV1='unverified',domainGateObserverFaultsV1='unverified',detailRotationOrderV1='unverified',detailUnrotatedV1='unverified',bareSuspendTailV1='row-not-inspected',afterModeRead='row-not-inspected',
+            readyCommitTickV1='row-not-inspected',preAdmissionFileTime100nsV1='row-not-inspected',
             rotationAtOpenV1='unverified',rotationCallsAtOpenV1='unverified',modeTransportWindowV1='row-not-inspected',
             hintCountsV1='row-not-inspected',loaderExitKnownV1='row-not-inspected',
             loaderStopExitQueryErrorV1='row-not-inspected',loaderStopHadJobV1='row-not-inspected',
             loaderStopJobObservationV1='row-not-inspected',loaderRetentionV1='row-not-inspected',
-            manualOpen='row-not-inspected',readReusedHealthy='row-not-inspected',motionAdmissionRouteV1='row-not-inspected',selectorObservationV1='row-not-inspected',motionRuntimeEnabledV1='row-not-inspected',controllerEdgeV1='row-not-inspected',physicalMaskV1='row-not-inspected',neptuneSelectionV1='row-not-inspected',neptunePairGateV1='row-not-inspected',neptuneSourceReadV1='row-not-inspected',neptuneProcessorPathV1='row-not-inspected',gyroHostBindingV1='row-not-inspected',motionTriggerGateV1='row-not-inspected',outputNeutralPlanV1='row-not-inspected',busTicksV1='row-not-inspected',notReadyAxesV1='row-not-inspected',readAttemptSequenceV1='row-not-inspected',controllerReadAttemptV1='row-not-inspected',oemCancelGateV1='row-not-inspected',windowsAgeGateV1='row-not-inspected',winrtProbeV1='row-not-inspected',queuedHintV1='row-not-inspected',resumeGateV1='row-not-inspected',desktopIsolationSequenceV1='row-not-inspected'))
+            manualOpen='row-not-inspected',readReusedHealthy='row-not-inspected',motionAdmissionRouteV1='row-not-inspected',selectorObservationV1='row-not-inspected',motionRuntimeEnabledV1='row-not-inspected',controllerEdgeV1='row-not-inspected',physicalMaskV1='row-not-inspected',neptuneSelectionV1='row-not-inspected',neptunePairGateV1='row-not-inspected',neptuneSourceReadV1='row-not-inspected',neptuneProcessorPathV1='row-not-inspected',gyroHostBindingV1='row-not-inspected',motionTriggerGateV1='row-not-inspected',outputNeutralPlanV1='row-not-inspected',busTicksV1='row-not-inspected',notReadyAxesV1='row-not-inspected',readAttemptSequenceV1='row-not-inspected',controllerReadAttemptV1='row-not-inspected',oemCancelGateV1='row-not-inspected',windowsAgeGateV1='row-not-inspected',winrtProbeV1='row-not-inspected',queuedHintV1='row-not-inspected',resumeGateV1='row-not-inspected',desktopIsolationSequenceV1='row-not-inspected',neptuneSubmissionGuardV1='row-not-inspected',submissionGuardV1='row-not-inspected',neptuneZeroTailV1='row-not-inspected',neptuneZeroBatchV1='row-not-inspected',neptuneZeroClockV1='row-not-inspected',neptuneUnobservedTailV1='row-not-inspected',deckImplV1='row-not-inspected',busPowerV1='row-not-inspected',neptuneBusPowerV1='row-not-inspected',neptuneDetailWindowV1='row-not-inspected',neptuneDetailElapsedMsV1='row-not-inspected',detailFrameV1='row-not-inspected',priorDetailDecisionV1='row-not-inspected',priorDetailProgressV1='row-not-inspected',priorDeckExitV1='row-not-inspected',priorDeckFrameQuietV1='row-not-inspected',busRateTickV1='row-not-inspected',busRefV1='row-not-inspected',deckZeroSpacesV1='row-not-inspected',deckZeroCandidateV1='row-not-inspected',detailAdmissionV1='row-not-inspected'))
         gyro='gyro-motion-samples.log'
         motion['sampleWritersV1']={gyro:dict(sourceOpenV1=dict(state='reported'))}
         self.assertEqual(_log_evidence_coverage(motion,package)['fields']['rotationAtOpenV1']['archiveState'],
@@ -5177,6 +9304,673 @@ class FieldInputTests(unittest.TestCase):
         self.assertEqual(read('foreign',other=True),dict(state='operation-unqualified'))
         self.assertEqual(read('json',bad=b'{'),dict(state='unreadable'))
         self.assertEqual(read('duplicate',extra=[('LOG-EXPORT-SNAPSHOT.JSON',b'{}')]),dict(state='member-ambiguous'))
+
+    def test_gate_frame_members_separate_prefix_and_optional_defaults(self):
+        from route_log_field_returns import intake_receipt
+        def make(tag,n,entries):
+            manifest=self.manifest(ordinal=str(n),tick=str(200+n))
+            op=json.loads(manifest.decode('utf-8-sig').split('exportOperation=')[1].splitlines()[0])
+            return self.make_zip('gate-frame-'+tag,[(EXPORT_MANIFEST_NAME,manifest),
+                ('log-export-availability.json',json.dumps(dict(exportOperation=op))),*entries])
+        manifest=self.manifest()
+        op=json.loads(manifest.decode('utf-8-sig').split('exportOperation=')[1].splitlines()[0])
+        frame=dict(event='input-host-frame-evidence',pid=37,writerProcessCreation100ns=op['writerProcessCreation100ns'],
+            formatVersion=2,frameScopeSchema=1,diagnosticOnly=True,diagnosticRecoveryReoffer=False,
+            snapshotReason='periodic',frameCopiesV1=1,hostActive=False,hostSubmission='publication-suppressed',
+            publicationReason='virtual-target-disabled',frameProof={},physicalIdentityCache=None,
+            steamConsumptionProven=False,inactiveFrameDefaultsV1=1,
+            source=dict(snapshotKnown=True,live=False,readContextStable=True,powerGeneration=1,
+                topologyGeneration=2,inputSource='none',inactiveWithoutSource=True,admittedMask=0,readStartedTick=3))
+        def row(**edits):
+            return json.dumps(dict(frame,**edits)).encode()+b'\n'
+        name='native-detail.log'
+        resident='native-lifecycle.log'
+        first=make('first',1,[(name,row())])
+        body=row()*2+row(pid=88)+row(inactiveFrameDefaultsV1='private')
+        after=make('after',2,[(name+'.1',body),(resident,row()),(name,b'{}\n{'),('virtual-gamepad.log',row())])
+        self.assertNotIn('nativeFrameIntakeV1',intake_receipt(after,previous=first,mouse_evidence=True))
+        def inspect(**options):
+            return intake_receipt(after,previous=first,gate_evidence=True,**options)['nativeFrameIntakeV1']
+        result=inspect()
+        self.assertEqual(result,inspect(mouse_evidence=True))
+        def guide(**patch):
+            return row(**dict(dict(event='win5-menu-guide-read',schema=1,uiRead=False,
+                observationKind='periodic-sample',observedTick=201,readEpochsStable=True,omittedRows=0),**patch))
+        limited=guide(observationKind='omission-catchup',omittedRows=2,
+            omissionReceiptV1=dict(firstOmittedTick=190,lastOmittedTick=200,omittedSampledEdges=1))
+        parts=[guide(),guide(pid=88),guide(writerProcessCreation100ns='99'),guide(observedTick=202,uiRead=True),
+               guide(observedTick=203),guide(observationKind='private',uiRead=1,observedTick=True),
+               limited,guide(readEpochsStable=False,readTopology=1,
+                    readEpochMismatchV1=dict(firstFailedCheck='topology',observedValue=2)),
+               guide(readEpochsStable=False,readTopology=1,
+                    readEpochMismatchV1=dict(firstFailedCheck='private',observedValue=2))]
+        older=make('menu-old',1,[(name,parts[0])])
+        newer=make('menu-new',2,[(name+'.1',b''.join(parts)+b'{'),(resident,guide())])
+        def menu(**opts):
+            return intake_receipt(newer,previous=older,gate_evidence=True,**opts)['nativeFrameIntakeV1']['members']
+        logs=menu()
+        self.assertEqual(logs,menu(mouse_evidence=True))
+        self.assertEqual(logs[name+'.1']['state'],'partial')
+        self.assertNotIn('private',json.dumps(logs))
+        self.assertEqual(logs[resident]['guideReadsV1'][0]['lane'],'resident')
+        detail=sorted(logs[name+'.1']['guideReadsV1'],key=lambda g:g['first']['line'])
+        self.assertEqual(len(detail),9)
+        self.assertEqual([g['bytes'] for g in detail],list(map(len,parts)))
+        self.assertEqual([g['region'] for g in detail],['prefix']+['outside-prefix']*8)
+        self.assertEqual([g['reportedWriter'] for g in detail[1:3]],['other-writer','same-pid-other-birth'])
+        self.assertEqual([g['period'] for g in detail[:6]],
+                         ['before','unbound','unbound','tied','after','invalid-or-missing'])
+        self.assertEqual((detail[5]['kind'],detail[5]['uiRead']),('invalid','unknown'))
+        self.assertEqual(detail[6]['omission'],'reported-omission')
+        self.assertEqual(detail[7]['epoch'],'reported-first-mismatch:topology')
+        self.assertEqual(detail[8]['epoch'],'invalid-mismatch')
+        def bus(**patch):
+            return row(**dict(dict(event='input-capture-bus-rate-sample',busRateSampleScope=5,
+                tickCount=125,windowMs=1000,busRateTickV1=201),**patch))
+        prefix=bus()
+        legacy=json.loads(prefix)
+        del legacy['busRateTickV1']
+        bus_parts=[prefix,bus(),bus(busRateTickV1=202),bus(busRateTickV1=203),bus(busRateTickV1=True),
+               bus(pid=38),bus(writerProcessCreation100ns='99'),row(**legacy)]
+        prior=make('bus-old',1,[(name,prefix)])
+        current=make('bus-new',2,[(name+'.1',b''.join(bus_parts)+prefix.rstrip()),
+            (resident,bus(event='input-capture-bus-rate')+bus(event='input-capture-bus-rate-boundary')+prefix)])
+        def bus_members(**options):
+            return intake_receipt(current,previous=prior,gate_evidence=True,**options)['nativeFrameIntakeV1']['members']
+        indexed=bus_members()
+        thresholds=make('thresholds',4,[(name,bus(lowTickThreshold=105)+bus(lowTickThreshold=225)
+            +bus(lowTickThreshold='private')+bus())])
+        physical=intake_receipt(thresholds,gate_evidence=True)['nativeFrameIntakeV1']['members'][name]
+        self.assertEqual(physical['busRateRowsV1'][0]['lowTickCheckV1'],
+                         {'105-consistent':1,'225-conflict':1,'invalid':1,'unreported':1})
+        self.assertNotIn('private',json.dumps(physical))
+        self.assertEqual(physical['busRateRowsV1'][0]['referenceByLowTickV1'],
+                         {'unreported':physical['busRateRowsV1'][0]['lowTickCheckV1']})
+        sources=make('reference',5,[(name,bus(lowTickThreshold=105,busRefV1=2)
+            +bus(lowTickThreshold=225,busRefV1=1)+bus(busRefV1='private'))])
+        reference=intake_receipt(sources,gate_evidence=True)['nativeFrameIntakeV1']['members'][name]
+        self.assertEqual(reference['busRateRowsV1'][0]['referenceByLowTickV1'],
+            {'owner-stored':{'105-consistent':1},'refresh':{'225-conflict':1},'invalid':{'unreported':1}})
+        self.assertNotIn('private',json.dumps(reference))
+        detail_rates=intake_receipt(sources,gate_evidence=True)['nativeFrameIntakeV1']['busRateLanesV1']['detail']
+        self.assertEqual(detail_rates['referenceByEventV1']['input-capture-bus-rate-sample'],
+                         reference['busRateRowsV1'][0]['referenceByLowTickV1'])
+        issues=physical['busRateRowsV1'][0]['lowTickFirstIssueV1']
+        self.assertEqual(set(issues),{'225-conflict','invalid'})
+        for code,n,value in [('225-conflict',2,225),('invalid',3,'private')]:
+            self.assertEqual(issues[code]['line'],n)
+            self.assertEqual(issues[code]['rawLineSha256'],hashlib.sha256(bus(lowTickThreshold=value)).hexdigest())
+        def lanes(path,previous=None,**options):
+            frame=intake_receipt(path,previous=previous,gate_evidence=True,**options)['nativeFrameIntakeV1']
+            return frame['busRateLanesV1']
+        from route_log_field_returns import broadcast_summary
+        def notice(path,previous=None,brief=False):
+            return broadcast_summary(intake_receipt(path,previous=previous,gate_evidence=True),brief=brief)['message']
+        invalid_ref=reference['busRateRowsV1'][0]['busReferenceFirstIssueV1']['invalid']['unreported']
+        self.assertEqual(invalid_ref['line'],3)
+        self.assertEqual(invalid_ref['rawLineSha256'],hashlib.sha256(bus(busRefV1='private')).hexdigest())
+        self.assertIn('BUS 高频样本校验：参考来源无效 1 条，低计数标志冲突 1 条，阈值校验无效 0 条',notice(sources))
+        self.assertIn('阈值校验无效 1 条',notice(thresholds))
+        invalid_bus=bus(busRefV1=True)
+        excluded_bus=make('bus-excluded',6,[(name,bus(pid=38,busRefV1=True)+invalid_bus.rstrip()),
+            (resident,invalid_bus)])
+        self.assertNotIn('高频样本校验',notice(excluded_bus))
+        self.assertNotIn('常驻记录校验',notice(excluded_bus))
+        self.assertNotIn('高频样本校验',notice(prior))
+        interrupted=bus(busRateSampleScope=2,windowInterruption='power-context-changed',rateFlags=2,
+                        tickCount=101,windowMs=8969,expectedPublishHz=125,busySkips=0)
+        boundary=row(event='input-capture-bus-rate-boundary',windowInterruption='power-context-changed',
+                     startReadyPowerGeneration=4,endReadyPowerGeneration=0,previousRateFlags=0,rateFlags=2,
+                     dispatch='direct-timer-callback',tickCount=101,windowMs=8969,expectedPublishHz=125,
+                     excessiveCallbackRate=False,busySkips=0,busRateTickV1=201)
+        bad_window=make('short-window',2,[(name,bus(windowInterruption='window-too-long'))])
+        self.assertIn('窗口过长 0 条，无效 1 条',notice(bad_window))
+        power_rows=make('bus-power',2,[(name,prefix+interrupted+bus(windowInterruption='private')
+            +bus(pid=38,windowInterruption='window-too-long')+interrupted.rstrip()),(resident,boundary)])
+        power_frame=intake_receipt(power_rows,gate_evidence=True)['nativeFrameIntakeV1']
+        sample_group=power_frame['members'][name]['busRateRowsV1'][0]
+        markers=sample_group['interruptionEvidenceV1']
+        self.assertEqual(markers['counts'],{'power-context-changed':1,'invalid':1})
+        loc=markers['first']['power-context-changed']
+        self.assertEqual((loc['line'],loc['byteOffset'],loc['rawLineSha256']),(2,len(prefix),hashlib.sha256(interrupted).hexdigest()))
+        self.assertNotIn('private',json.dumps(markers))
+        message=notice(power_rows)
+        self.assertIn('BUS 高频样本中断标记：电源上下文变化 1 条，窗口过长 0 条，无效 1 条',message)
+        self.assertIn('BUS 常驻记录中断标记：电源上下文变化 1 条',message)
+        self.assertNotIn('中断标记',notice(power_rows,brief=True))
+        self.assertNotIn('中断标记',notice(make('bus-power-next',3,[(name,interrupted+prefix)]),
+                                           make('bus-power-prev',2,[(name,interrupted)])))
+        timing_message=notice(current,prior)
+        self.assertIn('BUS 高频样本：晚于导出起点 1 条，同刻 1 条',timing_message)
+        self.assertIn('仅统计完整行',timing_message)
+        self.assertNotIn('BUS 常驻记录：晚于导出起点',timing_message)
+        self.assertIn('常驻记录缺少当前中断原因 1 条',timing_message)
+        self.assertNotIn('常驻记录中断标记',timing_message)
+        orphan=bus(previousWindowInterruption='private')
+        orphan_file=make('orphan-reason',2,[(name,orphan+bus(windowMs=3001)+orphan.rstrip())])
+        orphan_message=notice(orphan_file)
+        self.assertIn('高频样本仅有上次中断字段 1 条',orphan_message)
+        self.assertNotIn('private',orphan_message)
+        self.assertNotIn('窗口过长',orphan_message)
+        self.assertNotIn('上次中断字段',notice(orphan_file,brief=True))
+        self.assertNotIn('上次中断字段',notice(orphan_file,make('orphan-prefix',1,[(name,orphan)])))
+        self.assertNotIn('BUS 高频样本',notice(current,prior,True))
+        def edge(t):
+            return bus(event='input-capture-bus-rate-boundary',busRateTickV1=t)
+        prior_edges=make('prior-edges',1,[(name,bus(busRateTickV1=500))])
+        mixed=make('timing',2,[(resident,edge(202)+edge(300)+bus(busRateTickV1=301)),
+              (name,bus(busRateTickV1=500)+bus(pid=38,busRateTickV1=501)+bus(busRateTickV1=True))])
+        timing_message=notice(mixed,prior_edges)
+        self.assertIn('BUS 常驻记录：晚于导出起点 1 条，同刻 1 条',timing_message)
+        self.assertNotIn('BUS 高频样本',timing_message)
+        self.assertNotIn('晚于导出起点',notice(thresholds))
+        self.assertNotIn('BUS 高频样本',notice(thresholds,brief=True))
+        bad_prefix=make('bad-prefix',1,[(name,invalid_bus)])
+        clean_suffix=make('clean-suffix',2,[(name,invalid_bus+bus(lowTickThreshold=105,busRefV1=1))])
+        self.assertIn('BUS 高频样本校验',notice(clean_suffix))
+        self.assertNotIn('BUS 高频样本校验',notice(clean_suffix,bad_prefix))
+        resident_issue=make('resident-issue',7,[(resident,bus(event='input-capture-bus-rate-boundary',busRefV1=True,lowTickThreshold=False))])
+        self.assertIn('BUS 常驻记录校验：参考来源无效 1 条，低计数标志冲突 0 条，阈值校验无效 1 条',notice(resident_issue))
+        timed_parts=[bus(busRateTickV1=t) for t in [900,250,1200,1200]]
+        shuffled=make('shuffled',2,[(name,b''.join(timed_parts)+bus(busRateTickV1=9999).rstrip()),
+            (name+'.1',bus(busRateTickV1=225)+bus(pid=38,busRateTickV1=5000))])
+        timed_members=intake_receipt(shuffled,gate_evidence=True)['nativeFrameIntakeV1']['members']
+        bounds=timed_members[name]['busRateRowsV1'][0]['afterStartRangeV1']
+        for key,i,value in [('min',1,48),('max',2,998)]:
+            w=bounds[key]
+            self.assertEqual(w['deltaMs'],value)
+            self.assertEqual(w['line'],i+1)
+            self.assertEqual(w['rawLineSha256'],hashlib.sha256(timed_parts[i]).hexdigest())
+        self.assertIn('晚于起点 23 至 998 毫秒',notice(shuffled))
+        self.assertNotIn('晚于起点 23 至',notice(shuffled,brief=True))
+        self.assertIn('晚于起点 98 毫秒',notice(mixed,prior_edges))
+        self.assertNotIn('晚于起点 298 毫秒',notice(mixed,prior_edges))
+        def interval(path,base,**opts):
+            return intake_receipt(path,previous=base,gate_evidence=True,**opts)['nativeFrameIntakeV1'].get('busStartIntervalV1')
+        old_rows=b''.join(bus(busRateTickV1=t) for t in [199,201,203,205,207])
+        old_start=make('start-old',1,[(name,old_rows)])
+        tail_rows=b''.join(bus(busRateTickV1=t) for t in [200,201,202,204,205,206,True])
+        new_start=make('start-new',5,[(name+'.1',old_rows+tail_rows+bus(pid=38,busRateTickV1=203)),
+                                      (resident,edge(204)+bus(busRateTickV1=203))])
+        span=interval(new_start,old_start)
+        self.assertEqual(span,interval(new_start,old_start,mouse_evidence=True,neptune_status=True))
+        self.assertEqual(span['elapsedMs'],4)
+        self.assertEqual(span['events']['input-capture-bus-rate-sample'],{
+            'prefix':{'before':1,'previous-tied':1,'between':1,'current-tied':1,'after':1},
+            'outside-prefix':{'before':1,'previous-tied':1,'between':2,'current-tied':1,'after':1,'invalid':1}})
+        self.assertEqual(span['events']['input-capture-bus-rate-boundary'],{'outside-prefix':{'between':1}})
+        self.assertIn('两次导出起点之间：匹配前缀内 1 条，前缀外 2 条',notice(new_start,old_start))
+        self.assertNotIn('两次导出起点之间',notice(new_start,old_start,True))
+        self.assertNotIn('两次导出起点之间',notice(old_start,new_start))
+        self.assertIsNone(interval(old_start,new_start))
+        self.assertIsNone(interval(new_start,None))
+        self.assertIsNone(interval(new_start,new_start))
+        split=lanes(current,prior)
+        self.assertEqual(split,lanes(current,prior,mouse_evidence=True,neptune_status=True))
+        def unknown(n):
+            return {'unreported':{'unreported':n}}
+        self.assertEqual(split['resident'],dict(carrier='reviewed',excluded={'wrong-lane':1},
+            interruptionByEventV1={'input-capture-bus-rate-boundary':{'missing-current':1}},
+            referenceByEventV1={'input-capture-bus-rate':unknown(1),'input-capture-bus-rate-boundary':unknown(1)},
+            events={'input-capture-bus-rate':{'before':1},'input-capture-bus-rate-boundary':{'before':1}}))
+        self.assertEqual(split['detail'],dict(carrier='partial',
+            referenceByEventV1={'input-capture-bus-rate-sample':unknown(5)},
+            excluded={'prefix':1,'other-writer':1,
+            'same-pid-other-birth':1},events={'input-capture-bus-rate-sample':
+            {'before':1,'tied':1,'after':1,'invalid':1,'unreported':1}}))
+        self.assertEqual(lanes(prior)['resident'],dict(carrier='missing-carrier',events={},excluded={}))
+        repeated=make('rates',3,[(resident,b''),(name,prefix*2),(name+'.1',prefix*3)])
+        self.assertEqual(lanes(repeated),dict(resident=dict(carrier='empty',events={},excluded={}),
+            detail=dict(carrier='reviewed',events={'input-capture-bus-rate-sample':{'before':5}},
+                        referenceByEventV1={'input-capture-bus-rate-sample':unknown(5)},excluded={})))
+        self.assertEqual(indexed,bus_members(mouse_evidence=True,neptune_status=True))
+        self.assertEqual(indexed[name+'.1']['state'],'partial')
+        groups=sorted(indexed[name+'.1']['busRateRowsV1'],key=lambda g:g['first']['line'])
+        self.assertEqual([g['tickVsExportStart'] for g in groups],
+            ['before','before','tied','after','invalid','unbound','unbound','unreported'])
+        self.assertEqual([g['region'] for g in groups],['prefix']+['outside-prefix']*7)
+        self.assertEqual([g['reportedWriter'] for g in groups[5:7]],['other-writer','same-pid-other-birth'])
+        self.assertEqual([g['bytes'] for g in groups],list(map(len,bus_parts)))
+        for g,raw in zip(groups,bus_parts):
+            self.assertEqual(g['first']['rawLineSha256'],hashlib.sha256(raw).hexdigest())
+        self.assertEqual({g['event']:g['expectedLane'] for g in indexed[resident]['busRateRowsV1']},
+            {'input-capture-bus-rate':True,'input-capture-bus-rate-boundary':True,
+             'input-capture-bus-rate-sample':False})
+        for g,raw in zip(detail,parts):
+            self.assertEqual(g['first']['rawLineSha256'],hashlib.sha256(raw).hexdigest())
+        self.assertNotIn('private',json.dumps(result))
+        members=result['members']
+        self.assertEqual(set(members),{resident,name,name+'.1'})
+        self.assertEqual(members[name]['state'],'partial')
+        self.assertEqual(members[resident]['groups'][0]['defaults'],'wrong-lane')
+        rotation=members[name+'.1']
+        self.assertEqual(rotation['matchedPrefixBytes'],len(row()))
+        groups=sorted(rotation['groups'],key=lambda g:g['first']['line'])
+        self.assertEqual([g['defaults'] for g in groups],['restorable']*3+['unqualified'])
+        self.assertEqual([g['region'] for g in groups],['prefix']+['outside-prefix']*3)
+        self.assertEqual([g['reportedWriter'] for g in groups],['export-writer']*2+['other-writer','export-writer'])
+        self.assertEqual(sum(g['bytes'] for g in groups),len(body))
+
+    def test_gate_resident_coverage_is_not_manifest_or_manual_proof(self):
+        from route_log_field_returns import intake_receipt
+        history=timeline('2026-12-24T12:00:05.000 on settings-load pid=37')
+        manifest=self.manifest(detail=ON_FIELDS+history)
+        op=json.loads(manifest.decode('utf-8-sig').split('exportOperation=')[1].splitlines()[0])
+        doc=dict(exportOperation=op,schemaVersion=1,files=[],detailEnabled=True,gyroDetailEnabled=True,
+                 evidenceScope='discovery-before-snapshot-not-packed-byte-proof')
+        name='native-lifecycle.log'
+        def row(**edits):
+            fields=dict(event='domain-log-gate',pid=37,writerProcessCreation100ns=op['writerProcessCreation100ns'],
+                        enabled=True,gyro=True,virtual=True,source='private-label')
+            return json.dumps(dict(fields,**edits)).encode()+b'\n'
+        def make(tag,entries):
+            return self.make_zip('gate-resident-'+tag,[(EXPORT_MANIFEST_NAME,manifest),
+                ('log-export-availability.json',json.dumps(doc)),*entries])
+        def scan(path):
+            return intake_receipt(path,gate_evidence=True)['gateResidentV1']
+        def runtime(**edits):
+            fields=dict(event='oem-input-runtime',pid=37,writerProcessCreation100ns=op['writerProcessCreation100ns'],
+                        state='native-oem-only',source='existing-capability-bound-consumers',
+                        reason='virtual-and-motion-not-requested',virtualOutputAdmitted=False,sensorReady=False,
+                        actionExecutionProven=False,defaultActionSuppressionVerified=False)
+            return json.dumps(dict(fields,**edits)).encode()+b'\n'
+        normal=runtime()
+        missing=runtime(reason='optional-runtime-unavailable')
+        fault=runtime(state='optional-sensor-unavailable',reason='sensor STA unavailable or quarantined')
+        foreign=runtime(pid=88)+runtime(writerProcessCreation100ns='123')
+        invalid=runtime(sensorReady=0)+runtime(reason='private-label')+runtime(kind='alias')+runtime(source='other')
+        mixed_runtime=make('runtime',[(name,normal+fault+foreign+invalid),(name+'.1',missing+normal)])
+        modes=scan(mixed_runtime)['oemRuntimeV1']
+        from route_log_field_returns import broadcast_summary
+        packet=intake_receipt(mixed_runtime,gate_evidence=True)
+        self.assertIn('未请求虚拟目标',broadcast_summary(packet)['message'])
+        self.assertNotIn('未请求虚拟目标',broadcast_summary(packet,brief=True)['message'])
+        self.assertEqual(modes['counts'],{'not-requested':2,'optional-runtime-unavailable':1,
+                                          'sensor-unavailable':1,'unqualified':4})
+        self.assertEqual(modes['first']['optional-runtime-unavailable']['member'],name+'.1')
+        self.assertEqual(modes['first']['not-requested']['rawLineSha256'],hashlib.sha256(normal).hexdigest())
+        self.assertNotIn('private-label',json.dumps(modes))
+        self.assertNotIn('oemRuntimeV1',scan(make('foreign-runtime',[(name,foreign)])))
+        self.assertNotIn('oemRuntimeV1',scan(make('partial-runtime',[(name,normal+b'bad')])))
+        old=row(pid=88)
+        path=make('old',[(name,old),(name+'.1',row(writerProcessCreation100ns='123'))])
+        self.assertNotIn('gateResidentV1',intake_receipt(path))
+        view=scan(path)
+        self.assertEqual(view['states']['on'],'timeline-only')
+        self.assertEqual(view['states']['off'],'not-observed')
+        self.assertNotIn('private-label',json.dumps(view))
+        mixed=scan(make('mix',[(name,row()+row(gyro=False)+old),(name+'.1',row(enabled=False,gyro=False,virtual=False))]))
+        self.assertEqual(mixed['states'],{'on':'both','off':'resident-only'})
+        self.assertEqual(mixed['members'][name]['exportWriter']['gate-fields-disagree']['rows'],1)
+        self.assertEqual(mixed['members'][name]['exportWriter']['gate-on']['example']['rawLineSha256'],hashlib.sha256(row()).hexdigest())
+        self.assertEqual(scan(make('bad',[(name,row()+b'bad')]))['states']['on'],'partial')
+        self.assertEqual(scan(make('missing',[]))['states']['on'],'missing-carrier')
+        legacy=json.loads(row())
+        del legacy['gyro']
+        no_pair=scan(make('single',[(name,json.dumps(legacy).encode()+b'\n'+row(gyro=False))]))
+        self.assertEqual(no_pair['states']['on'],'timeline-only')
+        self.assertEqual(set(no_pair['members'][name]['exportWriter']),{'gate-on-gyro-unreported','gate-fields-disagree'})
+        self.assertEqual(scan(make('duplicate',[(name,row()),(name.upper(),row())]))['state'],'partial')
+        cmd=[sys.executable,'-B',str(Path(__file__).with_name('route_log_field_returns.py')),
+             '--intake',str(path),'--gate-evidence']
+        result=subprocess.run(cmd,capture_output=True)
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertEqual(json.loads(result.stdout)['gateResidentV1'],view)
+        def bind(tag,raw,rotation=b'',clock=b'0,250,239'):
+            sidecar=b'virtualGateTicksV1='+clock+b'\n'
+            parts=[(EXPORT_MANIFEST_NAME,manifest+sidecar),('log-export-availability.json',json.dumps(doc)),(name,raw)]
+            if rotation:parts.append((name+'.1',rotation))
+            return scan(self.make_zip('gate-bind-'+tag,parts))['ordinalBindingV1']
+        first=row(gateOrdinalV1=1,source='settings-load')
+        hit=bind('ok',row()+row(pid=98,gateOrdinalV1=1)+row(gateOrdinalV1=2),first)
+        self.assertEqual(hit['counts'],{'matched':1})
+        self.assertEqual(hit['outsideTimeline'],1)
+        self.assertEqual(hit['unkeyedRows'],1)
+        self.assertEqual(hit['first']['matched']['rawLineSha256'],hashlib.sha256(first).hexdigest())
+        self.assertEqual(hit['first']['matched']['member'],name+'.1')
+        self.assertEqual(hit['first']['matched']['period'],'before')
+        self.assertEqual(bind('duplicate',first,first)['counts'],{'duplicate':1})
+        self.assertEqual(bind('bad-clock',first,clock=b'0,200,180')['state'],'clock-unverified')
+        self.assertEqual(bind('legacy',row())['state'],'no-keyed-rows')
+        self.assertEqual(bind('bool',row(gateOrdinalV1=True))['invalidKeys'],1)
+        self.assertEqual(bind('source',row(gateOrdinalV1=1,source='logs.domainSetEnabled'))['counts'],{'source-conflict':1})
+        self.assertEqual(bind('split',row(gateOrdinalV1=1,source='settings-load',gyro=False))['counts'],{'domain-conflict':1})
+        self.assertEqual(bind('partial',first+b'bad')['state'],'partial')
+        self.assertNotIn('matched',bind('partial2',first+b'bad')['counts'])
+        many=timeline(*['2026-12-24T12:00:05.000 '+('off' if i%2==0 else 'on')+
+                       ' logs.domainSetEnabled pid=37' for i in range(64)])
+        sidecar=b'virtualGateTicksV1=1,250'+b',240'*64+b'\n'
+        data=row(source='logs.domainSetEnabled',gateOrdinalV1=65)+first
+        path=self.make_zip('gate-trim',[(EXPORT_MANIFEST_NAME,self.manifest(detail=ON_FIELDS+many+sidecar)),
+              ('log-export-availability.json',json.dumps(doc)),(name,data)])
+        trimmed=scan(path)['ordinalBindingV1']
+        self.assertEqual(trimmed['outsideTimeline'],1)
+        self.assertEqual(trimmed['first']['matched']['ordinal'],'65')
+        self.assertEqual(trimmed['first']['matched']['period'],'tied')
+
+    def test_gate_exercise_distinguishes_startup_read_from_write(self):
+        from route_log_field_returns import intake_receipt,broadcast_summary
+        def packet(tag,on=True,history=b'',**edits):
+            manifest=self.manifest(detail=(ON_FIELDS if on else OFF_FIELDS)+b'domainLogsGyro='+str(int(on)).encode()+b'\n'+history)
+            op=json.loads(manifest.decode('utf-8-sig').split('exportOperation=')[1].splitlines()[0])
+            def counters(scope,keys):
+                return dict(scope=scope,enable=dict.fromkeys(keys.split(),0),disable=dict.fromkeys(keys.split(),0))
+            bit='on' if on else 'off'
+            doc=dict(schemaVersion=1,exportOperation=op,files=[],detailEnabled=on,gyroDetailEnabled=on,
+                evidenceScope='discovery-before-snapshot-not-packed-byte-proof',
+                domainGateStartupV1='primary-'+bit,rendererGateReadV1=dict(state='reported',lastRead=bit,display=bit,needsPair=False),
+                rendererGateDisplayV1=dict(state='reported',source='read-pair'),
+                rendererGateStagesV1=dict(counters('renderer-module-only-not-native-write-proof',
+                    'noPermit invoked retried powerRejected otherRejected opposite replyUnknown confirmed'),state='reported'),
+                domainGateRequestsV1=counters('process-domain-set-requests-nonatomic-not-clicks-or-persistence',
+                    'missingProof admissionRejected exiting retired applied'),
+                domainGateSaveV1=counters('process-domain-set-settings-call-nonatomic-not-restart-proof',
+                    'returnedTrue returnedFalse threw'))
+            for path,value in edits.items():
+                target=doc
+                *parts,key=path.split('__')
+                for part in parts:target=target[part]
+                if value is None:del target[key]
+                else:target[key]=value
+            return intake_receipt(self.make_zip('exercise-'+tag,[(EXPORT_MANIFEST_NAME,manifest),
+                    ('log-export-availability.json',json.dumps(doc))]))
+        def check(item):
+            return item['detailGatesV1']['switchExerciseV1']
+        for outcome in ('gate-busy','rejected','timeout','off','private-label'):
+            item=packet('fan-read-'+outcome,rendererFanGateReadV1=dict(state='reported',outcome=outcome))
+            self.assertEqual('风扇初始化读取时开关被占用' in broadcast_summary(item)['message'],outcome=='gate-busy')
+            self.assertNotIn('风扇初始化读取时开关被占用',broadcast_summary(item,brief=True)['message'])
+            self.assertNotIn('private-label',json.dumps(item))
+        fault='domainGateObserverFaultsV1'
+        self.assertNotIn(fault,packet('observer-old')['detailGatesV1'])
+        for mask in range(32):
+            item=packet('observer-'+str(mask),**{fault:mask})
+            view=item['detailGatesV1'][fault]
+            self.assertEqual(view['state'],'reported')
+            self.assertEqual(view['caught'],[v for i,v in enumerate(('timeline','monitor','flush','lifecycle','fan-event')) if mask&(1<<i)])
+            self.assertEqual('开关诊断曾捕获异常' in broadcast_summary(item)['message'],bool(mask))
+            self.assertNotIn('开关诊断曾捕获异常',broadcast_summary(item,brief=True)['message'])
+            self.assertEqual(check(item)['state'],'no-domain-write-observed')
+        for i,value in enumerate([True,False,-1,32,1.0,'private-label',{}]):
+            item=packet('observer-bad-'+str(i),**{fault:value})
+            self.assertEqual(item['detailGatesV1'][fault],dict(state='invalid'))
+            self.assertNotIn('private-label',json.dumps(item))
+        self.assertEqual(packet('observer-unbound',schemaVersion=0,**{fault:15})['detailGatesV1'][fault],
+                         dict(state='unverified'))
+        def applied(tag,ordinal=2,save='returnedFalse',issue='both',count=2):
+            cell=dict(ordinal=ordinal,save=save,hostIssue=issue)
+            return packet('outcome-'+tag,domainGateAppliedV1=dict(enable=cell,disable=None),
+                          domainGateRequestsV1__enable__applied=count)
+        def outcome(item):
+            return item['detailGatesV1']['domainGateAppliedV1']
+        for side,other in [('enable','disable'),('disable','enable')]:
+            for number,expected in [(1,'no-domain-write-observed'),(True,'unverified')]:
+                item=packet('linked-'+side+str(number),on=side=='enable',
+                    rendererGateDisplayV1=dict(state='reported',source='write-confirmed'),
+                    rendererGateDisplayWriteV1=dict(state='reported',direction=side,initialInvocation=1,invocation=1),
+                    rendererGateAppliedOrdinalV1=dict(state='reported',ordinal=number),
+                    domainGateAppliedV1={side:dict(ordinal=1,save='returnedTrue',hostIssue='none'),other:None},
+                    **{'rendererGateStagesV1__'+side+'__'+k:1 for k in ('invoked','confirmed')})
+                self.assertEqual(check(item)['directionsV1'][other]['state'],expected)
+        for side,other in [('enable','disable'),('disable','enable')]:
+            def floor_case(tag,applied,success,failed,last=2,**extra):
+                args={'rendererGateStagesV1__'+side+'__invoked':1,'rendererGateStagesV1__'+side+'__confirmed':1,
+                      'domainGateRequestsV1__'+side+'__applied':applied,
+                      'domainGateSaveV1__'+side+'__returnedTrue':success,
+                      'domainGateSaveV1__'+side+'__returnedFalse':failed,
+                      'domainGateRequestsV1__'+other+'__applied':5,
+                      'domainGateSaveV1__'+other+'__returnedTrue':5}
+                args.update(extra)
+                return packet('display-floor-'+side+tag,on=side=='enable',
+                    rendererGateDisplayV1=dict(state='reported',source='write-confirmed'),
+                    rendererGateDisplayWriteV1=dict(state='reported',direction=side,initialInvocation=1,invocation=1),
+                    rendererGateAppliedOrdinalV1=dict(state='reported',ordinal=2),
+                    domainGateAppliedV1={side:dict(ordinal=last,save='returnedTrue',hostIssue='none'),other:None},**args)
+            for tag,doc,expected in [
+                    ('short',floor_case('short',1,2,0),['applied-below-reply']),
+                    ('few',floor_case('few',2,1,0),['saves-below-reply']),
+                    ('wrong',floor_case('wrong',2,0,2),['reply-save-not-counted']),
+                    ('opposite',floor_case('opposite',0,0,0,domainGateAtReadV1=dict(direction=other,ordinal=5)),
+                     ['applied-below-reply','saves-below-reply','reply-save-not-counted']),
+                    ('mixed',floor_case('mixed',2,1,1),[]),
+                    ('later',floor_case('later',2,2,0,last=3),[])]:
+                floor=doc['detailGatesV1']['rendererGateCounterFloorV1']
+                self.assertEqual(floor['issues'],expected,tag)
+                text=broadcast_summary(doc)['message']
+                self.assertEqual('显示回执与同方向进程计数冲突' in text,bool(expected))
+                self.assertEqual('保存是否获确认' in text,tag=='mixed')
+                self.assertNotIn('同方向进程计数冲突',broadcast_summary(doc,brief=True)['message'])
+            for latest,issue in [(2,True),(3,False)]:
+                runtime=floor_case('runtime'+str(latest),2,1,1,last=latest,**{
+                    'rendererGateDisplayV1__source':'runtime-only',
+                    'rendererGateStagesV1__'+side+'__confirmed':0,
+                    'rendererGateStagesV1__'+side+'__otherRejected':1,
+                    'rendererGateRuntimeOnlyV1':{'state':'reported',side:1,other:0},
+                    'domainGateAppliedV1__'+side+'__save':'threw'})
+                floor=runtime['detailGatesV1']['rendererGateCounterFloorV1']
+                # Only equal ordinals require the exact exception category.
+                self.assertEqual(floor['issues'],['reply-save-not-counted'] if issue else [])
+            missing=floor_case('missing',2,1,1,domainGateSaveV1=None)
+            self.assertEqual(missing['detailGatesV1']['rendererGateCounterFloorV1']['state'],'unverified')
+        def snapshots(tag,**edits):
+            item=packet('snapshot-'+tag,**edits)
+            self.assertNotIn('开关快照',broadcast_summary(item,brief=True)['message'])
+            return item['detailGatesV1']['gateSnapshotsV1'],broadcast_summary(item)['message']
+        view,text=snapshots('different',rendererGateReadV1__lastRead='off',rendererGateReadV1__display='off')
+        self.assertEqual(view['state'],'display-differs')
+        self.assertIn('开关快照：前端显示关，文件发现与清单均为开',text)
+        for tag,source,expected in [('pair','read-pair','read-pair'),('single','read-single','read-single'),
+                ('receipt','write-confirmed','write-confirmed'),('runtime','runtime-only','runtime-only'),
+                ('absent',None,'not-reported'),('bad','private','invalid'),('wrong','unconfirmed','inconsistent')]:
+            view,text=snapshots('origin-'+tag,rendererGateDisplayV1=None if source is None else
+                dict(state='reported',source=source))
+            self.assertEqual(view['state'],'agrees')
+            self.assertEqual(view['displayOriginV1'],expected,tag)
+            self.assertEqual('显示仅来自虚拟域读值' in text,tag=='single')
+            self.assertNotIn('private',json.dumps(view)+text)
+        view,text=snapshots('single-differs',rendererGateReadV1__lastRead='off',rendererGateReadV1__display='off',
+                            rendererGateDisplayV1__source='read-single')
+        self.assertEqual(view['state'],'display-differs')
+        self.assertIn('显示仅来自虚拟域读值',text)
+        view,text=snapshots('middle',detailEnabled=False,gyroDetailEnabled=False)
+        self.assertEqual(view['state'],'native-differs')
+        self.assertIn('开关快照：文件发现为关，清单为开',text)
+        view,text=snapshots('split',gyroDetailEnabled=False)
+        self.assertEqual(view['state'],'split')
+        self.assertEqual(text.count('文件发现时虚拟与陀螺仪开关不一致'),1)
+        view,text=snapshots('busy',detailEnabled=None,gyroDetailEnabled=None,domainGateReadV1='gate-busy')
+        self.assertEqual((view['state'],view['availability']),('incomplete','gate-busy'))
+        self.assertNotIn('开关快照',text)
+        for tag,edits in [('invalid',dict(detailEnabled=1)),('foreign',dict(schemaVersion=0)),
+                          ('unknown',dict(rendererGateReadV1__display='unconfirmed')),
+                          ('ambiguous',dict(history=b'domainLogsGyro=0\n'))]:
+            view,text=snapshots(tag,**edits)
+            self.assertEqual(view['state'],'incomplete',tag)
+            self.assertNotIn('开关快照',text)
+        view,text=snapshots('agrees')
+        self.assertEqual(view['state'],'agrees')
+        self.assertNotIn('开关快照',text)
+        def at_read(tag,side='enable',n=1,**edits):
+            item=packet('at-read-'+tag,domainGateAtReadV1=dict(direction=side,ordinal=n),**edits)
+            return item['detailGatesV1']['domainGateAtReadV1']
+        self.assertEqual(at_read('same')['vsDomains'],'agrees')
+        self.assertEqual(at_read('below')['counterFloorV1']['issues'],['applied-below-key','saves-below-applied-floor'])
+        self.assertEqual(at_read('missing',domainGateRequestsV1=None,domainGateSaveV1=None)['counterFloorV1']['state'],'unverified')
+        self.assertEqual(at_read('racing',domainGateRequestsV1__enable__applied=2,
+            domainGateSaveV1__enable__returnedTrue=3)['counterFloorV1']['state'],'compatible')
+        self.assertEqual(at_read('later-short',domainGateRequestsV1__enable__applied=2,
+            domainGateSaveV1__enable__returnedTrue=1)['counterFloorV1']['issues'],['saves-below-applied-floor'])
+        self.assertEqual(at_read('wrong-side',domainGateRequestsV1__disable__applied=1,
+            domainGateSaveV1__disable__returnedTrue=1)['counterFloorV1']['state'],'conflict')
+        self.assertEqual(at_read('late-publication',domainGateRequestsV1__enable__applied=1,
+            domainGateSaveV1__enable__returnedTrue=1,
+            domainGateAppliedV1=dict(enable=dict(ordinal=2,save='threw',hostIssue='fan'),disable=None)
+            )['counterFloorV1']['state'],'compatible')
+        self.assertEqual(at_read('opposite','disable')['vsDomains'],'disagrees')
+        self.assertEqual(at_read('split',gyroDetailEnabled=False)['vsDomains'],'split')
+        self.assertEqual(at_read('foreign',schemaVersion=0),dict(state='unverified'))
+        self.assertEqual(at_read('busy',detailEnabled=None,gyroDetailEnabled=None,domainGateReadV1='gate-busy'),
+                         dict(state='inconsistent'))
+        for j,bad in enumerate([True,0,2**53,'private']):
+            self.assertEqual(at_read(str(j),n=bad),dict(state='invalid'))
+        self.assertEqual(at_read('unknown','private'),dict(state='invalid'))
+        key=dict(direction='disable',ordinal=1)
+        self.assertEqual(check(packet('key-only',domainGateAtReadV1=key))['directionsV1']['disable']['state'],'native-only')
+        for j,(side,n,relation) in enumerate([('enable',1,'same-key'),('disable',1,'opposite-direction'),
+                                             ('enable',2,'newer-key'),('enable',1,'same-key')]):
+            packet_view=packet('join-'+str(j),domainGateAtReadV1=dict(direction=side,ordinal=n),
+                domainGateRequestsV1__enable__applied=n,domainGateRequestsV1__disable__applied=1,
+                domainGateSaveV1__enable__returnedTrue=0 if j==3 else n,
+                domainGateSaveV1__enable__threw=int(j==3),domainGateSaveV1__disable__returnedTrue=1,
+                rendererGateStagesV1__enable__invoked=1,rendererGateStagesV1__enable__confirmed=1,
+                rendererGateDisplayV1=dict(state='reported',source='write-confirmed'),
+                rendererGateDisplayWriteV1=dict(state='reported',direction='enable',initialInvocation=1,invocation=1),
+                rendererGateAppliedOrdinalV1=dict(state='reported',ordinal=1),
+                domainGateAppliedV1=dict(enable=dict(ordinal=1,save='returnedTrue',hostIssue='none'),disable=None))
+            self.assertEqual(packet_view['detailGatesV1']['domainGateAtReadV1']['vsDisplayKey'],relation)
+            text=broadcast_summary(packet_view)['message']
+            self.assertEqual('显示回执与最近发布的开启结果一致' in text,relation=='same-key' and j!=3)
+            self.assertEqual('与后续进程计数冲突' in text,j==3)
+            self.assertEqual('显示回执方向相反' in text,relation=='opposite-direction')
+            self.assertEqual('文件发现时的应用序号冲突' in text,relation=='newer-key')
+        from route_log_field_returns import _gate_outcome_comparison
+        for side in ('enable','disable'):
+            def locked(tag,save='threw',marker=True):
+                cell=dict(ordinal=1,save=save,hostIssue='none',settingsLockTimeoutV1=marker)
+                return packet('lock-'+side+tag,domainGateAppliedV1={side:cell,('disable' if side=='enable' else 'enable'):None},
+                    **{'domainGateRequestsV1__'+side+'__applied':1,'domainGateSaveV1__'+side+'__threw':1})
+            item=locked('valid')
+            self.assertTrue(outcome(item)[side]['settingsLockTimeoutV1'])
+            self.assertIn('等待配置锁超时',broadcast_summary(item)['message'])
+            self.assertNotIn('等待配置锁超时',broadcast_summary(item,brief=True)['message'])
+            for i,bad in enumerate([False,1,None,'private-label',[]]):
+                self.assertEqual(outcome(locked(str(i),marker=bad)),dict(state='invalid'))
+            for save in ('returnedTrue','returnedFalse'):
+                self.assertEqual(outcome(locked(save,save)),dict(state='invalid'))
+        old=applied('generic-exception',ordinal=1,save='threw',issue='none')
+        self.assertNotIn('等待配置锁超时',broadcast_summary(old)['message'])
+        typed=packet('typed',domainGateAppliedV1=dict(enable=dict(ordinal=1,save='threw',
+            hostIssue='none',settingsLockTimeoutV1=True),disable=None))
+        self.assertEqual(_gate_outcome_comparison(old,typed)['enable']['state'],'same-ordinal-detail-differs')
+        hit=outcome(applied('paired'))['enable']
+        self.assertEqual(hit,dict(ordinal=2,save='returnedFalse',hostIssue='both',vsApplied='equal'))
+        self.assertEqual(outcome(applied('late',count=1))['enable']['vsApplied'],'ahead')
+        self.assertEqual(outcome(applied('older',count=3))['enable']['vsApplied'],'behind')
+        self.assertEqual(check(applied('zero',count=0))['directionsV1']['enable']['state'],'native-only')
+        for i,edits in enumerate([dict(ordinal=True),dict(ordinal=0),dict(ordinal=2**53),dict(issue='private-label'),
+                                   dict(save='private-label'),dict(issue=['fan'])]):
+            invalid=applied(str(i),count=0,**edits)
+            self.assertEqual(outcome(invalid),dict(state='invalid'))
+            self.assertNotIn('private-label',json.dumps(invalid))
+            self.assertEqual(check(invalid)['state'],'unverified')
+        empty=packet('empty-outcome',domainGateAppliedV1=dict(enable=None,disable=None))
+        self.assertEqual(check(empty)['state'],'no-domain-write-observed')
+        self.assertEqual(outcome(packet('bad-bound',schemaVersion=0,domainGateAppliedV1={})),dict(state='unverified'))
+        for bit in (True,False):
+            item=packet(str(bit),bit)
+            self.assertEqual(check(item)['state'],'no-domain-write-observed')
+            self.assertEqual(check(item)['startupAndReadback'],'on' if bit else 'off')
+            self.assertIn('\u672a\u89c1\u5f00\u5173\u5199\u5165',broadcast_summary(item)['message'])
+            self.assertNotIn('\u672a\u89c1\u5f00\u5173\u5199\u5165',broadcast_summary(item,brief=True)['message'])
+        for i,(edit,value,state) in enumerate([
+            ('rendererGateStagesV1__enable__noPermit',1,'preflight-only'),
+            ('rendererGateStagesV1__disable__invoked',1,'domain-activity'),
+            ('domainGateRequestsV1__enable__admissionRejected',1,'domain-activity'),
+            ('domainGateSaveV1__disable__threw',1,'domain-activity'),
+            ('rendererGateDisplayV1__source','write-confirmed','unverified'),
+            ('rendererGateRuntimeOnlyV1',dict(state='reported',enable=1,disable=0),'unverified'),
+            ('rendererGateDisplayV1',dict(state='inconsistent'),'unverified'),
+            ('domainGateAdmissionV1',dict(enable='publication',disable='not-observed'),'unverified'),
+            ('domainGateRequestsV1__enable__applied',False,'unverified'),
+            ('domainGateSaveV1',None,'unverified'),('rendererGateStagesV1',None,'unverified')]):
+            result=packet('case'+str(i),**{edit:value})
+            self.assertEqual(check(result)['state'],state)
+            self.assertNotIn('\u672a\u89c1\u5f00\u5173\u5199\u5165',broadcast_summary(result)['message'])
+        def sides(tag,**edits):
+            return check(packet(tag,**edits))['directionsV1']
+        def entry(bit,source):
+            return '2026-12-24T12:00:05.000 '+bit+' '+source+' pid=37'
+        gap=packet('gap',history=timeline('(gate observation unavailable)',entry('on','private-label')))
+        self.assertEqual(gap['detailGatesV1']['virtualTimeline']['state'],'observation-gap')
+        self.assertIn('开关时间线缺失记录',broadcast_summary(gap)['message'])
+        self.assertNotIn('private-label',json.dumps(gap))
+        self.assertNotIn('开关时间线缺失记录',broadcast_summary(gap,brief=True)['message'])
+        edges=timeline(entry('off','settings-load'),entry('on','logs.domainSetEnabled'),
+                       entry('off','fanLog.setEnabled'),entry('on','input-capture-test-command'))
+        sample=packet('order',history=edges+b'virtualGateTicksV1=0,250,210,239,240,241\n')
+        self.assertEqual(check(sample)['state'],'unverified')
+        self.assertNotIn('\u672a\u89c1\u5f00\u5173\u5199\u5165',broadcast_summary(sample)['message'])
+        self.assertEqual(check(sample)['directionsV1']['disable']['state'],'no-domain-write-observed')
+        observations=sample['detailGatesV1']['virtualTimeline']['sourcesV1']
+        self.assertEqual([(x['origin'],x['period']) for x in observations],[
+            ('settings-load','before'),('domain-set','before'),('fan-set','tied'),('test-command','after')])
+        self.assertEqual(check(sample)['directionsV1']['enable']['domainSetObservations'],1)
+        self.assertEqual(observations[-1]['line'],sample['detailGatesV1']['virtualTimeline']['last']['line'])
+        for tag,suffix in [('legacy',b''),('broken',b'virtualGateTicksV1=0,250,1\n')]:
+            item=packet(tag,history=edges+suffix)
+            self.assertEqual({x['period'] for x in item['detailGatesV1']['virtualTimeline']['sourcesV1']},{'unknown'})
+        noswitch=packet('fans',history=timeline(entry('off','settings-load'),entry('on','fanLog.setEnabled')))
+        self.assertEqual(check(noswitch)['state'],'no-domain-write-observed')
+        self.assertIn('风扇接口',broadcast_summary(noswitch)['message'])
+        self.assertNotIn('风扇接口',broadcast_summary(noswitch,brief=True)['message'])
+        self.assertIn('时序未知',broadcast_summary(noswitch)['message'])
+        loop=packet('returned',False,history=timeline(entry('off','settings-load'),entry('on','fanLog.setEnabled'),
+            entry('off','input-capture-test-command'))+b'virtualGateTicksV1=0,250,210,240,241\n')
+        msg=broadcast_summary(loop)['message']
+        self.assertIn('风扇接口：开启（与导出开始同刻）',msg)
+        self.assertIn('输入测试命令：关闭（导出开始后）',msg)
+        self.assertNotIn('未见开关写入',msg)
+        self.assertIn('仅指 logs.domainSetEnabled',msg)
+        unknown=packet('private',history=timeline(entry('on','private-source')))
+        self.assertIn('来源未识别',broadcast_summary(unknown)['message'])
+        self.assertNotIn('private-source',broadcast_summary(unknown)['message'])
+        self.assertNotIn('private-source',json.dumps(unknown))
+        self.assertEqual(unknown['detailGatesV1']['virtualTimeline']['sourcesV1'][0]['origin'],'other')
+        clean=sides('clean',rendererGateRuntimeOnlyV1=dict(state='reported',enable=0,disable=0))
+        self.assertEqual(clean['enable']['state'],'no-domain-write-observed')
+        one=sides('disable',rendererGateStagesV1__disable__invoked=1,rendererGateStagesV1__disable__confirmed=1)
+        self.assertEqual(one['enable']['state'],'no-domain-write-observed')
+        self.assertEqual(one['disable']['state'],'renderer-only')
+        self.assertEqual(one['disable']['rendererSignals'],['invoked','confirmed'])
+        mixed=sides('mixed',rendererGateStagesV1__enable__noPermit=1,domainGateRequestsV1__disable__retired=1)
+        self.assertEqual(mixed['enable']['state'],'preflight-only')
+        self.assertEqual(mixed['disable']['state'],'native-only')
+        self.assertEqual(mixed['disable']['nativeSignals'],['retired'])
+        both=sides('both',rendererGateStagesV1__enable__invoked=1,rendererGateStagesV1__enable__confirmed=1,
+                   domainGateRequestsV1__enable__applied=1,domainGateSaveV1__enable__returnedTrue=1)
+        self.assertEqual(both['enable']['state'],'both-observed')
+        self.assertEqual(both['enable']['saveSignals'],['returnedTrue'])
+        for side,action in [('enable','开启'),('disable','关闭')]:
+            def example(tag,**counts):
+                return packet('coverage-'+side+tag,**{'rendererGateStagesV1__'+side+'__'+k:v for k,v in counts.items()})
+            def coverage(doc):
+                return check(doc)['directionsV1'][side]['rendererReplyCoverageV1']
+            pending=example('gap',invoked=3,powerRejected=1,retried=1,noPermit=2,replyUnknown=1)
+            self.assertEqual(coverage(pending),dict(state='gap',classified=2,unclassified=1))
+            self.assertIn('高频'+action+'：前端有 1 次调用尚无结果分类',broadcast_summary(pending)['message'])
+            self.assertNotIn('尚无结果分类',broadcast_summary(pending,brief=True)['message'])
+            closed=example('closed',invoked=5,confirmed=1,replyUnknown=1,otherRejected=1,powerRejected=1,opposite=1)
+            self.assertEqual(coverage(closed),dict(state='accounted',classified=5,unclassified=0))
+            self.assertNotIn('尚无结果分类',broadcast_summary(closed)['message'])
+            self.assertEqual(coverage(example('sat',invoked=2**53-1)),dict(state='saturated'))
+            self.assertEqual(coverage(example('bad',invoked=1,confirmed=2)),dict(state='unverified'))
+            self.assertEqual(coverage(example('not-sent',noPermit=1)),dict(state='no-invocation'))
+        positive=packet('positive',rendererGateStagesV1__enable__invoked=1,rendererGateStagesV1__enable__confirmed=1,
+                     domainGateRequestsV1__enable__applied=2,domainGateSaveV1__enable__returnedTrue=3)
+        text=broadcast_summary(positive)['message']
+        self.assertIn('高频开启累计：前端同向确认 1，Native 应用 2，配置写入返回成功 3',text)
+        self.assertNotIn('高频开启累计',broadcast_summary(positive,brief=True)['message'])
+        self.assertNotIn('高频开启累计',broadcast_summary(dict(positive,domainGateRequestDeltaV1=dict(state='unverified')))['message'])
+        self.assertNotIn('高频开启累计',broadcast_summary(packet('passive'))['message'])
+        partial=sides('partial',rendererGateStagesV1__enable__invoked=1,domainGateSaveV1=None)
+        self.assertEqual(partial['enable']['state'],'unverified')
+        self.assertEqual(partial['enable']['rendererSignals'],['invoked'])
+        self.assertNotIn('saveSignals',partial['enable'])
+        conflict=sides('conflict',rendererGateRuntimeOnlyV1=dict(state='reported',enable=1,disable=0))
+        self.assertEqual(conflict['enable']['state'],'unverified')
+        for i,edit in enumerate([dict(domainGateStartupV1='primary-off'),dict(gyroDetailEnabled=False),
+                dict(rendererGateDisplayV1__source='read-single'),dict(rendererGateReadV1__needsPair=True)]):
+            self.assertEqual(check(packet('split'+str(i),**edit))['startupAndReadback'],'unverified')
 
     def test_router_single_intake_preserves_gate_edges_without_inferring_sensor(self):
         from route_log_field_returns import intake_receipt
@@ -5235,18 +10029,283 @@ class FieldInputTests(unittest.TestCase):
         def observed(tag,data):
             return scan('renderer-'+tag,timeline(last),renderer=data)['detailGatesV1']['rendererGateStagesV1']
         self.assertEqual(observed('ok',renderer),renderer)
+        from route_log_field_returns import _gate_stage_notices
+        denied=dict(renderer,enable=dict(stages,otherRejected=1,confirmed=0))
+        def runtime_notice(tag,**fields):
+            item=scan('runtime-'+tag,timeline(last),renderer=denied,fan=fields)
+            return item['detailGatesV1'], ' '.join(_gate_stage_notices(item))
+        self.assertIn('可能已生效',runtime_notice('legacy')[1])
+        runtime=dict(state='reported',enable=1,disable=0)
+        view,notice=runtime_notice('ok',rendererGateRuntimeOnlyV1=runtime)
+        self.assertEqual(view['rendererGateRuntimeOnlyV1'],runtime)
+        self.assertIn('本次运行已生效、保存未确认 1',notice)
+        self.assertNotIn('其他拒绝回执',notice)
+        self.assertIn('其他拒绝回执 1',runtime_notice('denied',rendererGateRuntimeOnlyV1=dict(runtime,enable=0))[1])
+        for i,patch in enumerate([dict(enable=True),dict(enable=2),dict(disable=-1),dict(extra=1)]):
+            view,notice=runtime_notice(str(i),rendererGateRuntimeOnlyV1=dict(runtime,**patch))
+            self.assertEqual(view['rendererGateRuntimeOnlyV1'],dict(state='invalid'))
+            self.assertIn('可能已生效',notice)
         self.assertEqual(gates['rendererGateRecoveryV1'],dict(state='not-reported'))
+        self.assertEqual(gates['rendererGateReadV1'],dict(state='not-reported'))
+        def relations(tag,last_read,display,**native):
+            gate=dict(state='reported',lastRead=last_read,display=display,needsPair=False)
+            return scan('relations-'+tag,timeline(last),fan=dict(rendererGateReadV1=gate,**native))['detailGatesV1']['rendererGateRelationsV1']
+        self.assertNotIn('rendererGateDisplayV1',gates)
+        for tag,source,last_read,shown,expected in [
+                ('single','read-single','off','off','reported'),('pair','read-pair','on','on','reported'),
+                ('old','write-confirmed','on','off','reported'),('opposite','write-opposite','on','off','reported'),
+                ('runtime','runtime-only','off','on','reported'),('unknown','unconfirmed','on','unconfirmed','reported'),
+                ('mismatch','read-pair','on','off','inconsistent'),('wrong','unconfirmed','on','on','inconsistent'),
+                ('pending','write-confirmed','pending','on','inconsistent'),('private','private','on','on','invalid')]:
+            packet=scan('display-'+tag,timeline(last),fan=dict(rendererGateReadV1=dict(state='reported',
+                lastRead=last_read,display=shown,needsPair=False),rendererGateDisplayV1=dict(state='reported',source=source)))
+            origin=packet['detailGatesV1']['rendererGateDisplayV1']
+            self.assertEqual(origin['state'],expected,tag)
+            self.assertNotIn('private',json.dumps(origin))
+            notices=' '.join(_gate_stage_notices(packet))
+            self.assertEqual('本次运行的变更回执' in notices,tag=='runtime')
+            self.assertEqual('返回状态与请求相反' in notices,tag=='opposite')
+        self.assertNotIn('rendererGateRecheckV1',gates)
+        event=dict(state='reported',direction='enable',reason='split',reply='confirmed')
+        for tag,patch,expected in [('split',{},'reported'),('pair',dict(reason='read-opposes-reply'),'reported'),
+                ('bad',dict(reason='private'),'invalid'),('extra',dict(extra='private'),'invalid'),
+                ('missing',dict(reply='runtime-only'),'unverified'),('zero',dict(reply='opposite'),'inconsistent')]:
+            item=scan('recheck-'+tag,timeline(last),renderer=renderer,
+                      fan=dict(rendererGateRecheckV1=dict(event,**patch)))
+            check=item['detailGatesV1']['rendererGateRecheckV1']
+            self.assertEqual(check['state'],expected,tag)
+            notices=' '.join(_gate_stage_notices(item))
+            self.assertNotIn('已请求双域重读',notices)
+            self.assertEqual('未记录该次重读结果' in notices,expected=='reported')
+            self.assertNotIn('private',json.dumps(check)+notices)
+        for i,value in enumerate(['pending','skipped','retired','on','off','invalid','conflict','pair-incomplete',
+                                  'gate-busy','timeout','error','retired-timeout','retired-error',False,None,'private',[]]):
+            packet=scan('recheck-read-'+str(i),timeline(last),renderer=renderer,
+                        fan=dict(rendererGateRecheckV1=dict(event,readback=value)))
+            check=packet['detailGatesV1']['rendererGateRecheckV1']
+            notices=' '.join(_gate_stage_notices(packet))
+            if i<13:
+                if i>=11:
+                    self.assertIn('读取已失效',notices)
+                self.assertEqual(check['readback'],value)
+                self.assertIn('该次复核',notices)
+            else:
+                self.assertEqual(check,{'state':'invalid'})
+            self.assertNotIn('private',json.dumps(check)+notices)
+        def display_write(tag,source,shown,counts,binding,expected,**extra):
+            item=scan('display-write-'+tag,timeline(last),renderer=counts,fan=dict(
+                rendererGateReadV1=dict(state='reported',lastRead='off',display=shown,needsPair=False),
+                rendererGateDisplayV1=dict(state='reported',source=source),
+                rendererGateDisplayWriteV1=binding,**extra))
+            check=item['detailGatesV1']['rendererGateDisplayWriteV1']
+            self.assertEqual(check['state'],expected,tag)
+            text=' '.join(_gate_stage_notices(item))
+            self.assertNotIn('private',json.dumps(check)+text)
+            if expected!='reported':
+                self.assertNotIn('本次运行的变更回执',text)
+                self.assertNotIn('返回状态与请求相反',text)
+            return check
+        binding=dict(state='reported',direction='enable',invocation=2)
+        legacy=display_write('confirmed','write-confirmed','on',renderer,binding,'reported')
+        self.assertEqual(legacy['attempt'],'unreported')
+        second=dict(binding,initialInvocation=1)
+        independent=dict(binding,initialInvocation=2)
+        separate=dict(renderer,enable=dict(stages,retried=0))
+        def applied_link(tag,number,latest,save='returnedTrue',write=second):
+            item=scan('applied-link-'+tag,timeline(last),renderer=renderer,fan=dict(
+                rendererGateReadV1=dict(state='reported',lastRead='off',display='on',needsPair=False),
+                rendererGateDisplayV1=dict(state='reported',source='write-confirmed'),
+                rendererGateDisplayWriteV1=write,rendererGateAppliedOrdinalV1=dict(state='reported',ordinal=number),
+                domainGateAppliedV1=dict(enable=None if latest is None else dict(ordinal=latest,hostIssue='input',save=save),disable=None)))
+            link=item['detailGatesV1']['rendererGateAppliedOrdinalV1']
+            notices=' '.join(_gate_stage_notices(item))
+            expected={'same-outcome':'显示回执与最近发布的开启结果一致',
+                      'save-conflict':'保存结果冲突','ordinal-conflict':'应用序号冲突',
+                      'superseded':'显示回执早于最近发布的开启结果',
+                      'no-outcome':'缺少可核验的同方向应用结果'}.get(link['state'],'无法核验显示回执的应用序号')
+            self.assertIn(expected,notices)
+            self.assertNotIn('private',notices)
+            if link['state']=='same-outcome':
+                paired=dict(item,writerHealthComparisonV1={},
+                            domainGateOutcomeComparisonV1=dict(enable=dict(state='same-ordinal-conflict')))
+                conflict=' '.join(_gate_stage_notices(paired))
+                self.assertIn('两次导出的同序号结果冲突',conflict)
+                self.assertNotIn(expected,conflict)
+            return link
+        self.assertEqual(applied_link('exact',73,73),dict(state='same-outcome',direction='enable',
+                         ordinal=73,invocation=2,save='returnedTrue',hostIssue='input'))
+        for tag,number,latest,state in [('old',5,6,'superseded'),('ahead',7,6,'ordinal-conflict'),
+                ('bool',True,1,'invalid'),('text','private',1,'invalid'),('large',2**53,1,'invalid')]:
+            result=applied_link(tag,number,latest)
+            self.assertEqual(result['state'],state,tag)
+            self.assertNotIn('hostIssue',result)
+            self.assertNotIn('private',json.dumps(result))
+        self.assertEqual(applied_link('wrong-save',4,4,'threw')['state'],'save-conflict')
+        self.assertEqual(applied_link('legacy',4,4,write=binding)['state'],'unverified')
+        self.assertEqual(applied_link('absent',4,None)['state'],'no-outcome')
+        self.assertEqual(applied_link('invalid-native',4,0)['state'],'no-outcome')
+        def joint(tag,invoked,retries,origin,unknown,expected,**fields):
+            totals=dict(renderer,enable=dict(stages,invoked=invoked,retried=retries,
+                                            powerRejected=retries,replyUnknown=1))
+            display_write('joint-'+tag,'write-confirmed','on',totals,
+                dict(binding,invocation=invoked,initialInvocation=origin),expected,
+                rendererGateRecoveryV1=dict(state='reported',direction='enable',invocation=2,
+                    initialInvocation=unknown,cause='timeout',readback='off'),**fields)
+        joint('two-retries',4,1,3,1,'inconsistent')
+        joint('two-standalone',3,1,3,2,'inconsistent')
+        joint('both-fit',4,2,3,1,'reported')
+        joint('standalone-fit',4,1,4,2,'reported')
+        power_retry=dict(state='reported',direction='enable',invocation=3,decision='retried')
+        joint('shared-proof',4,2,3,1,'reported',rendererGatePowerV1=power_retry)
+        joint('third-retry',6,2,5,1,'inconsistent',rendererGatePowerV1=power_retry)
+        self.assertEqual(display_write('first','write-confirmed','on',separate,independent,'reported')['attempt'],'initial')
+        self.assertEqual(display_write('second','write-confirmed','on',renderer,second,'reported')['attempt'],'retry')
+        display_write('no-retry','write-confirmed','on',separate,second,'inconsistent')
+        display_write('no-slot','write-confirmed','on',renderer,independent,'inconsistent')
+        for i,bad in enumerate((True,0,1.0,3,None,'private')):
+            display_write('first-bad-'+str(i),'write-confirmed','on',renderer,dict(binding,initialInvocation=bad),'invalid')
+        roomy=dict(renderer,enable=dict(stages,invoked=3,powerRejected=2))
+        for decision in ('retried','inactive','rejected-again'):
+            display_write('first-'+decision,'write-confirmed','on',roomy,dict(second,invocation=3),
+                          'reported' if decision=='retried' else 'inconsistent',
+                          rendererGatePowerV1=dict(state='reported',direction='enable',invocation=1,decision=decision))
+        display_write('first-unknown','write-confirmed','on',dict(renderer,enable=dict(stages,invoked=3,replyUnknown=1)),
+            second,'inconsistent',rendererGateRecoveryV1=dict(state='reported',direction='enable',invocation=1,
+                                                              cause='timeout',readback='on'))
+        display_write('wrong-direction','write-confirmed','off',renderer,binding,'inconsistent')
+        display_write('missing','runtime-only','on',denied,binding,'unverified')
+        display_write('runtime','runtime-only','on',denied,binding,'reported',rendererGateRuntimeOnlyV1=runtime)
+        for save in ('returnedFalse','threw','returnedTrue'):
+            packet=scan('runtime-link-'+save,timeline(last),renderer=denied,fan=dict(
+                rendererGateReadV1=dict(state='reported',lastRead='off',display='on',needsPair=False),
+                rendererGateDisplayV1=dict(state='reported',source='runtime-only'),
+                rendererGateDisplayWriteV1=second,rendererGateRuntimeOnlyV1=runtime,
+                rendererGateAppliedOrdinalV1=dict(state='reported',ordinal=1),
+                domainGateAppliedV1=dict(enable=dict(ordinal=1,hostIssue='none',save=save),disable=None)))
+            link=packet['detailGatesV1']['rendererGateAppliedOrdinalV1']
+            text=' '.join(_gate_stage_notices(packet))
+            if save=='returnedTrue':
+                self.assertEqual(link['state'],'save-conflict')
+                self.assertNotIn('保存是否获确认',text)
+            else:
+                self.assertEqual((link['state'],link['save']),('same-outcome',save))
+                self.assertIn('保存是否获确认',text)
+                self.assertIn('写入抛出异常' if save=='threw' else '写入返回失败',text)
+        display_write('zero','runtime-only','on',denied,binding,'inconsistent',rendererGateRuntimeOnlyV1=dict(runtime,enable=0))
+        opposite=dict(renderer,enable=dict(stages,confirmed=0,opposite=1))
+        display_write('opposite','write-opposite','off',opposite,binding,'reported')
+        display_write('zero-opposite','write-opposite','off',renderer,binding,'inconsistent')
+        for i,edit in enumerate([dict(invocation=2**53-1),dict(invocation=True),dict(direction='private'),dict(extra=True)]):
+            display_write('bad-'+str(i),'write-confirmed','on',renderer,dict(binding,**edit),'invalid')
+        display_write('future','write-confirmed','on',renderer,dict(binding,invocation=3),'inconsistent')
+        clash=dict(renderer,enable=dict(stages,invoked=3,powerRejected=2))
+        display_write('retry-clash','write-confirmed','on',clash,binding,'inconsistent',
+            rendererGatePowerV1=dict(state='reported',direction='enable',invocation=1,decision='rejected-again'),
+            rendererGateRefusalV1=dict(state='reported',direction='enable',invocation=1,initial='admission-rejected',
+                                       retryInvocation=2,retry='retired-before-write'))
+        display_write('unknown-clash','write-confirmed','on',dict(renderer,enable=dict(stages,invoked=3,replyUnknown=1)),
+            binding,'inconsistent',rendererGateRecoveryV1=dict(state='reported',direction='enable',invocation=2,
+                                                              cause='timeout',readback='off'))
+        split=relations('split','on','off')
+        self.assertEqual(split['lastReadVsDisplay'],'disagrees')
+        self.assertEqual(split['virtualVsGyro'],'disagrees')
+        self.assertEqual(split['displayVsVirtual'],'agrees')
+        self.assertEqual(split['displayVsGyro'],'disagrees')
+        unknown=relations('pending','off','unconfirmed')
+        self.assertEqual(unknown['displayVsVirtual'],'unverified')
+        self.assertEqual(unknown['lastReadVsDisplay'],'unverified')
+        invalid=relations('invalid','timeout','on',detailEnabled=1)
+        self.assertEqual(invalid['displayVsVirtual'],'unverified')
+        self.assertEqual(invalid['virtualVsGyro'],'unverified')
+        self.assertEqual(invalid['displayVsGyro'],'agrees')
+        self.assertEqual(invalid['lastReadVsDisplay'],'unverified')
+        snap=dict(state='reported',lastRead='timeout',display='unconfirmed',needsPair=True)
+        for suffix,label in [('pending','正在等待'),('deadline','到期'),('mismatch','未确认有效')]:
+            manual=dict(snap,lastRead='manual-ready-'+suffix,needsPair=False)
+            packet=scan('manual-'+suffix,timeline(last),fan=dict(rendererGateReadV1=manual))
+            notices=' '.join(_gate_stage_notices(packet))
+            self.assertIn(label,notices)
+            self.assertIn('尚未读取开关',notices)
+            self.assertNotIn('最近读取超时',notices)
+            bad=scan('manual-bad-'+suffix,timeline(last),fan=dict(rendererGateReadV1=dict(manual,display='off')))
+            self.assertEqual(bad['detailGatesV1']['rendererGateReadV1']['state'],'invalid')
+        for i,marker in enumerate([True,False,1,None,'private',{},[]]):
+            manual=dict(snap,manualRefreshV1=marker)
+            packet=scan('manual-marker-'+str(i),timeline(last),fan=dict(rendererGateReadV1=manual))
+            read=packet['detailGatesV1']['rendererGateReadV1']
+            self.assertEqual(read['state'],'reported' if i==0 else 'invalid')
+            notices=' '.join(_gate_stage_notices(packet))
+            self.assertEqual('只刷新状态' in notices,i==0)
+            self.assertNotIn('private',json.dumps(read)+notices)
+        never=scan('manual-never',timeline(last),fan=dict(rendererGateReadV1=dict(snap,
+                   lastRead='not-observed',manualRefreshV1=True)))
+        self.assertEqual(never['detailGatesV1']['rendererGateReadV1']['state'],'invalid')
+        for i,patch in enumerate([{},dict(manualRefreshV1=True,display='on',needsPair=False)]):
+            event=dict(snap,lastRead='manual-ready-retired')
+            event.update(patch)
+            packet=scan('bad-wait-retired-'+str(i),timeline(last),fan=dict(rendererGateReadV1=event))
+            self.assertEqual(packet['detailGatesV1']['rendererGateReadV1']['state'],'invalid')
+        for outcome,expected in [('retired-timeout','读取已失效，原请求超时'),
+                                 ('retired-error','读取已失效，原请求出错'),
+                                 ('manual-ready-retired','等待电源就绪期间失效，尚未读取开关'),
+                                 ('manual-ready-pending','尚未读取开关'),('manual-ready-deadline','尚未读取开关'),
+                                 ('manual-ready-mismatch','尚未读取开关'),('no-permit','本次未发起开关读取'),
+                                 ('blocked-rejected-proof','本次未发起开关读取'),('retired','无法确认是否发起开关读取'),
+                                 ('on','上次读到开启'),('off','上次读到关闭')]:
+            event=dict(snap,lastRead=outcome,manualRefreshV1=True,needsPair=False)
+            packet=scan('manual-origin-'+outcome,timeline(last),fan=dict(rendererGateReadV1=event))
+            text=' '.join(_gate_stage_notices(packet))
+            self.assertIn('只刷新状态',text)
+            self.assertNotIn('最近一次高频开关读取来自',text)
+            self.assertIn(expected,text)
+            if outcome in ('on','off'):
+                self.assertIn('不能据此确认当前状态',text)
+        partial=dict(snap,lastRead='pair-incomplete')
+        packet=scan('partial-read',timeline(last),fan=dict(rendererGateReadV1=partial))
+        self.assertIn('缺少陀螺仪', ' '.join(_gate_stage_notices(packet)))
+        for j,changes in enumerate([dict(needsPair=False),dict(display='off')]):
+            bad=scan('partial-invalid-'+str(j),timeline(last),fan=dict(rendererGateReadV1=dict(partial,**changes)))
+            self.assertEqual(bad['detailGatesV1']['rendererGateReadV1']['state'],'invalid')
+        blocked=dict(snap,lastRead='blocked-rejected-proof',needsPair=False)
+        paused=scan('read-blocked',timeline(last),fan=dict(rendererGateReadV1=blocked))
+        self.assertEqual(paused['detailGatesV1']['rendererGateReadV1']['state'],'reported')
+        notices=' '.join(_gate_stage_notices(paused))
+        self.assertIn('电源许可已被拒绝，本次未发起开关读取',notices)
+        self.assertNotIn('上次读取已失效',notices)
+        for display in ('on','off'):
+            bad=scan('blocked-'+display,timeline(last),fan=dict(rendererGateReadV1=dict(blocked,display=display)))
+            self.assertEqual(bad['detailGatesV1']['rendererGateReadV1']['state'],'invalid')
+        busy=scan('read-busy',timeline(last),fan=dict(rendererGateReadV1=dict(snap,lastRead='gate-busy')))
+        self.assertEqual(busy['detailGatesV1']['rendererGateReadV1']['state'],'reported')
+        self.assertIn('读取时开关被占用',' '.join(_gate_stage_notices(busy)))
+        for tag,patch in [('ok',{}),('invalid',dict(lastRead='private')),('pair',dict(display='off')),
+                          ('wrong-type',dict(needsPair=1)),('extra',dict(text='private'))]:
+            result=scan('read-'+tag,timeline(last),fan=dict(rendererGateReadV1=dict(snap,**patch)))
+            read=result['detailGatesV1']['rendererGateReadV1']
+            self.assertEqual(read['state'],'invalid' if patch else 'reported')
+            self.assertNotIn('private',json.dumps(read))
         self.assertEqual(gates['rendererGatePowerV1'],dict(state='not-reported'))
         def power(tag,entry,counts=renderer):
             r=scan('power-'+tag,timeline(last),renderer=counts,fan=dict(rendererGatePowerV1=entry))
             return r['detailGatesV1']['rendererGatePowerV1']
         denial=dict(state='reported',direction='enable',invocation=1,decision='retried')
-        for mode in ['retried','unconfirmed','inactive','pending','scope-changed','scope-unavailable','revision-not-newer','revoked']:
-            self.assertEqual(power(mode,dict(denial,decision=mode))['decision'],mode)
+        for mode in ['retried','unconfirmed','confirmation-deadline','confirmation-mismatch','inactive','pending','exiting','missing-proof','scope-changed','scope-unavailable','revision-not-newer','revoked']:
+            entry=dict(denial,decision=mode)
+            valid=renderer if mode=='retried' else dict(renderer,enable=dict(stages,retried=0))
+            self.assertEqual(power(mode,entry,valid)['decision'],mode)
+            if mode!='retried':
+                self.assertEqual(power(mode+'-overbooked',entry),dict(state='inconsistent'))
         for i,patch in enumerate([dict(decision='private'),dict(invocation=True),dict(direction=[]),dict(private=False)]):
             self.assertEqual(power('bad'+str(i),dict(denial,**patch)),dict(state='invalid'))
         again=dict(denial,decision='rejected-again')
         self.assertEqual(power('again',again),dict(state='inconsistent'))
+        for tag,decision,invoked,rejected,expected in [
+                ('two','rejected-again',4,2,'inconsistent'),('three','rejected-again',4,3,'reported'),
+                ('no-room','inactive',4,3,'inconsistent'),('room','inactive',5,3,'reported'),
+                ('first','retried',4,2,'reported')]:
+            budget=dict(stages,invoked=invoked,retried=2,powerRejected=rejected,confirmed=0)
+            entry=dict(denial,decision=decision,invocation=invoked if decision=='inactive' else 1)
+            self.assertEqual(power('budget-'+tag,entry,dict(renderer,enable=budget))['state'],expected)
         self.assertEqual(power('later',dict(denial,invocation=2)),dict(state='inconsistent'))
         self.assertEqual(power('missing',denial,None),dict(state='unverified'))
         self.assertEqual(power('again-ok',again,dict(renderer,enable=dict(stages,powerRejected=2,confirmed=0)))['state'],'reported')
@@ -5262,6 +10321,29 @@ class FieldInputTests(unittest.TestCase):
                                   dict(readback='private'),dict(extra='private')]):
             self.assertEqual(recovery('bad'+str(i),dict(record,**patch)),dict(state='invalid'))
         self.assertEqual(recovery('legacy',record,None),dict(state='unverified'))
+        self.assertNotIn('attempt',recovery('no-link',record))
+        retry_record=dict(record,initialInvocation=1)
+        for tag,invoked,retries,recovery_first,power_n,decision,expected in [
+                ('distinct',4,1,1,3,'retried','inconsistent'),
+                ('enough',4,2,1,3,'retried','reported'),
+                ('shared',2,1,1,1,'retried','reported'),
+                ('single',3,1,2,3,'inactive','inconsistent'),
+                ('two-single',4,1,2,3,'inactive','reported'),
+                ('saturated',2**53-1,1,1,3,'retried','reported')]:
+            totals=dict(lost,enable=dict(lost['enable'],invoked=invoked,retried=retries,
+                                         powerRejected=retries+int(decision!='retried')))
+            packet=scan('recovery-budget-'+tag,timeline(last),renderer=totals,fan=dict(
+                rendererGatePowerV1=dict(state='reported',direction='enable',invocation=power_n,decision=decision),
+                rendererGateRecoveryV1=dict(record,initialInvocation=recovery_first)))
+            for key in ('rendererGateRecoveryV1','rendererGatePowerV1'):
+                self.assertEqual(packet['detailGatesV1'][key]['state'],expected,tag)
+        self.assertEqual(recovery('retry',retry_record)['attempt'],'retry')
+        independent=dict(lost,enable=dict(lost['enable'],retried=0))
+        self.assertEqual(recovery('second-action',dict(record,initialInvocation=2),independent)['attempt'],'initial')
+        self.assertEqual(recovery('impossible',retry_record,independent),dict(state='inconsistent'))
+        self.assertEqual(recovery('fully-paired',dict(record,initialInvocation=2)),dict(state='inconsistent'))
+        for i,bad_first in enumerate((True,0,1.0,3,None,'private')):
+            self.assertEqual(recovery('malformed-first-'+str(i),dict(record,initialInvocation=bad_first)),dict(state='invalid'))
         self.assertEqual(recovery('future',dict(record,invocation=3)),dict(state='inconsistent'))
         self.assertEqual(recovery('zero',record,renderer),dict(state='inconsistent'))
         for tag,value in [('invalid',dict(stages,noPermit=True)),('large',dict(stages,invoked=2**53)),
@@ -5278,6 +10360,197 @@ class FieldInputTests(unittest.TestCase):
             return scan('request-'+tag,timeline(last),requests=requests)['detailGatesV1']['domainGateRequestsV1']
         self.assertEqual(counts('ok',good),dict(good,state='reported'))
         from route_log_field_returns import broadcast_summary
+        self.assertNotIn('rendererGateRefusalV1',gates)
+        def refusal_detail(tag,pair,counts=None,**extra):
+            result=scan('refusal-detail-'+tag,timeline(last),renderer=dict(renderer,enable=counts or
+                dict(stages,powerRejected=2,confirmed=0)),fan=dict(rendererGatePowerV1=again,
+                rendererGateRefusalV1=pair,**extra))
+            return result['detailGatesV1']['rendererGateRefusalV1'],broadcast_summary(result)['message']
+        stages_pair=dict(state='reported',direction='enable',invocation=1,initial='admission-rejected',
+                         retryInvocation=2,retry='retired-before-write')
+        pair2=dict(stages_pair,retry='admission-rejected')
+        cause=dict(state='reported',direction='enable',invocation=1,initial='publication',
+                   retryInvocation=2,retry='recheck-scope')
+        def admission_pair(tag,value,linked=pair2):
+            result=scan('cause-'+tag,timeline(last),renderer=dict(renderer,enable=dict(stages,powerRejected=2,confirmed=0)),
+                fan=dict(rendererGatePowerV1=again,rendererGateRefusalV1=linked,rendererGateAdmissionV1=value))
+            return result['detailGatesV1']['rendererGateAdmissionV1'],broadcast_summary(result)['message']
+        retirement=dict(state='reported',direction='enable',invocation=1,retryInvocation=2,retry='revoked')
+        for i,patch in enumerate([{},dict(initial='revoked'),dict(direction='disable'),dict(invocation=True),
+                dict(retryInvocation=3),dict(retry='private'),dict(retry='publication'),dict(extra='private')]):
+            report=scan('retirement-pair-'+str(i),timeline(last),
+                renderer=dict(renderer,enable=dict(stages,powerRejected=2,confirmed=0)),
+                fan=dict(rendererGatePowerV1=again,rendererGateRefusalV1=stages_pair,
+                    rendererGateAdmissionV1=dict(state='reported',direction='enable',invocation=1,initial='publication'),
+                    rendererGateRetirementV1=dict(retirement,**patch),
+                    domainGateRetirementV1=dict(enable='scope-changed',disable='not-observed')))
+            view=report['detailGatesV1']['rendererGateRetirementV1']
+            notice=broadcast_summary(report)['message']
+            self.assertEqual(view['state']=='reported',not i)
+            self.assertIn('首次：许可校验拒绝（许可版本不符）',notice)
+            self.assertEqual('重试：写入前许可失效（许可已撤销）' in notice,not i)
+            self.assertNotIn('重试：写入前许可失效（电源范围已变化）',notice)
+            self.assertNotIn('private',json.dumps(view)+notice)
+        bound,msg=admission_pair('exact',cause)
+        self.assertEqual(bound['state'],'reported')
+        self.assertIn('首次：许可校验拒绝（许可版本不符），重试：许可校验拒绝（复核时电源范围变化）',msg)
+        for n,patch in enumerate([dict(direction='disable'),dict(invocation=True),dict(retryInvocation=1),
+                                  dict(initial='private'),dict(retry=[]),dict(extra='private')]):
+            detail,draft=admission_pair(str(n),dict(cause,**patch))
+            self.assertNotEqual(detail['state'],'reported')
+            self.assertNotIn('private',json.dumps(detail)+draft)
+            self.assertNotIn('复核时电源范围变化',draft)
+        self.assertEqual(admission_pair('wrong-stage',cause,stages_pair)[0]['state'],'inconsistent')
+        detail,msg=refusal_detail('valid',stages_pair)
+        self.assertEqual(detail['state'],'reported')
+        self.assertIn('首次：许可校验拒绝，重试：写入前许可失效',msg)
+        for n,patch in enumerate([dict(direction='disable'),dict(invocation=True),dict(initial='exiting'),
+                dict(retryInvocation=1),dict(retryInvocation=3),dict(retryInvocation=2.0),
+                dict(retry='private'),dict(extra='private'),dict(initial='unspecified',retry='unspecified')]):
+            detail,msg=refusal_detail(str(n),dict(stages_pair,**patch))
+            self.assertNotEqual(detail['state'],'reported')
+            self.assertNotIn('private',json.dumps(detail)+msg)
+            self.assertNotIn('首次：',msg)
+        three=dict(stages,invoked=3,powerRejected=2,confirmed=0,replyUnknown=1)
+        self.assertEqual(refusal_detail('conflict',stages_pair,three,rendererGateRecoveryV1=record)[0]['state'],'inconsistent')
+        for tag,details in [('raw',dict(rendererGatePowerV1=again,rendererGateRefusalV1=stages_pair,
+                                        rendererGateRecoveryV1=record)),
+                            ('sanitized',{key:dict(state='inconsistent') for key in
+                                ('rendererGatePowerV1','rendererGateRecoveryV1','rendererGateRefusalV1')})]:
+            result=scan('retry-clash-'+tag,timeline(last),renderer=dict(renderer,enable=three),fan=details)
+            report=result['detailGatesV1']
+            self.assertEqual(report['rendererGateStagesV1']['state'],'reported')
+            for key in details:
+                self.assertEqual(report[key],dict(state='inconsistent'))
+            message=broadcast_summary(result)['message']
+            self.assertNotIn('重试仍被拒绝',message)
+            self.assertNotIn('随后读回关',message)
+            self.assertIn('电源拒绝回执 2',message)
+            self.assertIn('回执未知 1',message)
+            self.assertIn('前端电源拒绝与未知回执证据不一致',message)
+            self.assertNotIn('回执证据不一致',broadcast_summary(result,brief=True)['message'])
+        old,msg=refusal_detail('old-suppressed',dict(state='inconsistent'),three,rendererGateRecoveryV1=record)
+        self.assertEqual(old,dict(state='inconsistent'))
+        self.assertIn('无法核对',msg)
+        self.assertNotIn('重试仍被拒绝',msg)
+        self.assertNotIn('随后读回关',msg)
+        self.assertEqual(refusal_detail('gap',dict(stages_pair,retryInvocation=3),three,
+                         rendererGateRecoveryV1=record)[0]['state'],'reported')
+        self.assertNotIn('domainGateAdmissionV1',gates)
+        retirement='domainGateRetirementV1'
+        self.assertNotIn(retirement,gates)
+        from ai_log_reader import detail_gate_receipts as parse_gate
+        for i,reason in enumerate(('not-observed','missing-binding','snapshot-unavailable',
+                                   'scope-changed','publication-changed','revoked')):
+            doc={retirement:dict(enable='not-observed',disable=reason)}
+            self.assertEqual(parse_gate(doc,False)[retirement],dict(state='unverified'))
+            report=scan('retirement-'+str(i),timeline(last),fan=doc)
+            self.assertEqual(report['detailGatesV1'][retirement]['disable'],reason)
+            self.assertEqual('高频关闭写入前失效' in broadcast_summary(report)['message'],i>0)
+            self.assertNotIn('高频关闭写入前失效',broadcast_summary(report,brief=True)['message'])
+            self.assertNotIn('高频关闭准入拒绝',broadcast_summary(report)['message'])
+        for bad in [None,{},dict(enable='private',disable='revoked'),dict(enable=True,disable=[]),
+                    dict(enable='revoked',disable='revoked',extra='private')]:
+            self.assertEqual(parse_gate({retirement:bad},True)[retirement],dict(state='invalid'))
+        from ai_log_reader import detail_gate_receipts
+        for i,reason in enumerate(('not-observed','unspecified','snapshot-unavailable','generation',
+                'suspend-serial','notification','publication','registration','recheck-unavailable',
+                'recheck-scope','recheck-publication','final-check')):
+            item=dict(enable=reason,disable='not-observed')
+            doc=dict(domainGateAdmissionV1=item)
+            self.assertEqual(detail_gate_receipts(doc,False)['domainGateAdmissionV1'],dict(state='unverified'))
+            report=scan('admission-'+str(i),timeline(last),fan=doc)
+            self.assertEqual(report['detailGatesV1']['domainGateAdmissionV1']['enable'],reason)
+            self.assertEqual('高频开启准入拒绝' in broadcast_summary(report)['message'],i>=2)
+            self.assertNotIn('高频开启准入拒绝',broadcast_summary(report,brief=True)['message'])
+        for bad in [None,{},dict(item,enable=True),dict(item,disable=['private']),dict(item,extra='private')]:
+            result=detail_gate_receipts(dict(domainGateAdmissionV1=bad),True)
+            self.assertEqual(result['domainGateAdmissionV1'],dict(state='invalid'))
+        self.assertNotIn('fanHostFlagSyncV1',gates)
+        for i,token in enumerate(('open-failed','write-or-close-failed','delete-failed','enable-exception',
+                                  'disable-exception','write-returned','delete-returned','already-absent',
+                                  'not-observed',True,'private-token',{})):
+            result=scan('fan-sync-'+str(i),timeline(last),fan=dict(fanHostFlagSyncV1=token))
+            sync=result['detailGatesV1']['fanHostFlagSyncV1']
+            self.assertEqual(sync['state'],'reported' if i<8 else 'not-observed' if i==8 else 'invalid')
+            if i<8:
+                self.assertEqual(sync['attempt'],'enable' if i in (0,1,3,5) else 'disable')
+            message=broadcast_summary(result)['message']
+            self.assertEqual('风扇宿主日志标记' in message,i<5)
+            self.assertNotIn('private-token',message)
+            self.assertNotIn('风扇宿主日志标记',broadcast_summary(result,brief=True)['message'])
+        self.assertNotIn('inputHostFlagSyncV1',gates)
+        for i,token in enumerate(('open-failed','unsupported-file','truncate-failed','write-failed',
+                                  'close-failed','delete-failed','write-returned','already-absent','private-token',False)):
+            result=scan('input-sync-'+str(i),timeline(last),fan=dict(inputHostFlagSyncV1=token,
+                        fanHostFlagSyncV1='write-returned',inputHostCostFlagV1='enabled-token'))
+            flag=result['detailGatesV1']['inputHostFlagSyncV1']
+            self.assertEqual(flag['state'],'reported' if i<8 else 'invalid')
+            if i<8:
+                self.assertEqual(flag['attempt'],'disable' if i in (5,7) else 'enable')
+            message=broadcast_summary(result)['message']
+            self.assertEqual('输入宿主成本日志标记' in message,i<6)
+            self.assertNotIn('风扇宿主日志标记',message)
+            self.assertNotIn('private-token',message)
+            self.assertNotIn('输入宿主成本日志标记',broadcast_summary(result,brief=True)['message'])
+        self.assertNotIn('domainGateStartupV1',gates)
+        from ai_log_reader import detail_gate_receipts
+        for n,value in enumerate(('primary-on','primary-off','primary-key-absent','primary-key-invalid',
+                                  'fallback-on-ignored','primary-unconfirmed','not-observed','private-text',True,{},None)):
+            extra=dict(domainGateStartupV1=value)
+            self.assertEqual(detail_gate_receipts(extra,False)['domainGateStartupV1'],dict(state='unverified'))
+            item=scan('startup-'+str(n),timeline(last),fan=extra)
+            startup=item['detailGatesV1']['domainGateStartupV1']
+            if n<6:
+                self.assertEqual(startup['decision'],'on' if n==0 else 'off')
+                self.assertEqual(startup['origin'],value)
+            else:
+                self.assertEqual(startup,dict(state='not-observed' if n==6 else 'invalid'))
+            msg=broadcast_summary(item)['message']
+            self.assertNotIn('private-text',msg)
+            self.assertEqual('高频日志启动时保持关闭' in msg,n in (3,4,5))
+            self.assertNotIn('启动时保持关闭',broadcast_summary(item,brief=True)['message'])
+        def gate_detail(tag,power_entry,recovery_entry,stage_counts=lost):
+            return scan('gate-detail-'+tag,timeline(last),renderer=stage_counts,
+                        fan=dict(rendererGatePowerV1=power_entry,rendererGateRecoveryV1=recovery_entry,
+                                 rendererGateReadV1=snap))
+        linked_retry=gate_detail('linked-retry',denial,retry_record)
+        self.assertIn('重试时等待超时',broadcast_summary(linked_retry)['message'])
+        unrelated=gate_detail('deny-initial',dict(denial,decision='inactive'),retry_record,
+            dict(lost,enable=dict(lost['enable'],invoked=3,powerRejected=2)))
+        self.assertEqual(unrelated['detailGatesV1']['rendererGateRecoveryV1'],dict(state='inconsistent'))
+        self.assertNotIn('重试时等待超时',broadcast_summary(unrelated)['message'])
+        combined=gate_detail('combined',denial,record)
+        msg=broadcast_summary(combined)['message']
+        self.assertIn('高频开启最近一次电源拒绝：已发起重试',msg)
+        self.assertIn('高频开启最近一次回执未知：等待超时，随后读回关',msg)
+        self.assertIn('高频开关显示待确认：最近读取超时，需双域一致',msg)
+        self.assertNotIn('随后读回',broadcast_summary(combined,brief=True)['message'])
+        self.assertEqual(broadcast_summary(combined,announced=[combined['zipSha256']])['state'],'withheld-duplicate')
+        collision=gate_detail('collision',denial,dict(record,invocation=1))
+        for key in ('rendererGateRecoveryV1','rendererGatePowerV1'):
+            self.assertEqual(collision['detailGatesV1'][key],dict(state='inconsistent'))
+        suppressed=dict(state='inconsistent')
+        native_collision=gate_detail('native-collision',suppressed,suppressed)
+        for key in ('rendererGateRecoveryV1','rendererGatePowerV1'):
+            self.assertEqual(native_collision['detailGatesV1'][key],suppressed)
+        partial=gate_detail('partial-collision',dict(suppressed,extra='private'),suppressed)
+        self.assertEqual(partial['detailGatesV1']['rendererGateRecoveryV1'],dict(state='invalid'))
+        msg=broadcast_summary(collision)['message']
+        self.assertNotIn('随后读回',msg)
+        self.assertNotIn('已发起重试',msg)
+        other=gate_detail('different',denial,dict(record,invocation=1,direction='disable'),
+                          dict(lost,disable=lost['enable']))
+        self.assertIn('高频关闭最近一次回执未知',broadcast_summary(other)['message'])
+        limit=2**53-1
+        saturated=gate_detail('saturated',dict(denial,invocation=limit,decision='inactive'),
+                              dict(record,invocation=limit),
+                              dict(lost,enable=dict(lost['enable'],invoked=limit)))
+        self.assertEqual(saturated['detailGatesV1']['rendererGateRecoveryV1']['state'],'reported')
+        bad=gate_detail('private',dict(denial,decision='private-action'),dict(record,cause='private-error'))
+        msg=broadcast_summary(bad)['message']
+        self.assertNotIn('private-',msg)
+        self.assertNotIn('随后读回',msg)
         receipt=scan('gate-notices',timeline(last),requests=good,renderer=renderer)
         detailed=broadcast_summary(receipt)['message']
         self.assertIn('高频开启（前端模块累计，非点击数）：无许可未发 1',detailed)
@@ -5310,6 +10583,18 @@ class FieldInputTests(unittest.TestCase):
             history=timeline(*rows)+b'virtualGateTicksV1='+data+b'\n'
             return scan('ticks-'+tag,history)['detailGatesV1']['virtualTimeline']['observationClockV1']
         self.assertEqual(clock('split',b'0,250,239,241')['lastStrictlyBefore'],'on')
+        def last_edge(tag,sidecar):
+            history=timeline(first,last)+b'virtualGateTicksV1='+sidecar+b'\n'
+            return scan('edge-clock-'+tag,history)['detailGatesV1']['virtualTimeline']
+        split=last_edge('split',b'0,250,239,241')
+        self.assertEqual(split['lastPreExportEdgeV1'],dict(value='on',tickMs=239,
+                         line=split['first']['line'],sameTickObservations=1))
+        self.assertNotIn('observationTicksMs',split['observationClockV1'])
+        simultaneous=last_edge('same',b'0,250,230,230')
+        self.assertEqual(simultaneous['lastPreExportEdgeV1'],dict(value='off',tickMs=230,
+                         line=simultaneous['last']['line'],sameTickObservations=2))
+        for tag,data in [('late',b'0,250,240,241'),('invalid',b'0,250,239,230'),('short',b'0,250,239')]:
+            self.assertNotIn('lastPreExportEdgeV1',last_edge(tag,data))
         tied=clock('tie',b'0,241,240,241')
         self.assertEqual((tied['beforeStart'],tied['sameTickAsStart'],tied['afterStart']),(0,1,1))
         self.assertEqual(clock('full',b'3,250'+b',240'*64,(first,last)*32)['trimmedObservations'],3)
@@ -5751,17 +11036,56 @@ class FieldInputTests(unittest.TestCase):
 
     def test_queue_field_coverage_separates_executable_strings_and_snapshot(self):
         from route_log_field_returns import _queue_field_coverage
-        package=dict(sensorDetailEnabledV1=True,contextEvictionsV1=False,
-                     contextEvictionsClearedV1=False,gyroStatusDueV1=True,gyroLastGateOffOrdinalV1=True,evictionBatchesV1=True,neptuneEvictedFoldsV1=True,queueStartupResetV1=True,neptuneSlotsEvictedV1=True,evictionNoticeFailuresV1=True)
+        package=dict(sensorDetailEnabledV1=True,captureRuntimeV1=True,contextEvictionsV1=False,
+                     contextEvictionsClearedV1=False,gyroStatusDueV1=True,gyroLastGateOffOrdinalV1=True,gyroDetailDecisionV1=True,gyroLastDetailQueuedV1=True,gyroDetailAppendV1=True,evictionBatchesV1=True,neptuneEvictedFoldsV1=True,queueStartupResetV1=True,neptuneSlotsEvictedV1=True,evictionNoticeFailuresV1=True,neptuneDrainTailsV1=True)
         motion=dict(queueState='observed',queueSnapshotV1=dict(sensorDetailEnabledV1=False,
                     contextEvictionsV1=dict(pendingSlots=0,drainedSlots=0)))
         view=_queue_field_coverage(motion,package)
         self.assertEqual(view['reported'],['sensorDetailEnabledV1','contextEvictionsV1'])
-        self.assertEqual(view['packageStringOnly'],['gyroStatusDueV1','gyroLastGateOffOrdinalV1','evictionBatchesV1','neptuneEvictedFoldsV1','queueStartupResetV1','neptuneSlotsEvictedV1','evictionNoticeFailuresV1'])
+        self.assertEqual(view['packageStringOnly'],['captureRuntimeV1','gyroStatusDueV1','gyroLastGateOffOrdinalV1','gyroDetailDecisionV1','gyroLastDetailQueuedV1','gyroDetailAppendV1','evictionBatchesV1','neptuneEvictedFoldsV1','queueStartupResetV1','neptuneSlotsEvictedV1','evictionNoticeFailuresV1','neptuneDrainTailsV1'])
         self.assertEqual(view['snapshotOnly'],['contextEvictionsV1'])
         self.assertEqual(view['neitherObserved'],['contextEvictionsClearedV1'])
         self.assertNotIn('packageStringOnly',_queue_field_coverage(dict(motion,queueState='queue-unverified'),package))
         self.assertNotIn('packageStringOnly',_queue_field_coverage({},package))
+
+    def test_export_gate_busy_is_not_off(self):
+        from route_log_field_returns import intake_receipt,_gate_stage_notices
+        marker=b'domainGateReadV1=gate-busy\n'
+        def scan(tag,lines,**patch):
+            manifest=self.manifest(detail=lines)
+            op=json.loads(manifest.decode('utf-8-sig').split('exportOperation=')[1].splitlines()[0])
+            data=dict(schemaVersion=1,files=[],exportOperation=op,
+                      evidenceScope='discovery-before-snapshot-not-packed-byte-proof',**patch)
+            path=self.make_zip('busy-'+tag,[(EXPORT_MANIFEST_NAME,manifest),
+                ('log-export-availability.json',json.dumps(data)),('virtual-gamepad-samples.log',b'old')])
+            from check_log_field_inputs import log_identity
+            result=intake_receipt(path)
+            identity=log_identity(path,self.native)
+            if tag!='old':
+                self.assertEqual(identity['domainGateReadV1'],result['detailGatesV1']['domainGateReadV1']['manifest'])
+                self.assertEqual(identity['exportVirtualDetail']['state'],'incomplete')
+                self.assertEqual(identity['exportFanDiagnosticV1']['state'],'not-reported')
+            else:
+                self.assertNotIn('domainGateReadV1',identity)
+            return result
+        both=scan('both',marker,domainGateReadV1='gate-busy',inputHostCostFlagV1='enabled-token')
+        gates=both['detailGatesV1']
+        self.assertEqual(gates['domainGateReadV1'],dict(manifest='gate-busy',availability='gate-busy'))
+        self.assertEqual(gates['inputHostCostFlagV1']['tokenVsVirtual'],'unverified')
+        self.assertEqual(sum('\u4e0d\u4ee3\u8868\u5173\u95ed' in n for n in _gate_stage_notices(both)),2)
+        for g in (gates['virtual'],gates['gyro'],gates['fanGateV1']['native']):
+            self.assertEqual(g['comparison'],'unverified')
+            self.assertNotIn(g['manifest'],('on','off'))
+            self.assertNotIn(g['availability'],('on','off'))
+        split=scan('split',marker,detailEnabled=True)['detailGatesV1']
+        self.assertEqual(split['virtual']['availability'],'on')
+        self.assertEqual(split['domainGateReadV1'],dict(manifest='gate-busy'))
+        bad=scan('bad',marker+OFF_FIELDS,domainGateReadV1='gate-busy',gyroDetailEnabled=False)['detailGatesV1']
+        self.assertEqual(bad['domainGateReadV1'],dict(manifest='invalid',availability='invalid'))
+        self.assertEqual(bad['gyro']['availability'],'invalid')
+        self.assertNotEqual(bad['virtual']['manifest'],'off')
+        self.assertEqual(scan('dup',marker*2)['detailGatesV1']['domainGateReadV1']['manifest'],'ambiguous')
+        self.assertNotIn('domainGateReadV1',scan('old',OFF_FIELDS)['detailGatesV1'])
 
     def test_motion_gate_history_is_not_a_sensor_or_gyro_history(self):
         from route_log_field_returns import classify_manifest
@@ -6158,6 +11482,25 @@ class FieldInputTests(unittest.TestCase):
         self.assertEqual(balance['totals'],dict(physicalPushes=1928,evictedSlots=560,neptuneSlots=2,
                                                 otherSlots=1926,foldedOffers=17))
         self.assertEqual(balance['evictionSourcesV1']['totals'],dict(neptuneSlots=2,otherSlots=558,neptuneExtraOffers=17))
+        bounds=balance['neptuneFoldBoundsV1']
+        self.assertEqual(bounds['packedSlots'],dict(minimum=2,maximum=2))
+        self.assertEqual(bounds['fullSlots'],dict(minimum=0,maximum=1))
+        self.assertEqual(bounds['evicted']['slots'],2)
+        self.assertEqual(bounds['notEvicted']['slots'],0)
+        def packing_bounds(tag,slots,folds,tail=0):
+            case=dict(full,neptuneTailCopiesV1=tail,neptunePackingV1=dict(queuedSlots=slots,foldedOffers=folds))
+            return read('packing-'+tag,case)['slotBalanceV1']['neptuneFoldBoundsV1']
+        exact=packing_bounds('full',5,62,16)
+        self.assertEqual(exact['notEvicted']['fullSlots'],dict(minimum=3,maximum=3))
+        self.assertEqual(exact['fullSlots'],dict(minimum=3,maximum=4))
+        tail=packing_bounds('tail',5,47,1)
+        self.assertEqual(tail['notEvicted']['fullSlots'],dict(minimum=2,maximum=2))
+        self.assertEqual(tail['notEvicted']['packedSlots'],dict(minimum=2,maximum=2))
+        capped=packing_bounds('partial',5,46,15)
+        self.assertEqual(capped['notEvicted']['fullSlots'],dict(minimum=0,maximum=1))
+        self.assertEqual(capped['notEvicted']['packedSlots'],dict(minimum=2,maximum=3))
+        self.assertNotIn('neptuneFoldBoundsV1',read('legacy-bounds',{k:v for k,v in full.items()
+            if k!='neptuneSlotsEvictedV1'})['slotBalanceV1'])
         self.assertNotIn('slotBalanceV1',view)
         self.assertNotIn('evictionSourcesV1',read('legacy-source',{k:v for k,v in full.items()
             if k!='neptuneSlotsEvictedV1'})['slotBalanceV1'])
@@ -6298,6 +11641,32 @@ class FieldInputTests(unittest.TestCase):
                       durableWriteProven=False,resourceReturnProven=False)
             rows.append(dict(item,bytes=10,copyObservation=copy))
         staged=dict(snap,files=rows,schemaVersion=1,evidenceScope='actual-staged-files')
+        focus='focus-trace.log'
+        focus_copy=dict(rows[0]['copyObservation'])
+        del focus_copy['gyroMotionSamplesWriterBoundary']
+        focus_copy['focusTraceWriterBoundary']='captured-under-writer-lock'
+        focus_row=dict(rows[0],entry=focus,listIndex=4,copyObservation=focus_copy)
+        focus_slot=dict(slots[0],file=focus)
+        focus_doc=dict(staged,files=rows+[focus_row])
+        def focus_read(tag,doc):
+            return read('focus-'+tag,files=names+[focus],snapshot=doc,sinks=slots+[focus_slot],quick=True)
+        self.assertEqual(focus_read('legacy',focus_doc)[focus]['sourceOpenV1']['state'],'unreported')
+        opening=dict(staged['virtualEventOpenV1'],listIndex=4,tickMs='270',
+                     scope=focus+';writer-cumulative-after-source-open;not-durability',calls=7,streamAcceptedLines=6)
+        current=dict(focus_doc,focusTraceOpenV1=opening)
+        checked=focus_read('checked',current)[focus]
+        wide=read('focus-wide',files=names+[focus],snapshot=current,sinks=slots+[focus_slot])
+        self.assertEqual(wide['focusTraceWriterV1']['sourceOpenV1']['acceptedAtSourceOpen'],6)
+        self.assertEqual(checked['acceptedAtAvailability'],2)
+        self.assertEqual(checked['sourceOpenV1']['acceptedAtSourceOpen'],6)
+        self.assertEqual(checked['sourceOpenV1']['additionalCalls'],5)
+        for tag,patch,state in [('flush',dict(flushReturned=False),'unconfirmed-boundary'),
+                ('wrong-index',dict(listIndex=3),'unbound-file'),('clock',dict(tickMs='251'),'open-order-conflict'),
+                ('count',dict(calls=1,streamAcceptedLines=1),'inconsistent-snapshots'),
+                ('virtual',dict(scope=staged['virtualEventOpenV1']['scope']),'invalid-fields')]:
+            actual=focus_read(tag,dict(current,focusTraceOpenV1=dict(opening,**patch)))[focus]
+            self.assertEqual(actual['sourceOpenV1'],dict(state=state),tag)
+            self.assertEqual(actual['acceptedAtAvailability'],2)
         short=read('quick',snapshot=staged,quick=True)
         for i,name in enumerate(names):
             self.assertEqual(short[name]['sourceOpenV1']['additionalStreamAcceptedLines'],8+i)
@@ -6593,6 +11962,34 @@ class FieldInputTests(unittest.TestCase):
                                          e['byteOffset'], e['byteLength'], e['rawLineSha256'])['state'],
                              'verified-line-bytes')
 
+        crossing=view['deferredClockV1']
+        self.assertEqual(sum(g['rows'] for g in crossing['groups']),7)
+        self.assertEqual(crossing['largestNonnegativeV1']['differenceMs'],130000-250+1)
+        def point(t,stamp):
+            return dict(base,t=t,msiCostWindowDeferred=dict(deferred,emittedAtUtc=stamp))
+        rows=[point(lower-1,'2026-12-05T17:50:00.2500001+00:00'),
+              point(lower,'2026-12-05T17:51:00Z'),
+              point(upper,'2026-12-05T17:50:59.9999999Z'),
+              point(lower,'2026-12-05T17:50:00.250Z'),
+              point(lower,'2026-12-06T01:50:00.250+08:00'),point(lower,'private'),
+              dict(base,t=lower,writerBirthFileTime='invalid')]
+        second=self.make_zip('capture-emit',[(EXPORT_MANIFEST_NAME,self.manifest(detail=ON_FIELDS)),
+            (name,b''.join((json.dumps(row)+'\n').encode() for row in rows))])
+        report=check_win5_single(self.package,self.receipt,second,'on',include_retained_lanes=True,cost_capture_window=window)
+        member=next(m for m in report['retainedLaneEvidenceV1']['members'] if m['member']==name)
+        clocks=member['inputHostCostCaptureWindowV1']['deferredClockV1']
+        self.assertNotIn('private',json.dumps(clocks))
+        self.assertEqual({(g['capture'],g['emission'],g['order']):g['rows'] for g in clocks['groups']},{
+            ('before-window','in-window','later'):1,('in-window','at-or-after-window','later'):1,
+            ('at-or-after-window','in-window','reversed'):1,('in-window','in-window','same-ms'):1,
+            ('in-window','unqualified','unknown'):2,('capture-point-unqualified','unqualified','unknown'):1})
+        peak=clocks['largestNonnegativeV1']
+        self.assertEqual((peak['differenceMs'],peak['example']['line']),(upper-lower,2))
+        for item in [peak,*clocks['groups']]:
+            e=item['example']
+            self.assertEqual(verify_line(second,e['archiveSha256'],name,0,e['line'],e['byteOffset'],
+                                         e['byteLength'],e['rawLineSha256'])['state'],'verified-line-bytes')
+
     def test_win5_fan_wake_receipts_preserve_four_volumes_with_high_frequency_off(self):
         member = 'fan-lifecycle.log'
         row = dict(event='lifecycle.resume-curve-restored', caller='fanHost-lifecycle',
@@ -6677,6 +12074,30 @@ class FieldInputTests(unittest.TestCase):
                 self.assertEqual(verify_line(field, e['archiveSha256'], name, e['archiveEntryOccurrence'], e['line'],
                                              e['byteOffset'], e['byteLength'], e['rawLineSha256'])['state'],
                                  'verified-line-bytes')
+
+        self.assertEqual(output['retainedLaneEvidenceV1']['fanMirrorV1'],dict(state='partial'))
+        active='yeman-fan-host-runtime.log'
+        payload=raw+row(start,eventName='bad event')
+        for reverse in (False,True):
+            left,right=(payload,payload+row(start)) if reverse else (payload+row(start),payload)
+            path=self.make_zip('fan-mirror-window-'+str(reverse),[(EXPORT_MANIFEST_NAME,self.manifest()),
+                (ledger,left),(active,b''),(runtime,right)])
+            bounds=parse_cost_capture_window('2026-12-06T01:50:00+08:00',end)
+            result=check_win5_single(self.package,self.receipt,path,'off',include_retained_lanes=True,
+                                     fan_receipt_window=bounds)['retainedLaneEvidenceV1']['fanMirrorV1']
+            self.assertEqual(result['matchedRows'],6)
+            view=result['receiptWindowV1']
+            self.assertEqual((view['startUtcEpochMs'],view['endUtcEpochMsExclusive']),bounds)
+            groups={g['timeState']:g for g in view['groups']}
+            self.assertEqual({k:g['matchedRows'] for k,g in groups.items()},
+                {'before-window':1,'in-window':1,'at-or-after-window':1,'receipt-time-unqualified':2,'invalid-event':1})
+            self.assertEqual(sum(g['matchedBytes'] for g in groups.values()),result['matchedBytes'])
+            self.assertEqual(groups['in-window']['matchedBytes'],len(row(start)))
+            for role,ref in groups['in-window']['example'].items():
+                self.assertEqual(ref['member'],ledger if role=='ledger' else runtime)
+                self.assertEqual(ref['line'],2)
+                self.assertEqual(verify_line(path,ref['archiveSha256'],ref['member'],0,ref['line'],
+                    ref['byteOffset'],ref['byteLength'],ref['rawLineSha256'])['state'],'verified-line-bytes')
 
     def test_fan_heartbeat_window_separates_periodic_returns_and_errors(self):
         start, end = '2026-12-05T17:50:00Z', '2026-12-05T17:51:00Z'
@@ -8649,6 +14070,7 @@ class FieldInputTests(unittest.TestCase):
                                     ('input-host-fatal.log', b'{"kind":"fatal","reason":"read-failed","pid":37,"t":1,"uptimeMs":1}\n'),
                                     ('native-lifecycle.log', row('domain-log-gate'))])
         on = self.make_zip('on', [(EXPORT_MANIFEST_NAME, self.manifest('2', detail=ON_FIELDS)),
+                                  ('fan-host-fault.log', b'{"eventName":"oem.power-boundary-sample","details":{"state":"scope-ended"}}\n'),
                                   ('input-host-cost.log', b'{"writerPid":99,"windowMs":1000,"frames":0}\nbad\n'),
                                   ('yeman-fan-host-runtime.log',
                                    b'{"eventName":"oem.power-boundary-sample","details":{"state":"entered"}}\n'),
@@ -8682,6 +14104,17 @@ class FieldInputTests(unittest.TestCase):
         self.assertEqual((fan_rotated['route'], fan_rotated['phase']), ('gated-sample', 'scope-ended'))
         self.assertEqual(lanes['on']['fanRuntimeRotationSelectionV1']['selectedNames'],
                          ['yeman-fan-host-runtime.326.log'])
+        self.assertEqual(lanes['off']['fanMirrorV1'],dict(state='partial'))
+        overlap=lanes['on']['fanMirrorV1']
+        self.assertEqual((overlap['ledgerRows'],overlap['runtimeRows'],overlap['matchedRows']),(1,2,1))
+        for role,name in [('ledger','fan-host-fault.log'),('runtime','yeman-fan-host-runtime.326.log')]:
+            ref=overlap['example'][role]
+            self.assertEqual((ref['member'],ref['archiveSha256']),(name,lanes['on']['zipSha256']))
+        from check_log_field_inputs import FIELD_LANE_MEMBERS,FIELD_RUNTIME_MEMBERS
+        for label in ('off','on'):
+            names=[m['member'] for m in lanes[label]['members']]
+            self.assertEqual(tuple(names[:13]),FIELD_LANE_MEMBERS+FIELD_RUNTIME_MEMBERS)
+            self.assertEqual(len(names),len(set(names)))
         low, = off_members['native-lifecycle.log']['selectedNativeReceipts']
         self.assertEqual((low['event'], low['reportedWriter'], low['example']['line']), ('domain-log-gate', 'export-writer', 1))
         samples = on_members['virtual-gamepad-samples.log.1']
@@ -8847,6 +14280,8 @@ class FieldInputTests(unittest.TestCase):
             (timeline('(no transition observed in this process)'), 'no-observation', None, True),
             (timeline(*(off, on) * 32), 'reported', 'agrees', True),
             (timeline(*(off, on) * 32, off), 'invalid-row-count', None, False),
+            (timeline('(gate observation unavailable)'), 'observation-gap', None, False),
+            (timeline(off, '(gate observation unavailable)', on), 'observation-gap', None, False),
         ]
         for index, (raw, state, comparison, admitted) in enumerate(cases):
             with self.subTest(index=index, state=state):
@@ -8891,6 +14326,41 @@ class FieldInputTests(unittest.TestCase):
         self.assertEqual(markers, {marker: False})
         self.assertEqual((path.stat().st_size, path.stat().st_mtime_ns), (original.st_size, original.st_mtime_ns))
 
+    def test_input_host_cost_getters_are_package_bound(self):
+        dll='PowerControl/feature-assets/virtual-gamepad/YeManInputHost.dll'
+        exe=b'get_costRejectV1\0'
+        data=b'get_msiCostWindowDeferred\0get_runtimeDeltaKnown\0get_costRejectV1Other\0'
+        def probe(tag,files,bad=False):
+            path=self.make_zip('cost-asset-'+tag,[('YeManCC/YeManCC.exe',exe),*files])
+            receipt=dict(zipSha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                         nativeSha256='0'*64 if bad else hashlib.sha256(exe).hexdigest())
+            observed={}
+            if bad:
+                with self.assertRaisesRegex(ValueError,'EXE does not match'):
+                    package_identity(path,receipt,input_host_cost=observed)
+            else:
+                package_identity(path,receipt,input_host_cost=observed)
+            return observed
+        self.assertEqual(probe('bad',[(dll,data)],True),{})
+        self.assertEqual(probe('missing',[(dll+'.bak',exe)])['state'],'missing')
+        self.assertEqual(probe('duplicate',[(dll,data),(dll.upper(),exe)])['state'],'ambiguous')
+        self.assertEqual(probe('case',[(dll.lower(),data)])['state'],'noncanonical')
+        self.assertFalse(probe('old',[(dll,data)])['getters']['costRejectV1'])
+        current=probe('new',[(dll,data+exe)])
+        self.assertEqual(current['sha256'],hashlib.sha256(data+exe).hexdigest())
+        self.assertTrue(current['getters']['costRejectV1'])
+        self.assertTrue(current['getters']['msiCostWindowDeferred'])
+        tail='{"event":"cost-tail-separated","bodySha256":"'.encode('utf-16le')
+        bits=b',"PadBitsV1":'
+        flags={'PadBitsV1':True,'cost-tail-separated':True}
+        compact='{"costTailV1":"'.encode('utf-16le')
+        self.assertEqual(probe('both',[(dll,bits+tail)])['costMarkersV1'],dict(flags,costTailV1=False))
+        flags['costTailV1']=True
+        self.assertEqual(probe('compact',[(dll,bits+tail+compact)])['costMarkersV1'],flags)
+        near=b',"PadBitsV10":'+tail[:-2]+b'xx'
+        self.assertEqual(probe('near',[(dll,near),(dll+'.bak',bits+tail)])['costMarkersV1'],
+                         dict.fromkeys(flags,False))
+
     def test_renderer_gate_probes_are_separate_and_package_bound(self):
         settings='YeManCC/assets/SettingsView-h1.js'
         main='YeManCC/assets/main-x_9.js'
@@ -8914,9 +14384,223 @@ class FieldInputTests(unittest.TestCase):
         self.assertFalse(assets['settings']['present']['settings-save-unconfirmed'])
         self.assertFalse(assets['diagnostics']['present']['rendererGateRecoveryV1'])
         self.assertFalse(assets['settings']['present']['diagnostic-log-manual-read'])
+        marker='diagnostic-log-retry-retired'
+        self.assertFalse(assets['settings']['present'][marker])
+        probe('retry-wrong-role',[(settings,data+b' diagnostic-log-retry-retired-other'),
+                                  (main,diag+b' diagnostic-log-retry-retired')])
+        self.assertFalse(assets['settings']['present'][marker])
+        data+=b' diagnostic-log-retry-retired'
+        probe('retry-refresh',[(settings,data),(main,diag)])
+        self.assertTrue(assets['settings']['present'][marker])
+        from route_log_field_returns import _gate_read_package
+        def pair(native):
+            reference=dict(rendererGateAssetsV1=assets,logEvidenceStringsV1=dict(present=dict(rendererGateReadV1=native)))
+            return _gate_read_package(reference,dict(state='not-reported'))['literals']
+        self.assertEqual(pair(False),'neither')
+        self.assertEqual(pair(True),'native-only')
+        def refresh(native,**observation):
+            reference=dict(rendererGateAssetsV1=assets,gateNativeStringsV1={'manualRefreshV1':native},
+                           logEvidenceStringsV1=dict(present=dict(rendererGateReadV1=True)))
+            return _gate_read_package(reference,observation)['manualRefreshV1']
+        probe('refresh-near',[(settings,data+b' XmanualRefreshV1 manualRefreshV10 manualRefreshV1-other'),
+                              (main,diag+b' manualRefreshV1')])
+        self.assertEqual(refresh(False,state='reported'),dict(literals='neither',archiveState='field-absent'))
+        self.assertEqual(refresh(True,state='not-reported')['literals'],'native-only')
+        marked=data+b' {manualRefreshV1:!0}'
+        probe('refresh-key',[(settings,marked),(main,diag)])
+        self.assertEqual(refresh(True,state='reported',manualRefreshV1=True),
+                         dict(literals='both',archiveState='reported'))
+        self.assertEqual(refresh(False,state='invalid'),dict(literals='settings-only',archiveState='invalid'))
+        self.assertEqual(refresh(None,state='unverified')['literals'],'unverified')
+        probe('refresh-ambiguous',[(settings,marked),(settings.replace('h1','h2'),marked)])
+        self.assertEqual(refresh(True,state='reported')['literals'],'unverified')
+        probe('refresh-old',[(settings,data),(main,diag)])
+        wait_keys=('manual-ready-pending','manual-ready-deadline','manual-ready-mismatch')
+        def manual(flags):
+            reference=dict(rendererGateAssetsV1=assets,gateNativeStringsV1=flags,
+                           logEvidenceStringsV1=dict(present=dict(rendererGateReadV1=True)))
+            return _gate_read_package(reference,dict(state='not-reported'))['manualReadyLiteralsV1']
+        yes=dict.fromkeys(wait_keys,True)
+        self.assertEqual(manual(yes),'native-only')
+        wait=b' '.join(k.encode() for k in wait_keys)
+        probe('wrong-wait',[(settings,data+b' manual-ready-pending-other'),(main,diag+b' '+wait)])
+        self.assertEqual(manual(yes),'native-only')
+        probe('some-wait',[(settings,data+b' manual-ready-deadline'),(main,diag)])
+        self.assertEqual(manual(yes),'partial')
+        probe('both-wait',[(settings,data+b' '+wait),(main,diag)])
+        self.assertEqual(manual(yes),'both')
+        self.assertEqual(manual(dict.fromkeys(wait_keys,False)),'settings-only')
+        self.assertEqual(manual({}),'unverified')
+        def retired(native):
+            reference=dict(rendererGateAssetsV1=assets,gateNativeStringsV1={'manual-ready-retired':native},
+                           logEvidenceStringsV1=dict(present=dict(rendererGateReadV1=True)))
+            return _gate_read_package(reference,dict(state='not-reported'))['manualReadyRetiredLiteralsV1']
+        self.assertEqual(retired(True),'native-only')
+        probe('wait-retired-wrong',[(settings,data+b' manual-ready-retired-other'),(main,diag+b' manual-ready-retired')])
+        self.assertEqual(retired(True),'native-only')
+        probe('wait-retired',[(settings,data+b' manual-ready-retired'),(main,diag)])
+        self.assertEqual(retired(True),'both')
+        self.assertEqual(retired(False),'settings-only')
+        self.assertEqual(retired(None),'unverified')
+        self.assertEqual(manual(yes),'native-only')
+        stale_keys=('retired-timeout','retired-error')
+        def stale(flags):
+            reference=dict(rendererGateAssetsV1=assets,gateNativeStringsV1=flags,
+                           logEvidenceStringsV1=dict(present=dict(rendererGateReadV1=True)))
+            return _gate_read_package(reference,dict(state='not-reported'))['retiredFailureLiteralsV1']
+        probe('stale-partial',[(settings,data+b' retired-timeout retired-error-other'),(main,diag+b' retired-error')])
+        self.assertEqual(stale(dict.fromkeys(stale_keys,True)),{'retired-timeout':'both','retired-error':'native-only'})
+        self.assertEqual(stale(dict.fromkeys(stale_keys,False)),{'retired-timeout':'settings-only','retired-error':'neither'})
+        probe('stale-two',[(settings,data+b' retired-timeout retired-error'),(main,diag)])
+        self.assertEqual(stale(dict.fromkeys(stale_keys,True)),dict.fromkeys(stale_keys,'both'))
+        self.assertEqual(stale({}),dict.fromkeys(stale_keys,'unverified'))
+        blocked='blocked-rejected-proof'
+        def proof(native):
+            reference=dict(rendererGateAssetsV1=assets,gateNativeStringsV1={blocked:native},
+                           logEvidenceStringsV1=dict(present=dict(rendererGateReadV1=True)))
+            return _gate_read_package(reference,dict(state='not-reported'))['blockedProofLiteralsV1']
+        self.assertEqual(proof(False),'neither')
+        self.assertEqual(proof(True),'native-only')
+        probe('wrong-proof',[(settings,data+b' "blocked-rejected-proof-other"'),(main,diag+b' "blocked-rejected-proof"')])
+        self.assertEqual(proof(True),'native-only')
+        probe('proof',[(settings,data+b' "blocked-rejected-proof"'),(main,diag)])
+        self.assertEqual(proof(False),'settings-only')
+        self.assertEqual(proof(True),'both')
+        self.assertEqual(proof(None),'unverified')
+        self.assertEqual(manual(yes),'native-only')
+        probe('duplicate-proof',[(settings,data+b' "blocked-rejected-proof"'),(settings.replace('h1','h2'),data),(main,diag)])
+        self.assertEqual(proof(True),'unverified')
+        def split(native):
+            reference=dict(rendererGateAssetsV1=assets,gateNativeStringsV1={'pair-incomplete':native},
+                           logEvidenceStringsV1=dict(present=dict(rendererGateReadV1=True)))
+            return _gate_read_package(reference,dict(state='not-reported'))['pairIncompleteLiteralsV1']
+        self.assertEqual(split(True),'unverified')
+        probe('split-wrong-role',[(settings,data+b' pair-incomplete-other'),(main,diag+b' pair-incomplete')])
+        self.assertEqual(split(True),'native-only')
+        self.assertEqual(split(False),'neither')
+        data+=b' pair-incomplete manualRefreshV1'
+        data+=b' '+wait+b' "blocked-rejected-proof" "manual-ready-retired" retired-timeout retired-error'
+        probe('wait-restored',[(settings,data),(main,diag)])
+        self.assertEqual(split(True),'both')
+        self.assertEqual(split(False),'settings-only')
+        self.assertEqual(split(1),'unverified')
+        self.assertEqual(proof(True),'both')
         data+=b' diagnostic-log-manual-read settings-save-unconfirmed runtimeApplied rendererFanGateV1 invalid-reply post-failed invoke-error revision-not-newer rejected-again'
+        data+=b' rendererGateReadV1 lastRead needsPair logs.domainGetEnabled'
         diag+=b' rendererGateRecoveryV1 invocation readback rendererGatePowerV1'
+        from route_log_field_returns import _gate_write_package, _GATE_IPC, _GATE_EXPORT, _GATE_DETAIL
+        def write(native=True,**gates):
+            return _gate_write_package(dict(rendererGateAssetsV1=assets,
+                gateNativeStringsV1=dict.fromkeys(_GATE_IPC+_GATE_EXPORT+_GATE_DETAIL,native)),gates)
+        self.assertEqual(write(False)['refusalPairLiterals'],'none')
+        self.assertEqual(write()['refusalPairLiterals'],'partial')
+        self.assertEqual(write(False)['admissionPairLiterals'],'none')
+        admission='rendererGateAdmissionV1'
+        retirement='rendererGateRetirementV1'
+        data+=b' gateRefusalV1 hostFlagIssueV1'
+        diag+=b' rendererGateRefusalV1'
+        probe('no-retry',[(settings,data),(main,diag)])
+        self.assertEqual(write()['refusalPairLiterals'],'partial')
+        diag+=b' retryInvocation'
+        runtime='rendererGateRuntimeOnlyV1'
+        read='rendererFanGateReadV1'
+        writes='rendererFanWritesV1'
+        display='rendererGateDisplayV1'
+        link='rendererGateDisplayWriteV1'
+        recheck='rendererGateRecheckV1'
+        def pairs(native=True):
+            return {k:v['literals'] for k,v in write(native)['rendererExportLiterals'].items()}
+        probe('wrong-role',[(settings,data+b' rendererGateRuntimeOnlyV1 rendererGateAdmissionV1'),
+                            (main,diag+b' rendererFanGateReadV1 rendererFanWritesV1 gateAdmissionV1 rendererGateDisplayV1 rendererGateDisplayWriteV1')])
+        self.assertEqual(pairs(),dict.fromkeys((runtime,read,writes,admission,retirement,display,link,recheck),'native-only'))
+        self.assertEqual(pairs(False),dict.fromkeys((runtime,read,writes,admission,retirement,display,link,recheck),'neither'))
+        self.assertEqual(write()['refusalPairLiterals'],'all')
+        self.assertEqual(write()['admissionPairLiterals'],'partial')
+        self.assertEqual(write()['ipcLiterals']['gateAdmissionV1'],'partial')
+        data+=b' rendererFanGateReadV1 rendererFanWritesV1 gateAdmissionV1 gateRetirementV1 rendererGateDisplayV1 rendererGateDisplayWriteV1'
+        diag+=b' rendererGateAdmissionV1 rendererGateRetirementV1'
+        diag+=b' rendererGateRuntimeOnlyV1'
+        probe('recheck-wrong-role',[(settings,data+b' XrendererGateRecheckV1 read-opposes-reply-other'),
+                                    (main,diag+b' rendererGateRecheckV1 read-opposes-reply')])
+        self.assertEqual(pairs()[recheck],'native-only')
+        self.assertEqual(write(False)['recheckLiteralsV1'],'none')
+        data+=b' rendererGateRecheckV1'
+        probe('recheck-key',[(settings,data),(main,diag)])
+        self.assertEqual(pairs()[recheck],'both')
+        self.assertEqual(write()['recheckLiteralsV1'],'partial')
+        data+=b' "read-opposes-reply"'
+        probe('recheck-ambiguous',[(settings,data),(settings.replace('h1','h2'),data),(main,diag)])
+        self.assertEqual(write()['recheckLiteralsV1'],'unverified')
+        data+=b' initialInvocation confirmation-deadline confirmation-mismatch'
+        probe('ordinal-wrong-role',[(settings,data),(main,diag+b' appliedOrdinalV1 rendererGateAppliedOrdinalV1')])
+        self.assertEqual(write()['ipcLiterals']['appliedOrdinalV1'],'partial')
+        self.assertEqual(write()['ordinalExportLiteralsV1'],'partial')
+        data+=b' appliedOrdinalV1 rendererGateAppliedOrdinalV1'
+        probe('ordinal',[(settings,data),(main,diag)])
+        self.assertEqual(write()['ordinalExportLiteralsV1'],'all')
+        self.assertEqual(write()['recheckLiteralsV1'],'all')
+        self.assertEqual(write(False)['recheckLiteralsV1'],'partial')
+        def readback(**row):
+            return write(rendererGateRecheckV1=row)['recheckReadbackV1']
+        shape=(b' ba={direction:t?"enable":"disable",reason:ge?"read-opposes-reply":"split",'
+               b'reply:I.ok!==!0?"runtime-only":I.virtual===t?"confirmed":"opposite",readback:"skipped"};'
+               b' x={rendererGateRecheckV1:{...ba}}')
+        for tag,fragment in [('other-id',shape.replace(b'...ba',b'...ba2')),
+                             ('other-key',shape.replace(b'rendererGate',b'XrendererGate')),
+                             ('other-object',shape.replace(b',readback',b'};x={readback')),
+                             ('old',b' readback:"skipped"')]:
+            probe('direct-'+tag,[(settings,data+fragment),(main,diag+shape)])
+            self.assertIs(readback(state='reported')['settingsShape'],False)
+        probe('direct-ambiguous',[(settings,data+shape),(settings.replace('h1','h2'),data+shape)])
+        self.assertIsNone(readback(state='reported')['settingsShape'])
+        probe('direct',[(settings,data+shape),(main,diag)])
+        self.assertEqual(readback(state='reported'),dict(settingsShape=True,archiveState='field-absent'))
+        self.assertEqual(readback(state='reported',readback='timeout'),
+                         dict(settingsShape=True,archiveState='reported'))
+        self.assertEqual(readback(state='invalid',readback='on')['archiveState'],'invalid')
+        for state in ('reported','invalid','inconsistent','unverified'):
+            self.assertEqual(write(rendererGateRecheckV1=dict(state=state))['exportObservations'][recheck],state)
+        self.assertEqual(write(False)['ordinalExportLiteralsV1'],'partial')
+        probe('display-only',[(settings,data),(main,diag+b' initialInvocationOther')])
+        self.assertEqual(write()['attemptLiteralsV1'],dict(display='all',recovery='partial',ready='all'))
+        probe('recovery-only',[(settings,data.replace(b'initialInvocation',b'XinitialInvocation').replace(
+            b'confirmation-mismatch',b'confirmation-mismatch-other')),(main,diag+b' initialInvocation')])
+        self.assertEqual(write()['attemptLiteralsV1'],dict(display='partial',recovery='all',ready='partial'))
+        diag+=b' initialInvocation'
+        probe('duplicate-main',[(settings,data),(main,diag),(main.upper(),diag)])
+        self.assertEqual(pairs(),{admission:'unverified',retirement:'unverified',runtime:'unverified',read:'both',writes:'both',display:'both',link:'both',recheck:'both'})
+        self.assertEqual(write()['attemptLiteralsV1'],dict(display='all',recovery='unverified',ready='all'))
+        self.assertEqual(write()['admissionPairLiterals'],'unverified')
         probe('good',[(settings,data),(main,diag)])
+        self.assertEqual(write()['admissionPairLiterals'],'all')
+        self.assertEqual(write()['attemptLiteralsV1'],dict(display='all',recovery='all',ready='all'))
+        self.assertEqual(write(1)['attemptLiteralsV1'],dict(display='unverified',recovery='unverified',ready='unverified'))
+        for value,result in ((False,'partial'),(1,'unverified')):
+            self.assertEqual(write(value)['admissionPairLiterals'],result)
+        native=dict.fromkeys(_GATE_IPC+_GATE_EXPORT,True)
+        del native['domainGateAdmissionV1']
+        ref=dict(rendererGateAssetsV1=assets,gateNativeStringsV1=native)
+        self.assertEqual(_gate_write_package(ref,{})['admissionPairLiterals'],'all')
+        del native['gateAdmissionV1']
+        self.assertEqual(_gate_write_package(ref,{})['admissionPairLiterals'],'unverified')
+        observed=write(domainGateAdmissionV1=dict(state='reported'),
+                       rendererGateAdmissionV1=dict(state='invalid'))['exportObservations']
+        self.assertEqual((observed['domainGateAdmissionV1'],observed[admission]),('reported','invalid'))
+        self.assertEqual(write()['refusalPairLiterals'],'all')
+        self.assertEqual(write(False)['refusalPairLiterals'],'partial')
+        self.assertEqual(write()['ipcLiterals'],dict.fromkeys(_GATE_IPC,'all'))
+        self.assertEqual(write()['exportObservations'],dict.fromkeys(_GATE_EXPORT,'unverified'))
+        self.assertEqual(write(domainGateSaveV1=dict(state='not-reported'),
+            fanHostFlagSyncV1=dict(state='reported'))['exportObservations'],
+            dict(dict.fromkeys(_GATE_EXPORT,'not-reported'),fanHostFlagSyncV1='reported'))
+        self.assertEqual(pairs(),dict.fromkeys((runtime,read,writes,admission,retirement,display,link,recheck),'both'))
+        self.assertEqual(pairs(False),{admission:'diagnostics-only',retirement:'diagnostics-only',runtime:'diagnostics-only',read:'settings-only',writes:'settings-only',display:'settings-only',link:'settings-only',recheck:'settings-only'})
+        self.assertEqual(pairs(1),dict.fromkeys((runtime,read,writes,admission,retirement,display,link,recheck),'unverified'))
+        states=write(domainGateSaveV1=dict(state='reported'),rendererGateRuntimeOnlyV1=dict(state='invalid'),
+                     rendererFanWritesV1=dict(state='reported'))['exportObservations']
+        self.assertEqual([states[k] for k in (runtime,read,writes)],['invalid','not-reported','reported'])
+        self.assertEqual(pair(False),'settings-only')
+        self.assertEqual(pair(True),'both')
         self.assertTrue(all(assets['settings']['present'].values()))
         self.assertTrue(all(assets['diagnostics']['present'].values()))
         self.assertEqual(assets['settings']['sha256'],hashlib.sha256(data).hexdigest())
@@ -8927,9 +14611,14 @@ class FieldInputTests(unittest.TestCase):
         self.assertEqual(assets['settings'],dict(state='noncanonical'))
         probe('missing',[('sub/'+settings,data),(main,b'other')])
         self.assertEqual(assets['settings'],dict(state='missing'))
+        self.assertEqual(write()['admissionPairLiterals'],'unverified')
         self.assertFalse(any(assets['diagnostics']['present'].values()))
         probe('conflict',[(settings,data),(settings.upper(),data),(main,b'')])
         self.assertEqual(assets['settings'],dict(state='ambiguous'))
+        self.assertEqual(pairs(),dict.fromkeys((runtime,read,writes,admission,retirement,display,link,recheck),'unverified'))
+        self.assertEqual(pair(True),'unverified')
+        self.assertEqual(write()['refusalPairLiterals'],'unverified')
+        self.assertEqual(write()['ipcLiterals'],dict.fromkeys(_GATE_IPC,'unverified'))
         self.assertEqual(assets['diagnostics'],dict(state='size-unqualified'))
         probe('case',[(settings.upper(),data)])
         self.assertEqual(assets['settings'],dict(state='noncanonical'))

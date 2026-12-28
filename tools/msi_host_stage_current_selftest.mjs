@@ -57,7 +57,7 @@ const methods = Object.fromEntries(names.map(name => [name, extract(name)]));
 // one opaque boundary in this test. Both variants use precisely the same seam.
 // The real MSI bounded producer, reset and stage publisher remain compiled.
 const payloadBegin = methods.MaybeEmitCostWindow.indexOf('var count = _costSubmitUsCount;');
-const payloadEndText = 'line + Environment.NewLine, System.Text.Encoding.UTF8);';
+const payloadEndText = 'HostCostLog.Append(CostStateDir, line);';
 const payloadEnd = methods.MaybeEmitCostWindow.indexOf(payloadEndText, payloadBegin) + payloadEndText.length;
 assert.ok(payloadBegin > 0 && payloadEnd > payloadBegin, 'legacy cost payload seam');
 const payload = methods.MaybeEmitCostWindow.slice(payloadBegin, payloadEnd);
@@ -109,6 +109,14 @@ const profiles = ['Release', 'Debug'].map(mode => buildAndRun(mode, hooked, mode
 const mutations = [
   ['missing-backend-finally', once(hooked, '_msiHostStageEvidence?.EndBackend();', '', 'mutation backend end'), plain, 'stage order/finally contract'],
   ['missing-cost-finally', once(hooked, '_msiHostStageEvidence?.EndCost();', '', 'mutation cost end'), plain, 'stage order/finally contract'],
+  ['wrong-producer-pad-gate', once(hooked, 'PadCaptureGate = _costFlagEnabled,',
+    'PadCaptureGate = !_costFlagEnabled,', 'mutation hooked pad gate'),
+    once(plain, 'PadCaptureGate = _costFlagEnabled,', 'PadCaptureGate = !_costFlagEnabled,',
+      'mutation plain pad gate'), 'pad gate snapshot contract'],
+  ['forced-on-pad-gate', once(hooked, 'PadCaptureGate = _costFlagEnabled,',
+    'PadCaptureGate = true,', 'mutation hooked forced-on gate'),
+    once(plain, 'PadCaptureGate = _costFlagEnabled,', 'PadCaptureGate = true,',
+      'mutation plain forced-on gate'), 'pad gate snapshot contract'],
   // Apply the admission defect to both comparison variants. Rejection must come
   // from the independent expected contract, rather than only their equality.
   ['bypassed-profile-identity', once(hooked, 'return profileName.Length != 0 && profileIdentity == profileName;',

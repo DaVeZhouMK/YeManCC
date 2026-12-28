@@ -15,7 +15,7 @@ export const supportingFunctions=[
   'legionMotionHardwareAdmitted','legionMotionCollectionAdmitted','legionMotionIdentityAdmitted',
   'legionMotionStableIdentity','legionMotionSelectedIdentityChanging',
   'legionMotionSourceForSelectedLocked','legionMotionPublish','legionMotionSnapshot',
-  'legionMotionSubmissionCurrent','inputCaptureControllerCalibration','inputCaptureControllerCalibrationStamp',
+  'neptuneSubmissionRefusal','legionMotionSubmissionCurrent','inputCaptureControllerCalibration','inputCaptureControllerCalibrationStamp',
   'inputCaptureLegionMotionSessionRevoke','inputCaptureLegionMotion',
 ];
 export function endBody(text,start){

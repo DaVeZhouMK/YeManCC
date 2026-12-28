@@ -1,15 +1,17 @@
 // Actual Valve menu class + pinned Decky Navigation/patcher + production default-tab helper.
 // Memory-only windows. This test cannot create/open a real Steam window or operate hardware.
 import assert from 'node:assert/strict';import fs from 'node:fs';import path from 'node:path';import vm from 'node:vm';import {execFileSync} from 'node:child_process';import {createRequire} from 'node:module';import crypto from 'node:crypto';
-import {root,validation} from './fixtures/decky_task_paths.mjs';
+import {root,validation,writeValidation,readDeckyInput} from './fixtures/decky_task_paths.mjs';
 const require=createRequire(path.join(root,'package.json')),{transformSync}=require('esbuild');
 const archive='G:/YeManCC-Work/Archives/Steam-QAM-YMCC-Wishlist-20261009';
 // --steam-sp <steamui/sp.js> replays the installed class without running the Steam bundle.
 const hash=text=>crypto.createHash('sha256').update(text).digest('hex');
 let installedClassHash,installedButton,buttonDelay=300;
+const installed=process.argv[2]==='--steam-sp';
+const menuFile=installed?process.argv[3]:(process.argv[2]||path.join(validation,'valve-menu-class.js'));
+const bundle=readDeckyInput(menuFile,32*1024**2).toString('utf8');
 function readMenuSource(){
- if(process.argv[2]!=='--steam-sp')return fs.readFileSync(process.argv[2]||path.join(validation,'valve-menu-class.js'),'utf8');
- const bundle=fs.readFileSync(process.argv[3],'utf8');
+ if(!installed)return bundle;
  // The December client moved the same actions into an anonymous chunk class.
  // Pin both complete bodies before evaluating them with inert local imports.
  const modern='PF=class{m_cSuppressRequests=0;m_eOpenSideMenu=0;';
@@ -39,8 +41,15 @@ function readMenuSource(){
  return 'const h=((e,s,c,o,u,i,m)=>{'+body+';return w})(a,m,p,c,g,d,n)';
 }
 const source=readMenuSource();
-const tar=entry=>execFileSync('tar',['-xOf',archive+'/downloads/decky--ui--4.12.1.tgz',entry],{encoding:'utf8'});
-const patcherSource=tar('package/src/utils/patcher.ts'),navigationSource=tar('package/src/modules/Router.ts');
+const input=readDeckyInput(archive+'/downloads/decky--ui--4.12.1.tgz',1024**2);
+assert.equal(hash(input),'1ba1c43d93cdf83add882afe0dd62c7b017468197e006564ab65c0bf3e3778de');
+function tar(entry,expected){
+ const bytes=execFileSync('tar',['-xOf','-',entry],{input,windowsHide:true,maxBuffer:8192,timeout:10000});
+ assert.equal(hash(bytes),expected);
+ return bytes.toString('utf8');
+}
+const patcherSource=tar('package/src/utils/patcher.ts','517be9bbbb517598c665444a7027eeae0f6badf70fac8b1b1514ab3fcfb0c7a1');
+const navigationSource=tar('package/src/modules/Router.ts','f6fb861b1a6991ac08f0eb1ce63d4ee86f799179244052d2ebb8444c4589dc55');
 const evaluate=(text,globals={})=>{const module={exports:{}};vm.runInNewContext(transformSync(text,{loader:'ts',format:'cjs'}).code,{module,exports:module.exports,console:{debug(){},warn(){},error(){},info(){}},...globals});return module.exports;};
 const patcher=evaluate(patcherSource),helper=evaluate(fs.readFileSync(path.join(root,'decky-plugin/src/qamDefaultTab.ts'),'utf8'));
 const id=100019,cases=[];const check=(name,fn)=>{fn();cases.push(name);};
@@ -567,7 +576,6 @@ for(const kind of ['ready','timeout','pagehide','stamp','menu','store','revoked'
 // Replay only hash-pinned Steam settings and reorder functions. Original
 // native row and onClick must reach the popup owner; hardware is not used.
 if(installedClassHash==='17146781d229da1a7344f57848198114f2b1f10160dc954a4f7be0b97a6be912'){
- const bundle=fs.readFileSync(process.argv[3],'utf8');
  const native=(name,size,sha)=>{
   const marker='function '+name+'(',i=bundle.indexOf(marker);
   assert(i>=0&&i===bundle.lastIndexOf(marker));
@@ -643,4 +651,4 @@ if(installedClassHash==='17146781d229da1a7344f57848198114f2b1f10160dc954a4f7be0b
  }
  p.dispose();assert.equal(project(),undefined);patch.unpatch();
 }
-const result={status:'passed',checks:cases.length,cases,buttonSha256:installedButton&&hash(installedButton),actualValveMenuClassSha256:installedClassHash??hash(source),fixtureSha256:hash(source),exactDeckyNavigation:true,exactDeckyPatcher:true,actualSteamOperated:false,simulatedHandoffTimers:handoffTimers};fs.writeFileSync(path.join(validation,'QAM-DEFAULT-REGRESSION.json'),JSON.stringify(result,null,2)+'\n');console.log(JSON.stringify(result));
+const result={status:'passed',checks:cases.length,cases,buttonSha256:installedButton&&hash(installedButton),actualValveMenuClassSha256:installedClassHash??hash(source),fixtureSha256:hash(source),exactDeckyNavigation:true,exactDeckyPatcher:true,actualSteamOperated:false,simulatedHandoffTimers:handoffTimers};writeValidation(path.join(validation,'QAM-DEFAULT-REGRESSION.json'),JSON.stringify(result,null,2)+'\n');console.log(JSON.stringify(result));

@@ -69,7 +69,7 @@ static auto msiDinputFeedbackSourceSnapshot(){return msiSource;}
 #endif
 static std::atomic<unsigned long long> g_msiFeedbackModeGeneration{1},g_msiFeedbackSourceGeneration{0},g_msiFeedbackSamplePower{1},g_msiFeedbackSampleMode{1},g_msiFeedbackSampleTopology{1};
 static std::atomic<bool> g_msiDinputSourceValid{false};
-enum class YmccFamily { Unknown, OneXPlayer, Aokzoe, AsusRogAlly, AsusRogAllyX, MsiClaw, Ayanero, Gpd, LenovoLegionGo };
+enum class YmccFamily { Unknown, OneXPlayer, Aokzoe, AsusRogAlly, AsusRogAllyX, MsiClaw, Ayanero, Gpd, LenovoLegionGo, ValveSteamDeck };
 static struct {std::string deviceClass="ROG";YmccFamily family=YmccFamily::Unknown;} g_machineIdentity;
 static bool hardwareWriteAllowed(){return writeAllowed;}
 static bool returnTapMsi=false;
@@ -83,6 +83,24 @@ static bool msiClawKnownBoardAuthority(){
 static int msiMotor=0,msiZeros=0,msiWrites=0;
 #if FIXED_POLICY && defined(YMCC_CURRENT_GAME_FEEDBACK_CONTEXT)
 #include "xinput_identity_feedback_game_memory.inc"
+// This XInput/MSI harness has no live Deck endpoint, key ticket or game power scope.
+// Reject those optional paths instead of fabricating hardware access or authorization.
+constexpr DWORD ERROR_CANCELLED=1223,ERROR_INVALID_HANDLE=6;
+namespace ymcc::inputHost::sharedPower {class Scope {public: bool current() const{return false;}};}
+namespace ymcc::sleeppower {struct SharedPowerV1 {unsigned long long generation=0;};}
+struct PowerPolicyWriteScope {bool publicationCurrent()const{return false;}};
+struct KeyFeedbackConfirm {ymcc::sleeppower::SharedPowerV1 power; unsigned long long epoch=0;};
+static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1&){return false;}
+static bool keyFeedbackConfirmCurrent(const KeyFeedbackConfirm&){return false;}
+static std::atomic<unsigned long long> g_keyFeedbackReturnGeneration{0};
+static std::atomic<bool> g_externalPriorityVirtualSuspended{false};
+namespace ymcc::neptune_source {
+struct MotorEndpoint {bool send(BYTE,BYTE){return false;}};
+static bool chassis(){return false;}
+static bool current(const ymcc::touchhaptic::SourceToken&){return false;}
+static ymcc::touchhaptic::SourceToken feedbackToken(){return {};}
+static std::shared_ptr<MotorEndpoint> openMotor(const ymcc::touchhaptic::SourceToken&,DWORD*){return {};}
+}
 @@GAME_COMMAND@@
 #endif
 #if FIXED_POLICY && defined(YMCC_UNIFIED_PHYSICAL_FEEDBACK)
@@ -104,11 +122,25 @@ static std::condition_variable g_gamepadSerialCv;
 @@GAME_DISPATCH@@
 #endif
 static bool g_gamepadSerialStopping=false;
-struct FeedbackStopDeadline {unsigned long long generation=0,due=0;};
+struct FeedbackStopDeadline {unsigned long long generation=0,due=0,keyEpoch=0;};
 static std::optional<FeedbackStopDeadline> g_gamepadSerialFeedbackStop;
 static bool gamepadSerialStartLocked(){return true;}
-static bool gamepadSerialScheduleFeedbackStop(unsigned long long,int);
+static std::atomic<unsigned long long> g_keyFeedbackConfirmEpoch{1};
+@@SCHEDULE@@
+#if FIXED_POLICY && defined(YMCC_CURRENT_GAME_FEEDBACK_CONTEXT)
+struct KeyFeedbackStartThrottle {ymcc::sleeppower::SharedPowerV1 power;ULONGLONG tick;bool suppresses(const ymcc::sleeppower::SharedPowerV1&,ULONGLONG)const{std::terminate();}};
+static void keyFeedbackPublishAttemptedReturn(unsigned long long,unsigned long long){std::terminate();}
+#endif
+#if FIXED_POLICY && defined(YMCC_CURRENT_GAME_FEEDBACK_CONTEXT)
+static ymcc::input::identityRefresh::Update desktopMouseObserveXboxIdentity(DWORD,const ymcc::input::identityRefresh::Probe&,ULONGLONG,std::uint64_t) noexcept;
+#endif
 @@POLICY_HELPER@@
+#if FIXED_POLICY && defined(YMCC_CURRENT_GAME_FEEDBACK_CONTEXT)
+static ymcc::input::identityRefresh::Update desktopMouseObserveXboxIdentity(DWORD slot,const ymcc::input::identityRefresh::Probe& probe,ULONGLONG,std::uint64_t session) noexcept {
+ if(session)std::terminate(); // no desktop mouse session in this fixture
+ return g_xinputFeedbackIdentity[slot].observe(probe);
+}
+#endif
 @@MSI_RETRY@@
 @@TARGET@@
 static PhysicalFeedbackTarget g_feedbackPulseTarget;
@@ -142,14 +174,18 @@ static auto g_feedbackSetState=fakeSetState;
 @@READY@@
 @@START@@
 @@RECEIPT@@
-@@SCHEDULE@@
+
 static unsigned exitWaits=0;
 static std::function<void()> duringExitWait;
 static void Sleep(DWORD duration){++exitWaits;fakeTick.fetch_add(duration);if(duringExitWait){auto callback=std::move(duringExitWait);duringExitWait={};callback();}}
 @@EXIT_CLEANUP@@
 static void sample(bool dirtyDiscovery=false,bool boundaryFullScan=false){
  std::lock_guard<std::mutex> lock(g_gamepadReadMx);
- const auto probeNow=GetTickCount64();const DWORD i=0;
+ const auto diagnosticReadIdentity=g_xinputSlotIdentityEpoch.load(std::memory_order_acquire);
+ DWORD desktopUnboundXboxSamples=0;
+ const auto desktopMouseXboxSampleBinding=[](DWORD,unsigned,std::uint64_t)->std::uint64_t{std::terminate();};
+ const auto desktopMouseRetireExcludedXbox=[](DWORD,ULONGLONG,std::uint64_t session){if(session)std::terminate();};
+ const std::uint64_t desktopSession=0;const auto probeNow=GetTickCount64();const DWORD i=0;
  // Production classification now validates the context captured at read start.
  const auto diagnosticReadPower=currentPowerGeneration();
  const auto diagnosticReadTopology=g_xinputTopologyEpoch.load(std::memory_order_acquire);
@@ -711,7 +747,7 @@ int main(){
    slotOccupants[1]=newPath;g_xinputConnectedMask|=2;g_xinputKnownSlotMask|=2;g_xinputAdmittedMask|=2;
    g_xinputPhysicalSourceMask|=2;g_xinputVirtualEndpointProbed|=2;
    const auto epoch=g_xinputSlotIdentityEpoch.load();
-   xinputFeedbackIdentityProbe(1,true,newPath,XInputSlotIdentity::Physical,true,false,false,epoch,currentPowerGeneration());
+   xinputFeedbackIdentityProbe(1,true,newPath,XInputSlotIdentity::Physical,true,false,false,epoch,currentPowerGeneration(),GetTickCount64(),0);
    g_xinputSlotIdentityResolvedEpoch[1]=epoch;g_xinputPrimarySlot=1;
    check("B has its independent physical proof",g_xinputFeedbackIdentity[1].capture(epoch,currentPowerGeneration()).valid&&slotOccupants[1]!=oldPath,true);
   }

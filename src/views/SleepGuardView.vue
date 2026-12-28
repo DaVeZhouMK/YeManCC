@@ -7,7 +7,7 @@ import SettingsSections from '@/components/SettingsSections.vue';
 import { ref, shallowRef, reactive, computed, inject, watch, nextTick, onMounted, onBeforeUnmount, onDeactivated, type Ref } from 'vue';
 import { captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import Toggle from '@/components/Toggle.vue';
-import SleepBattery from '@/components/SleepBattery.vue';
+import SleepStatus from '@/components/SleepStatus.vue';
 import Slider from '@/components/Slider.vue';
 import SegButton from '@/components/SegButton.vue';
 import Dropdown from '@/components/Dropdown.vue';
@@ -53,7 +53,7 @@ import {
   type PowerBtnIdx,
 } from '@/bridge/yeman';
 
-const sleepSections=[{id:'protection',title:'睡眠保护',description:'',icon:'sleep'},{id:'power',title:'按键与休眠',description:'',icon:'power'},{id:'timeouts',title:'空闲超时',description:'',icon:'monitor'}];
+const sleepSections=[{id:'status',title:'睡眠状态',description:'',icon:'sleep'},{id:'protection',title:'睡眠保护',description:'',icon:'shield'},{id:'power',title:'按键与休眠',description:'',icon:'power'},{id:'timeouts',title:'空闲超时',description:'',icon:'monitor'}];
 let staticWakeFeedbackEpoch = 0;
 const powerButtonOptions=[{value:0,label:'睡眠'},{value:1,label:'休眠'},{value:2,label:'不操作'},{value:3,label:'关闭屏幕'}];
 const timeoutRows=[{key:'screen',label:'关闭屏幕',icon:'monitor'},{key:'sleep',label:'进入睡眠',icon:'sleep'},{key:'hibernate',label:'进入休眠',icon:'power'}] as const;
@@ -62,7 +62,7 @@ const bluetoothOptions = [
   { label: '关闭并保持', value: 'off' },
   { label: '不干预', value: 'keep' },
 ];
-type SleepGuardOption = 'sleepBluetooth' | 'pauseGameOnSleep' | 'retryOnEntryFailure' | 'retryOnSleepTimeout' | 'retryOnNonUserWake' | 'deckS3Shelf';
+type SleepGuardOption = 'hibernateOnEntryRejection' | 'sleepBluetooth' | 'pauseGameOnSleep' | 'retryOnEntryFailure' | 'retryOnSleepTimeout' | 'retryOnNonUserWake' | 'deckS3Shelf';
 const cfg = reactive<Pick<SleepGuardStatus, SleepGuardOption>>({
   sleepBluetooth: 'temporary',
   pauseGameOnSleep: true,
@@ -71,7 +71,10 @@ const cfg = reactive<Pick<SleepGuardStatus, SleepGuardOption>>({
   retryOnNonUserWake: false,
   deckS3Shelf: false,
 });
+
 const deckS3Device = ref(false);
+const deckS3Saving = ref(false);
+let deckConfirmAt: number | undefined;
 const sleepGuardReady = ref(false);
 let sleepGuardConfigPowerKey: string | undefined;
 let sleepGuardConfigPublication: number | undefined;
@@ -1104,6 +1107,11 @@ async function refreshSleepGuardConfig(recoveringWrite = false, ownsRead = () =>
     cfg.sleepBluetooth = s.sleepBluetooth;
     cfg.pauseGameOnSleep = s.pauseGameOnSleep;
     cfg.retryOnEntryFailure = s.retryOnEntryFailure;
+    if (s.hibernateOnEntryRejection === undefined) delete cfg.hibernateOnEntryRejection;
+    else cfg.hibernateOnEntryRejection = s.hibernateOnEntryRejection;
+
+
+
     cfg.retryOnSleepTimeout = s.retryOnSleepTimeout;
     cfg.retryOnNonUserWake = s.retryOnNonUserWake;
     cfg.deckS3Shelf = s.deckS3Shelf === true;
@@ -1422,10 +1430,31 @@ function setSleepBluetooth(value: string | number, accepted: () => void) {
   if (value === 'temporary' || value === 'off' || value === 'keep')
     return setSleepGuardOption('sleepBluetooth', value, accepted);
 }
+// Only this switch: the Deck controller engine dispatches synthetic clicks.
+// A single observed burst had up to three confirms in 175 ms. Keep the
+// leading action immediate, never queue a trailing toggle or delay touch.
+function filterDeckS3Confirm(event: MouseEvent) {
+  if (event.isTrusted || event.detail !== 0) { deckConfirmAt = undefined; return; }
+  const now = event.timeStamp;
+  if (deckConfirmAt !== undefined && now >= deckConfirmAt && now - deckConfirmAt < 220) {
+    event.stopPropagation();
+    return;
+  }
+  deckConfirmAt = now;
+}
+async function setDeckS3Repair(value: boolean, accepted: () => void) {
+  if (deckS3Saving.value || busy.value) return;
+  deckS3Saving.value = true;
+  try { await setSleepGuardOption('deckS3Shelf', value, accepted); }
+  finally { deckS3Saving.value = false; }
+}
 async function setSleepGuardOption<K extends SleepGuardOption>(option: K, value: (typeof cfg)[K], accepted: () => void) {
   if (!staticWakeViewActive || busy.value || !sleepGuardReady.value || cfg[option] === value) return;
   if (value === true && option !== 'pauseGameOnSleep' &&
       !(option === 'deckS3Shelf' ? canEnableDeckShelf.value : canEnableS0Repairs.value)) return;
+  if (option === 'hibernateOnEntryRejection' && value === true &&
+      (!canUseHibernate.value || cfg.hibernateOnEntryRejection === undefined ||
+       (!cfg.retryOnEntryFailure && !cfg.retryOnSleepTimeout))) return;
   const epoch = staticWakeFeedbackEpoch;
   const submitted = getSharedPowerLifecycle();
   const key = staticWakeReadbackKey(submitted);
@@ -1461,7 +1490,8 @@ async function setSleepGuardOption<K extends SleepGuardOption>(option: K, value:
   busy.value = true;
   msg.value = '';
   try {
-    await sleepGuardSetConfig({ mode: 'custom', [option]: value }, { requireReadyPublication: true });
+    const patch = { [option]: value };
+    await sleepGuardSetConfig(option === 'hibernateOnEntryRejection' ? patch : { mode: 'custom', ...patch }, { requireReadyPublication: true });
     if (!staticWakeViewActive) return;
     if (!ownsReceipt()) { deferReadback(); return; }
     cfg[option] = value;
@@ -2438,20 +2468,20 @@ refresh();
 
 <template>
  <IntegratedPage title="睡眠优化">
-  <div class="sleep-console">
+  <div class="sleep-console sleep-dashboard">
    <Transition name="notice-fade"><div v-if="msg" class="sleep-notice" :class="{'is-ok':noticeConfirmed}" role="status">{{msg}}</div></Transition>
    <SettingsSections :sections="sleepSections" label="睡眠优化" @section-change="onSleepSectionChange">
+    <template #status="{active}"><SleepStatus :active="active"/></template>
     <template #protection>
-     <SleepBattery/>
      <div class="guard-option"><InlineIcon name="pause"/>
-      <Toggle description="暂停正在运行的游戏进程" :model-value="cfg.pauseGameOnSleep" label="睡眠暂停游戏" :disabled="busy||!sleepGuardReady" :commit="(value,accepted)=>setSleepGuardOption('pauseGameOnSleep', value,accepted)" />
+      <Toggle description="入睡时暂停游戏进程" :model-value="cfg.pauseGameOnSleep" label="睡眠暂停游戏" :disabled="busy||!sleepGuardReady" :commit="(value,accepted)=>setSleepGuardOption('pauseGameOnSleep', value,accepted)" />
      </div>
      <div class="guard-option sleep-bluetooth">
       <svg aria-hidden="true" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="var(--accent)" stroke-width="1.8" stroke-linejoin="round"><path d="M5 5l13 12-6 5V2l6 5L5 19"/></svg>
       <div class="bt-label">睡眠蓝牙管理
-       <div v-if="cfg.sleepBluetooth==='temporary'">断开蓝牙外设，唤醒后恢复原状态</div>
-       <div v-else-if="cfg.sleepBluetooth==='off'">断开蓝牙外设，唤醒后需手动开启</div>
-       <div v-else>保持系统蓝牙状态</div>
+       <div v-if="cfg.sleepBluetooth==='temporary'">临时关闭蓝牙，醒后恢复</div>
+       <div v-else-if="cfg.sleepBluetooth==='off'">关闭蓝牙，醒后保持关闭</div>
+       <div v-else>不改变蓝牙状态</div>
       </div>
       <Dropdown :model-value="sleepGuardReady ? cfg.sleepBluetooth : ''" placeholder="待确认" :options="bluetoothOptions" width="100%" aria-label="睡眠蓝牙管理" :disabled="busy||!sleepGuardReady" :commit="setSleepBluetooth"/>
      </div>
@@ -2459,7 +2489,7 @@ refresh();
        <button type="button" :disabled="busy||!!sleepGuardReadbackInFlight" @click="reconcileSleepGuardConfig()">重新读取睡眠保护设置</button>
       </div>
      <div class="guard-option"><InlineIcon name="lock"/>
-      <Toggle description="唤醒后验证身份再进入桌面" :model-value="wakePasswordOn === true" label="唤醒需要密码" :disabled="busy||!timeoutReadPowerKey||wakePasswordOn===null" :commit="onWakePassword" />
+      <Toggle description="唤醒后需登录才能进入桌面" :model-value="wakePasswordOn === true" label="唤醒需要密码" :disabled="busy||!timeoutReadPowerKey||wakePasswordOn===null" :commit="onWakePassword" />
      </div>
       <div v-if="wakePasswordUnconfirmed!==null" class="sleep-static-action sleep-password-unconfirmed">
        <button type="button" data-key-feedback-own-cue :disabled="busy||!timeoutReadPowerKey" @click="onWakePassword(true, () => {})">设为需要密码</button>
@@ -2472,22 +2502,28 @@ refresh();
        <button v-if="wakePasswordUnconfirmed===null" type="button" :disabled="busy||!timeoutReadPowerKey" @click="onWakePassword(true, () => {})">两档均要求密码</button>
       </div>
      <div class="guard-option"><InlineIcon name="wrench"/>
-      <Toggle description="修复影响睡眠的电源设置" :model-value="sleepPowerPlanOptimizationEnabled === true" label="睡眠电源修复" :disabled="busy||!timeoutReadPowerKey||sleepPowerPlanOptimizationEnabled===null||!!staticWakePendingRequest" :commit="onSleepPowerPlanOptimization" />
+      <Toggle description="调整电源计划，减少睡眠干扰" :model-value="sleepPowerPlanOptimizationEnabled === true" label="睡眠电源修复" :disabled="busy||!timeoutReadPowerKey||sleepPowerPlanOptimizationEnabled===null||!!staticWakePendingRequest" :commit="onSleepPowerPlanOptimization" />
      </div>
       <div v-if="sleepPowerPlanOptimizationEnabled === null" class="sleep-static-action">
        <button type="button" :disabled="busy||!timeoutReadPowerKey||sleepPlanReadInFlight!==null" @click="refreshSleepPlanPreference()">重新读取电源修复设置</button>
       </div>
      <div class="guard-option"><InlineIcon name="refresh"/>
-      <Toggle description="按电源键未能入睡时自动重试" :model-value="cfg.retryOnEntryFailure" label="入睡失败重试" :disabled="busy||!sleepGuardReady||(!canEnableS0Repairs&&!cfg.retryOnEntryFailure)" :commit="(value,accepted)=>setSleepGuardOption('retryOnEntryFailure', value,accepted)" />
+      <Toggle description="按电源键后未入睡，再关屏一次" :model-value="cfg.retryOnEntryFailure" label="入睡失败重试" :disabled="busy||!sleepGuardReady||(!canEnableS0Repairs&&!cfg.retryOnEntryFailure)" :commit="(value,accepted)=>setSleepGuardOption('retryOnEntryFailure', value,accepted)" />
      </div>
      <div class="guard-option"><InlineIcon name="clock"/>
-      <Toggle description="等待 240 秒仍未入睡时重试" :model-value="cfg.retryOnSleepTimeout" label="入睡超时重试" :disabled="busy||!sleepGuardReady||(!canEnableS0Repairs&&!cfg.retryOnSleepTimeout)" :commit="(value,accepted)=>setSleepGuardOption('retryOnSleepTimeout', value,accepted)" />
+      <Toggle description="4 分钟后仍未入睡时尝试重睡" :model-value="cfg.retryOnSleepTimeout" label="入睡超时重试" :disabled="busy||!sleepGuardReady||(!canEnableS0Repairs&&!cfg.retryOnSleepTimeout)" :commit="(value,accepted)=>setSleepGuardOption('retryOnSleepTimeout', value,accepted)" />
      </div>
-     <div v-if="deckS3Device || cfg.deckS3Shelf" class="guard-option"><InlineIcon name="sleep"/>
-      <Toggle description="电池供电下，S3 睡眠约 96 小时后唤醒，若两分钟无操作且未检测到游戏，尝试重睡一次。接电或操作可取消。" :model-value="cfg.deckS3Shelf" label="S3 满 96 小时唤醒保护" :disabled="busy||!sleepGuardReady||(!canEnableDeckShelf&&!cfg.deckS3Shelf)" :commit="(value,accepted)=>setSleepGuardOption('deckS3Shelf', value,accepted)" />
+     <div v-if="cfg.hibernateOnEntryRejection!==undefined" class="guard-option"><InlineIcon name="sleep"/>
+      <Toggle label="入睡失败转休眠" :model-value="cfg.hibernateOnEntryRejection"
+       :description="!canEnableS0Repairs || !canUseHibernate ? '需现代待机和完整休眠文件' : !cfg.retryOnEntryFailure && !cfg.retryOnSleepTimeout ? '未启用入睡重试，无法转休眠' : '系统拒绝重试才转休眠，超时不转'"
+       :disabled="busy||!sleepGuardReady||(!cfg.hibernateOnEntryRejection&&(!canEnableS0Repairs||!canUseHibernate||(!cfg.retryOnEntryFailure&&!cfg.retryOnSleepTimeout)))"
+       :commit="(value,accepted)=>setSleepGuardOption('hibernateOnEntryRejection',value,accepted)" />
+     </div>
+     <div v-if="deckS3Device || cfg.deckS3Shelf" class="guard-option" @click.capture="filterDeckS3Confirm"><InlineIcon name="sleep"/>
+      <Toggle label="S3 异常唤醒修复" :description="deckS3Saving ? '保存中…' : '用电池时，醒后闲置 2 分钟重睡'" :model-value="cfg.deckS3Shelf" :aria-busy="deckS3Saving" :disabled="(busy&&!deckS3Saving)||!sleepGuardReady||(!canEnableDeckShelf&&!cfg.deckS3Shelf)" :commit="setDeckS3Repair"/>
      </div>
      <div class="guard-option"><InlineIcon name="plug"/>
-      <Toggle description="接通电源唤醒时，自动回到睡眠" :model-value="cfg.retryOnNonUserWake" label="插电唤醒后重睡" :disabled="busy||!sleepGuardReady||(!canEnableS0Repairs&&!cfg.retryOnNonUserWake)" :commit="(value,accepted)=>setSleepGuardOption('retryOnNonUserWake', value,accepted)" />
+      <Toggle description="确认接电、外设等意外唤醒后尝试重睡" :model-value="cfg.retryOnNonUserWake" label="意外唤醒重睡" :disabled="busy||!sleepGuardReady||(!canEnableS0Repairs&&!cfg.retryOnNonUserWake)" :commit="(value,accepted)=>setSleepGuardOption('retryOnNonUserWake', value,accepted)" />
      </div>
      <div class="guard-option"><InlineIcon name="bolt"/>
       <Toggle class="wake-auto-toggle" :description="staticWakeSummary" :model-value="staticWakeAutoScanEnabled === true" label="自动屏蔽唤醒源" :disabled="busy||!timeoutReadPowerKey||staticWakeAutoScanEnabled===null||staticWakePreferenceLoading||!!staticWakePendingRequest" :commit="onStaticWakeAutoScan" />
@@ -2605,7 +2641,7 @@ refresh();
 .sleep-console :deep(.settings-section-heading){display:none}
 .sleep-console :deep(.settings-section-tabs){gap:6px;margin-bottom:12px}
 .sleep-console :deep(.settings-section-tabs button){font-size:15px;min-height:42px;padding:8px 5px}
-.sleep-console :deep(.settings-section-panel){padding:14px;background:var(--console-surface);border-color:var(--console-line);border-radius:12px;backdrop-filter:blur(12px)}
+.sleep-console :deep(.settings-section-panel){padding:14px;background:var(--console-surface);border-color:var(--console-line);border-radius:12px;backdrop-filter:none}
 .sleep-group+.sleep-group{margin-top:13px;padding-top:14px;border-top:1px solid var(--console-line)}
 .sleep-group-head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:28px;margin-bottom:5px}
 .sleep-group-head h3{display:flex;align-items:center;gap:8px;margin:0!important;font-size:16px!important;font-weight:650;color:var(--text)}

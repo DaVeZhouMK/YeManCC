@@ -31,6 +31,19 @@ int main() {
  for(auto& t:writers)t.join();
  check(maxActive==1&&active==0,"racing-entry-and-completion-never-overlap-writers");
  const ymcc::fan_resume::PowerStamp s4{75,5,11,21,0,3}, s0{75,5,13,24,0,3};
+ // R750 observation order. The revision values are hypothetical: old field logs
+ // did not capture them. A genuine new user intent must still get a new request.
+ {
+  ymcc::fan_resume::RequestOwner wake;
+  const auto original=wake.offer(75,s4,100,0,1,4);
+  check(original&&!wake.finishRequest(original,662,true),"first-recovery-terminal");
+  check(!wake.offer(75,s0,1083,0,1,5),"late-physical-ready-alone-does-not-reopen-terminal");
+  const auto updated=wake.offer(75,s0,1083,0,2,5);
+  const auto state=wake.snapshot(updated);
+  check(updated&&updated.request!=original.request&&state&&state->deadlineTick==16083&&state->attempts==0,
+        "same-generation-changed-activity-can-start-fresh-business");
+  check(!wake.finishRequest(updated,1084,true)&&!wake.offer(75,s0,1085,0,2,5),"repeated-new-activity-still-coalesced");
+ }
  ymcc::fan_resume::RequestOwner mixed;
  const auto first=mixed.offer(75,s4,100,0,9,4);
  const auto post=mixed.reservePost(first,101);

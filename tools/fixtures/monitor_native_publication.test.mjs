@@ -16,6 +16,76 @@ import {withHudModule} from './monitor_hud_module.mjs';
 import {pinBaselineBuild,pinMonitorBuild,motionCompiler} from './baseline_build_storage.mjs';
 import {verifyBootProjection} from './log_snapshot_boot.mjs';
 
+test('fixed recovery archive checks Decky modules without copying or modifying them',async ()=>{
+ const {archivePowerShell,archiveEnvironment}=await import('./fixture_failure_budget.mjs');
+ const script=String.raw`$ErrorActionPreference='Stop'
+$root='G:\YeManCC-Work'
+$ast=[Management.Automation.Language.Parser]::ParseFile((Resolve-Path '模拟夹具-唯一保留/更新恢复包.ps1').Path,[ref]$null,[ref]$null)
+$defs=$ast.EndBlock.Statements|Where-Object {
+ $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and
+ $_.Name -in 'Test-DeckyInputs','CheckPath','Get-RecoveryFileDigest','Get-CleanupReview'
+}
+. ([scriptblock]::Create('using namespace System.IO'+[Environment]::NewLine+
+ 'using namespace System.Security.Cryptography'+[Environment]::NewLine+($defs.Extent.Text -join [Environment]::NewLine)))
+$original=(Get-Command Get-RecoveryFileDigest).ScriptBlock
+function Get-RecoveryFileDigest($member){
+ if($member.EndsWith('/wsrouter.ts')){
+  if($mode -eq 'drift'){return '0'*64}
+  if($mode -eq 'missing'){throw 'simulated missing router'}
+ }
+ & $original $member
+}
+foreach($mode in 'present','drift','missing'){
+ $r=Test-DeckyInputs
+ $review=Get-CleanupReview @{workspace=@{deckyInputs=$r};remainingBytes=1MB}
+ if($review.keepDeckyPath -ne $r.root){throw 'missing protection'}
+ if($mode -eq 'present'){
+  if($r.status -ne 'present' -or $r.checked -ne 272 -or $review.issues -contains 'deckyInputs'){throw 'baseline mismatch'}
+ }else{
+  if($review.issues -notcontains 'deckyInputs'){throw 'missing warning'}
+  if($mode -eq 'drift' -and ($r.changed.Count -ne 1 -or $r.changed[0] -ne 'assets')){throw 'wrong group'}
+  if($mode -eq 'missing' -and $r.status -ne 'unavailable'){throw 'missing input accepted'}
+ }
+}
+'PASS'`;
+ const r=spawnSync(archivePowerShell,['-NoProfile','-NonInteractive','-Command',script],{
+  cwd:path.resolve(import.meta.dirname,'../../../../..'),env:archiveEnvironment(monitorMemoryTemp()),
+  encoding:'utf8',windowsHide:true,timeout:15000
+ });
+ assert.equal(r.status,0,r.stderr);
+ assert.equal(r.stdout.trim(),'PASS');
+});
+
+test('fixed recovery archive protects inactive SDK and incomplete browser paths',async ()=>{
+  const {archivePowerShell,archiveEnvironment}=await import('./fixture_failure_budget.mjs');
+  const script=String.raw`using namespace System.IO
+$ErrorActionPreference='Stop'
+$root='G:\YeManCC-Work'
+$ast=[Management.Automation.Language.Parser]::ParseFile((Resolve-Path '模拟夹具-唯一保留/更新恢复包.ps1').Path,[ref]$null,[ref]$null)
+$defs=$ast.EndBlock.Statements | Where-Object {
+  $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and
+  $_.Name -in 'CheckPath','Get-CleanupReview','Get-CleanupImpact'
+}
+. ([scriptblock]::Create('using namespace System.IO'+[Environment]::NewLine+($defs.Extent.Text -join [Environment]::NewLine)))
+$locations=@(@{root='Temp/absent';missing=@('a','b');changed=@()},
+             @{root='Temp/partial';missing=@('a');changed=@()})
+$w=@{dependencies=@{keepTempSdk=$false;sdkRoot='Environment/Toolchains/SleepSdk6'}
+     headlessBrowser=@{availableCount=0;checkedPerRoot=2;knownLocations=$locations}}
+$review=Get-CleanupReview @{workspace=$w;remainingBytes=1MB}
+$impact=Get-CleanupImpact 'Temp' $review @{sha256=@{}}
+if($impact.status -ne 'protected-overlap' -or $impact.deletionAuthorized -or
+   $impact.overlaps -ne 3 -or $impact.examples -notcontains 'Temp/SleepSdk6' -or
+   $review.activeSdkRoot -ne $w.dependencies.sdkRoot -or $review.incompleteBrowserPaths.Count -ne 2 -or
+   $review.issues -notcontains 'headlessBrowser'){throw 'incomplete fallback protection'}
+'PASS'`;
+  const r=spawnSync(archivePowerShell,['-NoProfile','-NonInteractive','-Command',script],{
+    cwd:path.resolve(import.meta.dirname,'../../../../..'),env:archiveEnvironment(monitorMemoryTemp()),
+    encoding:'utf8',windowsHide:true,timeout:15000
+  });
+  assert.equal(r.status,0,r.error?.message||r.stderr);
+  assert.equal(r.stdout.trim(),'PASS');
+});
+
 test('fixed recovery archive readers reject ambiguous and oversized inputs in memory',async ()=>{
   const {archivePowerShell,archiveEnvironment}=await import('./fixture_failure_budget.mjs');
   const script=String.raw`using namespace System.IO.Compression
@@ -91,6 +161,127 @@ test('fixed recovery archive supplies monitor and OneX inputs without historical
   t.diagnostic('reference origin: '+normal.kind+'; compared with recovery-only');
 });
 
+if(!process.env.YMCC_SIM_MANAGED_RUN)test('browser rechecks replacement reserve before creating a profile',async t=>{
+ const {launchBootBrowser}=await import('../boot_modes_fixture/harness.mjs');
+ const {withBrowserFixtureOutput}=await import('./browser_fixture_output.mjs');
+ const actual=fs.statfsSync;
+ let calls=0,owned,attempted=false;
+ await withBrowserFixtureOutput(null,async out=>{
+  owned=out;
+  const mock=t.mock.method(fs,'statfsSync',(dir,options)=>{
+   if(path.resolve(dir)===path.resolve(storage)){
+    calls++;
+    return {bavail:20n*1024n**3n/4096n,bsize:4096n};
+   }
+   return actual(dir,options);
+  });
+  try{
+   await assert.rejects(launchBootBrowser(()=>{attempted=true;throw Error('unexpected launch');}),
+                        /FIXTURE_STORAGE_FREE_SPACE/);
+   assert.equal(attempted,false);
+   assert.equal(calls,1);
+   assert.deepEqual(fs.readdirSync(out),[]);
+  }finally{mock.mock.restore();}
+ });
+ assert.equal(fs.existsSync(owned),false);
+});
+
+if(!process.env.YMCC_SIM_MANAGED_RUN)test('closed browser overflow retires the profile but cannot be swallowed or relaunched',async t=>{
+ const {launchBootBrowser}=await import('../boot_modes_fixture/harness.mjs');
+ const {withBrowserFixtureOutput}=await import('./browser_fixture_output.mjs');
+ const status={policy:{root:storage,runBytes:4,runEntries:10,minimumFreeBytes:1},
+   canReserveRun:true,writerMutex:'absent',standaloneWriter:'present'};
+ t.mock.method(childProcess,'spawnSync',()=>({status:0,stdout:JSON.stringify(status)}));
+ let profile,output,launches=0,closed=0,checked=false;
+ await assert.rejects(withBrowserFixtureOutput(null,async out=>{
+  output=out;
+  const fake=()=>({launch:async options=>{
+   launches++;
+   profile=options.downloadsPath;
+   fs.writeFileSync(path.join(profile,'over.log'),'12345',{flag:'wx'});
+   return {close:async()=>{assert(fs.existsSync(profile));closed++;}};
+  }});
+  const session=await launchBootBrowser(fake);
+  await assert.rejects(session.close(),/FIXTURE_STORAGE_RUN_BYTES/);
+  assert.equal(fs.existsSync(profile),false);
+  await assert.rejects(launchBootBrowser(fake),/FIXTURE_STORAGE_RUN_BYTES/);
+  checked=true;
+ }),/FIXTURE_STORAGE_RUN_BYTES/);
+ assert(checked);
+ assert.equal(launches,1);
+ assert.equal(closed,1);
+ assert.equal(fs.existsSync(output),false);
+});
+
+if(!process.env.YMCC_SIM_MANAGED_RUN)test('closed browser overflow and low free space still reclaim disposable bytes',async t=>{
+ const {launchBootBrowser}=await import('../boot_modes_fixture/harness.mjs');
+ const {withBrowserFixtureOutput}=await import('./browser_fixture_output.mjs');
+ const status={policy:{root:storage,runBytes:16,runEntries:10,minimumFreeBytes:1024},
+   canReserveRun:true,writerMutex:'absent',standaloneWriter:'present'};
+ t.mock.method(childProcess,'spawnSync',()=>({status:0,stdout:JSON.stringify(status)}));
+ let low=false;
+ const actual=fs.statfsSync;
+ t.mock.method(fs,'statfsSync',(dir,options)=>low?{bavail:0n,bsize:4096n}:actual(dir,options));
+ for(const mode of ['profile','final','bytes']){
+  let root,closed=false;
+  low=false;
+  await assert.rejects(withBrowserFixtureOutput(null,async out=>{
+   root=out;
+   const session=await launchBootBrowser(()=>({launch:async options=>{
+    fs.writeFileSync(path.join(options.downloadsPath,'trace'),'trace',{flag:'wx'});
+    return {close:async()=>{closed=true;low=mode==='profile';}};
+   }}));
+   await session.close();
+   fs.writeFileSync(path.join(out,'result'),mode==='bytes'?'x'.repeat(17):'ok',{flag:'wx'});
+   low=mode==='final';
+  }),mode==='bytes'?/FIXTURE_STORAGE_RUN_BYTES/:/FIXTURE_STORAGE_FREE_SPACE/);
+  assert(closed);
+  assert.equal(fs.existsSync(path.dirname(root)),false);
+ }
+});
+
+test('browser log isolation keeps diagnostic files under the owned profile',async t=>{
+ const {launchBootBrowser}=await import('../boot_modes_fixture/harness.mjs');
+ const {withBrowserFixtureOutput}=await import('./browser_fixture_output.mjs');
+ const {createRequire}=await import('node:module');
+ const workspace=path.resolve(import.meta.dirname,'../../../../..');
+ const modules=path.join(workspace,'Testing/YMCC/Evidence/PowerPageLaunch-20261207/browser-deps');
+ const executablePath=fixtureBrowserExecutable();
+ const {chromium}=createRequire(path.join(modules,'_browser_test.cjs'))('playwright');
+ const inherited=process.env.CHROME_LOG_FILE;
+ let log;
+ try{
+  await withBrowserFixtureOutput(null,async out=>{
+   const redirect=path.join(out,'unexpected.log');
+   process.env.CHROME_LOG_FILE=redirect;
+   const session=await launchBootBrowser(()=>({launch(options){
+    log=options.env.CHROME_LOG_FILE;
+    assert.equal(path.dirname(log),options.env.TEMP);
+    assert.deepEqual(options.args,['--log-file='+log]);
+    assert.notEqual(log,redirect);
+    return chromium.launch({...options,args:[...options.args,'--enable-logging','--log-level=0']});
+   }}),{executablePath});
+   try{
+    const page=await session.browser.newPage();
+    await page.evaluate(()=>console.error('ymcc-local-log-isolation'));
+    assert.equal(fs.existsSync(redirect),false);
+    const seen=()=>{
+     if(!fs.existsSync(log))return false;
+     assert(fs.statSync(log).size<1024*1024);
+     return fs.readFileSync(log,'utf8').includes('ymcc-local-log-isolation');
+    };
+    for(let i=0;i<20&&!seen();i++)await new Promise(resolve=>setTimeout(resolve,50));
+    assert.ok(seen(),'expected diagnostic marker in private log');
+   }finally{await session.close();}
+   assert.equal(fs.existsSync(path.dirname(log)),false);
+   assert.equal(process.env.CHROME_LOG_FILE,redirect);
+  });
+ }finally{
+  if(inherited===undefined)delete process.env.CHROME_LOG_FILE;
+  else process.env.CHROME_LOG_FILE=inherited;
+ }
+});
+
 test('explicit Chromium 1194 uses pinned resources without switching browsers',t=>{
  const base=path.join('G:/YeManCC-Work/Temp/monitor-historical-browser-20261213-intake/browsers/chromium_headless_shell-1194/chrome-win');
  const exe=path.join(base,'headless_shell.exe');
@@ -149,6 +340,71 @@ test('fixed monitor slots isolate pressure and parser jobs under one reservation
    });
    assert(!fs.existsSync(owned));
   }
+ });
+});
+
+test('fixed detail bounds caps log across stages and rejects oversized receipts',async()=>{
+ const {nativeSlotLog,nativeSlotReceipt}=await import('./native_slot_sampler.mjs');
+ await withHwinfoFixtureOutput(null,'detail-bounds',dir=>{
+  const file=path.join(dir,'stage.log'),append=nativeSlotLog(file);
+  assert(append('界'.repeat(100)));
+  assert(append('x'.repeat(1024**2-300)));
+  assert.equal(append('!'),false);
+  assert.equal(append(''),false);
+  assert.equal(fs.statSync(file).size,1024**2);
+  assert.throws(()=>nativeSlotLog(file)('new'),/EEXIST/);
+  const other=path.join(dir,'other.log'),write=nativeSlotLog(other);
+  assert(write('abc'));
+  fs.renameSync(other,other+'.old');
+  fs.writeFileSync(other,'xyz',{flag:'wx'});
+  assert.throws(()=>write('extra'),/Native log changed/);
+  assert.equal(fs.readFileSync(other,'utf8'),'xyz');
+  const report=path.join(dir,'receipt.json');
+  fs.writeFileSync(report,'{}'.padEnd(256*1024),{flag:'wx'});
+  assert.deepEqual(nativeSlotReceipt(report),{});
+  fs.appendFileSync(report,' ');
+  assert.throws(()=>nativeSlotReceipt(report),/receipt size/);
+ });
+});
+
+test('fixed detail bounds rejects malformed bytes and replaced same-length receipts',async()=>{
+ const {nativeSlotReceipt}=await import('./native_slot_sampler.mjs');
+ await withHwinfoFixtureOutput(null,'detail-bounds',dir=>{
+  const file=path.join(dir,'sample.json');
+  fs.writeFileSync(file,Buffer.from([34,255,34]),{flag:'wx'});
+  assert.throws(()=>nativeSlotReceipt(file),/encoded data/);
+  fs.writeFileSync(file,'{"ok":true}');
+  const read=fs.readSync;
+  try{
+   fs.readSync=(fd,data,start,length,pos)=>read(fd,data,start,Math.min(length,2),pos);
+   assert.deepEqual(nativeSlotReceipt(file),{ok:true});
+   fs.readSync=()=>0;
+   assert.throws(()=>nativeSlotReceipt(file),/Short native receipt/);
+   fs.readSync=(...args)=>{
+    const count=read(...args);
+    fs.renameSync(file,file+'.old');
+    fs.writeFileSync(file,'{"no":true}',{flag:'wx'});
+    return count;
+   };
+   assert.throws(()=>nativeSlotReceipt(file),/Native receipt changed/);
+  }finally{fs.readSync=read;}
+  assert.deepEqual(nativeSlotReceipt(file),{no:true});
+ });
+});
+
+test('fixed detail bounds refuses same-length log edits and truncates only at UTF-8 boundaries',async()=>{
+ const {nativeSlotLog}=await import('./native_slot_sampler.mjs');
+ await withHwinfoFixtureOutput(null,'detail-bounds',dir=>{
+  const file=path.join(dir,'edit.log'),write=nativeSlotLog(file);
+  assert(write('abc'));
+  fs.writeFileSync(file,'xyz');
+  assert.throws(()=>write('tail'),/Native log changed/);
+  assert.equal(fs.readFileSync(file,'utf8'),'xyz');
+  const full=path.join(dir,'boundary.log'),append=nativeSlotLog(full);
+  assert(append('A'.repeat(1024**2-2)));
+  assert.equal(append('界'.repeat(500000)),false);
+  assert.equal(append('B'),false);
+  assert.equal(fs.statSync(full).size,1024**2-2);
  });
 });
 
@@ -317,6 +573,39 @@ test('motion compiler rejects pre-existing symbols and leaves retained evidence 
   assert.equal(fake(true).compile(['/Zi'],'log',dir,{},exe),null);
   assert.equal(fs.readFileSync(kept,'utf8'),'retain');
   assert.equal(calls,1);
+});
+
+test('shortcut transient build releases pinned objects and refuses substituted files',async t=>{
+  const {pinShortcutBuild}=await import('./baseline_build_storage.mjs');
+  const owned=createFixtureCaseScratch();
+  t.after(()=>owned.remove());
+  for(const mode of ['success','changed-object','changed-exe','existing-receipt']){
+    const dir=path.join(owned.root,mode);
+    fs.mkdirSync(dir);
+    const stem=path.join(dir,'input-shortcut-real-route.fixture');
+    const obj=stem+'.obj',exe=stem+'.exe',receipt=path.join(dir,'linked-artifacts.json');
+    fs.writeFileSync(obj,Buffer.alloc(65537,7),{flag:'wx'});
+    fs.writeFileSync(exe,'inert',{flag:'wx'});
+    const build=pinShortcutBuild(dir);
+    if(mode==='changed-object')fs.appendFileSync(obj,'changed');
+    if(mode==='existing-receipt')fs.writeFileSync(receipt,'prior',{flag:'wx'});
+    if(mode==='changed-object'||mode==='existing-receipt'){
+      assert.throws(()=>build.releaseObject());
+      assert(fs.existsSync(obj)&&fs.existsSync(exe));
+      continue;
+    }
+    build.releaseObject();
+    assert(!fs.existsSync(obj)&&fs.existsSync(exe));
+    assert.equal(JSON.parse(fs.readFileSync(receipt)).object.bytes,65537);
+    if(mode==='changed-exe'){
+      fs.appendFileSync(exe,'changed');
+      assert.throws(()=>build.retire(false));
+      assert(fs.existsSync(exe));
+    }else{
+      build.retire(false);
+      assert.deepEqual(fs.readdirSync(dir),['linked-artifacts.json']);
+    }
+  }
 });
 
 test('settings baseline retires only the unchanged pair after success',t=>{
@@ -942,6 +1231,35 @@ test('calibration scratch bounds startup failure, changed owner and output overf
   assert(!fs.existsSync(path.join(storage,'.monitor-writer.lock')));
 });
 
+test('generic fixed slot refuses concurrent use and legacy residue without random fallback',async t=>{
+  preserve(t,'YMCC_SIM_MANAGED_RUN');
+  const {withStandaloneWriter}=await import('./hwinfo_fixture_output.mjs');
+  const status={policy:{root:storage,runBytes:4096,runEntries:8,minimumFreeBytes:1},
+    canReserveRun:true,writerMutex:'absent',standaloneWriter:'present'};
+  t.mock.method(childProcess,'spawnSync',()=>({status:0,stdout:JSON.stringify(status)}));
+  const use=fn=>withHwinfoFixtureOutput(null,'generic-slot-check',fn);
+  await withStandaloneWriter(async()=>{
+    let slot;
+    await use(async dir=>{
+      slot=dir;
+      assert.equal(path.basename(dir),'hwinfo-generic-slot-check-single');
+      await Promise.resolve();
+      assert.throws(()=>use(()=>assert.fail()),/FIXTURE_STORAGE_PENDING_SCRATCH/);
+      assert.deepEqual(fs.readdirSync(dir),[]);
+    });
+    assert(!fs.existsSync(slot));
+    const read=fs.readdirSync;
+    const mock=t.mock.method(fs,'readdirSync',function(dir,...args){
+      const entries=read.call(fs,dir,...args);
+      return path.relative(dir,path.dirname(slot))===''&&!args.length?[...entries,'HWINFO-GENERIC-SLOT-CHECK-A0b123']:entries;
+    });
+    try{assert.throws(()=>use(()=>assert.fail()),/FIXTURE_STORAGE_PENDING_SCRATCH/);}
+    finally{mock.mock.restore();}
+    await use(dir=>assert.equal(dir,slot));
+    assert(!fs.existsSync(slot));
+  });
+});
+
 test('standalone scratch checks capacity and shares only a live writer reservation',async t=>{
   preserve(t,'YMCC_SIM_MANAGED_RUN');
   const {withStandaloneWriter}=await import('./hwinfo_fixture_output.mjs');
@@ -952,7 +1270,9 @@ test('standalone scratch checks capacity and shares only a live writer reservati
     queries++;
     return {status:0,stdout:JSON.stringify(status)};
   });
-  t.mock.method(fs,'mkdtempSync',()=>{
+  const mkdir=fs.mkdirSync;
+  t.mock.method(fs,'mkdirSync',function(dir,...args){
+    if(path.basename(dir)!=='hwinfo-capacity-check-single')return mkdir.call(fs,dir,...args);
     attempts++;
     throw Error('scratch creation reached');
   });
@@ -1189,6 +1509,42 @@ test('monitor publisher refuses a second scratch after unconfirmed child termina
  }finally{
   stub.mock.restore();syncBuiltinESMExports();process.argv=argv;
   if(identity&&fs.existsSync(dir))reclaimOwnedFixtureScratch(path.resolve('../../..'),dir,identity);
+ }
+});
+
+test('oversized terminal scratch retires only after complete recheck and still fails',t=>{
+ preserve(t,'YMCC_SIM_MANAGED_RUN');
+ const status={policy:{root:storage,runBytes:4,runEntries:3,minimumFreeBytes:1},
+   canReserveRun:true,writerMutex:'absent',standaloneWriter:'present'};
+ t.mock.method(childProcess,'spawnSync',()=>({status:0,stdout:JSON.stringify(status)}));
+ for(const mode of ['terminal','pending','entries','producer']){
+  let root,identity,cleaned=0;
+  const call=()=>withHwinfoFixtureOutput(null,'native-scratch',out=>{
+   root=path.resolve(out);
+   identity=fs.lstatSync(root,{bigint:true});
+   fs.writeFileSync(path.join(root,'a'),'12345',{flag:'wx'});
+   if(mode==='entries')for(const leaf of ['b','c'])fs.writeFileSync(path.join(root,leaf),'',{flag:'wx'});
+   if(mode==='producer')throw Error('producer failed');
+  },{retainScratch:()=>mode==='pending',logCleanup:()=>cleaned++});
+  try{
+   if(mode==='entries')assert.throws(call,e=>e.errors?.[0].message==='FIXTURE_STORAGE_RUN_BYTES'&&
+      e.errors[1].message==='FIXTURE_STORAGE_RUN_ENTRIES');
+   else if(mode==='producer')assert.throws(call,e=>e.cause?.message==='producer failed'&&
+      e.errors[1].message==='FIXTURE_STORAGE_RUN_BYTES');
+   else assert.throws(call,/FIXTURE_STORAGE_RUN_BYTES/);
+   const retained=mode==='pending'||mode==='entries';
+   assert.equal(fs.existsSync(root),retained);
+   assert.equal(cleaned,retained?0:1);
+  }finally{
+   if(root&&identity&&fs.existsSync(root)){
+    const current=fs.lstatSync(root,{bigint:true});
+    assert.equal(current.ino,identity.ino);
+    assert.equal(current.birthtimeNs,identity.birthtimeNs);
+    assert.equal(path.dirname(root),path.join(storage,'Temp'));
+    for(const leaf of ['a','b','c'])if(fs.existsSync(path.join(root,leaf)))fs.unlinkSync(path.join(root,leaf));
+    fs.rmdirSync(root);
+   }
+  }
  }
 });
 
@@ -1551,7 +1907,7 @@ test('custom library staging rejects escapes and oversized copies and retires pa
   process.argv=[process.execPath,'health',dir,'storage'];
   return import('./custom_steam_library_health.mjs?check='+id);
  };
- const lstat=fs.lstatSync,write=fs.writeSync,mkdtemp=fs.mkdtempSync;
+ const lstat=fs.lstatSync,write=fs.writeSync,mkdir=fs.mkdirSync;
  const created=[];
  const target=path.join(source,'package-manifest.json');
  let oversize=true;
@@ -1560,10 +1916,10 @@ test('custom library staging rejects escapes and oversized copies and retires pa
   if(oversize&&file===target)info.size=512*1024**2+1;
   return info;
  });
- const scratch=t.mock.method(fs,'mkdtempSync',function(prefix,...args){
-  const dir=mkdtemp.call(fs,prefix,...args);
-  if(path.basename(prefix)==='hwinfo-standalone-output-')created.push(dir);
-  return dir;
+ const scratch=t.mock.method(fs,'mkdirSync',function(dir,...args){
+  const result=mkdir.call(fs,dir,...args);
+  if(path.basename(dir)==='hwinfo-standalone-output-single')created.push(dir);
+  return result;
  });
  try{
   await assert.rejects(call('escape','G:/outside-ymcc'),/inside G:/);
@@ -1580,6 +1936,7 @@ test('custom library staging rejects escapes and oversized copies and retires pa
   assert(!fs.existsSync(created[0]));
   await call('ok');
   assert.equal(created.length,2);
+  assert.equal(created[0],created[1]);
   assert(!fs.existsSync(created[1]));
  }finally{
   process.argv=saved;process.chdir(prior);size.mock.restore();scratch.mock.restore();

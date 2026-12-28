@@ -27,7 +27,7 @@ import {
   type ControllerShortcutInput,
   highlightedGamepadButtons,
   readControllerShortcutRules,
-  validateControllerShortcutRules,
+  validateControllerShortcutRules, protectMouseShortcuts,
   reconcileControllerShortcutRules,
   type ControllerShortcutRule,
 } from '@/bridge/controllerShortcutRules';
@@ -149,7 +149,7 @@ async function load(): Promise<void> {
   const globalFlags = Object.fromEntries(persisted.filter(rule => rule.origin === 'native-default' && rule.defaultKey).map(rule => [rule.defaultKey!, rule.enabled]));
   const reconciled = hasStoredGlobalShortcuts(settings) || !live ? { rules: persisted, seeded: 0 }
     : reconcileControllerShortcutRules(persisted, { ...nativeEnabled, ...globalFlags });
-  rules.value = reconciled.rules;
+  rules.value = protectMouseShortcuts(reconciled.rules);
   clampPage();
   status.value = hasStoredGlobalShortcuts(settings) && !Array.isArray(sharedRules.shortcutRules)
     ? '快捷规则表异常，请在「设置手柄快捷键」中恢复默认或新建动作。'
@@ -173,7 +173,7 @@ async function persistRules(next: ControllerShortcutRule[], permit: ReturnType<t
   if (result.ok === false) throw new Error(result.reason === 'revision-conflict' ? '配置已被其它页面更新，已刷新为最新值'
     : result.reason === 'write-failed' ? '配置写入失败，请重试'
     : result.reason === 'cancelled' ? '本次保存已取消' : '专属配置正在接管，请稍后重试');
-  rules.value = readControllerShortcutRules(committed);
+  rules.value = protectMouseShortcuts(readControllerShortcutRules(committed));
   clampPage();
   window.dispatchEvent(new CustomEvent(SYNC_EVENT));
   try {

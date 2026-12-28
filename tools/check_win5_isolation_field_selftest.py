@@ -17,7 +17,7 @@ from check_win5_isolation_field import (OPERATOR_TIMES, action_window, load_oper
 
 class OperatorCycleTests(unittest.TestCase):
     def setUp(self):
-        tmp = fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='win5-isolation-field-')
+        tmp = fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='win5-isolation-field-', single_slot=True)
         self.addCleanup(tmp.cleanup)
         self.path = Path(tmp.name) / 'operator.json'
         self.bounds = action_window('2026-12-08T12:20:20+08:00', '2026-12-08T12:20:40+08:00')

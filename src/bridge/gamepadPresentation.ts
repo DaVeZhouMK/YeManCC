@@ -17,6 +17,11 @@ export const EMPTY_GAMEPAD_PRESENTATION: GamepadPresentation = Object.freeze({
 
 type Snapshot = { connected?: unknown; name?: unknown; buttons?: unknown; axes?: unknown; oemPressedKeys?: unknown };
 
+// Legacy numeric bits are display-only. Do not coerce strings or objects into presses.
+export function presentationButtonPressed(value: unknown): boolean {
+  return value === true || value === 1;
+}
+
 function axis(value: unknown): number {
   const n = Number(value);
   return Number.isFinite(n) ? n : 0;
@@ -38,7 +43,7 @@ export function reduceGamepadPresentation(previous: GamepadPresentation, payload
   const raw: Snapshot = payload && typeof payload === 'object' ? payload as Snapshot : {};
   const connected = Boolean(raw.connected);
   const name = String(raw.name || '手柄');
-  const buttons = updateValues(previous.buttons, raw.buttons, Boolean);
+  const buttons = updateValues(previous.buttons, raw.buttons, presentationButtonPressed);
   const axes = updateValues(previous.axes, raw.axes, axis);
   const oemPressedKeys = updateValues(previous.oemPressedKeys, raw.oemPressedKeys, (v) => typeof v === 'string' ? v : '');
   if (connected === previous.connected && name === previous.name && buttons === previous.buttons && axes === previous.axes && oemPressedKeys === previous.oemPressedKeys) {

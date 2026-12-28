@@ -72,7 +72,7 @@ class InputChainFrameTests(unittest.TestCase):
         r=audit.input_chain_frame_record(unknown);self.assertEqual(r['reportedAckStatus'],'unknown');self.assertIsNone(r['reportedLocalAckTuple'])
     def test_actual_archive_audit_wires_native_rotations(self):
         source=(Path(__file__).resolve().parents[1]/'native/main.cpp').read_text('utf-8-sig');policy=audit.source_policy(source)
-        with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='ymcc-input-chain-reader-') as d:
+        with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='ymcc-input-chain-reader-', single_slot=True) as d:
             p=Path(d)/'test.zip'
             with zipfile.ZipFile(p,'w') as z:
                 z.writestr('native-lifecycle.log.1',json.dumps(self.row())+'\n')

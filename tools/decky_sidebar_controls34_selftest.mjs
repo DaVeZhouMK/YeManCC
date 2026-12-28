@@ -1,7 +1,7 @@
 import vm from 'node:vm';import {createRequire} from 'node:module';
 // Exact client -> relay -> host -> fan/global adapters. External IO is memory only.
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';
-import {root,task} from './fixtures/decky_task_paths.mjs';import {load,seed} from './fixtures/decky_game_memory_store.mjs';import {createMirrorHostFixture} from './fixtures/decky_mirror_host_fixture.mjs';
+import {root,task,writeValidation} from './fixtures/decky_task_paths.mjs';import {load,seed} from './fixtures/decky_game_memory_store.mjs';import {createMirrorHostFixture} from './fixtures/decky_mirror_host_fixture.mjs';
 const {MirrorClient}=load(fs.readFileSync(path.join(root,'decky-plugin/src/mirrorClient.ts'),'utf8'),{'./steamRunningContext':load(fs.readFileSync(path.join(root,'decky-plugin/src/steamRunningContext.ts'),'utf8')),'../../src/bridge/gameSteamContextModel':load(fs.readFileSync(path.join(root,'src/bridge/gameSteamContextModel.ts'),'utf8'))});
 const flush=async()=>{for(let i=0;i<300;i++)await Promise.resolve();};
 const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});return {promise,resolve,reject};};
@@ -406,7 +406,8 @@ for(const dedicated of [false,true])await check('the original input action lock 
  }finally{held.resolve(true);await flush();f.stop();assert.equal(f.timers.size,0);}
 });
 
-function renderControls({controller=false,nativeOrder,enabled=false,known=true,connected=true,busy=false,pad,locked=false}={}) {
+let languageBundle;
+function renderControls({language="zh-CN",controller=false,nativeOrder,enabled=false,known=true,connected=true,busy=false,pad,locked=false}={}) {
  const require=createRequire(path.join(root,'package.json')),{transformSync}=require('esbuild');
  const source=fs.readFileSync(path.join(root,'decky-plugin/src/index.tsx'),'utf8');
  const start=source.indexOf('const fieldLabels:'),end=source.indexOf('// Steam can reload its shared page before Loader calls onDismount.');
@@ -420,7 +421,16 @@ function renderControls({controller=false,nativeOrder,enabled=false,known=true,c
  const React={createElement:(type,props,...children)=>({type,props:props??{},children:children.flat(Infinity)}),useRef:value=>({current:value}),useState:value=>[typeof value==='function'?value():value,()=>{}],useEffect(){}};
  React.useLayoutEffect=React.useEffect;
  const globals={placement:{controllerActive:true},module,exports:module.exports,window:{__YMCC_DECKY_MIRROR__:{runId:state.snapshot.runId}},React,SP_REACT:React,client:{snapshot:()=>state,mutate:async(command,args)=>{sends.push({command,args});return {};}},createContentIntents:()=>intents,useQuickAccessVisible:()=>true,fallbackFocus:'focusable',PanelSection:'section',PanelSectionRow:'row',ToggleField:'toggle',ButtonItem:'button',SliderField:'slider',DropdownItem:'dropdown',AnchoredDropdown:'anchored',PerformanceControls:'performance',GameProfileControls:'profile',panelStyle:'grouped',FRAME_RATE_CEILINGS:[],FAN_CHOICES:[{data:'off',label:'关闭'}],DECKY_GYRO_CHOICES:[],...load(fs.readFileSync(path.join(root,'src/bridge/losslessProgramState.ts'),'utf8')),activeContentIntents:new Set()};
- vm.runInNewContext(transformSync(source.slice(start,end)+'\nmodule.exports={Content};',{loader:'tsx',format:'cjs',jsxFactory:'React.createElement'}).code,globals);
+ // Run the same scoped JSX factory and translation tables as the sidebar.
+ // Bundle once in memory; each render owns independent language state.
+ languageBundle??=require('esbuild').buildSync({entryPoints:[path.join(root,'decky-plugin/src/language.ts')],
+  bundle:true,write:false,platform:'node',format:'cjs',external:['vue']}).outputFiles[0].text;
+ const locale={exports:{}};
+ vm.runInNewContext(languageBundle,{module:locale,exports:locale.exports,SP_REACT:React,
+  DFL:{DropdownItem:globals.DropdownItem},require:name=>{assert.equal(name,'vue');return require('vue');}});
+ Object.assign(globals,locale.exports);
+ globals.setDeckyLanguage(language);
+ vm.runInNewContext(transformSync(source.slice(start,end)+'\nmodule.exports={Content};',{loader:'tsx',format:'cjs',jsxFactory:'localizedElement'}).code,globals);
  const tree=module.exports.Content({controller,nativeOrder}),nodes=[];function visit(node){if(!node||typeof node!=='object')return;nodes.push(node);for(const child of node.children??[])visit(child);}visit(tree);
  const label=node=>node.props?.label?.children?.join('')??'';
  return {nodes,sends,label};
@@ -579,5 +589,22 @@ await check('Decky Steam presence disagreement is not proof of offline or workin
  }finally{f.stop()}
 });
 
+for(const [language,hint,labels] of [
+ ['en','Enable a virtual controller first.',['Virtual pad','Gyro','Gyro preset']],
+ ['ja','先に仮想手柄を有効にしてください',['仮想手柄','体感操作','体感設定例']],
+ ['zh-CN','请先开启虚拟手柄',['虚拟手柄','陀螺仪','陀螺仪预设']]
+])await check('localized controller panel preserves disabled hint admission and native order: '+language,()=>{
+ const legacy=renderControls({controller:true,language});
+ assert.deepEqual(legacy.nodes.map(legacy.label).filter(Boolean),labels);
+ for(const [pad,locked,connected,shown] of [['disabled',false,true,true],['disabled',true,true,false],
+     ['elite',false,true,false],['disabled',false,false,false],[undefined,false,true,false]]){
+  const nativeOrder={type:'native-order'};
+  const f=renderControls({language,controller:true,nativeOrder,pad,locked,connected});
+  assert.equal(f.nodes.find(n=>n.type==='section').children[0],nativeOrder);
+  assert.equal(f.nodes.filter(n=>n.children?.includes(hint)).length,Number(shown));
+  assert.equal(f.sends.length,0);
+ }
+});
+
 if(selectedCase)assert.deepEqual(results,[selectedCase],'Unknown Controls34 case');
-if(!audioOnly)fs.writeFileSync(path.join(task,frameOnly?'validation/CONTROLS34-FRAME-ONLY.json':'validation/CONTROLS34-CLIENT-HOST.json'),JSON.stringify({status:'passed',cases:results.length,results,actualProductionClientHostRelay:true,memoryIOOnly:true,realFanOrGyroWrites:0,realConfigurationWrites:0},null,2));console.log('Controls34 client/host PASS '+results.length);
+if(!audioOnly)writeValidation(path.join(task,frameOnly?'validation/CONTROLS34-FRAME-ONLY.json':'validation/CONTROLS34-CLIENT-HOST.json'),JSON.stringify({status:'passed',cases:results.length,results,actualProductionClientHostRelay:true,memoryIOOnly:true,realFanOrGyroWrites:0,realConfigurationWrites:0},null,2));console.log('Controls34 client/host PASS '+results.length);

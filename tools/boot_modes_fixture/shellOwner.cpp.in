@@ -1,6 +1,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <objbase.h>
+#include "sleep_rtc_owner.h"
 #include <atomic>
 #include <algorithm>
 #include <chrono>

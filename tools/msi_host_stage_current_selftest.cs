@@ -16,7 +16,7 @@ internal sealed record Config(string Persona = "steamdeck", string ProfileIdenti
     bool Gate = true, bool Due = true, bool Cost = true, bool Flag = true, bool Ready = true,
     bool ProfileThrow = false, bool BuildThrow = false, bool BackendThrow = false,
     bool DiagnosticThrow = false, bool Deferred = false, bool WorkerPresent = true,
-    bool WorkerReject = false, bool WorkerFlagThrow = false, int SinkFailurePhase = 0);
+    bool WorkerReject = false, bool WorkerFlagThrow = false, int SinkFailurePhase = 0, bool PowerCurrent = true);
 internal sealed record CommandEnvelope(string Persona, string ProfileIdentity,
     ulong Sequence = 3376, ulong BackButtons = 0);
 internal sealed record Scope(string RunId, ulong Epoch, ulong PowerGeneration, string Persona, string ProfileIdentity);
@@ -28,6 +28,8 @@ internal sealed record Window(long EpochMs, long CapturedTick, long WindowMs,
     long ControllerGeneration, WeakReference<object>? Controller,
     Func<object?, bool, object?>? ReadApprovedSdk, bool AssetVerified)
 {
+    internal bool? PadCaptureGate { get; init; }
+    internal object? GameMotorOutput { get; init; }
     internal object? SteamDeckPadSubmissions { get; init; }
 }
 internal sealed class UsbipTransportObservation
@@ -38,7 +40,7 @@ internal abstract class Harness
 {
     protected MsiHostStageEvidence? _msiHostStageEvidence;
     protected FakeController? _controller;
-    protected FakeContext? _context;
+    protected object? _context;
     protected Config cfg = new();
     protected bool _costFlagEnabled, _msiCostDeferredRequested;
     protected long _costWindowStartTicks;
@@ -77,7 +79,7 @@ internal abstract class Harness
         cfg = c;
         _costFlagEnabled = c.Cost; _costWindowStartTicks = c.Due ? 0 : 4900;
         _msiCostDeferredRequested = c.Deferred;
-        _controller = c.Ready ? new(this) : null; _context = c.Ready ? new(this) : null;
+        _controller = c.Ready ? new(this) : null; _context = c.Ready ? new object() : null;
         _tuple = new("run-7", 7, 3, c.Persona, c.ProfileIdentity);
         _costCpuWindow = new(this); ScreenPadSubmissionEvidence = new(this);
         _msiCostDiagnostics = c.WorkerPresent ? new(this) : null;
@@ -100,11 +102,20 @@ internal abstract class Harness
         if (cfg.BuildThrow) throw new FormatException("synthetic builder");
         return new object();
     }
-    protected object BuildEliteState(object p, CommandEnvelope e) => Build("elite");
+    protected bool CommandPowerCurrent => cfg.PowerCurrent;
+    protected void ResetVirtualSignalEvidenceSafely() => Mark("signal.reset");
+    protected sealed class FakeMotor { internal object CaptureMotorTrace(object? controller) => new object(); }
+    protected readonly FakeMotor _gameOutputObservation = new();
+    internal Window? CapturedWindow;
+    protected object BuildEliteStateForSubmit(object p, CommandEnvelope e) => Build("elite");
     protected object BuildDualSenseDataOnlyReport(object p, CommandEnvelope e, uint frame, object paddles) => Build("edge");
     protected object MapDsEdgePaddles(ulong buttons) { Mark("paddles"); return new object(); }
-    protected void SubmitSteamDeckWithScreenPads(FakeController c, object p, CommandEnvelope e, bool cost)
-    { Build("deck"); c.SubmitState(new object()); }
+    protected void SubmitSteamDeckWithScreenPads(FakeController c, object p, CommandEnvelope e, bool cost, Harness signalSession, CommandEnvelope signalCause)
+    {
+        if (!ReferenceEquals(signalSession, this) || !ReferenceEquals(signalCause, e) || cost != cfg.Cost)
+            throw new InvalidOperationException("deck signal arguments");
+        Build("deck"); c.SubmitState(new object());
+    }
     protected void SubmitSonyReportChain1410(FakeController c, CommandEnvelope e, object r, uint frame, string reason)
         => c.SubmitRawReport(r);
     protected void SubmitEliteReportChain1410(FakeController c, object s, CommandEnvelope e, string reason)
@@ -127,17 +138,17 @@ internal abstract class Harness
             _costFlagEnabled, _costWindowStartTicks, _dualSenseFrameCounter });
         return (ok, detail, error, state);
     }
-    internal sealed class FakeContext(Harness owner)
-    {
-        internal object GetProfile(string name)
-        {
-            owner.Mark("profile:" + name);
-            if (owner.cfg.ProfileThrow) throw new InvalidOperationException("synthetic profile");
-            return new object();
-        }
-    }
     internal sealed class FakeController(Harness owner)
     {
+        internal object Profile
+        {
+            get
+            {
+                owner.Mark("controller.profile");
+                if (owner.cfg.ProfileThrow) throw new InvalidOperationException("synthetic profile");
+                return new object();
+            }
+        }
         private void Submit(string type)
         {
             owner.Mark("sdk:" + type);
@@ -164,6 +175,7 @@ internal abstract class Harness
         internal bool TryRejectBeforeSnapshot() { owner.Mark("worker.reject"); return owner.cfg.WorkerReject; }
         internal bool TryRecord(Window window)
         {
+            owner.CapturedWindow = window;
             owner.Mark("worker.record:" + window.Persona + ":" + window.Frames);
             if (owner.cfg.DiagnosticThrow) throw new IOException("synthetic worker record");
             return true;
@@ -222,25 +234,41 @@ internal static class CurrentStageFixture
         Check(actual == expected, "diagnostic hooks changed behavior: " + c + "\n" + actual + "\n" + expected);
         Check(actual.Error == "", "unexpected escaping error: " + c);
         bool ready = admitted && c.Ready;
-        bool success = ready && !c.ProfileThrow && !c.BuildThrow && !c.BackendThrow;
-        string detail = !admitted ? "persona-not-admitted" : !c.Ready ? "target-not-ready" : success ? "report-submitted" :
+        bool retired = ready && !c.ProfileThrow && !c.PowerCurrent;
+        bool success = ready && !retired && !c.ProfileThrow && !c.BuildThrow && !c.BackendThrow;
+        string detail = !admitted ? "persona-not-admitted" : !c.Ready ? "target-not-ready" : retired ? "input-command-power-retired" : success ? "report-submitted" :
             "submit-exception:" + (c.BuildThrow ? "FormatException" : "InvalidOperationException");
         Check(actual.Ok == success && actual.Detail == detail, "admission/submit contract: " + c);
-        Check(hooked.SuccessCount == (success ? 1 : 0) && hooked.FailureCount == (ready && !success ? 1 : 0), "submit counters: " + c);
-        Check(hooked.LastSequence == (ready ? 3376UL : 0UL), "last accepted-attempt sequence: " + c);
-        Check(hooked.SonyCounter == (ready && !c.ProfileThrow && c.Persona == "dualsense-edge" ? 1U : 0U), "Edge frame counter: " + c);
+        Check(hooked.SuccessCount == (success ? 1 : 0) && hooked.FailureCount == (ready && !retired && !success ? 1 : 0), "submit counters: " + c);
+        Check(hooked.LastSequence == (ready && !retired ? 3376UL : 0UL), "last accepted-attempt sequence: " + c);
+        Check(hooked.SonyCounter == (ready && !retired && !c.ProfileThrow && c.Persona == "dualsense-edge" ? 1U : 0U), "Edge frame counter: " + c);
         if (!ready) Check(hooked.Business.Count == 0 && hooked.Stages.Count == 0, "rejected/absent target did external work: " + c);
         else
         {
-            Check(hooked.Business.First() == "profile:" + c.ProfileIdentity, "profile identity dispatch: " + c);
+            Check(hooked.Business.First() == "controller.profile" &&
+                hooked.Business.Count(x => x == "controller.profile") == 1, "controller profile read: " + c);
             var builds = hooked.Business.Where(x => x.StartsWith("build:")).ToArray();
-            Check(builds.SequenceEqual(c.ProfileThrow ? [] : new[] { "build:" + build }), "one current builder only: " + c);
+            Check(builds.SequenceEqual(c.ProfileThrow || retired ? [] : new[] { "build:" + build }), "one current builder only: " + c);
             var submissions = hooked.Business.Where(x => x.StartsWith("sdk:")).ToArray();
-            Check(submissions.SequenceEqual(c.ProfileThrow || c.BuildThrow ? [] : new[] { "sdk:" + sdk }), "one current backend only: " + c);
+            Check(submissions.SequenceEqual(c.ProfileThrow || retired || c.BuildThrow ? [] : new[] { "sdk:" + sdk }), "one current backend only: " + c);
             if (c.Deferred) Check(!hooked.Business.Contains("flag") && !hooked.Business.Contains("diagnostics"), "MSI deferred branch used synchronous diagnostic: " + c);
         }
         var phases = new List<int>();
-        bool due = ready && c.Due && (c.Cost || c.Deferred);
+        bool due = ready && !retired && c.Due && (c.Cost || c.Deferred);
+        bool offered = due && c.Deferred && c.WorkerPresent && !c.WorkerReject && !c.WorkerFlagThrow;
+        foreach (var path in new Harness[] { hooked, plain })
+        {
+            Check((path.CapturedWindow != null) == offered, "worker handoff contract: " + c);
+            if (path.CapturedWindow is { } window)
+            {
+                Check(window.Persona == c.Persona && window.ProfileIdentity == c.ProfileIdentity,
+                    "deferred profile identity: " + c);
+                Check(window.PadCaptureGate == c.Flag, "pad gate snapshot contract: " + c);
+                Check((window.SteamDeckPadSubmissions != null) == (c.Flag && c.Persona == "steamdeck"),
+                    "pad selection contract: " + c);
+                Check((window.GameMotorOutput != null) == c.Flag, "motor selection contract: " + c);
+            }
+        }
         if (ready && c.Gate)
         {
             phases.Add(6);
@@ -289,6 +317,7 @@ internal static class CurrentStageFixture
         {
             Parser();
             Config[] variations = [new Config(), new Config(Due: false), new Config(Cost: false), new Config(Flag: false),
+                new Config(PowerCurrent: false), new Config(PowerCurrent: false, Deferred: true),
                 new Config(Ready: false), new Config(ProfileThrow: true), new Config(BuildThrow: true), new Config(BackendThrow: true),
                 new Config(DiagnosticThrow: true), new Config(Deferred: true), new Config(Deferred: true, Cost: false),
                 new Config(Deferred: true, WorkerPresent: false), new Config(Deferred: true, WorkerReject: true),

@@ -233,7 +233,7 @@ struct SampleOpenActivity {
         });
         return flushed;
     }
-    enum class Lane { Virtual, Gyro, Frames, Events };
+    enum class Lane { Virtual, Gyro, Frames, Events, Focus };
     template<class Json>
     Json asJson(std::size_t index, Lane lane=Lane::Virtual) const {
         Json result={{"schema",1},{"listIndex",index},{"tickMs",std::to_string(tick)},
@@ -243,6 +243,7 @@ struct SampleOpenActivity {
                 {"activeFileDeletesV1",{{"count",activeDeletes},{"acceptedAtLast",acceptedAtDelete},
                     {"scope","local-deleteCurrent-or-domainClear;active-file-only"}}},
                 {"scope",lane==Lane::Gyro ? "gyro-motion-samples.log;writer-cumulative-after-source-open;not-durability"
+                              : lane==Lane::Focus ? "focus-trace.log;writer-cumulative-after-source-open;not-durability"
                               : lane==Lane::Events ? "virtual-gamepad.log;writer-cumulative-after-source-open;not-durability"
                               : lane==Lane::Frames ? "virtual-gamepad-frames.log;writer-cumulative-after-source-open;not-durability"
                               : "virtual-gamepad-samples.log;writer-cumulative-after-source-open;not-durability"}};

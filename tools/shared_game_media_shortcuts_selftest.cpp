@@ -1713,6 +1713,29 @@ static int shortcutTitleProbe(const fs::path& root){
  std::cout<<"PASS: "<<checks<<" shortcut title and identity checks\n";return 0;
 }
 int wmain(int argc,wchar_t** argv){try{
+ if(argc==3&&std::wstring_view(argv[2])==L"--frontend-shortcuts"){
+  const auto root=fs::absolute(argv[1]);if(!fs::create_directories(root))return 2;
+  auto pegasus=row(root/L"Pegasus G"/L"天马G 极速版.exe",1),yuzu=row(root/L"Yuzu"/L"yuzu.exe",2);
+  pegasus["name"]="pegasus-frontend";yuzu["name"]="yuzu";
+  Queue q(root);q.enqueue(Json::array({pegasus,yuzu}));
+  check(q.document()["jobs"].empty(),"bare frontend entered download queue");
+  auto game=yuzu;game["name"]="A real Switch game";
+  q.enqueue(Json::array({game}));
+  check(q.document()["jobs"].size()==1,"game sharing emulator lost");
+  auto old=q.document();pegasus["identityPending"]=true;pegasus["state"]="pending";
+  const auto key=targetKey(pegasus);old["jobs"][key]=pegasus;
+  atomicWrite(root/L"config"/L"game-media-downloads.json",old);
+  auto stale=q.snapshot();stale["summaryPolicyVersion"]=3;stale["total"]=2;stale["remaining"]=2;
+  atomicWrite(root/L"config"/L"game-media-download-progress.json",stale);
+  const auto state=q.snapshot();
+  check(state["total"]==1&&state["remaining"]==1&&q.document()["jobs"].contains(key),"stale count or historical record lost");
+  game["identityPending"]=true;
+  check(nextQueueKey(q.document(),now())==targetKey(game),"game sharing emulator not scheduled");
+  check(nextQueueKey(q.document(),now())!=key,"retired frontend scheduled");
+  pegasus["verified"]=true;pegasus["appId"]=123;
+  check(!excludedQueueTool(pegasus),"verified binding excluded");
+  std::cout<<"PASS "<<checks<<" checks\n";return 0;
+ }
  if(argc==3&&std::wstring_view(argv[2])==L"--shortcut-source-wait"){
   const auto root=fs::absolute(argv[1]);
   if(!fs::create_directories(root))return 2;

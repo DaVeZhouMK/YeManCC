@@ -13,7 +13,7 @@ export const functions = [
   'legionMotionStableIdentity', 'legionMotionSelectedIdentityChanging',
   'legionMotionRegisterRawInput', 'gamepadRegisterRawInput', 'legionMotionDecodeReport',
   'legionMotionBoundSource', 'legionMotionSourceForSelectedLocked', 'legionMotionPublish', 'legionMotionSnapshot',
-  'legionMotionSubmissionCurrent', 'inputCaptureControllerCalibrationSelectedKey', 'inputCaptureControllerCalibrationIntentCurrent', 'inputCaptureControllerCalibrationWaitingForSource', 'inputCaptureControllerCalibration',
+  'neptuneSubmissionRefusal', 'legionMotionSubmissionCurrent', 'inputCaptureControllerCalibrationSelectedKey', 'inputCaptureControllerCalibrationIntentCurrent', 'inputCaptureControllerCalibrationWaitingForSource', 'inputCaptureControllerCalibration',
   'inputCaptureControllerCalibrationOps', 'inputCaptureControllerCalibrationSourceKey', 'inputCaptureControllerCalibrationOutcomeName', 'inputCaptureControllerCalibrationStamp', 'inputCaptureControllerCalibrationComplete', 'inputCaptureControllerCalibrationRequest', 'inputCaptureControllerCalibrationStatus', 'inputCaptureControllerCalibrationRestoreTrust', 'inputCaptureControllerCalibrationWriteAtomic', 'inputCaptureControllerCalibrationStore', 'inputCaptureControllerCalibrationAbort', 'inputCaptureControllerCalibrationAdvance',
   'inputCaptureLegionSelectionPending', 'inputCaptureLegionMotion',
   'inputHostWindowsMotionSubmissionCurrent', 'inputHostFrameSubmissionMayIssue', 'inputHostFrameSubmissionRequestCurrent',
@@ -172,7 +172,7 @@ export function freeze(repo, out, options = {}) {
   require('settings-family-guard-before-selected-side-application', ordered(get('inputCaptureRefreshRealStickSettings'),
     ['inputCaptureLegionControllerMotionRoute()', 'legionMotionSelectSensorIndex(']));
   require('onGamepad-real-controller-sample-snapshot-and-process', ordered(get('inputCaptureOnGamepad'),
-    ['deckMotionRoute ? neptuneMotionSnapshot(now) : legionMotionSnapshot(now)',
+    ['deckMotionRoute ? neptuneMotionSnapshot(now,neptuneSelectionRefusal) : legionMotionSnapshot(now)',
      'deckMotionRoute ? inputCaptureNeptuneMotion : inputCaptureLegionMotion;',
      'controllerMotionRoute ? processController(controllerMotion,']));
   const gamepadBody=get('inputCaptureOnGamepad'),calibrationAt=gamepadBody.indexOf('inputCaptureGyroCalibrationTick(');

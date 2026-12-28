@@ -2,7 +2,7 @@
 # Pass the absolute path of a compiled manual_debug_session_selftest.cpp fixture.
 # No running YMCC, clipboard, installed profile or device is used.
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$Fixture)
+param([Parameter(Mandatory)][string]$Fixture,[switch]$VerifyStudyAlarm,[switch]$VerifyStudyIdle)
 $ErrorActionPreference='Stop'
 $Fixture=(Resolve-Path -LiteralPath $Fixture).Path
 $lab=Split-Path -Parent $Fixture
@@ -25,6 +25,21 @@ $server=Start-DebugFixture (Join-Path $lab ('client-'+[guid]::NewGuid().ToString
 try{
     $token=$server.StandardOutput.ReadLine()
     if($token -notmatch '^\d+:[a-f0-9]{32}$'){throw 'no test credential'}
+    # Exercise the same desktop client path with a disposable fixture only.
+    & {
+        function Get-Clipboard { param([switch]$Raw) if(!$Raw){throw 'raw required'};return $mockText }
+        foreach($mockText in @($null,'   ')){
+            try { $null=& $tool -FromClipboard -ServerPid $server.Id;throw 'accepted empty pairing' }
+            catch { if($_.Exception.Message -notlike 'Use Copy pairing code*'){throw} }
+        }
+        $mockText='not-a-code'
+        try { $null=& $tool -FromClipboard -ServerPid $server.Id;throw 'accepted malformed pairing' }
+        catch { if($_.Exception.Message -ne 'Invalid YMCC pairing code'){throw} }
+        $mockText=$token
+        $check=& $tool -FromClipboard -ServerPid $server.Id
+        if($check.pid -ne $server.Id){throw 'unexpected fixture process'}
+        'PASS simulated clipboard: empty, whitespace, malformed and approved fixture'
+    }
     $credential=ConvertTo-SecureString $token -AsPlainText -Force
     $token=$null
     $status=& $tool -PairingCode $credential
@@ -40,8 +55,25 @@ try{
     if ($status.wake.enabled -or $status.wake.ready) {throw 'Unexpected wake authorization'}
     try{ $null=& $tool -PairingCode $credential -Action wake; throw 'accepted without consent' }
     catch {if($_.Exception.Message -notmatch 'wake-disabled'){throw}}
+    try{ $null=& $tool -PairingCode $credential -Action study.read; throw 'accepted study without consent' }
+    catch {if($_.Exception.Message -notmatch 'denied'){throw}}
     $server.StandardInput.WriteLine('mock-wake')
     if ($server.StandardOutput.ReadLine() -ne 'mock-ready'){throw 'missing mock authorization'}
+    $start=& $tool -PairingCode $credential -Action study.read
+    if ($start.pendingRestore -or $start.settings.retryOnSleepTimeout -ne $true){throw 'study preimage'}
+    $binding=@{PairingCode=$credential;StudyGrant=$start.grant;StudyRevision=$start.revision}
+    foreach($invalid in @(@{retryOnSleepTimeout='false'},@{mode='sleep'},@{command='sleep'})){
+        try { $null=& $tool @binding -Action study.set -StudyPatch $invalid;throw 'bad patch accepted' }
+        catch {if($_.Exception.Message -notmatch 'Invalid study|requires boolean'){throw}}
+    }
+    $set=& $tool @binding -Action study.set -StudyPatch @{retryOnSleepTimeout=$false}
+    if (!$set.pendingRestore -or $set.settings.retryOnSleepTimeout -ne $false){throw 'study set'}
+    try { $null=& $tool @binding -Action study.restore;throw 'stale restore accepted' }
+    catch {if($_.Exception.Message -notmatch 'study-unavailable'){throw}}
+    $binding.StudyRevision=$set.revision
+    $back=& $tool @binding -Action study.restore
+    if ($back.pendingRestore -or $back.settings.retryOnSleepTimeout -ne $true){throw 'study restore'}
+    'PASS study consent, typed patch, set, stale refusal and restore'
     $scheduled=& $tool -PairingCode $credential -Action wake -Seconds 75
     if (!$scheduled.wake.ready -or $scheduled.wake.seconds -ne 75){throw 'bad mock alarm'}
     $allowed=& $tool -PairingCode $credential -Action sleepcheck
@@ -51,6 +83,55 @@ try{
     try{ $null=& $tool -PairingCode $credential -Action sleepcheck; throw 'allowed without timer' }
     catch {if($_.Exception.Message -notmatch 'wake-not-ready'){throw}}
     'PASS mock wake permission, schedule, sleep preflight, cancellation and rejection'
+    $server.StandardInput.WriteLine('mock-ac-only')
+    if($server.StandardOutput.ReadLine() -ne 'mock-ac-ready'){throw 'AC consent absent'}
+    $acArgs=@{PairingCode=$credential;ServerPid=$server.Id}
+    if($VerifyStudyIdle){
+        $born=[string]$server.StartTime.ToFileTimeUtc()
+        $pairedOwner=[pscustomobject]@{pid=$server.Id;birth=$born;writer=('native:'+$server.Id+':'+$born)}
+        $credential.MakeReadOnly()
+        Assert-StudyIdleAlarm $pairedOwner (& $tool @acArgs -Action status)
+    }
+    $oldAlarm=& $tool @acArgs -Action wake -RequireAcOnly -Seconds 300
+    $oldId=$oldAlarm.wake.alarmId
+    if($VerifyStudyIdle){
+        try{Assert-StudyIdleAlarm $pairedOwner (& $tool @acArgs -Action status);throw 'busy alarm accepted'}
+        catch{if($_.Exception.Message -notlike 'study busy:*'){throw}}
+    }
+    $cleared=& $tool @acArgs -Action cancelwake -AlarmId $oldId
+    if($cleared.wake.armed){throw 'bound cancel failed'}
+    if($VerifyStudyIdle){
+        Assert-StudyIdleAlarm $pairedOwner (& $tool @acArgs -Action status)
+        'PASS actual client idle / busy / bound cancel / idle; isolated mock only'
+    }
+    $acAlarm=& $tool @acArgs -Action wake -RequireAcOnly -Seconds 300
+    if($acAlarm.wake.alarmId -ceq $oldId -or $oldAlarm.wake.dueFileTime -cne $acAlarm.wake.dueFileTime){throw 'same deadline collision'}
+    foreach($op in 'sleepcheck','cancelwake'){
+        try{$null=& $tool @acArgs -Action $op -AlarmId $oldId;throw 'stale alarm accepted'}
+        catch{if($_.Exception.Message -notmatch 'wake-replaced'){throw}}
+    }
+    'PASS stale reference cannot check or cancel same-deadline replacement' 
+    $acCheck=& $tool @acArgs -Action sleepcheck -AlarmId $acAlarm.wake.alarmId
+    foreach($ack in @($acAlarm,$acCheck)){
+        if($ack.wake.acOnly -isnot [bool] -or !$ack.wake.acOnly -or !$ack.wake.ready -or
+           !$ack.wake.planReady -or !$ack.wake.armed -or $ack.wake.seconds -ne 300){throw 'AC scope or timer mismatch'}
+    }
+    if($VerifyStudyAlarm){
+        # Use the same mock port clock as Native. Do not treat this fixture as
+        # measured real-time latency or call a platform timer.
+        $tick=[long]$acAlarm.wake.dueFileTime-3000000000L
+        $born=[string]$server.StartTime.ToFileTimeUtc()
+        $testOwner=[pscustomobject]@{pid=$server.Id;birth=$born;writer=('native:'+$server.Id+':'+$born)}
+        Assert-StudyAcAlarm $testOwner $acAlarm $acCheck $tick $tick $tick $tick
+        try{Assert-StudyAcAlarm $testOwner $oldAlarm $acCheck $tick $tick $tick $tick;throw 'guard accepted replacement'}
+        catch{if($_.Exception.Message -ne 'alarm changed or too short'){throw}}
+        'PASS study guard consumed actual client replies and rejected the previous alarm'
+    }
+    $server.StandardInput.WriteLine('mock-unplug')
+    if($server.StandardOutput.ReadLine() -ne 'mock-on-dc'){throw 'missing DC fixture state'}
+    try{ $null=& $tool @acArgs -Action sleepcheck;throw 'allowed on battery' }
+    catch{ if($_.Exception.Message -notmatch 'wake-not-ready'){throw} }
+    'PASS scoped AC-only alarm, preflight and unplug veto'
     $server.StandardInput.WriteLine('complete')
     if(!$server.WaitForExit(7000) -or $server.ExitCode){throw 'server exit failed'}
     $server.StandardOutput.ReadToEnd()

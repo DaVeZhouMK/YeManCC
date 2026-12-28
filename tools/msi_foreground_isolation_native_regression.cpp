@@ -4682,6 +4682,12 @@ int wmain(int argc,wchar_t** argv) {
         const auto raw=g_inputHostVirtualIntentRevision.load(),light=Mutation::lightRevision.load();
         const auto previousClock=g_gpdPreHostFixtureTick;
         constexpr ULONGLONG now=53859;
+        using ymcc::gameInventory::workingSetIntervalMs;
+        check("light proof: background refresh precedes TTL by one existing topology pass",
+            workingSetIntervalMs(true,false,false)+ymcc::gameInventory::topologyIntervalMs==30000);
+        check("light proof: inactive, foreground and manual retain original schedule",
+            workingSetIntervalMs(false,false,false)==30000 && workingSetIntervalMs(true,true,false)==30000 &&
+            workingSetIntervalMs(true,false,true)==30000);
         auto observation=std::make_shared<NativeGameValveSnapshot>();
         observation->discoveryState=NativeGameDiscoveryState::Complete;
         observation->qualificationObservedAt=now;
@@ -4775,8 +4781,9 @@ int wmain(int argc,wchar_t** argv) {
             g_gpdPreHostFixtureTick=now+602;
             check("light OFF refresh: 22->24 keeps the exact ticket, ACK and physical veto",
                 !g_inputHostVirtualIntentWriters && g_inputHostVirtualIntentRevision==24 && retained());
-            if(machine.family==YmccFamily::ValveSteamDeck){
+            {
                 const auto savedIntent=g_steamLightGamepadIntent.load();
+                lease->session=g_focusSessionSequence;
                 auto on=std::make_shared<SteamLightGamepadIntent>();
                 on->enabled=true;on->proof=proof;on->lease=lease;on->session=g_focusSessionSequence;
                 on->deadline=now+2984;
@@ -4787,35 +4794,39 @@ int wmain(int argc,wchar_t** argv) {
                     // mutex. Never wait for it on the failing reader thread.
                     std::lock_guard<InputHostMutex> owner(g_inputHostMx);
                     bool accepted=true;
-                    std::thread reader([&]{accepted=focusLightIsolationCurrent(&deferred);});
+                    bool physical=false;
+                    std::thread reader([&]{
+                        accepted=focusLightIsolationCurrent(&deferred);
+                        physical=msiNativeForegroundUiEligible();
+                    });
                     reader.join();
-                    return !accepted && deferred;
+                    return !accepted && deferred && !physical;
                 };
                 const bool firstBusy=busyProbe();
                 g_gpdPreHostFixtureTick+=19;
-                check("Deck ACK: transient Host reader cannot authorize or release",firstBusy && busyProbe() &&
+                check("light ACK: transient Host reader cannot authorize or release",firstBusy && busyProbe() &&
                     lease->hostBusyWindows==1 && retained() && g_steamLightGamepadIntent.load()==on);
                 g_gpdPreHostFixtureTick+=13;
-                check("Deck ACK: repeated contention cannot slide the bound",!busyProbe() && !g_focusLightIsolationTicket.load());
+                check("light ACK: repeated contention cannot slide the bound",!busyProbe() && !g_focusLightIsolationTicket.load());
                 const auto rejects=[&](){
                     g_focusLightIsolationTicket.store(proof);lease->hostBusyUntil=0;
                     return !busyProbe() && !g_focusLightIsolationTicket.load();
                 };
                 lease->acknowledgedDeadline=g_gpdPreHostFixtureTick;
-                check("Deck ACK: expired proof cannot defer OFF",rejects());
+                check("light ACK: expired proof cannot defer OFF",rejects());
                 lease->acknowledgedDeadline=now+2984;
                 lease->fallback=true;
-                check("Deck ACK: fallback always wins",rejects());
+                check("light ACK: fallback always wins",rejects());
                 lease->fallback=false;
                 ++g_xinputTopologyEpoch;
-                check("Deck ACK: topology change wins during contention",rejects());
+                check("light ACK: topology change wins during contention",rejects());
                 --g_xinputTopologyEpoch;
                 auto positive=std::make_shared<NativeGameValveSnapshot>(*observation);
                 positive->game.pid=71;g_gameValveObservation.store(positive);
-                check("Deck ACK: positive game always wins",rejects());
+                check("light ACK: positive game always wins",rejects());
                 g_gameValveObservation.store(observation);
-                g_machineIdentity.family=YmccFamily::Gpd;
-                check("Deck ACK: other chassis cannot defer OFF",rejects());
+                g_machineIdentity.family=machine.family==YmccFamily::Gpd?YmccFamily::OneXPlayer:YmccFamily::Gpd;
+                check("light ACK: other chassis cannot defer OFF",rejects());
                 g_machineIdentity.family=machine.family;
                 g_steamLightGamepadIntent.store(savedIntent);
                 g_focusLightIsolationTicket.store(proof);

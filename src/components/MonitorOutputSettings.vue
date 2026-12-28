@@ -568,9 +568,45 @@ async function applyMonitorOutput(snapshot: MonitorOutputPreferences, owner?: Ed
   if (!result.ok && (snapshot.enabled || result.confirmedOff !== 'ymcc')) throw Error(result.reason);
   if (active) { failed.value = false; status.value = ''; }
 }
+// A queued change may have cleared failed before the previous save rejected.
+// Keep only the failed controls' identities, never their snapshots or callbacks.
+let rejectedSave: { owner?: string; controls: Map<string, { context: string; message: string }>; message: string } | undefined;
 const liveEdits = createMonitorLiveEdits<MonitorOutputPreferences, MonitorEditorChange, EditorOwner>({
   snapshot: () => normalizeMonitorOutput(prefs),
-  save: (_, changes, owner) => saveMonitorEditorChanges(changes, owner?.receipt),
+  async save(_, changes, owner) {
+    const previous = rejectedSave;
+    try {
+      const result = await saveMonitorEditorChanges(changes, owner?.receipt);
+      if (active && previous && previous.owner === owner?.key && owner?.current() !== false &&
+          previous === rejectedSave && failed.value && status.value === previous.message) {
+        for (const [key, change] of changes) {
+          if (previous.controls.get(key)?.context === change.context) previous.controls.delete(key);
+        }
+        if (!previous.controls.size) {
+          rejectedSave = undefined;
+          failed.value = false;
+          status.value = '';
+        } else {
+          for (const control of previous.controls.values()) previous.message = control.message;
+          status.value = previous.message;
+        }
+      }
+      return result;
+    } catch (error) {
+      if (active && owner?.current() !== false) {
+        const message = String(error instanceof Error ? error.message : error);
+        const controls = previous && previous === rejectedSave && previous.owner === owner?.key &&
+          failed.value && status.value === previous.message ? previous.controls :
+          new Map<string, { context: string; message: string }>();
+        for (const [key, change] of changes) {
+          controls.delete(key);
+          controls.set(key, { context: change.context, message });
+        }
+        rejectedSave = { owner: owner?.key, controls, message };
+      }
+      throw error;
+    }
+  },
   settled: adoptSaved,
   apply: applyMonitorOutput,
   async steam() { /* Native Steam appearance has no user entry. */ },
@@ -586,7 +622,14 @@ function liveChange(key: string, change: Omit<MonitorEditorChange, 'context'>,
   const context = monitorEditorContext(prefs);
   const { preview = true, ...intent } = flags;
   if (preview) change.update(prefs);
-  ++readEpoch; failed.value = false;
+  ++readEpoch;
+  // A new preview is not a successful retry. Keep the current save error
+  // through debounce and in-flight edits, including unrelated controls.
+  if (!rejectedSave || rejectedSave.owner !== owner.key || status.value !== rejectedSave.message ||
+      !Array.from(rejectedSave.controls.values()).some(control => control.context === context)) {
+    rejectedSave = undefined;
+    failed.value = false;
+  }
   liveEdits.request({ preferences: true, ...intent, owner, change: { key, value: { context, ...change } } });
 }
 function saveSelection(key: string, context: string, change: Omit<MonitorEditorChange, 'context'>, owner: EditorOwner) {
@@ -1137,34 +1180,46 @@ function ecoClick(event:MouseEvent){
  if(hwSaving.value===null){void readHwSettings(true);return}
  return feedbackOnSwitch(event,!hwSaving.value,()=>hwSaving.value===true,chooseHwSaving)
 }
+let wingPresentation=0
 async function openWing(id:string,event:MouseEvent){
  if(drawer.value===id){closeWing(event);return}
  const origin=captureKeyFeedbackPopupActivation(event)
  const fromPad=isGamepadActivation(event)
+ const presentation=++wingPresentation
  const first=!drawer.value
  const confirm=first?null:captureKeyFeedbackAction(event,'InnerTabs')
  drawer.value=id
  if(first)await drawerWidth()
  await nextTick()
- if(drawer.value!==id||!wing.value)return
+ if(!active||presentation!==wingPresentation||drawer.value!==id||!wing.value)return
  if(first)cue.show(wing.value,origin)
  else confirm?.()
- if(fromPad)focusGamepadElement(wing.value.querySelector('.seg-btn.active'))
+ // A width reply can arrive after a new dialog has taken input.
+ if(fromPad&&topGamepadModal(document)===wing.value&&!wing.value.contains(document.activeElement))
+  focusGamepadElement(wing.value.querySelector('.seg-btn.active'))
 }
 function closeWing(event?:Event){
  if(!drawer.value)return
+ const retirement=++wingPresentation
  const target=drawer.value
  cue.close(!!event,event instanceof MouseEvent||event instanceof KeyboardEvent?captureKeyFeedbackActivationPower(event):captureKeyFeedbackGamepadPower())
  drawer.value=''
  retireFieldsPresentation()
  void liveEdits.flush()
  void drawerWidth.drain()
- if(event&&(!(event instanceof MouseEvent)||isGamepadActivation(event)))void nextTick(()=>{if(active&&!drawer.value)focusGamepadElement(editorElement.value?.querySelector('[data-wing="'+target+'"]')??null)})
+ if(event&&(!(event instanceof MouseEvent)||isGamepadActivation(event)))void nextTick(()=>{
+  if(!active||drawer.value||retirement!==wingPresentation)return
+  const entry=editorElement.value?.querySelector<HTMLElement>('[data-wing="'+target+'"]')
+  const modal=topGamepadModal(document)
+  if(entry&&(!modal||modal.contains(entry)))focusGamepadElement(entry)
+ })
 }
 function wingBack(e:Event){
  if(e.defaultPrevented||!wing.value||topGamepadModal(document)!==wing.value||openGamepadDropdown(wing.value))return
  if(e instanceof KeyboardEvent&&e.key!=='Escape')return
- e.preventDefault();e.stopImmediatePropagation();closeWing(e)
+ e.preventDefault();e.stopImmediatePropagation()
+ if(e instanceof KeyboardEvent&&e.repeat)return
+ closeWing(e)
 }
 function retireWing(){closeWing()}
 watch(fixedLayout,value=>{if(value)closeWing()})
@@ -1533,6 +1588,10 @@ const shortLabels:Partial<Record<HudMetricId,string>>={cpuCores:'核心负载图
 .monitor-template-workspace .monitor-slider-stack{display:grid!important;grid-template-columns:repeat(2,minmax(0,1fr))!important;gap:10px!important}
 .monitor-template-workspace .monitor-select-grid{grid-template-columns:repeat(2,minmax(0,1fr))!important}
 .monitor-template-workspace .monitor-select-grid>label:first-child{grid-column:1/-1}
+@container monitor-output (max-width:700px){
+  .monitor-template-workspace .monitor-select-grid>.monitor-image-underlay--top,
+  .monitor-template-workspace .monitor-select-grid>.monitor-image-underlay--top+label{grid-column:1/-1}
+}
 .monitor-template-workspace .monitor-refinements{grid-column:1/-1}
 .monitor-template-workspace :deep(.slider-header){font-size:13px}
 .monitor-template-workspace :deep(.settings-section-heading p){display:none}
@@ -1710,7 +1769,7 @@ const shortLabels:Partial<Record<HudMetricId,string>>={cpuCores:'核心负载图
 .monitor-metric-chip:hover:not([aria-disabled=true]){border-inline-start-color:var(--metric-color)}
 .monitor-data-level:focus-visible,.monitor-metric-chip:focus-visible{outline:2px solid var(--text);outline-offset:-2px}
 .monitor-data-level[aria-disabled=true],.monitor-metric-chip[aria-disabled=true]{cursor:default}
-.monitor-scale-editor{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);align-items:center;gap:12px;padding-top:8px;border-top:1px solid var(--console-line)}
+.monitor-scale-editor{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);align-items:end;gap:12px;padding-top:8px;border-top:1px solid var(--console-line)}
 @container (max-width:560px){
   .monitor-metric-grid{grid-template-columns:minmax(0,1fr)}
   .monitor-metric-grid .monitor-metric-region{grid-column:auto;margin-inline-start:0}
@@ -1720,7 +1779,7 @@ const shortLabels:Partial<Record<HudMetricId,string>>={cpuCores:'核心负载图
 @container (max-width:375px){.monitor-metric-region-chips{grid-template-columns:repeat(2,minmax(0,1fr))}.monitor-scale-editor{grid-template-columns:minmax(0,1fr)}}
 
 .monitor-overview{display:flex;flex-direction:column;gap:10px;min-height:0;min-width:0;box-sizing:border-box}
-.monitor-overview-output,.monitor-overview-preview{min-width:0;background:var(--console-surface);border:1px solid var(--console-line);border-radius:12px;padding:12px;backdrop-filter:blur(12px)}
+.monitor-overview-output,.monitor-overview-preview{min-width:0;background:var(--console-surface);border:1px solid var(--console-line);border-radius:12px;padding:12px;backdrop-filter:none}
 .monitor-overview-output{flex:0 0 auto}
 .monitor-overview .monitor-overview-heading{display:flex;align-items:center;gap:7px;margin:0 0 10px;padding-bottom:10px;border-bottom:1px solid var(--console-line);font-size:16px}
 .monitor-overview-heading .inline-icon{color:var(--accent)}

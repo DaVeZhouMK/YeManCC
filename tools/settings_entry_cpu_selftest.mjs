@@ -72,25 +72,27 @@ async function exercise(block){
 for(const block of [null,'fan','ui'])await exercise(block);
 
 // The visible diagnostics card must still read the unified setting on demand.
-const first=source.indexOf('function detailLoggingVisible()');
+const first=source.indexOf('const detailLoggingEnabled = ref(false);');
 const last=source.indexOf('watch([settingsActive, settingsSection]',first);
 assert(first>=0 && last>first);
 const reads=[];
 const context={
  settingsActive:ref(true),settingsSection:ref('appearance'),isUiVisible:()=>true,
- adoptUnifiedDiagnosticGate(){},detailMaintenanceBusy:ref(false),detailLoggingEnabled:ref(false),detailLogNeedsReadback:ref(false),detailLogReadRevision:0,settingsFeedbackEpoch:0,
+ ref,adoptUnifiedDiagnosticGate(){},errMsg:ref(''),settingsFeedbackEpoch:0,
  captureSharedPowerPublicationPermit:()=>({current:()=>true}),
  invoke:async cmd=>{reads.push(cmd);return {virtual:true};}
 };
-const run=vm.runInNewContext(ts.transpileModule(source.slice(first,last),{
+const {loadDetailLogging:run,detailLoggingEnabled,detailLogUnconfirmed}=vm.runInNewContext(ts.transpileModule(source.slice(first,last),{
  compilerOptions:{target:ts.ScriptTarget.ES2022}
-}).outputText+'\nloadDetailLogging',context);
+}).outputText+'\n({loadDetailLogging,detailLoggingEnabled,detailLogUnconfirmed})',context);
+assert.equal(detailLogUnconfirmed(),true);
 await run();
 assert.equal(reads.length,0);
 context.settingsSection.value='diagnostics';
 await run();
 assert.deepEqual(reads,['logs.domainGetEnabled']);
-assert.equal(context.detailLoggingEnabled.value,true);
+assert.equal(detailLoggingEnabled.value,true);
+assert.equal(detailLogUnconfirmed(),false);
 context.settingsActive.value=false;
 await run();
 assert.equal(reads.length,1);

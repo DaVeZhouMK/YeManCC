@@ -17,7 +17,7 @@ export interface ContinuousSideControls {
   tdpValid?: false;
   cpuValid?: false;
   tdpCeiling: number;
-  auto: { bias: number; saving: SavingLevel; coreSplit: number; coreLow: ControlCoreMode; coreHigh: ControlCoreMode };
+  auto: { bias: number; saving: SavingLevel; floatProtection?: boolean; coreSplit: number; coreLow: ControlCoreMode; coreHigh: ControlCoreMode };
   manual: { frequencyMHz: number; unlimited: boolean; aggressiveness: number; turbo: boolean; coreMode: ControlCoreMode };
 }
 export type ControlPowerSchemes = Record<ControlSide, ManualPowerScheme>;
@@ -60,14 +60,14 @@ export interface ContinuousPerformanceSnapshot {
   hybrid: boolean; smtAvailable: boolean; hyperThreadMode: 'default' | 'on' | 'off'; configured: boolean;
 }
 /** Display only existing intent/receipts; never turn saved numbers into hardware proof. */
-export function continuousPerformanceSaveNotice(snapshot: Pick<ContinuousPerformanceSnapshot, 'tdpWriteReceipt' | 'frameRateApplied' | 'frameRateSaved' | 'frameRateDispatchError'>): string {
+export function continuousPerformanceSaveNotice(snapshot: Pick<ContinuousPerformanceSnapshot, 'tdpWriteReceipt' | 'frameRateApplied' | 'frameRateSaved' | 'frameRateDispatchError'>, mergedTdp = false): string {
   const receipt = snapshot.tdpWriteReceipt;
   const parts = [receipt || snapshot.frameRateSaved !== false ? '设置已保存' : '帧率设置未变'];
   if (receipt) {
     const accepted = receipt.accepted;
-    parts.push(!receipt.ok && receipt.noWriteReason ? receipt.noWriteReason :
-      receipt.ok && receipt.proof === 'write-ack' && typeof accepted === 'number' && Number.isFinite(accepted) && accepted >= 2 && accepted <= receipt.requested
-        ? `本次 TDP 写入回执 ${accepted} W` : '本次 TDP 写入未确认');
+    if (receipt.ok && receipt.proof === 'write-ack' && typeof accepted === 'number' && Number.isFinite(accepted) && accepted >= 2 && accepted <= receipt.requested) {
+      if (!mergedTdp) parts.push(`本次 TDP 写入回执 ${accepted} W`);
+    } else parts.push(!receipt.ok && receipt.noWriteReason ? receipt.noWriteReason : '本次 TDP 写入未确认');
     if (snapshot.frameRateSaved === false) parts.push('帧率设置未变');
   }
   if (snapshot.frameRateApplied === true) parts.push('已向 RTSS 下发帧率');
@@ -76,13 +76,13 @@ export function continuousPerformanceSaveNotice(snapshot: Pick<ContinuousPerform
   return parts.join('；');
 }
 export function continuousPerformanceDataNotice(snapshot: Pick<ContinuousPerformanceSnapshot, 'configured' | 'side' | 'actualSide' | 'bank'>,
-  runtime: { mode: string | null; watts: number | null } | null): string {
+  runtime: { mode: string | null; watts: number | null } | null, mergedTdp = false): string {
   if (!snapshot.configured) return 'TDP 尚未配置，当前显示参考参数';
   const bank = snapshot.bank;
   if (!bank) return '正在确认性能配置';
   const parts: string[] = [];
   if (bank.tdpValid === false) parts.push(`TDP 源数据异常，按界面目标 ${bank.tdp} W 慢速校对；自动浮动暂停`);
-  else {
+  else if (!mergedTdp) {
     parts.push(`TDP 目标 ${bank.tdp} W`);
     if (snapshot.actualSide && snapshot.side !== snapshot.actualSide) parts.push(`当前供电为 ${snapshot.actualSide.toUpperCase()}，此侧参数仅保存`);
     else if (snapshot.side && runtime?.mode === snapshot.side && typeof runtime.watts === 'number' && Number.isFinite(runtime.watts) && runtime.watts >= 2)
@@ -123,10 +123,15 @@ export function finishInvalidTdpRecovery(state: InvalidTdpRecovery, now: number,
     state.failures = Math.min(2, state.failures + 1); state.nextCheck = state.nextWrite = now + delay;
   }
 }
-export function defaultContinuousBank(side: ControlSide, template: PerformanceTemplate = 'portable'): ContinuousSideControls {
-  const watts = side === 'dc' ? 30 : template === 'desktop' ? 120 : 55;
+// Missing preferences predate the switch. Persist both booleans so an
+// explicit OFF survives reload, unrelated edits and AC/DC changes.
+export function cpuProtectionPreference(auto: { floatProtection?: unknown }): boolean {
+  return !Object.prototype.hasOwnProperty.call(auto, 'floatProtection') || auto.floatProtection === true;
+}
+export function defaultContinuousBank(side: ControlSide, template: PerformanceTemplate = 'portable', initialTdpWatts?: number): ContinuousSideControls {
+  const watts = initialTdpWatts === 16 ? 16 : side === 'dc' ? 30 : template === 'desktop' ? 120 : 55;
   return { mode: 'auto', tdp: watts, tdpCeiling: watts,
-    auto: { bias: side === 'dc' ? 50 : template === 'desktop' ? 0 : 25, saving: side === 'dc' ? 'large' : 'medium', coreSplit: 15, coreLow: 'littleOnly', coreHigh: 'bigFirst' },
+    auto: { bias: side === 'dc' ? 50 : template === 'desktop' ? 0 : 25, saving: side === 'dc' ? 'large' : 'medium', floatProtection: true, coreSplit: 15, coreLow: 'littleOnly', coreHigh: 'bigFirst' },
     manual: { frequencyMHz: 4000, unlimited: false, aggressiveness: 60, turbo: true, coreMode: 'bigFirst' } };
 }
 export function normalizeContinuousBank(value: unknown, side: ControlSide, fallback = defaultContinuousBank(side)): ContinuousSideControls {
@@ -143,6 +148,7 @@ export function normalizeContinuousBank(value: unknown, side: ControlSide, fallb
     tdp: snap(targetValid ? r.tdp : undefined, fallback.tdp, 2, ceiling), tdpCeiling: ceiling,
     auto: { bias: Math.max(0, Math.min(100, Math.ceil(finite(a.bias, fallback.auto.bias) / 5) * 5)),
       saving: SAVING_LEVELS.includes(a.saving) ? a.saving : fallback.auto.saving,
+      floatProtection: cpuProtectionPreference(a),
       coreSplit: snap(a.coreSplit, fallback.auto.coreSplit, 0, ceiling),
       coreLow: cores.includes(a.coreLow) ? a.coreLow : fallback.auto.coreLow,
       coreHigh: cores.includes(a.coreHigh) ? a.coreHigh : fallback.auto.coreHigh },
@@ -175,6 +181,8 @@ export function patchContinuousBank(bank: ContinuousSideControls, patch: Continu
   const mode = r.mode ?? bank.mode, scheme = r.powerScheme ?? powerScheme;
   if (mode === 'manual' && scheme !== 'yeman' && (r.auto !== undefined || Object.keys(record(r.manual)).length > 0))
     throw new Error('此电源方案由 Windows 管理 CPU，仅可调节 TDP 和帧率');
+  if ('floatProtection' in record(r.auto) && (mode !== 'auto' || typeof r.auto.floatProtection !== 'boolean'))
+    throw new Error('无效的浮动保护设置');
   if (r.auto?.saving !== undefined && !SAVING_LEVELS.includes(r.auto.saving)) throw new Error('无效的浮动策略');
   for (const v of [r.auto?.coreLow, r.auto?.coreHigh, r.manual?.coreMode]) if (v !== undefined && !cores.includes(v)) throw new Error('无效的核心方案');
   // The ceiling dropdown is an explicit wattage choice, just like the slider.
@@ -189,7 +197,10 @@ export function patchContinuousBank(bank: ContinuousSideControls, patch: Continu
 }
 /** The user's bias directly sets the CPU policy, including with no FPS/GPU data or floating disabled. */
 export function automaticCpuControls(bank: ContinuousSideControls) {
-  const { bias, saving } = bank.auto, release = (100 - bias) / 100, rule = SAVING_RULES[saving];
+  return cpuAtBias(bank, bank.auto.bias);
+}
+function cpuAtBias(bank: ContinuousSideControls, bias: number) {
+  const release = (100 - bias) / 100, rule = SAVING_RULES[bank.auto.saving];
   // Preserve the established slider mapping; 0 explicitly means no frequency cap.
   const max = Math.max(1200, Math.round((.8 + 4.2 * release) * 10) * 100);
   const base = Math.max(1200, Math.round((.8 + 2.7 * release) * 10) * 100);
@@ -198,6 +209,26 @@ export function automaticCpuControls(bank: ContinuousSideControls) {
     minState: rule.minState, turbo: bias < 70 && (bias === 0 || max > 2000),
     targetTdp: Math.max(1, Math.floor(bank.tdp * (1 - rule.ratio))) };
 }
+// Only after the existing guard admits a finite lift. Reuse the slider's
+// nearest finite 5% position without editing the saved bias or turbo choice.
+// The configured saving minimum is a floor, never reduced by protection.
+export function guardedCpuResponse(bank: ContinuousSideControls, limitMHz: number, guard?: FloatCpuProtection) {
+  const base = automaticCpuControls(bank);
+  if (!guardAllowed(bank) || !base.maxMHz || !Number.isFinite(limitMHz) ||
+      limitMHz <= base.maxMHz || limitMHz > guardFrequency(base.maxMHz, 3)) return base;
+  const bias = Math.min(bank.auto.bias, Math.max(5, 5 * Math.round((5000 - limitMHz) / 210)));
+  const slider = cpuAtBias(bank, bias);
+  // Do not force idle cores to keep the desktop floor on a small shared
+  // budget. This caps only the extra minimum, never a user/saving minimum.
+  const watts = guard?.apuWatts;
+  const extra = guard && watts !== undefined && watts <= 25
+    ? (watts <= 15 ? [0, 10, 15, 20] : [0, 15, 25, 30])[guard.level] : 100;
+  // Missing frames are not proof of a CPU bottleneck. For the middle
+  // bands grant at most ten extra points, still subject to the shared cap.
+  const floorMin = guard?.floor && guardFloorRule(base.maxMHz)?.needsGpu ? base.minState + 10 : 100;
+  return { ...base, maxMHz: limitMHz, aggressiveness: slider.aggressiveness,
+    minState: Math.max(slider.minState, Math.min(extra, floorMin, 100 - bias)) };
+}
 export function manualCpuMinimum(bank: ContinuousSideControls): number {
   return bank.manual.unlimited ? 100 : Math.min(100, Math.max(0, Math.round(bank.manual.frequencyMHz / 50)));
 }
@@ -205,26 +236,250 @@ export function continuousCoreAt(bank: ContinuousSideControls, watts: number): C
   return bank.mode === 'manual' ? bank.manual.coreMode : watts <= bank.auto.coreSplit ? bank.auto.coreLow : bank.auto.coreHigh;
 }
 export const toPowerCoreMode = (core: ControlCoreMode): 'big' | 'only-big' | 'small' | 'only-small' => ({ bigFirst: 'big', bigOnly: 'only-big', littleFirst: 'small', littleOnly: 'only-small' } as const)[core];
-export type ContinuousFloatAction = 'hold' | 'observe' | 'probe-cpu' | 'probe-tdp' | 'probe-both' | 'restore-cpu' | 'restore-tdp' | 'rollback' | 'ceiling';
+export type ContinuousFloatAction = 'hold' | 'observe' | 'probe-cpu' | 'probe-tdp' | 'probe-both' | 'restore-cpu' | 'restore-tdp' | 'rollback' | 'ceiling' | 'protect-cpu' | 'protect-return';
 interface FloatTrial {
   at: number; axis: 'cpu' | 'tdp' | 'both'; watts: number; frequencyMHz: number; aggressiveness: number;
   fps: number; low: number | null; needsGain: boolean;
 }
 export interface ContinuousFloatState {
+  pressureAt?: number; protection?: FloatCpuProtection; protectionBlockedUntil?: number;
+  returnReason?: 'recovered' | 'cpu-low' | 'gpu-busy' | 'gpu-timeout' | 'signal-gap' | 'apu-limit' | 'safety';
   watts: number; frequencyMHz: number; aggressiveness: number; stable: number; lastDown: number; recoverUntil: number;
   observedAt?: number; gpuObservedAt?: number; gpuBusy?: boolean; trial?: FloatTrial | null;
   savingBackoff?: boolean;
   probeMHz?: number; cpuBlockedUntil?: number; tdpBlockedUntil?: number; attempts?: number; action?: ContinuousFloatAction;
 }
 export interface ContinuousFloatSample {
+  gameSignal?: 'native' | 'gap' | 'other' | 'foreign';
+  floorReady?: boolean;
+  integratedGpu?: boolean; // Selected adapter class only; absent means unknown.
+  gpuName?: string; // Existing selected-adapter label, not a new sensor read.
+  cpuOnly?: boolean; peakCpu?: number | null; coreObservedAt?: number; throttled?: boolean;
   now: number; fps: number | null; low: number | null; target: number; minimum: number;
   cpuBusy: number | null; gpuBusy?: number | null; observedAt?: number; gpuObservedAt?: number;
   lowObservedAt?: number; cpuClockMHz?: number | null; losslessActive?: boolean;
 }
 const percent = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 100;
+// A renewable exception to the automatic CPU preference. Never a
+// saved ceiling, a turbo override, an unlimited request, or a second writer.
+export interface FloatCpuProtection {
+  apuWatts?: number; gpuPressure?: boolean;
+  floor?: boolean; lastCpuAt: number; reviewedAt?: number; returning?: boolean;
+  highSince?: number; lowSince?: number; gapSince?: number;
+  recoveredAt?: number; floorGpuAt?: number; floorGpuName?: string;
+  cpuOnly?: boolean; baseMHz: number; target: number; level: number; startedAt: number; changedAt: number; triggerUntil: number;
+}
+const GUARD_STEP_MS = 5000;
+export const GUARD_CPU_TIMEOUT_MS = 5000;
+// Only missing-frame floors use these bands. A proven deficit and daily CPU
+// pressure keep the original three-step slider response.
+const LOW_FLOOR = { hot: 75, maxLevel: 2, stepMHz: 500, needsGpu: false } as const;
+const MID_FLOOR = { hot: 80, maxLevel: 1, stepMHz: 500, needsGpu: true } as const;
+const UPPER_FLOOR = { ...MID_FLOOR, stepMHz: 300 } as const;
+export function guardFloorRule(baseMHz: number) {
+  if (!(baseMHz > 0 && baseMHz <= 3500)) return undefined;
+  return baseMHz <= 2200 ? LOW_FLOOR : baseMHz <= 3000 ? MID_FLOOR : UPPER_FLOOR;
+}
+function freshGuardGpu(sample: ContinuousFloatSample): boolean {
+  const at = sample.gpuObservedAt;
+  return percent(sample.gpuBusy) && at !== undefined && at > 0 && at <= sample.now && sample.now - at < 2000;
+}
+export function midFloorRoom(sample: ContinuousFloatSample): boolean {
+  return sample.gameSignal === 'gap' && !!sample.gpuName && freshGuardGpu(sample) && sample.gpuBusy! < 75;
+}
+const GUARD_MAX_MS = 25000;
+const GUARD_COOLDOWN_MS = 5000;
+function guardFrequency(base: number, level: number): number {
+  // Three equal 100-MHz-aligned steps; near the top of the slider shrink
+  // the excursion rather than going outside the finite automatic range.
+  const step = Math.min(500, Math.floor((5000 - base) / 300) * 100);
+  return base + Math.max(0, step) * level;
+}
+export function floatProtectionHeadroom(bank: ContinuousSideControls): number {
+  const base = automaticCpuControls(bank).maxMHz;
+  return base > 0 ? guardFrequency(base, 3) - base : 0;
+}
+export function floatProtectionAvailable(bank: ContinuousSideControls): boolean {
+  return floatProtectionHeadroom(bank) > 0;
+}
+function guardAllowed(bank: ContinuousSideControls): boolean {
+  return bank.mode === 'auto' && bank.auto.floatProtection === true &&
+    bank.cpuValid !== false && bank.tdpValid !== false;
+}
+// Reuse the current policy's acknowledged wattage, not an instantaneous
+// sensor reading. A lost GPU packet is not evidence of spare GPU capacity.
+function sharedGuardLimit(guard: FloatCpuProtection, sample: ContinuousFloatSample, watts: number): number {
+  if (sample.integratedGpu === true || guard.apuWatts !== undefined) guard.apuWatts = watts;
+  if (guard.apuWatts === undefined) return 3;
+  const at = sample.gpuObservedAt;
+  if (sample.integratedGpu !== true || !percent(sample.gpuBusy) || !at || at <= 0 ||
+      at > sample.now || sample.now - at >= 2000) return 1;
+  if (sample.gpuBusy >= 80) guard.gpuPressure = true;
+  else if (sample.gpuBusy < 75) guard.gpuPressure = false;
+  return guard.gpuPressure ? (guard.apuWatts <= 15 ? 1 : 2) : 3;
+}
+// A deficit can undo a savings trial before the CPU write. The hardware
+// receipt may be lower than requested. Only tighten that pending exception.
+export function constrainPendingApuGuard(bank: ContinuousSideControls, next: ContinuousFloatState) {
+  const guard = next.protection;
+  if (!guard || guard.apuWatts === undefined || next.watts >= guard.apuWatts) return;
+  guard.apuWatts = next.watts;
+  if (guard.gpuPressure && next.watts <= 15 && guard.level > 1) {
+    guard.level = 1;
+    next.frequencyMHz = guardFrequency(guard.baseMHz, 1);
+    next.aggressiveness = guardedCpuResponse(bank, next.frequencyMHz).aggressiveness;
+  }
+}
+/** Recheck the precise bounded exception at dispatch, not just at decision time. */
+export function floatProtectionMHz(bank: ContinuousSideControls, guard: FloatCpuProtection, now: number): number | null {
+  if (!guardAllowed(bank) || !guard || !Number.isFinite(guard.target) || (guard.target < 0 || guard.target === 0 && !guard.cpuOnly) || !Number.isInteger(guard.level) || guard.level < 1 || guard.level > 3 ||
+      !Number.isFinite(now) || !Number.isFinite(guard.startedAt) || !Number.isFinite(guard.changedAt) ||
+      !Number.isFinite(guard.triggerUntil) || guard.triggerUntil <= guard.startedAt || guard.triggerUntil > guard.startedAt + 2000 ||
+      guard.startedAt > guard.changedAt || guard.changedAt > now || (guard.reviewedAt !== undefined && (!Number.isFinite(guard.reviewedAt) ||
+        guard.reviewedAt < guard.startedAt || guard.reviewedAt > now)) ||
+      now - (guard.reviewedAt ?? guard.startedAt) >= GUARD_MAX_MS) return null;
+  const base = automaticCpuControls(bank).maxMHz;
+  if (!base || base !== guard.baseMHz || !Number.isFinite(guard.lastCpuAt) || guard.lastCpuAt <= 0 ||
+      guard.lastCpuAt > now || now - guard.lastCpuAt >= GUARD_CPU_TIMEOUT_MS ||
+      (guard.apuWatts !== undefined && (!Number.isFinite(guard.apuWatts) || guard.apuWatts <= 0))) return null;
+  if (guard.floor) {
+    const rule = guardFloorRule(base);
+    if (guard.cpuOnly || !rule || guard.level > rule.maxLevel) return null;
+    if (rule.needsGpu && (!guard.floorGpuName || !guard.floorGpuAt || !Number.isSafeInteger(guard.floorGpuAt) ||
+        guard.floorGpuAt <= 0 || guard.floorGpuAt > now ||
+        now - guard.floorGpuAt >= GUARD_STEP_MS)) return null;
+    return base + rule.stepMHz * guard.level;
+  }
+  const mhz = guardFrequency(base, guard.level);
+  return mhz > base ? mhz : null;
+}
+export function finishFloatProtection(bank: ContinuousSideControls, state: ContinuousFloatState,
+    now: number, observedAt = state.observedAt): ContinuousFloatState {
+  const cpu = automaticCpuControls(bank);
+  return { ...state, observedAt, protection: undefined, trial: null, frequencyMHz: cpu.maxMHz,
+    aggressiveness: cpu.aggressiveness, stable: 0, attempts: 0, recoverUntil: now + GUARD_STEP_MS,
+    protectionBlockedUntil: now + GUARD_COOLDOWN_MS, action: 'protect-return' };
+}
+function advanceFloatProtection(bank: ContinuousSideControls, state: ContinuousFloatState, sample: ContinuousFloatSample,
+    retire: boolean): ContinuousFloatState {
+  const previous = state.protection!, now = sample.now;
+  // Age independent Windows CPU evidence, not the receipt time of an FPS/GPU packet.
+  // Never refresh a lost lease from a duplicate sample or a late wake-up.
+  const stamp = sample.coreObservedAt;
+  const guard = percent(sample.cpuBusy) && percent(sample.peakCpu) && stamp !== undefined &&
+    stamp > previous.lastCpuAt && stamp <= now && now - stamp < 2000 && now - previous.lastCpuAt < GUARD_CPU_TIMEOUT_MS
+    ? { ...previous, lastCpuAt: stamp } : previous;
+  const at = sample.observedAt, fresh = (sample.cpuOnly || sample.gameSignal === 'native') && at !== undefined && at > (state.observedAt ?? 0) && at <= now && now - at < 2000;
+  const observedAt = fresh ? at : state.observedAt;
+  const rule = guardFloorRule(guard.baseMHz);
+  const midFloor = guard.floor && rule?.needsGpu;
+  const done = (returnReason: ContinuousFloatState['returnReason'] = 'safety') =>
+    ({ ...finishFloatProtection(bank, state, now, observedAt), returnReason });
+  if (midFloor && sample.gpuName && sample.gpuName !== guard.floorGpuName) return done('safety');
+  if (midFloor && guard.floorGpuAt && now - guard.floorGpuAt >= GUARD_STEP_MS) return done('gpu-timeout');
+  if (retire || (guard.apuWatts !== undefined && sample.integratedGpu === false) || sample.gameSignal === 'foreign' || guard.target !== sample.target || !!guard.cpuOnly !== !!sample.cpuOnly || sample.losslessActive || sample.throttled ||
+      state.trial || floatProtectionMHz(bank, guard, now) !== state.frequencyMHz) return done();
+  const measured = fresh && sample.fps !== null && sample.fps > 0 && Number.isFinite(sample.fps);
+  const deficit = measured && sample.fps! < sample.target - Math.max(2, sample.target * .05);
+  const interrupted = sample.gameSignal !== 'native' || deficit || !at || at > now || now - at >= 2000;
+  // Even without a new CPU delta a gap or deficit breaks a pending recovery,
+  // but no duplicate can vote, renew the lease or raise the cap.
+  if (guard === previous || !percent(sample.peakCpu)) return { ...state, observedAt, action: 'hold',
+    protection: interrupted && previous.recoveredAt !== undefined ? { ...previous, recoveredAt: undefined } : previous };
+  const peak = sample.peakCpu, gpuAt = sample.gpuObservedAt;
+  const saturated = percent(sample.gpuBusy) && sample.gpuBusy >= 90;
+  const gpuFresh = freshGuardGpu(sample);
+  const gap = guard.cpuOnly ? guard.apuWatts !== undefined && !gpuFresh :
+    !measured || (deficit && !gpuFresh);
+  guard.gapSince = gap ? previous.gapSince ?? now : undefined;
+  const continuous = guard.lastCpuAt - previous.lastCpuAt <= 2000;
+  guard.highSince = !saturated && peak >= 80
+    ? (continuous ? previous.highSince : undefined) ?? guard.lastCpuAt : undefined;
+  // The lift itself can lower busy%. Widen the dead band for a large
+  // relative step so it does not immediately undo its own relief. This is
+  // a release threshold only; neither policy cap is a measured CPU clock.
+  const releaseBelow = guard.floor && rule
+    ? Math.min(65, Math.floor(rule.hot * (state.frequencyMHz - rule.stepMHz) / state.frequencyMHz)) : 65;
+  guard.lowSince = peak < releaseBelow ? previous.lowSince ?? (continuous ? previous.lastCpuAt : guard.lastCpuAt) : undefined;
+  if (interrupted || !continuous) guard.recoveredAt = undefined;
+  if (midFloor && gpuFresh && sample.gpuName === guard.floorGpuName)
+    guard.floorGpuAt = Math.max(guard.floorGpuAt!, gpuAt!);
+  const hold = (): ContinuousFloatState => ({ ...state, protection: guard, observedAt, returnReason: undefined, action: 'hold' });
+  if (now - Math.max(guard.reviewedAt ?? guard.startedAt, guard.changedAt) < GUARD_STEP_MS) return hold();
+
+  const full = !!guard.cpuOnly || (deficit && gpuFresh);
+  const canLift = full && peak >= (guard.cpuOnly ? 85 : 75);
+  const relieved = guard.lowSince !== undefined && guard.lastCpuAt - guard.lowSince >= GUARD_STEP_MS;
+  const gpuBusy = saturated || (midFloor && !canLift && gpuFresh && sample.gpuBusy! >= 80);
+  // A brief outage is not a downstep. It cannot mask sustained CPU relief,
+  // GPU pressure or the independent CPU/GPU watchdogs above.
+  if (!gpuBusy && !relieved && guard.gapSince !== undefined && now - guard.gapSince < GUARD_STEP_MS) return hold();
+  if (midFloor && !gpuBusy && !relieved && !gpuFresh) return hold();
+  const fallback = !guard.cpuOnly && gap && rule && (rule.needsGpu
+    ? sample.gameSignal === 'gap' && (midFloor || (sample.floorReady && midFloorRoom(sample)))
+    : sample.gameSignal === 'gap' || (deficit && !gpuFresh));
+  const ceiling = sharedGuardLimit(guard, sample, Math.min(state.watts, bank.tdp));
+  guard.reviewedAt = now;
+  const healthy = !guard.cpuOnly && measured && !deficit;
+  if (healthy && !gpuBusy && !relieved && ceiling >= guard.level) {
+    // Don't tear down a floor (or the final step) on one lucky PM frame.
+    // A normal multi-step return already supplied the previous review.
+    const confirmed = guard.recoveredAt !== undefined && at! > guard.recoveredAt;
+    guard.recoveredAt = at;
+    if (!confirmed && (guard.floor || guard.level === 1)) return hold();
+  }
+  let level = guard.level;
+  let returnReason: ContinuousFloatState['returnReason'];
+  if (gpuBusy || relieved || (!full && !fallback)) {
+    returnReason = gpuBusy ? 'gpu-busy' : relieved ? 'cpu-low' : healthy ? 'recovered' : 'signal-gap';
+    level--;
+  } else if (canLift) {
+    level = 3;
+    guard.floor = false;
+    guard.floorGpuAt = undefined;
+    guard.floorGpuName = undefined;
+  } else if (fallback && rule) {
+    if (level > rule.maxLevel) { level--; returnReason = 'signal-gap'; }
+    else if (level < rule.maxLevel && guard.highSince !== undefined &&
+        guard.lastCpuAt - guard.highSince >= GUARD_STEP_MS) level++;
+    if (level <= rule.maxLevel) {
+      guard.floor = true;
+      if (rule.needsGpu && !midFloor) {
+        guard.floorGpuAt = gpuAt;
+        guard.floorGpuName = sample.gpuName;
+        returnReason = 'signal-gap';
+      }
+    }
+  }
+  if (!level) return done(returnReason);
+  // Only bound what the original guard already requested. On a rising
+  // graphics load return one step per ACK, not all the way down at once.
+  const bounded = Math.min(level, Math.max(ceiling, previous.level - 1));
+  if (bounded < level && bounded < previous.level) returnReason = 'apu-limit';
+  level = bounded;
+  // At the same level a middle-band floor can have a lower cap and/or
+  // minimum. Promotion to the full profile still needs fresh lift proof.
+  const profileChanged = rule?.needsGpu && !!guard.floor !== !!previous.floor;
+  guard.returning = level < previous.level || !!(profileChanged && guard.floor);
+  if (level === previous.level && !profileChanged) return hold();
+  const raising = level > previous.level || !!(profileChanged && !guard.floor);
+  if (raising) {
+    guard.startedAt = now;
+    const proof = full && !guard.cpuOnly ? Math.min(at!, gpuAt!, guard.lastCpuAt) : guard.lastCpuAt;
+    guard.triggerUntil = (guard.apuWatts !== undefined && level > 1 ? Math.min(proof, gpuAt!) : proof) + 2000;
+  }
+  guard.changedAt = now;
+  guard.level = level;
+  const frequencyMHz = floatProtectionMHz(bank, guard, now);
+  if (frequencyMHz === null) return done();
+  return { ...state, observedAt, frequencyMHz, protection: guard, returnReason,
+    aggressiveness: guardedCpuResponse(bank, frequencyMHz, guard).aggressiveness,
+    action: raising ? 'protect-cpu' : 'protect-return' };
+}
 /** Fresh observations and acknowledged trials. Unknown sensors never become idle. */
 export function stepContinuousFloat(bank: ContinuousSideControls, state: ContinuousFloatState, sample: ContinuousFloatSample, retireTrial = false): ContinuousFloatState {
   const cpu = automaticCpuControls(bank), rule = SAVING_RULES[bank.auto.saving], now = sample.now;
+  if (state.protection) return advanceFloatProtection(bank, state, sample, retireTrial);
   // A previous trial/receipt never grants a higher limit than today's selection.
   // Zero is unlimited only when the selected policy explicitly allows it.
   const boundedFrequency = (value: number) => !Number.isFinite(value) || value < 0 ? cpu.maxMHz :
@@ -237,7 +492,29 @@ export function stepContinuousFloat(bank: ContinuousSideControls, state: Continu
   // Bias affects only the internal experiment size; the user policy above stays unchanged.
   const probeLimitMHz = 100 + Math.round(bank.auto.bias / 50) * 100;
   const next: ContinuousFloatState = { ...state, action: 'hold' };
-  if (bank.auto.saving === 'none') return { ...next, stable: 0 };
+  // Outside a game (or with no FPS target), only independent Windows CPU
+  // deltas can authorize a lift. Never fabricate game frames or start savings.
+  if (sample.cpuOnly) {
+    const at = sample.coreObservedAt, peak = sample.peakCpu;
+    const hold = { ...next, stable: 0, pressureAt: undefined };
+    if (!guardAllowed(bank) || retireTrial || sample.throttled || sample.losslessActive ||
+        now < (state.protectionBlockedUntil ?? 0) || !percent(sample.cpuBusy) || !percent(peak) ||
+        !at || at <= 0 || at > now || now - at >= 2000 || !Number.isSafeInteger(at)) return hold;
+    if (at <= (state.observedAt ?? 0)) return next;
+    hold.observedAt = at;
+    if (peak < 85 || (percent(sample.gpuBusy) && sample.gpuBusy >= 90)) return hold;
+    if (peak < 95 && (!state.pressureAt || at - state.pressureAt > 2000 || at - state.pressureAt < 500))
+      return { ...hold, pressureAt: at };
+    const protection: FloatCpuProtection = { cpuOnly: true, lastCpuAt: at, baseMHz: cpu.maxMHz, target: sample.target, level: 3,
+      startedAt: now, changedAt: now, triggerUntil: at + 2000 };
+    protection.level = sharedGuardLimit(protection, sample, Math.min(state.watts, bank.tdp));
+    if (protection.apuWatts !== undefined && protection.level > 1)
+      protection.triggerUntil = Math.min(at, sample.gpuObservedAt!) + 2000;
+    const lifted = floatProtectionMHz(bank, protection, now);
+    return lifted === null ? hold : { ...hold, protection, frequencyMHz: lifted, aggressiveness: guardedCpuResponse(bank, lifted).aggressiveness,
+      trial: null, attempts: 0, action: 'protect-cpu' };
+  }
+  if (bank.auto.saving === 'none' && !guardAllowed(bank)) return { ...next, stable: 0 };
   const trial = state.trial, fastSavings = bank.auto.saving === 'aggressive' && !state.savingBackoff;
   const holdMs = fastSavings && !trial?.needsGain ? 2000 : 5000;
   const savingFailure = trial && bank.auto.saving === 'aggressive' && !trial.needsGain;
@@ -256,19 +533,50 @@ export function stepContinuousFloat(bank: ContinuousSideControls, state: Continu
   const validFps = sample.target > 0 && sample.fps! > 0 && Number.isFinite(sample.fps);
   const at = sample.observedAt ?? now;
   const fresh = Number.isFinite(at) && at <= now && now - at < 6000 && at > (state.observedAt ?? -1);
+  const gpuKnown = percent(sample.gpuBusy), cpuKnown = percent(sample.cpuBusy);
+  const bad = validFps && sample.fps! < sample.target - Math.max(2, sample.target * .05);
+  const coreAt = sample.coreObservedAt, gpuAt = sample.gpuObservedAt;
+  if (!retireTrial && guardAllowed(bank) && cpu.maxMHz > 0 && sample.target > 0 && !sample.losslessActive && !sample.throttled &&
+      now >= (state.protectionBlockedUntil ?? 0) && cpuKnown && percent(sample.peakCpu) &&
+      coreAt !== undefined && coreAt > 0 && coreAt <= now && now - coreAt < 2000 &&
+      (!gpuKnown || sample.gpuBusy! < 90)) {
+    const gpuFresh = freshGuardGpu(sample);
+    const deficit = sample.gameSignal === 'native' && bad && fresh && now - at < 2000;
+    // Low still gates savings below. It is not required for an original-frame deficit.
+    const full = deficit && gpuFresh && sample.peakCpu >= 75;
+    const rule = guardFloorRule(cpu.maxMHz);
+    const fallback = sample.floorReady && !trial && rule && (rule.needsGpu
+      ? midFloorRoom(sample) : sample.gameSignal === 'gap' || (deficit && !gpuFresh));
+    if (full || fallback) {
+      const protection: FloatCpuProtection = { baseMHz: cpu.maxMHz, target: sample.target, level: full ? 3 : 1,
+        floor: !full, gapSince: full ? undefined : now, highSince: sample.peakCpu >= 80 ? coreAt : undefined, lastCpuAt: coreAt, startedAt: now, changedAt: now,
+        floorGpuAt: !full && rule?.needsGpu ? gpuAt : undefined,
+        floorGpuName: !full && rule?.needsGpu ? sample.gpuName : undefined,
+        triggerUntil: (full ? Math.min(at, coreAt, gpuAt!) : rule?.needsGpu ? Math.min(coreAt, gpuAt!) : coreAt) + 2000 };
+      const ceiling = sharedGuardLimit(protection, sample, Math.min(state.watts, bank.tdp));
+      protection.level = Math.min(protection.level, ceiling);
+      const lifted = floatProtectionMHz(bank, protection, now);
+      if (lifted !== null) {
+        const restored = trial ? undo() : next;
+        // A floor never raises TDP or manufactures a game watermark.
+        return { ...restored, observedAt: deficit ? at : state.observedAt,
+          watts: full ? bank.tdp : state.watts, frequencyMHz: lifted, aggressiveness: guardedCpuResponse(bank, lifted).aggressiveness,
+          protection, stable: 0, trial: null, attempts: 0, action: 'protect-cpu' };
+      }
+    }
+  }
+  if (bank.auto.saving === 'none') return { ...next, stable: 0 };
   if (!validFps || !fresh) {
     if (trial && now - trial.at >= 10000) return undo();
     return validFps ? next : { ...next, stable: 0 };
   }
   next.observedAt = at;
-  const gpuKnown = percent(sample.gpuBusy), cpuKnown = percent(sample.cpuBusy);
   if (!gpuKnown) { next.gpuBusy = false; next.gpuObservedAt = undefined; }
   else if ((sample.gpuObservedAt ?? at) !== state.gpuObservedAt) {
     next.gpuObservedAt = sample.gpuObservedAt ?? at;
     next.gpuBusy = sample.gpuBusy! >= 95 || (!!state.gpuBusy && sample.gpuBusy! >= 90);
   }
   const fps = sample.fps!, low = sample.low! > 0 && Number.isFinite(sample.low) ? sample.low : null;
-  const bad = fps < sample.target - Math.max(2, sample.target * .05);
   if (trial) {
     if (fps < trial.fps - Math.max(2, trial.fps * .03)) return undo();
     if (now - trial.at < holdMs) return { ...next, action: 'observe' };
@@ -319,6 +627,9 @@ export function stepContinuousFloat(bank: ContinuousSideControls, state: Continu
     return { ...next, action: 'ceiling' };
   }
   next.attempts = 0;
+  // Permit restoration above, but pause new savings on incomplete hardware evidence.
+  if (guardAllowed(bank) && floatProtectionAvailable(bank) && (!gpuKnown || gpuAt == null || gpuAt > now || now - gpuAt >= 2000 || !percent(sample.peakCpu)))
+    return { ...next, stable: 0 };
   // Missing CPU/Low and a trailing bad Low never authorize more savings.
   if (!cpuKnown || low === null || low < sample.target * .8 || sample.cpuBusy! >= 80)
     return { ...next, stable: 0 };

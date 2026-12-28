@@ -24,7 +24,7 @@ export function fallbackGrid(){steamGrid.value=bundledGrid;}
 export const modes = ['steam','video','image'] as const;
 export type Mode = typeof modes[number];
 const key = 'ymcc.wallpaper.modes.v1';
-const defaultShades = { veil:80, railShade:90, cardShade:95 };
+const defaultShades = { veil:80, railShade:90, cardShade:80 };
 export type ShadeKey = keyof typeof defaultShades;
 function shadeValue(value:unknown,key:ShadeKey) {
   return typeof value==='number' && Number.isInteger(value) && value>=0 && value<=100 ? value : defaultShades[key];

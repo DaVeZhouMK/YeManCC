@@ -232,6 +232,7 @@ struct NativeDetectedGame { DWORD pid=100; ULONGLONG processCreated=1234; uint64
 // No battery journal or game metadata is written during pause replay.
 static std::string W2U(const std::wstring&){return {};}
 namespace sleepBatteryHistory {
+static void gameLeaseFact(ULONGLONG,ULONGLONG,DWORD,ULONGLONG,bool) noexcept {}
 static void bindGame(ULONGLONG,const json&) noexcept {}
 static void outcome(const char*,ULONGLONG) noexcept {}
 }
@@ -441,7 +442,7 @@ json sgSuspendGameByPidUnlocked(DWORD pid,const std::wstring& dir,ULONGLONG crea
  if(requestCurrent&&!requestCurrent())return {{"paused",false},{"pauseReason","request-revoked"}};
  assert(pid==100 && dir==SG_SLEEP_LEASE_DIR && created==actualCreated);
  bool attempted=false;ULONGLONG tick=0;
- if(!suspendCurrent||suspendCurrent(reinterpret_cast<HANDLE>(pid),attempted,tick)<0||!attempted)
+ if(!suspendCurrent||suspendCurrent(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(pid)),attempted,tick)<0||!attempted)
   return {{"paused",false},{"pauseReason","selection-revoked"}};
  ++suspendCalls;
  json invocation={{"paused",true},{"okCount",1},{"failCount",0},
@@ -1535,6 +1536,7 @@ if args.ordinary_pause_only:
     if args.ordinary_pause_case=='recovery-queue-ownership':cases=['recovery-queue-ownership']
     if args.ordinary_pause_case=='pause-completion-ownership':cases=['pause-completion-ownership']
     cases+=['steam-capture-failure','steam-ready-failure','steam-original-failure','steam-capture-failure-with-wake']
+    cases+=['resume-after-suspend-ingress','resume-after-suspend-ingress-log-fault','resume-during-steam-capture']
     if args.ordinary_pause_case not in ('recovery-queue-ownership', 'pause-completion-ownership'):
         cases+=['ready-only-before-game-wake','game-wake-before-ready-only','original-507-queue-cutoff','automatic-507-queue-cutoff','classified-wake-queue-cutoff','s0-continuing-game-radio']
     if args.ordinary_pause_case is not None:
@@ -1790,8 +1792,32 @@ int main(){
   const bool successor=scenario.starts_with("successor-after-stale-");
   if(scenario.find("stale-returned")!=std::string::npos||scenario=="current-returned-already-queued")g_sgWorkQ.push_back({SgWork::Suspend,7,200,100,100,1234});
   if(scenario=="legacy-pause-already-queued")g_sgWorkQ.push_back({SgWork::Suspend,7});
-  try{sgQueueWork(SgWork::Suspend,7,original);}
+  // Win5 12048: the original command owned an earlier resume sequence.
+  // Both resume ingresses had already arrived when Steam preparation returned.
+  const bool crossed=scenario.starts_with("resume-after-suspend-ingress");
+  ymcc::sleeppower::Dispatch::Receipt receipt{};
+  if(crossed){
+   receipt.sequence=7;receipt.fileTime100ns=original;receipt.precedingResumeSequence=0;
+   returnedPublicPublish(18,300,true);returnedPublicPublish(7,300,true);
+   if(scenario.ends_with("log-fault"))s0FaultFact="sleep-game-pause-queue-veto";
+  }
+  if(scenario=="resume-during-steam-capture")ordinaryCaptureHook=[]{returnedPublicPublish(18,300,true);};
+  try{sgQueueWork(SgWork::Suspend,7,original,nullptr,crossed?&receipt:nullptr);}
   catch(...){std::cerr<<"Steam capture must not strand the public Suspend queue: "<<scenario<<'\n';return 1;}
+  s0FaultFact=nullptr;
+  if(crossed||scenario=="resume-during-steam-capture"||scenario=="resume-before-queue"||scenario=="normal"){
+   const auto count=std::count_if(facts.begin(),facts.end(),[&](const auto& f){
+    if(f.first!="sleep-game-pause-queue-veto")return false;
+    const auto& v=f.second;
+    assert(v.at("generation")==7&&v.at("triggerFileTime100ns")==original&&v.at("resumeFileTime100ns")==300);
+    assert(v.at("queued")==false&&v.at("pauseAttempted")==false&&v.at("powerActionAuthorized")==false);
+    assert(v.at("resumeSequence")== (crossed?2:1));
+    assert(v.at("stage")== (scenario=="resume-during-steam-capture"?"after-steam-capture":"queue-entry"));
+    return true;
+   });
+   assert(count==(scenario=="normal"||scenario.ends_with("log-fault")?0:1));
+   if(scenario!="normal")assert(g_sgWorkQ.empty());
+  }
   assert(!ordinarySteamCaptures||ordinarySteamBoundary==original);
   if(successor){
    assert(g_sgWorkQ.size()==1);
@@ -1826,7 +1852,7 @@ int main(){
   while(!g_sgWorkQ.empty()){const auto item=g_sgWorkQ.front();g_sgWorkQ.pop_front();runProductionSuspendPause(item.generation,&item);}
   observations.push_back({{"scenario",scenario},{"queued",queued},{"steamCaptures",ordinarySteamCaptures},{"suspendCalls",suspendCalls},{"freezeDepth",freezeDepth},{"markerOwned",g_sgSleepTarget.markerOwned},{"lastOriginalWake",g_sgOriginalPowerButtonWakeFileTime.load()}});
   const bool expectedPause=scenario=="normal"||scenario=="selection-heartbeat"||scenario=="old-manual-before-new-suspend"||scenario=="no-original-receipt-no-manual"||scenario=="old-resume-before-new-suspend"||scenario=="duplicate-suspend-boundary"||successor||scenario=="current-returned-already-queued"||scenario=="legacy-pause-already-queued";
-  const bool preRejected=scenario=="manual-before-queue"||scenario=="resume-before-queue"||scenario=="no-original-receipt-after-manual"||scenario=="future-suspend-receipt";
+  const bool preRejected=crossed||scenario=="manual-before-queue"||scenario=="resume-before-queue"||scenario=="no-original-receipt-after-manual"||scenario=="future-suspend-receipt";
   assert(ordinarySteamCaptures==(preRejected?0U:(scenario=="duplicate-suspend-boundary"||successor)?2U:1U));
   assert(ordinarySteamReadyCalls==ordinarySteamCaptures&&ordinarySteamOriginalCalls==ordinarySteamCaptures);
   if(ordinarySteamFault){

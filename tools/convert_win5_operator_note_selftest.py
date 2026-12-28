@@ -35,7 +35,7 @@ class TemplateTests(unittest.TestCase):
     def test_identity_only_keeps_archive_result_when_optional_note_is_rejected(self):
         from check_win5_isolation_field import check_field_identity
 
-        with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='win5-note-preflight-') as scratch:
+        with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='win5-note-preflight-', single_slot=True) as scratch:
             root = Path(scratch)
             archive, text = root / 'export.zip', root / 'note.txt'
             with ZipFile(archive, 'w') as output:
@@ -197,7 +197,7 @@ class TemplateTests(unittest.TestCase):
     def test_tied_return_and_export_keep_observation_without_inventing_window(self):
         from check_win5_isolation_field import check_field_identity
 
-        with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='win5-tied-note-') as scratch:
+        with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='win5-tied-note-', single_slot=True) as scratch:
             root = Path(scratch)
             archive, text = root / 'export.zip', root / 'note.txt'
             with ZipFile(archive, 'w') as output:
@@ -222,7 +222,7 @@ class TemplateTests(unittest.TestCase):
 
     def test_direct_note_matches_json_and_withholds_payload_on_archive_drift(self):
         bounds = ('2026-12-08T12:20:20+08:00', '2026-12-08T12:20:42+08:00')
-        with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='win5-text-intake-') as scratch:
+        with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='win5-text-intake-', single_slot=True) as scratch:
             root = Path(scratch)
             archive, text, sidecar = (root / name for name in ('export.zip', 'note.txt', 'note.json'))
             with ZipFile(archive, 'w') as output:

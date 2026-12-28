@@ -1,4 +1,4 @@
-import {task} from './fixtures/decky_task_paths.mjs';
+import {task,writeValidation} from './fixtures/decky_task_paths.mjs';
 import assert from 'node:assert/strict';import fs from 'node:fs';import path from 'node:path';import vm from 'node:vm';import {createRequire} from 'node:module';
 const root=path.resolve(import.meta.dirname,'..'),require=createRequire(path.join(root,'package.json')),{transformSync}=require('esbuild');
 const performanceModel=(()=>{const module={exports:{}};vm.runInNewContext(transformSync(fs.readFileSync(path.join(root,'decky-plugin/src/performanceModel.ts'),'utf8'),{loader:'ts',format:'cjs'}).code,{module,exports:module.exports,structuredClone,console});return module.exports;})();const cases=[],registry=[];const check=async(name,fn)=>{registry.push({name,fn});};const flush=async()=>{for(let i=0;i<40;i++)await Promise.resolve();};
@@ -252,7 +252,7 @@ await check('action trace links two identical failures and one timeout without c
  assert.deepEqual(events.map(r=>Array.from(r.actionTraceV1)),[1,1,2,2,3,3,3].map(i=>[1234567890,i]));
  assert.equal(f.state.releases,3);assert.equal(f.state.calls,3);
  assert.equal(f.c.timers.size,0);assert(!JSON.stringify(events).includes('private'));
- fs.writeFileSync(path.join(task,'validation/lossless-action-traces.jsonl'),events.map(r=>JSON.stringify(r)+'\n').join(''));
+ writeValidation(path.join(task,'validation/lossless-action-traces.jsonl'),events.map(r=>JSON.stringify(r)+'\n').join(''));
  for(const origin of [null,0,Number.NaN,Number.MAX_SAFE_INTEGER+1]){
   const other=adapterFixture(origin),seen=[];
   await other.run('on',(event,detail)=>seen.push(detail));await flush();
@@ -283,7 +283,7 @@ await check('failure telemetry separates read, admission, owner and power withou
  assert.equal(events.at(-1).actionPhaseV1,'owner');assert.equal(f.state.releases,1);
  receipts.push(...events.slice(1));
  assert.equal(receipts.length,8);assert(!JSON.stringify(receipts).includes('private'));
- fs.writeFileSync(path.join(task,'validation/lossless-failure-receipts.jsonl'),receipts.map(r=>JSON.stringify(r)+'\n').join(''));
+ writeValidation(path.join(task,'validation/lossless-failure-receipts.jsonl'),receipts.map(r=>JSON.stringify(r)+'\n').join(''));
 });
 const requested=[];for(let i=2;i<process.argv.length;i++){if(process.argv[i]!=='--case'||!process.argv[i+1])throw Error('Use repeated --case with an exact original name');requested.push(process.argv[++i]);}
 assert.equal(new Set(requested).size,requested.length,'Duplicate case selection');assert.equal(new Set(registry.map(r=>r.name)).size,registry.length,'Duplicate original case');
@@ -291,6 +291,6 @@ for(const name of requested)assert(registry.some(r=>r.name===name),'Unknown orig
 const selected=registry.filter(r=>!requested.length||requested.includes(r.name)),skipped=registry.filter(r=>requested.length&&!requested.includes(r.name)).map(r=>r.name);assert(selected.length,'Empty selection');
 let failure=null;for(const {name,fn}of selected){try{await fn();cases.push(name);}catch(error){failure={name,error:String(error.stack??error)};break;}}
 const report={status:failure?'failed':'passed',selection:requested.length?'exact-cases':'all',selectedNames:selected.map(r=>r.name),skipped,cases:cases.length,results:cases,failure,notRunAfterFailure:failure?selected.slice(cases.length+1).map(r=>r.name):[],hardwareWrites:0,memoryOwnersOnly:true};
-fs.writeFileSync(path.join(task,'validation/lossless-resilience-selftest.json'),JSON.stringify(report,null,2));console.log('Decky Lossless resilience '+report.status+' '+cases.length);if(failure)throw Error(failure.name+': '+failure.error);
+writeValidation(path.join(task,'validation/lossless-resilience-selftest.json'),JSON.stringify(report,null,2));console.log('Decky Lossless resilience '+report.status+' '+cases.length);if(failure)throw Error(failure.name+': '+failure.error);
 
 

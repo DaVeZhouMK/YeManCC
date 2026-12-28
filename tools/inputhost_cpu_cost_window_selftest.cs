@@ -306,12 +306,16 @@ internal static class InputHostFlagReaderPorts
         if (Fault == "exists-denied") throw new UnauthorizedAccessException("OWNED_EXISTS_DENIED");
         return RealFile.Exists(path);
     }
-    internal static string ReadAllText(string path)
+    internal static Action<string>? WhileOpen;
+    internal static FileStream Open(string path, FileMode mode, FileAccess access, FileShare share)
     {
         path = Checked(path);
-        Calls.Add(new { operation = "File.ReadAllText", path, length = new FileInfo(path).Length, bounded = false });
+        Calls.Add(new { operation = "File.Open", path, mode, access, share });
         if (Fault == "read-denied") throw new IOException("OWNED_READ_DENIED");
-        return RealFile.ReadAllText(path);
+        if (mode != FileMode.Open || access != FileAccess.Read) throw new InvalidOperationException("not read-only");
+        var file = RealFile.Open(path, mode, access, share);
+        try { WhileOpen?.Invoke(path); return file; }
+        catch { file.Dispose(); throw; }
     }
 }
 internal static class ActualInputHostFlagReader
@@ -352,7 +356,7 @@ internal static class InputHostFlagReaderStorm
         CurrentDirectory = Path.Combine(Root, name);
         Directory.CreateDirectory(CurrentDirectory);
         InputHostFlagReaderPorts.StateDirectory = CurrentDirectory;
-        InputHostFlagReaderPorts.Fault = null; InputHostFlagReaderPorts.Calls.Clear();
+        InputHostFlagReaderPorts.Fault = null; InputHostFlagReaderPorts.WhileOpen = null; InputHostFlagReaderPorts.Calls.Clear();
         Errors = new(); Probes.Clear(); int start = Assertions; bool fixtureError = false;
         try { action(); }
         catch (Exception error) { fixtureError = true; FixtureErrors++; Errors.Add("FIXTURE_ERROR:" + error); }
@@ -401,9 +405,37 @@ internal static class InputHostFlagReaderStorm
         BytesCase("invalid-utf8-inactive", new byte[] { 0xff, 0xfe, 0x61 }, false);
         BytesCase("truncated-utf8-inactive", Encoding.UTF8.GetBytes("enabled").Concat(new byte[] { 0xe4, 0xb8 }).ToArray(), false);
         BytesCase("truncated-utf16-inactive", Encoding.Unicode.GetPreamble().Concat(Encoding.Unicode.GetBytes("enabled")).Concat(new byte[] { 0x61 }).ToArray(), false);
-        TextCase("at-proposed-small-file-bound", new string(' ', ProposedMaxFlagBytes - 7) + "enabled", true, "proposed 4096-byte guard positive control; current product has no size limit");
-        TextCase("over-proposed-small-file-bound", new string(' ', ProposedMaxFlagBytes - 6) + "enabled", false, "proposed 4096-byte guard; current product has no declared bound");
+        TextCase("at-proposed-small-file-bound", new string(' ', ProposedMaxFlagBytes - 7) + "enabled", true, "4096-byte inclusive boundary");
+        TextCase("over-proposed-small-file-bound", new string(' ', ProposedMaxFlagBytes - 6) + "enabled", false, "4097 bytes are not an explicit bounded opt-in");
         TextCase("oversize-invalid-token", new string('x', 131072), false, "inactive token result; does not prove bounded allocation");
+        TextCase("valid-prefix-followed-by-extra-byte", "enabled" + new string(' ', ProposedMaxFlagBytes - 7) + "x", false);
+        TextCase("oversize-padded-enabled",new string(' ',131072)+"enabled",false);
+        BytesCase("utf32le-bom-enabled", Encoding.UTF32.GetPreamble().Concat(Encoding.UTF32.GetBytes("enabled")).ToArray(), true);
+        var be = new UTF32Encoding(true,true);
+        BytesCase("utf32be-bom-one",be.GetPreamble().Concat(be.GetBytes("1")).ToArray(),true);
+        Case("writer-can-refresh-while-reading","real token rewrite while the reader holds its handle",()=>{
+            Write("disabled");
+            int writes=0;
+            InputHostFlagReaderPorts.WhileOpen = path => {
+                using var stream=RealFile.Open(path, FileMode.Open, FileAccess.Write, FileShare.Read);
+                stream.SetLength(0);
+                stream.Write(Encoding.UTF8.GetBytes("enabled"));
+                writes++;
+            };
+            Probe(true,"rewrite-before-first-byte");
+            InputHostFlagReaderPorts.WhileOpen=null;
+            Check(writes==1,"exactly one concurrent rewrite");
+            Probe(true,"fresh-read-after-write");
+        });
+        Case("writer-can-disable-while-reading","deletion may leave the held handle readable only",()=>{
+            Write("enabled");
+            int deletes=0;
+            InputHostFlagReaderPorts.WhileOpen = path => { RealFile.Delete(path); deletes++; };
+            _=ActualInputHostFlagReader.Read();
+            InputHostFlagReaderPorts.WhileOpen=null;
+            Check(deletes==1 && !RealFile.Exists(FlagPath),"delete succeeds; held read is not current proof");
+            Probe(false,"fresh-read-after-delete");
+        });
         Case("partial-write-explicit-repair", "existing token and explicit reread", () => {
             Write("enab"); var before = Digest(FlagPath); Probe(false, "partial-publication");
             Check(Digest(FlagPath) == before, "partial original preserved"); Write("enabled"); Probe(true, "explicit-reread-after-repair");
@@ -439,7 +471,7 @@ internal static class InputHostFlagReaderStorm
             consumer = "tools/inputhost_cpu_cost_window_selftest.mjs --flag-reader-storm",
             source = "InputHost/Program.cs:CostLoggingRequestedByFlag", cases = Cases.Count, passed = Passed, failed = Cases.Count - Passed,
             assertions = Assertions, fixtureErrors = FixtureErrors, selected = Selection.Length == 0 ? "flag-reader-only" : Selection,
-            proposedMaxFlagBytes = ProposedMaxFlagBytes, productCurrentMaxBytes = (int?)null, details = Cases,
+            proposedMaxFlagBytes = ProposedMaxFlagBytes, productCurrentMaxBytes = ProposedMaxFlagBytes, details = Cases,
             realActions = new { ownedFileIO = true, hostConstructed = 0, profileConstructed = 0, sdkConstructed = 0, device = 0, lighting = 0, registry = 0, network = 0 },
             boundary = "Direct actual reader only. Real caller HostSession/window/lifecycle not constructed. Positive reread is explicit; not whole Host configuration recovery."
         };

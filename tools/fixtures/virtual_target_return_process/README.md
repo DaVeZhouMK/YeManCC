@@ -45,3 +45,9 @@ Census boundaries cover reused/missing/exact-birth owners; either row ordering; 
 The five original separately compiled semantic faults remain: denied open as Dead, reused PID as Alive, exited process as Alive, failed wait as Dead, and leaked probe handles. Five additional mutations must fail their intended original census cases: live census owner as Dead, absent self proof accepted, scan stopped after target/self, a fourth query permitted, and failed query payload parsed. Mutations affect only frozen evidence copies of the production header. They are negative controls, not alternate implementations.
 
 Scope is this common process-identity helper. No product/InputHost/Steam/device/service/driver execution, installation, physical hardware, actual sleep, complete cold consumer or family acceptance is claimed.
+
+### Workspace-only replay
+
+Run `node tools/virtual_target_return_process_selftest.mjs --workspace-process-replay` from the product root. This uses the workspace SDK, not the historical capture. Only private fixture processes run. The runner checks the fixture PID and three child identities, birth times and exits before cleanup. Each transient variant releases its verified object after linking and executable after validation. Explicit captured-toolchain runs retain their outputs.
+
+The leak mutant originally threw at probe reset. The fixture now records the direct leak as an assertion failure before reclaiming handles for the census probe. Exceptions never count as semantic evidence.

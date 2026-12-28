@@ -143,7 +143,13 @@ void fieldScenario(bool nonUser,bool pid,int order,ULONGLONG durationUs=0,const 
  at(14000);g_sgLastKernel507EventFileTime=exit;handle507Native(32,exit);
  check(sgSleepRetryActive()&&g_sgTask.retryKind==SgRetryKind::EntryFailure,"late507 failed shared fast admission");
  check(requestCount==0&&timerDue,"classification must use original scheduled retry");
- dispatch();check(requestCount==1,"actual retry dispatch missing");
+ // Original 506 delivered after three seconds, reason 32 is expanded.
+ // Classification may schedule; the sender must not reuse stale evidence.
+ const auto shown=fixtureDisplayCalls;
+ dispatch();drainActualWake();
+ check(!requestCount&&fixtureDisplayCalls==shown&&!timerDue&&!sgSleepRetryActive()&&
+       !g_sgAutomaticSleepBudget.requests(),"late reason 32 issued a stale request");
+ check(!frozen&&resumeCount==(pid?1:0),"late reason 32 must return the exact held lease once");
  passed(std::string("field-pbt-late506-507/nonUser=")+(nonUser?"on":"off")+"/pid="+(pid?"yes":"no")+"/order="+std::to_string(order)+(durationUs?"/durationUs="+std::to_string(durationUs):"")+(fault?std::string("/fault=")+fault:""));
 }
 // Model the AMD USB4 receipt order in the actual coordinator, rather than
@@ -345,7 +351,10 @@ void displayEvidence(){
  at(monitor);sgMonitorEntryFailureTick();
  check(sgSleepRetryActive(),"Ready pending witness was not consumed by display failure");
  sgResumeClassificationTick();check(sgSleepRetryActive(),"late classification timer canceled admitted retry");
- dispatch();check(requestCount==1,"display failure did not reach original sender");passed("display-five-second-remaining-window");
+ const auto shown=fixtureDisplayCalls;
+ dispatch();check(!requestCount&&fixtureDisplayCalls==shown&&!timerDue&&!sgSleepRetryActive()&&
+  !g_sgAutomaticSleepBudget.requests(),"five-second display witness cannot authorize late power request");
+ passed("display-five-second-remaining-window");
 }
 void manualBeforeGui(){
  baseCycle(true,false);const auto original=nowFile-1000;at(13000);originalEntry(original);
@@ -442,7 +451,12 @@ void delayedWork(){
  check(sgSleepRetryActive(),"fast retry was not admitted before delayed wake queue");
  actualWakeQueue.push_back(fixtureWorkReceipt(SgWork::WakeSuspend,generation));drainActualWake();
  check(sgSleepRetryActive()&&frozen&&!requestCount,"old wake worker cleared admitted retry or exact lease");
- dispatch();check(requestCount==1,"late work prevented original dispatch");passed("delayed-common-worker-cannot-clear-new-retry");
+ const auto shown=fixtureDisplayCalls;
+ dispatch();drainActualWake();
+ check(!requestCount&&fixtureDisplayCalls==shown&&!timerDue&&!sgSleepRetryActive()&&
+       !g_sgAutomaticSleepBudget.requests()&&!frozen&&resumeCount==1,
+       "old work or expired reason 32 replayed power or lost lease recovery");
+ passed("delayed-common-worker-cannot-clear-new-retry");
 }
 bool displayExitEnded(const std::string& fields){
  return ymcc::sleep_residency::sessionInProgressOnExit(
@@ -668,10 +682,19 @@ void manualCallbackThenBroadcast(){
  check(sharedSleepWakeClassified(generation),"final human wake did not reopen software classification gate");
  passed("human-callback-veto-then-PBT-retires-pending");
 }
+// Accepted-marker controls need a real API path, not an expired display hint.
+static void classificationAcceptedWake(bool pid){
+ baseCycle(pid,true);const auto origin=nowFile;
+ originalEntry(origin);handle506(1,origin);
+ at(nowTick+130000);const auto exit=nowFile;resumeAutomatic();drainActualWake();
+ g_sgLastKernel507EventFileTime=exit;handle507Native(5,exit);
+ check(timerDue&&g_sgTask.retryKind==SgRetryKind::UnexpectedWake,"accepted wake: missing independent admission");
+ dispatch();
+ check(requestCount==1&&g_sgInternalSleepRequest.dispatchFileTime&&!timerDue,"accepted wake: missing sender marker");
+}
 const char* retryEntryPublishAt=nullptr;
 void retryExitWithNewEntryDuringClassification(const char* publishAt){
- baseCycle(true,false);const auto original=nowFile,gen=generation;at(13000);originalEntry(original);resumeAutomatic();handle506(1,original);drainActualWake();
- at(14000);const auto firstExit=original+3600*10000ULL;g_sgLastKernel507EventFileTime=firstExit;handle507Native(32,firstExit);dispatch();
+ classificationAcceptedWake(true);const auto gen=generation;
  check(requestCount==1&&sgSleepRetryActive()&&!timerDue,"first request was not issued and waiting");
  const auto marker=g_sgInternalSleepRequest.dispatchFileTime;
  const auto spent=g_sgAutomaticSleepBudget.requests();
@@ -712,8 +735,7 @@ void retryExitWithNewEntryDuringClassification(const char* publishAt){
   "new-kernel-entry-during-wake-classification-vetoes-retry":"new-kernel-entry-during-unknown-attribution-retires-old-frame");
 }
 void repeatedAttempt(){
- baseCycle(false,false);const auto original=nowFile;at(13000);originalEntry(original);resumeAutomatic();handle506(1,original);drainActualWake();
- at(14000);const auto exit=original+3600*10000ULL;g_sgLastKernel507EventFileTime=exit;handle507Native(32,exit);dispatch();
+ classificationAcceptedWake(false);
  check(requestCount==1&&!sharedSleepWakeClassified(generation),"accepted retry lost shared classification block");
  confirmRetrySuspend();check(!sgSleepRetryActive(),"retry confirmation failed");
  const auto attempt=g_sgSleepTriggerTick;at(attempt+3000);originalEntry(g_sgInternalSleepRequest.dispatchFileTime);
@@ -817,7 +839,10 @@ void wakeBeforeEntryGui(bool nonUser,const char* fault=nullptr){
  const auto due=timerDue;check(sgSleepRetryActive()&&due,"507 before506GUI did not admit retry");
  deliverOriginalEntryWithJournalFault(original,fault);check(generation==gen&&sgSleepRetryActive()&&g_sgTask.retryKind==SgRetryKind::EntryFailure&&timerDue==due,"late506GUI reset admitted retry or generation");
  check(sgSleepTimeoutOriginalIntent()==original,"late506GUI after retry lost240s identity");
- dispatch();check(requestCount==1,"late506GUI canceled accepted retry");passed(std::string(nonUser?"507-before506GUI-nonUser-on":"507-before506GUI-nonUser-off")+(fault?std::string("/fault=")+fault:""));
+ const auto shown=fixtureDisplayCalls;
+ dispatch();check(!requestCount&&fixtureDisplayCalls==shown&&!timerDue&&!sgSleepRetryActive()&&
+                  !g_sgAutomaticSleepBudget.requests(),"late506GUI must preserve admission but not refresh the display deadline");
+ passed(std::string(nonUser?"507-before506GUI-nonUser-on":"507-before506GUI-nonUser-off")+(fault?std::string("/fault=")+fault:""));
 }
 void lateOriginalEntryJournalFaults(){
  for(const char* event:{"user-standby","s0-intent-joined-pending-resume"})fieldScenario(false,true,0,0,event);

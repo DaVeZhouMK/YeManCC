@@ -120,10 +120,11 @@ export async function createMirrorHostFixture({initial={version:1,entries:{},rts
  './deckyLosslessState':losslessState,
  './deckyUpdaterHost':{startDeckyUpdaterHost:()=>({ready(){},stop(){}})},
  './deckyProfileActions':profileModule,'./virtualTargetPolicyState':{currentVirtualTargetPolicy:()=>state.virtualPolicy},'./virtualTargetPolicy':load(fs.readFileSync(path.join(root,'src/bridge/virtualTargetPolicy.ts'),'utf8')),
- './virtualStartProtectionView':readHooks.controllerProtectionObserved ? {
+ './virtualStartProtectionView':(readHooks.controllerProtectionObserved||readHooks.controllerWallNow) ? {
   VirtualStartProtectionView:class extends virtualProtectionModule.VirtualStartProtectionView {
    observe(state, ...args){
-    readHooks.controllerProtectionObserved(state?.requestId);
+    readHooks.controllerProtectionObserved?.(state?.requestId);
+    if(readHooks.controllerWallNow && args.length===1)return super.observe(state,args[0],readHooks.controllerWallNow());
     return super.observe(state, ...args);
    }
   },
@@ -219,7 +220,7 @@ export async function createMirrorHostFixture({initial={version:1,entries:{},rts
  const hostGlobals=readHooks.hostStringify?{...controllerClock,JSON:{parse:JSON.parse,stringify:readHooks.hostStringify}}:controllerClock;
  const start=()=>{if(handle)throw new Error('Already running host fixture');handle=load(source,modules,hostGlobals).startDeckyMirrorHost();return handle;};
  const stop=()=>{handle?.stop();handle=null;};
- const result={registerExtension:modules['./deckyMirrorExtensions'].registerDeckyMirrorExtension,memory,state,counts,setGameReadiness,readinessSubscriberCount:()=>readinessListeners.size,fxTimerCount:()=>fxTimers.size,advanceFx:()=>{for(const [id,t] of [...fxTimers]){fxTimers.delete(id);t.fn();}},replies,diagnostics,emit,start,stop,controllerTimerCount:()=>controllerTimers.size,advanceController:advanceClock,advanceSharedPower:advanceClock,sharedPowerTimerCount:()=>sharedPowerTimers.size,sharedPowerDiagnostics:sharedPower.getSharedPowerLifecycleDiagnostics,getSharedPowerLifecycle:sharedPower.getSharedPowerLifecycle,onSharedPowerLifecycle:sharedPower.onSharedPowerLifecycle,ownerStats:()=>{const f=fanOwner?.stats();return {fan:f?{active:f.active,preset:f.preset,saveCount:f.saveCount,calls:f.calls,leasePresent:!!f.lease,physicalHardwareWrites:0}:undefined,lossless:losslessOwner?.stats()};},closeOwners:async()=>{await fanOwner?.close();},ready:()=>{if(!handle)throw new Error('No host');handle.ready();},startupPhase:stage=>{if(!handle)throw new Error('No host');handle.startupPhase(stage);},
+ const result={registerExtension:modules['./deckyMirrorExtensions'].registerDeckyMirrorExtension,memory,state,counts,setGameReadiness,readinessSubscriberCount:()=>readinessListeners.size,fxTimerCount:()=>fxTimers.size,advanceFx:()=>{for(const [id,t] of [...fxTimers]){fxTimers.delete(id);t.fn();}},replies,diagnostics,emit,start,stop,controllerTimerCount:()=>controllerTimers.size,controllerTimerAudit:()=>({created:controllerTimerId,deadlines:[...controllerTimers.values()].map(t=>t.at)}),advanceController:advanceClock,advanceSharedPower:advanceClock,sharedPowerTimerCount:()=>sharedPowerTimers.size,sharedPowerDiagnostics:sharedPower.getSharedPowerLifecycleDiagnostics,getSharedPowerLifecycle:sharedPower.getSharedPowerLifecycle,onSharedPowerLifecycle:sharedPower.onSharedPowerLifecycle,ownerStats:()=>{const f=fanOwner?.stats();return {fan:f?{active:f.active,preset:f.preset,saveCount:f.saveCount,calls:f.calls,leasePresent:!!f.lease,physicalHardwareWrites:0}:undefined,lossless:losslessOwner?.stats()};},closeOwners:async()=>{await fanOwner?.close();},ready:()=>{if(!handle)throw new Error('No host');handle.ready();},startupPhase:stage=>{if(!handle)throw new Error('No host');handle.startupPhase(stage);},
   setControllerFrame:frame=>{const power=state.power;state.gamepadState=frame&&{
    inputReceiptPowerScope:[power.generation,power.suspendSerial,power.observedNotificationSequence],
    inputReceiptPowerPublicationRevision:power.publicationRevision,...frame};},

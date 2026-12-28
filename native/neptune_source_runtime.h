@@ -105,9 +105,13 @@ struct BatchMotionEvidence {
     std::uint64_t batches{}, earlierValid{}, earlierInvalid{}, earlierMotion{}, motionBeforeZeroTail{};
 };
 inline BatchMotionEvidence batchMotionEvidence; // guarded by gate on publish and copy
-inline PadFeedback observePadBatch(const Sample& prev,const Sample& tail,
+inline PadFeedback observePadBatch(const Sample& prev,Sample& tail,
                                    const BYTE* reports,std::size_t count) noexcept {
-    if (count<=1) return observePads(prev,tail);
+    using Batch=neptune_input::ZeroTailBatch;
+    if (count<=1) {
+        if (count==1 && !tail.motion.observed) tail.motion.zeroTailBatch=Batch::Single;
+        return observePads(prev,tail);
+    }
     using Cue=neptune_input::PadCue;
     const auto combine=[](Cue held,Cue next) {
         if (held==Cue::Press || next==Cue::None) return held;
@@ -115,6 +119,7 @@ inline PadFeedback observePadBatch(const Sample& prev,const Sample& tail,
     };
     ++batchMotionEvidence.batches;
     const auto priorMotion=batchMotionEvidence.earlierMotion;
+    const auto priorInvalid=batchMotionEvidence.earlierInvalid;
     auto previous=prev;
     auto frame=tail;
     PadFeedback result{};
@@ -132,8 +137,15 @@ inline PadFeedback observePadBatch(const Sample& prev,const Sample& tail,
         result=edge;
         previous=frame;
     }
-    if (!tail.motion.observed && priorMotion!=batchMotionEvidence.earlierMotion)
-        ++batchMotionEvidence.motionBeforeZeroTail;
+    if (!tail.motion.observed) {
+        // Counters are protected by the source gate for this whole batch.
+        // Never decode a second time or associate a later aggregate snapshot.
+        const bool motion=priorMotion!=batchMotionEvidence.earlierMotion;
+        const bool invalid=priorInvalid!=batchMotionEvidence.earlierInvalid;
+        if (motion) ++batchMotionEvidence.motionBeforeZeroTail;
+        tail.motion.zeroTailBatch=motion ? (invalid ? Batch::EarlierMotionInvalid : Batch::EarlierMotion)
+                                         : (invalid ? Batch::EarlierInvalid : Batch::EarlierZero);
+    }
     return result;
 }
 

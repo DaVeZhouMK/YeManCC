@@ -12,12 +12,16 @@
 #include <stdexcept>
 #include <algorithm>
 #include "json.hpp"
+#include <charconv>
+#include "log_snapshot_state.h"
+#include "input_host_remote_power.h"
 using json=nlohmann::json;
 static void need(bool value,const char* message){if(!value)throw std::runtime_error(message);}
 struct Ports {
     DWORD waitError=0,closeError=0,waitOverride=WAIT_TIMEOUT;
     bool overrideWait=false,pipeRetired=true,pipeTransfer=true;
     bool ack=true,shutdownExits=true,endpointAbsent=false,restore=true,ps=false,msi=false,targetHistorySettled=true;
+    bool runtimeTargetAbsent=true,runtimeCommit=true;
     unsigned waits=0,closes=0,restores=0,kills=0,creates=0,requests=0,queued=0,targetExited=0;
     HANDLE childRelease=nullptr;
     json logs=json::array();
@@ -50,7 +54,7 @@ static std::atomic<unsigned> g_xinputSourceReconfirmMask{0};static std::atomic<b
 static int g_inputHostRecreatedWakePowerProof=0;
 struct RealStick{bool virtualTargetEnabled=false;}g_realStickTest;
 struct Identity{std::string deviceInstanceId="physical",baseContainerDeviceInstanceId="physical-root";};
-struct Journal{bool active=false;Identity physical;};static Journal g_hidHideVisibilityJournal;
+struct Journal{bool active=false;Identity physical;std::string transactionId;bool neptuneRefreshAcknowledged=false,preReleaseCycleAttempted=false;};static Journal g_hidHideVisibilityJournal;
 struct Fence{bool debt=false;void clear(){debt=false;}bool required()const{return debt;}bool currentPinned(const std::string&,ULONGLONG)const{return false;}bool acceptRelease(const json&){return ports.endpointAbsent;}bool verified(const std::string&,ULONGLONG)const{return ports.endpointAbsent;}std::string run()const{return g_inputHostRunId;}ULONGLONG epoch()const{return g_inputHostEpoch;}json ownedTargets()const{return json::array();}std::string reason()const{return "explicit-memory-endpoint-port";}};
 static Fence g_msiSteamDeckReleaseFence,g_msiSteamDeckReleaseDebt;
 struct PS{bool debt=false;bool capable()const{return ports.ps;}void invalidate(const char*){}void captureRetirement(bool target){if(ports.ps&&target)debt=true;}bool retirementRequired()const{return debt;}bool confirmRetirement(const std::string&,ULONGLONG){if(!ports.endpointAbsent)return false;debt=false;return true;}int retirement()const{return 1;}void clear(){debt=false;}}g_psEndpointOwnership;
@@ -58,7 +62,7 @@ struct Inbox{void revoke(){}}g_inputHostGameMotorInbox;
 static std::atomic<unsigned> g_inputHostGameMotorBindingGeneration{0};
 static std::atomic<bool> g_msiDinputReturnOwed{false},g_msiDinputRouteDinputArmed{false},g_msiDinputRouteConfirmed{false},g_msiDinputAdmissionLogged{false};
 static std::string g_exitSessionId="private-fixture";
-namespace ymcc::screenpads{inline void observeNativeTransport(ULONGLONG,bool){}}
+namespace ymcc::screenpads{enum class NativeTransportReason{HostDetached};inline void observeNativeTransport(ULONGLONG,bool,NativeTransportReason=NativeTransportReason::HostDetached){}}
 namespace ymcc::keyboardEvidence{inline int read(){return 0;}inline json toJson(int){return nullptr;}}
 namespace ymcc::msi::rearm{inline constexpr bool buildEnabled=false;}
 static ymcc::VirtualStartProtection g_virtualStartProtection;
@@ -86,7 +90,7 @@ static void inputStopSignalPhaseLocked(unsigned,const char*,const char* = nullpt
 static void msiPersonaModeCapture(const char*,bool,const std::string&){}
 static bool msiPersonaModeRetain(const char*,bool,bool){return false;}
 static void msiPersonaModeStopDone(bool){}
-static void msiDinputStopForLifecycle(const char*,bool){g_msiDinputReturnOwed=false;}
+static void msiDinputStopForLifecycle(const char*,bool retain,bool defer){if(!retain&&!defer)g_msiDinputReturnOwed=false;}
 static void msiPersonaModeNote(const char*,const char*){}
 static bool inputHostTargetReturnHistorySettledLocked(){return ports.targetHistorySettled&&!g_msiSteamDeckReleaseDebt.required()&&!g_psEndpointOwnership.retirementRequired();}
 static void inputHostTargetReturnTargetExitedLocked(const std::string&,ULONGLONG){++ports.targetExited;}
@@ -129,3 +133,54 @@ static void inputHostSwitchExecutionReturnStoppedLocked(){}
 
 // Explicit memory observation of the separately owned real transport runtime.
 static bool inputHostPipeRetirementProvenLocked(){return ports.pipeRetired;}
+
+// Newer lifecycle siblings are inactive in these private process-only cases.
+// Keep the real diagnostic memo and shared-power cache implementations.
+static ymcc::inputHost::sharedPower::Cache g_inputHostInputPowerCache,g_inputHostLifecyclePowerCache;
+static ymcc::inputHost::sharedPower::RemoteOffers g_inputHostRemotePowerOffers;
+struct UnpublishedRuntime{ymcc::sleeppower::remote::NativeProvider& provider(){std::terminate();}};
+static struct {UnpublishedRuntime* published()const noexcept{return nullptr;}} g_sharedNativeRemotePowerRuntimeGate;
+struct InputHostQuarantineLogState:ymcc::logging::FrameEvidenceLogState{unsigned long long sourceLogRecoveryEpoch=0;};
+static InputHostQuarantineLogState g_inputHostQuarantineBusLogState,g_inputHostQuarantineLifecycleLogState,g_inputHostQuarantineHeldLogState;
+static std::string g_inputHostFrameReplyBinding,g_xinputReconfirmPhysicalRoot;
+static std::mutex g_hidHidePhysicalIdentityMx;
+static bool g_inputHostCompactFrameRequest=false;
+static int g_inputHostKeptTupleWakeProof=0;
+static std::atomic<bool> g_inputHostFaultHoldsStart{false};
+static std::atomic<ULONGLONG> g_inputHostVirtualIntentRevision{1};
+static ULONGLONG g_inputHostSwitchRecoveryStartRequestId=0;
+static bool domainLogEnabled(const char*){return false;}
+namespace ymcc::sonydual{
+ static std::atomic<bool> host{false};static unsigned padClickHost=0;
+ namespace reader{inline void stop(){std::terminate();}}
+ namespace feedback{inline void close(){std::terminate();}}
+ inline void retire(){}
+}
+namespace ymcc::inputHost::diagnostics{struct Scope{~Scope(){}};}
+namespace neptuneDigital{inline void releaseLocked(){}}
+namespace neptuneVisibility{inline void stop(){}}
+static bool inputHostNeptuneJournalLocked(){return false;}
+static bool msiPostHideCleanupWorkCurrentLocked(std::string_view){return true;}
+static void msiPostHideCleanupWorkRetiredLocked(std::string_view,const char*){std::terminate();}
+static bool msiPostHideCancelForStop(const char*){return true;}
+static void inputHostDeferredPhysicalHideClear(){}
+static bool inputHostTargetReturnCurrentProofPendingLocked(){return false;}
+static bool inputHostTargetReturnSdRestorePendingLocked(){return false;}
+static bool msiOwnedReturnOffEndpointAbsent(){return false;}
+static bool inputHostRuntimeMsiReturnProbeDueLocked(){return false;}
+static bool inputHostRuntimeMsiReturnRequiredLocked(){return false;}
+static bool inputHostRuntimeMsiReturnPrepareLocked(){return false;}
+static bool inputHostRuntimeMsiReturnProofCurrentLocked(){return false;}
+// No startup owner, continuation scheduler, diagnostic collector or live power provider.
+static bool msiCrashStartupOwnsUnboundOffLocked(){return false;}
+static bool inputHostSwitchExecutionCarryColdOffLocked(std::uint64_t){return false;}
+static json inputHostCleanupEvidenceLocked(){return nullptr;}
+namespace ymcc::inputHost::targetReturnRuntime{inline void offerWin5PsLiveQuarantineReclaim(){}}
+static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1&){return false;}
+static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1&){return false;}
+struct InputHostRuntimeReturnPower{bool current()const noexcept{return true;}};
+static bool inputHostTargetReturnRuntimeKnownTargetLocked(const std::string&,ULONGLONG){return false;}
+static bool inputHostTargetReturnBeforeRuntimeRestoreLocked(const std::string&,ULONGLONG,const InputHostRuntimeReturnPower&){return ports.runtimeTargetAbsent;}
+static bool inputHostTargetReturnAfterRuntimeQuarantineLocked(const std::string&,ULONGLONG,const InputHostRuntimeReturnPower&){return ports.runtimeTargetAbsent&&ports.runtimeCommit;}
+static bool inputHostReturnExpiredPreTargetVisibilityLocked(const char*,const InputHostRuntimeReturnPower&,ULONGLONG){return false;}
+

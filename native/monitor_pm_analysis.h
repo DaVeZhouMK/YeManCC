@@ -130,11 +130,11 @@ struct Rate {
 };
 struct Series {
     std::deque<Tick> points;
-    void push(U t,U f,bool fg=false,U submit=0){
+    void push(U t,U f,bool fg=false,U submit=0,U seconds=10){
         if(!t || (!points.empty()&&t<=points.back().stamp))return;
         if(!points.empty()&&t-points.back().stamp>=f)points.clear();
         points.push_back({t,fg,submit});
-        while(points.size()>8192 || t-points.front().stamp>10*f)points.pop_front();
+        while(points.size()>8192 || t-points.front().stamp>seconds*f)points.pop_front();
     }
     Rate rate(U now,U f,bool withLow=true)const{
         Rate r;
@@ -228,19 +228,23 @@ struct KernelSubmits {
 
 struct Chain {
     U last{},matchedAt{},firstSubmit{},displayDelivery{};
+    U lostStart{},typedAt{}; // diagnostics / HUD recovery only, never liveness or control
     Series displays,app;
     Tick pending{};
     void display(U q,U freq,bool fg,U submit=0){
         // Only commit a scanout when its successor is known. The final
         // transition at process/trace teardown is not a full displayed frame.
         if(q<=pending.stamp)return;
-        if(pending.stamp)displays.push(pending.stamp,freq,pending.fg,pending.submit);
+        if(pending.stamp)displays.push(pending.stamp,freq,pending.fg,pending.submit,30);
         pending={q,fg,submit};
     }
     Balance balance;
     Trend trend;
     explicit Chain(U f):balance(f){}
 };
+inline U presentWindow(const PresentEvent& p) noexcept {
+    return p.YmccGameWindow ? p.YmccGameWindow : p.Hwnd;
+}
 struct Track {
     Target target{};
     U after{},overfullUntil{};
@@ -256,8 +260,9 @@ struct Track {
     }
     void consume(const PresentEvent& p,U now,U f,bool diagnostic){
         const U t=p.PresentStartTime;
+        const U window=presentWindow(p);
         if(!target || p.ProcessId!=target.pid || !p.SwapChainAddress || t<=after ||
-           t>now || now-t>=3*f || (p.Hwnd&&p.Hwnd!=target.hwnd))return;
+           t>now || now-t>=3*f || (window&&window!=target.hwnd))return;
         // A delayed one-second ETW batch can straddle the normal 2s cutoff.
         // Backfill only contiguous confirmed displays on an existing chain.
         // Do not open a chain, update its liveness or feed stale work to control.
@@ -278,7 +283,15 @@ struct Track {
             // confirmed scanouts. Never update the display clock on failure.
             if(auto it=chains.find(p.SwapChainAddress);it!=chains.end() && it->second.last<=t){
                 auto& c=it->second;
-                c.app.points.clear();c.trend={};c.balance=Balance(f);c.pending={};
+                c.app.points.clear();c.trend={};c.balance=Balance(f);
+                if(p.PresentFailed){
+                    c.pending={};c.lostStart=0;
+                }else{
+                    // Lost correlation is not proof that the previous scanout failed.
+                    // Retain it until another *valid* successor, severing submit pairing.
+                    c.pending.submit=0;
+                    if(p.Runtime==Runtime::DXGI && p.SeenDxgkPresent)c.lostStart=t;
+                }
             }
             return;
         }
@@ -292,11 +305,12 @@ struct Track {
         if(!chain.firstSubmit)chain.firstSubmit=t;
         const U priorSubmit=chain.last;
         chain.last=t;
-        if(p.Hwnd)chain.matchedAt=t;
+        if(window)chain.matchedAt=t;
         bool hasApp=p.Displayed.empty();
         unsigned gen=0;
         for(const auto& [kind,q]:p.Displayed){
             const bool fg=generated(kind);
+            if(fg || kind==FrameType::Repeated || p.Displayed.size()>1)chain.typedAt=t;
             if(!fg && kind!=FrameType::Repeated)hasApp=true;
             if(p.FinalState!=PresentResult::Presented || q<=after || q>now || q<t || kind==FrameType::Repeated)continue;
             // A missing, repeated or generated presentation breaks pairing.
@@ -347,6 +361,95 @@ struct Track {
         return selected;
     }
 };
+// PM may lose scanout correlation for generated frames above refresh.
+// Count paired S_OK Presents, not lost objects. Never infer a multiplier.
+// One ProcessTrace producer owns pending; the bounded handoff carries only
+// successful calls. The monitor thread alone owns history and selection.
+struct HudDxgi {
+    struct Start { unsigned pid{},tid{}; U q{},chain{}; };
+    std::array<Start,16> pending{};
+    std::mutex lock;
+    std::vector<Start> incoming,batch;
+    bool overflow{};
+    Series history;
+    U binding{},key{},accepted{},foreign{},routeAfter{},firstSubmit{},matchedLoss{};
+    bool dropped{};
+    void clear(){
+        history.points.clear();key=firstSubmit=matchedLoss=0;
+    }
+    void retarget(U now){
+        // Only the reader touches history. Any old callbacks still in flight
+        // are fenced by PID and the original Start QPC, never by Stop time.
+        routeAfter=now;clear();
+    }
+    HudDxgi(){incoming.reserve(2048);batch.reserve(2048);}
+    static void observe(void* ctx,unsigned pid,unsigned tid,U q,U chain,bool start,unsigned result) noexcept {
+        auto& self=*static_cast<HudDxgi*>(ctx);
+        if(!tid || !pid || !q)return;
+        Start* slot=nullptr;
+        for(auto& s:self.pending){
+            if(s.tid==tid && s.pid==pid){slot=&s;break;}
+            if(!slot && (!s.tid || s.pid!=pid))slot=&s;
+        }
+        if(!slot)return;
+        if(start){*slot=chain?Start{pid,tid,q,chain}:Start{};return;}
+        const auto event=*slot;*slot={};
+        if(result!=0 || event.pid!=pid || event.tid!=tid || !event.q || event.q>q)return;
+        std::lock_guard guard(self.lock);
+        if(self.incoming.size()<2048)self.incoming.push_back(event);
+        else self.overflow=true;
+    }
+    void drain(){
+        batch.clear();accepted=foreign=0;
+        std::lock_guard guard(lock);
+        batch.swap(incoming);
+        dropped=overflow;overflow=false;
+        if(dropped){batch.clear();clear();}
+    }
+    Rate sample(const Track& output,U selected,bool ambiguous,U now,U f,bool game=false){
+        const U cutoff=(std::max)(routeAfter,output.after);
+        if(binding!=cutoff || ambiguous || !output.target || (selected && selected!=key)){
+            clear();binding=cutoff;
+        }
+        if(!output.target || ambiguous || dropped || (game && !selected))return {};
+        if(selected)key=selected;
+        if(!key)return {};
+        const auto found=output.chains.find(key);
+        if(found==output.chains.end() || now<found->second.last || now-found->second.last>=2*f){
+            clear();return {};
+        }
+        const auto& chain=found->second;
+        if(firstSubmit!=chain.firstSubmit){
+            history.points.clear();matchedLoss=0;firstSubmit=chain.firstSubmit;
+        }
+        // Cross-thread stops can arrive out of start order.
+        if(!std::is_sorted(batch.begin(),batch.end(),[](auto& a,auto& b){return a.q<b.q;}))
+            std::sort(batch.begin(),batch.end(),[](auto& a,auto& b){return a.q<b.q;});
+        for(const auto& mark:batch){
+            if(mark.pid!=output.target.pid || mark.q<=binding || mark.q>now || now-mark.q>=3*f)continue;
+            if(mark.chain!=key){++foreign;continue;}
+            if(game && mark.q<firstSubmit)continue;
+            if(!history.points.empty() && mark.q<=history.points.back().stamp)continue;
+            history.push(mark.q,f,false,0,30);++accepted;
+        }
+        if(!accepted || history.points.empty())return {};
+        if(game){
+            // Prove that a discarded PM association really has an independent
+            // S_OK call on this exact chain. Never convert loss counts to FPS.
+            const auto& points=history.points;
+            if(!chain.lostStart || matchedLoss<points.front().stamp)matchedLoss=0;
+            if(chain.lostStart>matchedLoss && chain.lostStart>=points.front().stamp){
+                const auto it=std::lower_bound(points.begin(),points.end(),chain.lostStart,
+                    [](const Tick& tick,U q){return tick.stamp<q;});
+                if(it!=points.end() && it->stamp==chain.lostStart)matchedLoss=it->stamp;
+            }
+        }
+        const auto last=history.points.back().stamp;
+        if(now-last>=2*f)return {};
+        const auto rate=history.rate(last,f,false);
+        return rate.intervals>=10 && rate.last-rate.first>=f/2 && rate.fps<=1000000 ? rate : Rate{};
+    }
+};
 // One empty delivery is not a new frame. Reuse only an already published
 // same-source HUD packet, with its ORIGINAL observation and expiry. Never
 // extend a control sample or replay a chain after loss, rebind or LS change.
@@ -378,9 +481,55 @@ inline U wall(U event,U qpc,U freq,U epoch,bool delayedHud=false){
     const U age=static_cast<U>(std::ceil(ms(qpc-event,freq)));
     return epoch>age?epoch-age:0;
 }
+// Only compare the two clocks of the already selected output chain.
+// A game submission is never an LS frame. Do not compare partial warm-up
+// bursts, unrelated windows or a stale app sample with a fresh scanout.
+inline bool useSubmitPeak(const Rate& display,const Rate& app,U f){
+    return display.ready() && app.ready() && app.fps>display.fps && app.fps<=1000000 &&
+        display.last-display.first>=f/2 && app.last-app.first>=f/2 &&
+        app.intervals>=10 && (std::max)(app.last,display.last)-(std::min)(app.last,display.last)<=f/5 &&
+        (std::max)(app.first,display.first)-(std::min)(app.first,display.first)<=f/5;
+}
+inline bool pairedInterval(const Tick& a,const Tick& b,U f){
+    return a.submit && b.submit>a.submit && !a.fg && !b.fg && b.submit-a.submit<f;
+}
+struct HudLow { double fps=-1;size_t samples{},tail{};bool present{}; };
+inline HudLow hudLow(const std::deque<Tick>& a,U f,bool allowPresent){
+    HudLow result;
+    if(a.size()<2)return result;
+    // HUD only: include intervals whose END lies in (latest - 6s, latest],
+    // including the whole hitch that straddles the left edge, as in the wave.
+    // For sparse games take just enough older samples to keep a real 1% tail.
+    // This must not change the control clock or DXGI recovery lifetime.
+    constexpr size_t minIntervals=100;
+    const U cutoff=delta(a.back().stamp,6*f);
+    auto first=std::upper_bound(a.begin()+1,a.end(),cutoff,
+        [](U stamp,const Tick& t){return stamp<t.stamp;})-1;
+    if(a.size()>minIntervals){
+        const auto floor=a.end()-1-minIntervals;
+        if(first>floor && a.back().stamp-floor->stamp<=30*f)first=floor;
+    }
+    result.samples=size_t(a.end()-first)-1;
+    if(result.samples<minIntervals)return result;
+    result.present=allowPresent;
+    for(auto it=first+1;result.present && it!=a.end();++it)
+        result.present=pairedInterval(*(it-1),*it,f);
+    // Preserve every hitch. Use the reciprocal of the slowest 1% mean
+    // interval, not an average of instantaneous FPS or a percentile clamp.
+    std::vector<U> intervals;intervals.reserve(result.samples);
+    for(auto it=first+1;it!=a.end();++it)
+        intervals.push_back(result.present?it->submit-(it-1)->submit:it->stamp-(it-1)->stamp);
+    result.tail=(result.samples+99)/100;
+    std::nth_element(intervals.begin(),intervals.begin()+result.tail,intervals.end(),std::greater<U>());
+    U sum=0;for(size_t i=0;i<result.tail;++i)sum+=intervals[i];
+    result.fps=round3(double(result.tail)*f/sum);
+    return result;
+}
 inline Json packet(Target game,const std::string& name,const Series& series,const Rate& rate,
-                   bool ls,U qpc,U freq,U epoch,bool delayedHud=false){
-    const U at=wall(rate.last,qpc,freq,epoch,delayedHud);
+                   bool ls,U qpc,U freq,U epoch,bool delayedHud=false,Rate app={}){
+    const bool peak=!delayedHud && app.last<=qpc && qpc-app.last<freq && useSubmitPeak(rate,app,freq);
+    // A slower delivery cannot extend the freshness of either clock.
+    const U at=wall(peak?(std::min)(app.last,rate.last):rate.last,qpc,freq,epoch,delayedHud);
     if(!game||!at||!rate.ready()||rate.fps>1000000||series.points.size()<4)return nullptr;
     constexpr U period=1000,ttl=2500;
     Json values=Json::array();std::string kinds;
@@ -396,8 +545,9 @@ inline Json packet(Target game,const std::string& name,const Series& series,cons
     // or mix generated output with game PresentStartTime intervals.
     bool present=!ls;
     for(size_t i=start;present && i<a.size();++i)
-        present=a[i-1].submit && a[i].submit>a[i-1].submit && !a[i].fg && !a[i-1].fg &&
-            a[i].submit-a[i-1].submit<freq;
+        present=pairedInterval(a[i-1],a[i],freq);
+    const auto low=hudLow(a,freq,present);
+
     for(size_t i=start;i<a.size();++i){
         const U interval=present?a[i].submit-a[i-1].submit:a[i].stamp-a[i-1].stamp;
         values.push_back(round3(ms(interval,freq)));
@@ -405,8 +555,10 @@ inline Json packet(Target game,const std::string& name,const Series& series,cons
     }
     const double latest=values.back().get<double>();
     Json result={{"ts",epoch},{"pid",game.pid},{"processCreated",std::to_string(game.birth)},{"game",name},
-        {"fps",rate.fps},{"fpsObservedAt",at},{"fpsValidUntil",at+ttl},{"fpsPollPeriodMs",period},
-        {"fpsSource",ls?"pm-lossless-displayed":"pm-displayed"},{"fps1",rate.low},
+        {"fps",peak?app.fps:rate.fps},{"fpsObservedAt",at},{"fpsValidUntil",at+ttl},
+        {"hudRateClock",peak?"submit":"display"},{"hudDisplayFps",rate.fps},
+        {"lowSamples",low.samples},{"lowTail",low.tail},{"lowClock",low.present?"submit":"display"},{"fpsPollPeriodMs",period},
+        {"fpsSource",ls?"pm-lossless-displayed":"pm-displayed"},{"fps1",low.fps},
         {"frametime",latest},{"frameTimeSource",present?"pm-present-start":"pm-display-change"},{"frameTimeTs",at},
         {"frameTimeValidUntil",at+ttl},{"frameTimePollPeriodMs",period},
         {"frameTimes",std::move(values)},
@@ -424,11 +576,61 @@ inline Json packet(Target game,const std::string& name,const Series& series,cons
         }
         result["frameKindBits"]=std::move(bits);
     }
-    if(rate.low>0){
+    if(low.fps>0){
         result["fps1Source"]=ls?"pm-lossless-low":"pm-display-low";
         result["fps1ObservedAt"]=at;result["fps1ValidUntil"]=at+ttl;result["fps1PollPeriodMs"]=period;
     }
     return result;
+}
+// The display and application clocks keep their usual precedence unless an
+// independently paired game Present proves loss in the DXGI recovery history.
+// The gate never admits a second process, an untagged window or stale data.
+inline const char* gameDxgiVeto(const Chain& c,const HudDxgi& input,const Rate& raw,
+                               const Rate& display,const Rate& app,U now,U f){
+    if(input.dropped)return "overflow";
+    if(!raw.ready() || raw.intervals<10 || raw.last<raw.first || raw.last-raw.first<f/2 ||
+       raw.last>now || now-raw.last>=f)return "warmup-or-stale";
+    if(!c.matchedAt || c.matchedAt>now || now-c.matchedAt>=f)return "window-unconfirmed";
+    if(!c.pending.stamp || c.pending.stamp>now || now-c.pending.stamp>=f)return "display-unconfirmed";
+    if(!input.matchedLoss || input.matchedLoss>raw.last || raw.last-input.matchedLoss>=30*f)
+        return "no-matched-loss";
+    if(c.typedAt && delta(raw.last,c.typedAt)<f)return "typed-output";
+    if(delta(c.last,raw.last)>f/5 || (display.ready() && delta(display.last,raw.last)>f/5))
+        return "behind-output";
+    // A tie at HUD precision stays on the continuous clock, so a clean
+    // second cannot bring back a corrupted LOW or waveform. The 30s source
+    // recovery lease is independent of the shorter HUD statistic.
+    if((display.ready() && std::round(display.fps)>std::round(raw.fps)) ||
+       (useSubmitPeak(display,app,f) && std::round(app.fps)>std::round(raw.fps)))return "higher-rate";
+    return nullptr;
+}
+inline Json gameSubmissionPacket(Target game,const std::string& name,const HudDxgi& input,
+                                 const Rate& raw,const Rate& display,U now,U f,U epoch){
+    Json out=packet(game,name,input.history,raw,false,now,f,epoch);
+    if(!out.is_object())return nullptr;
+    out["fpsSource"]="pm-game-presented";
+    out["frameTimeSource"]="pm-game-present";
+    out["hudRateClock"]="game-dxgi";
+    out["hudDisplayFps"]=display.ready()?Json(display.fps):Json(nullptr);
+    out["lowClock"]="game-dxgi";
+    if(out.contains("fps1Source"))out["fps1Source"]="pm-game-low";
+    return out;
+}
+inline Json lsSubmissionPacket(Target game,const std::string& name,const HudDxgi& input,
+                              const Rate& raw,const Rate& display,U now,U f,U epoch){
+    // DXGI stops precede PM's deferred display correlation. A newer
+    // full submission window must not wait for the scanout queue to catch up.
+    if(!raw.ready() || raw.intervals<10 || raw.last<raw.first || raw.last-raw.first<f/2 ||
+       raw.fps>1000000 || (display.ready() && (raw.fps<=display.fps ||
+       (display.last>raw.last && display.last-raw.last>f/5))))return nullptr;
+    Json out=packet(game,name,input.history,raw,true,now,f,epoch,true);
+    if(!out.is_object())return nullptr;
+    out["fpsSource"]="pm-lossless-presented";
+    out["frameTimeSource"]="pm-ls-present";
+    out["hudRateClock"]="ls-dxgi";
+    out["hudDisplayFps"]=display.ready()?Json(display.fps):Json(nullptr);
+    out["lowClock"]="ls-dxgi";
+    return out;
 }
 inline Json submitPacket(Target target,const std::string& name,const Rate& rate,U now,U f,U epoch){
     const U at=wall(rate.last,now,f,epoch);

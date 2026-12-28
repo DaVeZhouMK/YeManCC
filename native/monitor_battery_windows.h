@@ -14,7 +14,16 @@ struct HealthReading {
     int percent = -1;
     double fullMwh = 0, designMwh = 0;
 };
+// Diagnostic only: absolute counters from one successful status IOCTL, not
+// a percentage-derived estimate. Never exposes the worker's battery handle.
+struct DischargeCounters { ULONG tag{},remaining{},full{}; };
 class WindowsBattery {
+    DischargeCounters discharge_{};
+    friend class SleepPackReader;
+#if defined(YMCC_AWAKE_BATTERY_WAIT_PROBE)
+    // Isolated one-shot lab reader. Production never exposes or borrows monitor handles.
+    friend struct AwakeBatteryWaitProbe;
+#endif
     struct Device { HANDLE handle; ULONG tag; bool absolute; double fullMwh; };
     std::vector<Device> devices_;
     std::uint64_t identity_ = 0, lastProbe_ = 0;
@@ -30,7 +39,7 @@ class WindowsBattery {
     }
     void closeHandles() {
         for (auto& device : devices_) CloseHandle(device.handle);
-        devices_.clear(); energy_.reset(); lastReading_ = {};
+        devices_.clear(); energy_.reset(); lastReading_ = {}; discharge_={};
         sourceAc_ = -1; charging_ = discharging_ = false;
     }
     bool discover(std::uint64_t tick, HealthReading* health = nullptr) {
@@ -107,6 +116,7 @@ public:
     // Facts from the last complete system-battery status batch; getters never query Windows.
     // -1 unknown, 0 DC, 1 AC. Failure, a new sample, or stop invalidates the old proof.
     int sourceAc() const { return sourceAc_; }
+    DischargeCounters dischargeCounters() const noexcept { return discharge_; }
     bool charging() const { return charging_; }
     bool discharging() const { return discharging_; }
     EnergyReading remaining(int percent) const {
@@ -121,7 +131,7 @@ public:
 private:
     template<bool telemetry>
     Power sampleImpl(std::uint64_t tick, bool acKnown, bool ac) {
-        lastReading_ = {};
+        lastReading_ = {}; discharge_={};
         if constexpr (!telemetry) energy_.reset();
         sourceAc_ = -1; charging_ = discharging_ = false;
         if (devices_.empty() && !discover(tick)) return {};
@@ -133,6 +143,13 @@ private:
             BATTERY_STATUS status{};
             if (!query(devices_[i].handle, IOCTL_BATTERY_QUERY_STATUS, &request, sizeof(request), &status, sizeof(status))) {
                 closeHandles(); lastProbe_ = tick; probed_ = true; return {};
+            }
+            if constexpr (telemetry) {
+                const auto& d=devices_[i];
+                if(devices_.size()==1&&d.absolute&&d.tag&&d.fullMwh>0&&d.fullMwh<=1000000&&
+                   status.PowerState==BATTERY_DISCHARGING&&status.Capacity&&status.Capacity<=d.fullMwh&&
+                   (status.Rate==BATTERY_UNKNOWN_RATE||status.Rate<=0))
+                    discharge_={d.tag,status.Capacity,static_cast<ULONG>(d.fullMwh)};
             }
             const auto watts = status.Rate == BATTERY_UNKNOWN_RATE ? std::numeric_limits<double>::quiet_NaN()
                 : static_cast<double>(status.Rate) / 1000.0;
@@ -158,7 +175,7 @@ private:
         if constexpr (telemetry) {
             if (sourceAc_ != -1) { acKnown = true; ac = sourceAc_ == 1; }
             const auto reading = combine(readings.data(), devices_.size(), acKnown, ac);
-            if (!reading.valid) { energy_.reset(); return {}; }
+            if (!reading.valid) { energy_.reset(); discharge_={}; return {}; }
             lastReading_ = reading;
             if (reading.power.valid) { energy_.reset(); return reading.power; }
             return energy_.update({tick, identity_, reading.capacityMwh, reading.capacityValid,

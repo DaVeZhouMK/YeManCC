@@ -93,14 +93,14 @@ static constexpr int tdpIntelDefaultPl2Offset=ymcc::capabilities::tdp::intelPl2O
   for (const auto& variant : {"Jupiter","Galileo"}) {
     g_machineIdentity={true,"AMD","Board","HandheldCompanion.Devices.SteamDeck",true,"Valve",variant};
     auto d=tdpExecutionCapability();
-    check("deck-system-product-range",d["ready"]==true&&d["selected"]==false&&d["provider"]=="default"&&d["minPL1"]==4&&d["maxPL1"]==16&&d["machineMaximumKnown"]==false&&d["capabilityCatalog"]["hardwareAcceptance"]==false&&d["capabilityCatalog"]["sourceLimitsApplied"]==true);
+    check("deck-system-product-range",d["ready"]==true&&d["selected"]==false&&d["provider"]=="default"&&d["minPL1"]==2&&d["maxPL1"]==200&&d["initialTdpWatts"]==16&&d["machineMaximumKnown"]==false&&d["capabilityCatalog"]["hardwareAcceptance"]==false&&d["capabilityCatalog"]["sourceLimitsApplied"]==false);
     g_machineIdentity.product=variant;g_machineIdentity.systemProduct="Steam Deck";
     check("deck-board-variant",tdpExecutionCapability()["model"]==(std::string_view(variant)=="Jupiter"?"Steam Deck LCD":"Steam Deck OLED"));
   }
   g_machineIdentity.systemProduct="Jupiter";
-  check("deck-conflicting-models-denied",tdpExecutionCapability()["ready"]==false);
+  check("deck-conflicting-models-denied",tdpExecutionCapability()["ready"]==false&&!tdpExecutionCapability().contains("initialTdpWatts"));
   g_machineIdentity.systemProduct="Galileo";vendor="GenuineIntel";
-  check("deck-non-amd-denied",tdpExecutionCapability()["ready"]==false);
+  check("deck-non-amd-denied",tdpExecutionCapability()["ready"]==false&&!tdpExecutionCapability().contains("initialTdpWatts"));
   g_machineIdentity.attempted=false;bool blocked=false;try{tdpExecutionCapability();}catch(const std::runtime_error&){blocked=true;}check("original-uninitialized-identity-gate-retained",blocked);
   g_machineIdentity={true,"Intel(R) Arc(TM) G3 Extreme","OTHER-BRAND","unknown-device"};vendor="GenuineIntel";const json unknownModelCap=tdpExecutionCapability();
   g_machineIdentity.deviceClass=first.name;const json knownModelCap=tdpExecutionCapability();

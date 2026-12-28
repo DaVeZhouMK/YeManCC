@@ -161,8 +161,13 @@ static void steamLightGamepadQueue() {
                         binding = candidate;
                         boundAccount = session.account;
                     } else {
-                        if (!session.pid || !session.created || !session.account || session.root.empty())
-                            intent->lease->missingSession.store(true, std::memory_order_release);
+                        // A visible Steam window can precede the observer's
+                        // identity. One coalesced hint per missing-session
+                        // attempt; never mint an ACK or refill its deadline.
+                        if ((!session.pid || !session.created || !session.account || session.root.empty()) &&
+                            !intent->lease->missingSession.exchange(true, std::memory_order_acq_rel) &&
+                            steamLightGamepadIntentCurrent(intent))
+                            (void)g_steamSettingsObserver.requestIdentityRefresh();
                         result = {{"ok", false}, {"enabled", false}, {"reason", "steam-instance-unavailable"}};
                     }
                 }

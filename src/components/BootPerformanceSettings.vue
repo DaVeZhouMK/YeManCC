@@ -3,7 +3,8 @@ import {computed,nextTick} from 'vue';
 import {feedbackOnChange} from '@/bridge/keyFeedback';
 import Slider from './Slider.vue';
 import Dropdown from './Dropdown.vue';
-import {automaticCpuControls,manualCpuMinimum,CONTROL_POWER_SCHEMES,CONTROL_CORE_OPTIONS,SAVING_LEVELS,SAVING_RULES} from '@/bridge/performanceControls';
+import SwitchControl from './SwitchControl.vue';
+import {automaticCpuControls,floatProtectionAvailable,manualCpuMinimum,CONTROL_POWER_SCHEMES,CONTROL_CORE_OPTIONS,SAVING_LEVELS,SAVING_RULES} from '@/bridge/performanceControls';
 import {frameRateSetting,FRAME_RATE_CEILINGS} from '@/bridge/frameRateModel';
 import type {BootDeviceCapabilities} from '@/bridge/bootModeModel';
 import type {bootPerformanceBanks} from '@/bridge/bootModePerformance';
@@ -19,6 +20,8 @@ const cpu=computed(()=>automaticCpuControls(draft.value))
 const minimumState=computed(()=>manualCpuMinimum(draft.value))
 const savingText=computed(()=>SAVING_RULES[draft.value.auto.saving].label)
 const manual=computed(()=>draft.value.mode==='manual')
+const protectionOn=computed(()=>draft.value.auto.floatProtection===true);
+const hasHeadroom=computed(()=>floatProtectionAvailable(draft.value));
 const hybrid=computed(()=>props.support.hybridCores?.state==='supported');
 const frame=computed(()=>frameRateSetting(props.data.frames?.[props.bank]));
 const minimum=3,maximum=150;
@@ -61,6 +64,10 @@ function change(patch:Record<string,unknown>){
 <div><Slider label="浮动节能" :model-value="SAVING_LEVELS.indexOf(draft.auto.saving)" :value-text="savingText" :min="0" :max="4" :step="1" @update:model-value="v=>change({auto:{saving:SAVING_LEVELS[v]}})"/>
 <div class="ticks"><small v-for="s in SAVING_LEVELS">{{SAVING_RULES[s].label}}</small></div></div>
 <div><Slider :data-field="'performance.controls.'+bank+'.auto.bias'" label="CPU / GPU 倾向" :model-value="draft.auto.bias" :min="0" :max="100" :step="5" @update:model-value="v=>change({auto:{bias:v}})"/><div class="ticks"><small>CPU 优先</small><small>50</small><small>GPU 优先</small></div></div>
+</div>
+<div class="line" :data-field="'performance.controls.'+bank+'.auto.floatProtection'">
+<span>CPU保护</span><small v-if="!hasHeadroom">CPU 上限无需放宽</small>
+<SwitchControl label="CPU保护" :color="bank" :model-value="protectionOn" :disabled="disabled||(!protectionOn&&!hasHeadroom)" @update:model-value="v=>change({auto:{floatProtection:v}})"/>
 </div>
 <div v-if="hybrid" class="line"><Slider :data-field="'performance.controls.'+bank+'.auto.coreSplit'" label="核心调度" :model-value="Math.min(draft.auto.coreSplit,limit)" :value-text="draft.auto.coreSplit>limit ? draft.auto.coreSplit+' W（范围外）' : undefined" :min="0" :max="limit" unit=" W" :step="1" @update:model-value="v=>change({auto:{coreSplit:v}})"/>
 <label v-for="x in ['coreLow','coreHigh'] as const">{{x==='coreLow'?'低功耗区间':'高功耗区间'}}<Dropdown width="142px" :options="CONTROL_CORE_OPTIONS" :model-value="draft.auto[x]" :commit="choose(v=>change({auto:{[x]:v}}))"/></label></div>

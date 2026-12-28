@@ -1,68 +1,68 @@
-﻿{
-    "batch":  "GP-PREREQ-2",
-    "deviceVerified":  false,
-    "source":  [
-                   {
-                       "name":  "Program.cs",
-                       "sha256":  "DDAE0066F80A9B045CAFF24D4204640060EF2E8AE867F790976B73C78E33D376"
-                   },
-                   {
-                       "name":  "AutoSetup.cs",
-                       "sha256":  "128E6A800C1A96A8B0E4BEEA7CE217F7FAEBE309204A5C1E6302FB9656723832"
-                   },
-                   {
-                       "name":  "ModulePayloadBootstrap.cs",
-                       "sha256":  "E07A0CA58707C38F8554401AEED8E9D97AB0DE4F4BF2FBB6F6AE3E7330CB8C7E"
-                   },
-                   {
-                       "name":  "HidMaestroPackagePreparation.cs",
-                       "sha256":  "A98608931ABAE564AEC9672D66C60CB36438116922532FFF6C2D55AA043F80C6"
-                   },
-                   {
-                       "name":  "UsbipUpgrade.cs",
-                       "sha256":  "D8E9A6D918A6BAF0200393C4F4AC68EBA34B52C36A800EE158B80B0D1B2733ED"
-                   },
-                   {
-                       "name":  "UsbipUpgradeSelfTest.cs",
-                       "sha256":  "78FBD86DBCED9BE328747D1F162A725C0FA8F17D5E98C700207C29C16EC27288"
-                   },
-                   {
-                       "name":  "YeManGamepadPrerequisites.csproj",
-                       "sha256":  "705C680C9F680315B501B809ABAF57228F7E6A53E508A6B00837A97E4575CBDF"
-                   },
-                   {
-                       "name":  "native/ProcessEfficiency.cs",
-                       "sha256":  "4D59A116497F00A161E61790EBA9C48CEB6E196C512F5E97E8F7EC255187D60C"
-                   },
-                   {
-                       "name":  "native/UsbipMaintenanceState.cs",
-                       "sha256":  "6FA1749C8D18174211801528459EAB9D44318CB48156A50FEC40BAFDE7E4EEB8"
-                   },
-                   {
-                       "name":  "native/ModuleMaintenanceGate.cs",
-                       "sha256":  "197F13D3089C34E500AB9D6002D4C4D1658BC5DA3D47E0D4C917F19751B3B95C"
-                   }
-               ],
-    "files":  [
-                  {
-                      "name":  "HIDMaestroSetup.exe",
-                      "bytes":  162304,
-                      "sha256":  "5B3FD436E284DD627892E77FD764CBE4B32B2F23CAF81664F438B557B1ABA40B"
-                  },
-                  {
-                      "name":  "HIDMaestroSetup.dll",
-                      "bytes":  365056,
-                      "sha256":  "F172B8D6DFAB645DFD0409FE812D5ED6E7D67C791C947033B7A7A6F4FFD8FF71"
-                  },
-                  {
-                      "name":  "HIDMaestroSetup.deps.json",
-                      "bytes":  439,
-                      "sha256":  "85A8834E8CB62E3566FC45995E6DD763B49B0EE8FD1BF69CC1ECBF9DBDB06F7E"
-                  },
-                  {
-                      "name":  "HIDMaestroSetup.runtimeconfig.json",
-                      "bytes":  399,
-                      "sha256":  "3E965CD7CFD553C2FF4E842D8D8019AAAE2DA0A21D92FF85A87573DD8D1B95C6"
-                  }
-              ]
+{
+  "batch": "GP-PREREQ-2",
+  "deviceVerified": false,
+  "source": [
+    {
+      "name": "Program.cs",
+      "sha256": "DDAE0066F80A9B045CAFF24D4204640060EF2E8AE867F790976B73C78E33D376"
+    },
+    {
+      "name": "AutoSetup.cs",
+      "sha256": "DCBBE864B1F4DD5BAE24AE306F79C91963DAADEF9D2373372C5999D1ECB3AC54"
+    },
+    {
+      "name": "ModulePayloadBootstrap.cs",
+      "sha256": "E5CFA58C55822CA9A20F7F13728AC3C6A0FF11D3786D99FC0621DD61C515819A"
+    },
+    {
+      "name": "HidMaestroPackagePreparation.cs",
+      "sha256": "D6B3CE54C59FCA20DBE22D1E3F7251DC414E5C61544ED79805D05BDC02CA7F85"
+    },
+    {
+      "name": "UsbipUpgrade.cs",
+      "sha256": "C104A897B6F0C61B613E08C3B78DF65979895BDC765AE303948DB31AFC7FE53C"
+    },
+    {
+      "name": "UsbipUpgradeSelfTest.cs",
+      "sha256": "CF8A20A2357E1E19EFD9DD21EBDE382E3DD2E6A7DA1F73B201E3C6CB9621E343"
+    },
+    {
+      "name": "YeManGamepadPrerequisites.csproj",
+      "sha256": "705C680C9F680315B501B809ABAF57228F7E6A53E508A6B00837A97E4575CBDF"
+    },
+    {
+      "name": "native/ProcessEfficiency.cs",
+      "sha256": "4D59A116497F00A161E61790EBA9C48CEB6E196C512F5E97E8F7EC255187D60C"
+    },
+    {
+      "name": "native/UsbipMaintenanceState.cs",
+      "sha256": "B2F72BEE98898A07EC61BDBE7209C5F17ABCD16809AFBB8C1342BD45E530B667"
+    },
+    {
+      "name": "native/ModuleMaintenanceGate.cs",
+      "sha256": "197F13D3089C34E500AB9D6002D4C4D1658BC5DA3D47E0D4C917F19751B3B95C"
+    }
+  ],
+  "files": [
+    {
+      "name": "HIDMaestroSetup.exe",
+      "bytes": 162304,
+      "sha256": "5B3FD436E284DD627892E77FD764CBE4B32B2F23CAF81664F438B557B1ABA40B"
+    },
+    {
+      "name": "HIDMaestroSetup.dll",
+      "bytes": 371200,
+      "sha256": "E93B4B25332997B8BA7B99380839DE66FCA946A777A26A5FCF4FCA3FD0718163"
+    },
+    {
+      "name": "HIDMaestroSetup.deps.json",
+      "bytes": 439,
+      "sha256": "85A8834E8CB62E3566FC45995E6DD763B49B0EE8FD1BF69CC1ECBF9DBDB06F7E"
+    },
+    {
+      "name": "HIDMaestroSetup.runtimeconfig.json",
+      "bytes": 399,
+      "sha256": "3E965CD7CFD553C2FF4E842D8D8019AAAE2DA0A21D92FF85A87573DD8D1B95C6"
+    }
+  ]
 }

@@ -24,7 +24,7 @@ const sectionStart = descriptor.scriptSetup.content.indexOf('const detailLogging
 const sectionEnd = descriptor.scriptSetup.content.indexOf('// 版本号：', sectionStart);
 assert(sectionStart >= 0 && sectionEnd > sectionStart, 'Missing production diagnostic log UI section');
 const section = descriptor.scriptSetup.content.slice(sectionStart, sectionEnd);
-const compiled = transformSync(`${section}\nexport { detailLoggingEnabled, detailLogBusy, detailLogStatus, loadDetailLogging, toggleDetailLogging, exportAllLogs };`, { loader: 'ts', format: 'cjs' }).code;
+const compiled = transformSync(`${section}\nexport { detailLogCardStatus, detailLogManualNotice, detailLoggingEnabled, detailLogBusy, detailLogStatus, loadDetailLogging, refreshUnconfirmedDetailLog, toggleDetailLogging, exportAllLogs };`, { loader: 'ts', format: 'cjs' }).code;
 const passed = [];
 
 async function check(name, fn) { await fn(); passed.push(name); }
@@ -35,7 +35,7 @@ function fixture(handler, getBootModeStartupEvidence = () => ({schema:1,stage:'s
     module, exports: module.exports, ref, errMsg, Error, String, tdpDiagnosticDeliveryFailures: () => 0, tdpDiagnosticDeliveryEvidence: () => ({schema:1,inFlightRequests:0}),
     frontendDiagnosticDeliveryFailures: () => 0, frontendDiagnosticDeliveryEvidence: () => ({schema:1,failureCount:0,channels:[]}),
     getSharedPowerLifecycleDiagnostics: () => ({}),
-    getRendererFanGateEvidence: () => ({enabled:true,observed:true}), getBootModeStartupEvidence,
+    getRendererFanWritesEvidence:()=>({detail:{invoked:2}}),getRendererFanGateReadEvidence: () => 'timeout',getRendererFanGateEvidence: () => ({enabled:true,observed:true}), getBootModeStartupEvidence,
     captureKeyFeedbackPopupActivation: () => null, settingsFeedbackEpoch: 0,
     takeOrdinaryExportReplyEvidence: () => null, rememberOrdinaryExportReply: () => {},
     performance, settingsActive: ref(true), settingsSection: ref('diagnostics'), isUiVisible: () => true, watch() {},
@@ -103,7 +103,7 @@ try {
     assert(card);
     assert.equal((card.match(/<button\b/g) || []).length, 2);
     assert.equal((card.match(/<p\b/g) || []).length, 1);
-    assert(card.includes('<p v-if="detailLogStatus" class="muted body fan-log-status" role="status">{{ detailLogStatus }}</p>'));
+    assert(card.includes('<p v-if="detailLogCardStatus()" class="muted body fan-log-status" role="status">{{ detailLogCardStatus() }}</p>'));
     assert(card.lastIndexOf('</button>') < card.indexOf('<p '));
     assert(card.includes('@click="exportAllLogs">导出日志</button>'));
     assert(card.includes('title="包含 Windows 电源报告查询"'));
@@ -111,6 +111,17 @@ try {
     assert(!source.includes('detailLogExporting'));
     assert(!section.includes('dialog.message') && !section.includes('showDetailLogMessage'));
     assert(!section.includes('保存成功'));
+  });
+  await check('refresh-status-preserves-zip-result-without-extra-paragraph', async () => {
+    const f = fixture(async () => ({virtual:false,gyro:false}));
+    assert.equal(f.detailLogCardStatus(), '');
+    f.detailLogManualNotice.value='refresh failed';
+    assert.equal(f.detailLogCardStatus(), 'refresh failed');
+    f.detailLogStatus.value=exportText;
+    assert.equal(f.detailLogCardStatus(), 'refresh failed ' + exportText);
+    await f.loadDetailLogging();
+    assert.equal(f.detailLogCardStatus(), exportText);
+    assert.equal(f.messages.length,0);
   });
   await check('default-off-no-export-status-and-load-is-read-only', async () => {
     const f = fixture(async () => ({ gyro: false, virtual: false }));
@@ -151,6 +162,46 @@ try {
     assert.equal(f.errMsg.value, '');
     assert.equal(f.messages.length, 0);
   });
+  await check('settings-lock-timeout-keeps-runtime-and-no-success-cue',async()=>{
+    for(const enabled of [true,false]) for(const locked of [true,false]){
+      const f=fixture(async cmd=>cmd==='logs.domainGetEnabled'?{virtual:enabled,gyro:enabled}:
+        {ok:false,reason:'settings-save-unconfirmed',runtimeApplied:true,virtual:enabled,gyro:enabled,
+         hostFlagIssueV1:'input',...(locked?{settingsLockTimeoutV1:true}:{})});
+      f.detailLoggingEnabled.value=!enabled;
+      f.detailLogStatus.value=exportText;
+      await f.toggleDetailLogging(enabled,()=>assert.fail('unexpected acknowledgement'));
+      assert.equal(f.detailLoggingEnabled.value,enabled);
+      assert.equal(f.calls.length,1);
+      assert(f.errMsg.value.includes(enabled?'本次运行已开启':'本次运行已关闭'));
+      assert(f.errMsg.value.includes('输入宿主'));
+      assert.equal(f.errMsg.value.includes('等待配置锁超时'),locked);
+      await f.loadDetailLogging();
+      assert.equal(f.errMsg.value.includes('等待配置锁超时'),locked);
+      assert.equal(f.detailLogStatus.value,exportText);
+      assert.deepEqual(f.calls.map(c=>c[0]),['logs.domainSetEnabled','logs.domainGetEnabled']);
+    }
+  });
+  await check('partial-host-sync-keeps-switch-and-save-result-without-replay', async () => {
+    for (const enabled of [true,false]) for (const saved of [true,false]) {
+      for (const issue of ['fan','input','both']) {
+        let accepted=0;
+        const f=fixture(async()=>({ok:saved,virtual:enabled,gyro:enabled,hostFlagIssueV1:issue,
+          ...(!saved?{runtimeApplied:true,reason:'settings-save-unconfirmed'}:{})}));
+        f.detailLogStatus.value=exportText;
+        f.detailLoggingEnabled.value=!enabled;
+        await f.toggleDetailLogging(enabled,()=>++accepted);
+        assert.equal(f.detailLoggingEnabled.value,enabled);
+        assert.equal(f.errMsg.value.includes('输入宿主'),issue!=='fan');
+        assert.equal(f.errMsg.value.includes('风扇宿主'),issue!=='input');
+        assert(f.errMsg.value.includes(saved?'开关已保存':'未能确认保存'));
+        assert(f.errMsg.value.includes(enabled?'可能缺少':'可能继续'));
+        assert.equal(f.detailLogStatus.value,exportText);
+        assert.equal(f.calls.length,1);
+        assert.equal(f.messages.length,0);
+        assert.equal(accepted,0);
+      }
+    }
+  });
   await check('toggle-preserves-previous-export-information', async () => {
     const f = fixture(async () => ({ ok: true, virtual: true }));
     f.detailLogStatus.value = exportText;
@@ -158,10 +209,21 @@ try {
     assert.equal(f.detailLogStatus.value, exportText);
     assert.equal(f.messages.length, 0);
   });
-  await check('failed-save-retains-button-state-and-reports-only-in-page-error-area', async () => {
+  await check('known-argument-rejections-do-not-replay-or-read', async () => {
+    for (const reason of ['unknown-domain','enabled-boolean-required']) {
+      const f = fixture(async () => ({ok:false,reason}));
+      await f.toggleDetailLogging(true, () => assert.fail('unexpected acknowledgement'));
+      assert.deepEqual(f.calls.map(c=>c[0]),['logs.domainSetEnabled']);
+      assert.match(f.errMsg.value,/参数无效.*未更改/);
+      assert.equal(f.detailLoggingEnabled.value,false);
+    }
+  });
+  await check('unknown-failure-and-failed-read-show-only-in-page-uncertainty', async () => {
     const f = fixture(async () => ({ ok: false, reason: 'fixture-write-failed' }));
     await f.toggleDetailLogging(!f.detailLoggingEnabled.value, () => {});
-    assert.equal(f.errMsg.value, '日志设置失败：fixture-write-failed');
+    assert.deepEqual(f.calls.map(c=>c[0]),['logs.domainSetEnabled','logs.domainGetEnabled']);
+    assert.match(f.errMsg.value,/未能确认保存.*待确认/);
+    assert.doesNotMatch(f.errMsg.value,/fixture-write-failed/);
     assert.equal(f.detailLoggingEnabled.value, false);
     assert.equal(f.detailLogBusy.value, false);
     assert.equal(f.detailLogStatus.value, '');
@@ -188,8 +250,10 @@ try {
         virtual:true,gyro:true,...patch}));
       await f.toggleDetailLogging(true,()=>assert.fail('false success'));
       assert.equal(f.detailLoggingEnabled.value,false);
-      assert.equal(f.calls.length,1);
-      assert(f.errMsg.value.startsWith('日志设置失败：'));
+      assert.deepEqual(f.calls.map(c=>c[0]),['logs.domainSetEnabled','logs.domainGetEnabled']);
+      assert.equal(f.calls[1][2].timeoutMs,2000);
+      assert(f.errMsg.value.includes('\u5f53\u524d\u72b6\u6001\u672a\u77e5'));
+      assert.equal(f.messages.length,0);
     }
   });
   await check('unconfirmed-save-or-invalid-state-does-not-update-button', async () => {
@@ -203,16 +267,74 @@ try {
       assert.equal(f.messages.length, 0);
     }
   });
+  await check('gate-read-export-separates-display-and-never-copies-reply-text', async () => {
+    for(const [value,lastRead,display] of [[{virtual:true,gyro:false},'conflict','unconfirmed'],
+        [{ok:false,reason:'gate-busy'},'gate-busy','unconfirmed'],
+        [{virtual:true,gyro:true,gateRetirementV1:'revoked'},'invalid','unconfirmed'],
+        [{virtual:true,gyro:true,settingsLockTimeoutV1:true},'invalid','unconfirmed'],
+        [{virtual:true,gyro:true,enabled:false},'invalid','unconfirmed'],
+        [{virtual:false,path:'private'},'invalid','unconfirmed'],
+        [{ok:false,reason:'gate-busy',enabled:false},'invalid','unconfirmed'],
+        [{ok:false,reason:'gate-busy',extra:'private'},'invalid','unconfirmed'],
+        [{ok:false,reason:'gate-busy',virtual:false,gyro:false},'invalid','unconfirmed'],
+        [{ok:false,reason:'gate-busy',virtual:true,gyro:false},'invalid','unconfirmed'],
+        [{ok:true,reason:'private',virtual:false,gyro:true},'invalid','unconfirmed'],
+        [{ok:0,virtual:true,gyro:false},'invalid','unconfirmed'],
+        [{virtual:1,reason:'private'},'invalid','unconfirmed'],[{virtual:false,gyro:false},'off','off']]){
+      const f=fixture(async cmd=>cmd==='logs.domainGetEnabled'?value:successfulArchive);
+      await f.loadDetailLogging();
+      await f.exportAllLogs({currentTarget:null});
+      assert.deepEqual(f.calls.map(c=>c[0]),['logs.domainGetEnabled','logs.exportAll']);
+      assert.deepEqual({...f.calls[1][1].rendererGateReadV1},{lastRead,display,needsPair:lastRead==='conflict'});
+      assert(!JSON.stringify(f.calls[1][1]).includes('private'));
+    }
+  });
+  await check('manual-refresh-snapshot-is-read-only-and-replaced-by-passive-read', async () => {
+    for (const value of [{virtual:true,gyro:true},{virtual:false,gyro:false},{ok:false,reason:'gate-busy'},
+                         {virtual:true,gyro:false},{ok:false,reason:'private'}]) {
+      const f=fixture(async cmd=>cmd==='logs.domainGetEnabled'?value:successfulArchive);
+      await f.refreshUnconfirmedDetailLog();
+      await f.exportAllLogs({currentTarget:null});
+      const original=f.calls[1][1].rendererGateReadV1;
+      assert.equal(original.manualRefreshV1,true);
+      await f.loadDetailLogging();
+      await f.exportAllLogs({currentTarget:null});
+      assert.equal(original.manualRefreshV1,true);
+      assert(!('manualRefreshV1' in f.calls[3][1].rendererGateReadV1));
+      assert.deepEqual(f.calls.map(c=>c[0]),['logs.domainGetEnabled','logs.exportAll','logs.domainGetEnabled','logs.exportAll']);
+    }
+  });
+  await check('split-gate-export-requires-pair-across-subsequent-single-bit-read', async () => {
+    const replies=[{virtual:true,gyro:false},{virtual:true},{virtual:true,gyro:true}];
+    const f=fixture(async cmd=>cmd==='logs.domainGetEnabled'?replies.shift():successfulArchive);
+    for(const [lastRead,display,needsPair] of [['conflict','unconfirmed',true],
+        ['pair-incomplete','unconfirmed',true],['on','on',false]]){
+      await f.loadDetailLogging();
+      await f.exportAllLogs({currentTarget:null});
+      const args=f.calls.at(-1)[1];
+      assert.deepEqual({...args.rendererGateReadV1},{lastRead,display,needsPair});
+      assert.equal(args.rendererGateDisplayV1,needsPair?'unconfirmed':'read-pair');
+      assert.equal(f.detailLoggingEnabled.value,!needsPair);
+    }
+    assert.equal(f.calls.filter(c=>c[0]==='logs.domainSetEnabled').length,0);
+  });
   await check('ordinary-export-reports-one-zip-destination-and-input-log-count', async () => {
     const f = fixture(async () => successfulArchive);
     await f.exportAllLogs({ currentTarget: null });
     assert.equal(f.calls[0][0], 'logs.exportAll');
     assert.deepEqual(Object.keys(f.calls[0][1]).sort(), [
-      'bootModeStartup', 'frontendDiagnosticDeliveryEvidence', 'frontendDiagnosticDeliveryFailures', 'powerPublicationRevision', 'powerScope', 'priorOrdinaryExportReply', 'rendererFanGateV1', 'sharedPowerLifecycleDiagnostics',
+      'bootModeStartup', 'frontendDiagnosticDeliveryEvidence', 'frontendDiagnosticDeliveryFailures', 'powerPublicationRevision', 'powerScope', 'priorOrdinaryExportReply', 'rendererFanGateReadV1', 'rendererFanGateV1', 'rendererFanWritesV1', 'rendererGateAppliedOrdinalV1', 'rendererGateDisplayV1', 'rendererGateDisplayWriteV1', 'rendererGateReadV1', 'sharedPowerLifecycleDiagnostics',
       'tdpDiagnosticDeliveryEvidence', 'tdpDiagnosticDeliveryFailures',
     ]);
     assert.deepEqual(f.calls[0][1].tdpDiagnosticDeliveryEvidence,{schema:1,inFlightRequests:0});
     assert.deepEqual(f.calls[0][1].frontendDiagnosticDeliveryEvidence,{schema:1,failureCount:0,channels:[]});
+    assert.equal(f.calls[0][1].rendererGateDisplayV1,'unconfirmed');
+    assert.equal(f.calls[0][1].rendererGateDisplayWriteV1,undefined);
+    assert.equal(f.calls[0][1].rendererGateAppliedOrdinalV1,undefined);
+    assert(!('rendererGateAppliedOrdinalV1' in JSON.parse(JSON.stringify(f.calls[0][1]))));
+    assert.deepEqual({...f.calls[0][1].rendererGateReadV1},{lastRead:'not-observed',display:'unconfirmed',needsPair:false});
+    assert.equal(f.calls[0][1].rendererFanWritesV1.detail.invoked,2);
+    assert.equal(f.calls[0][1].rendererFanGateReadV1,'timeout');
     assert.deepEqual(f.calls[0][1].rendererFanGateV1,{enabled:true,observed:true});
     assert.deepEqual(f.calls[0][1].bootModeStartup,{schema:1,stage:'steam-startup',outcome:'power-retired'});
     assert.equal(f.calls[0][2].timeoutMs, 900000, '15-minute UI wait covers two five-minute attempts and snapshot work');

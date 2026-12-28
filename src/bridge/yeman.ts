@@ -1629,6 +1629,7 @@ export interface TdpExecutionCapability {
   ready: boolean;
   minPL1: number;
   maxPL1: number;
+  initialTdpWatts?: number;
   machineMaximumKnown?: boolean;
   rangeSource?: string;
   error?: string;
@@ -1701,6 +1702,10 @@ export async function getTdpExecutionCapability(refresh = false, signal?: AbortS
     throw error;
   }
   finally { if (tdpExecutionCapabilityPending === pending) tdpExecutionCapabilityPending = null; }
+}
+// For synchronous first-edit comparisons only; never a runtime limit.
+export function cachedInitialTdpWatts(): number | undefined {
+  return tdpExecutionCapability?.ready ? tdpExecutionCapability.initialTdpWatts : undefined;
 }
 export function getTdpHardwareMinimum(): number {
   return tdpExecutionCapability?.minPL1 ?? TDP_MIN;
@@ -4301,12 +4306,16 @@ export interface SleepGuardStatus {
   retryOnEntryFailure: boolean; // 明确入睡失败时启动原有重试事务，保留原重试上限，唤醒优先
   retryOnSleepTimeout: boolean; // 电源键 Sleep 意图满240秒仍在运行时启动原有重试事务，默认开启
   deckS3Shelf: boolean;
+  hibernateOnEntryRejection?: boolean;
+
+
   deckS3Device: boolean;
   retryOnNonUserWake: boolean;  // 有来源证据的异常唤醒时启动原有重试事务，唤醒优先
   wakePasswordEnabled?: boolean; // Remembered UI choice only, default off; never auto-applied.
   joyXoffAutoClose: true;       // 固定开启，不提供用户开关
 }
 type LegacySleepGuardFields = Partial<SleepGuardStatus> & {
+
   pauseResume?: boolean;
   resleepEnabled?: boolean;
 };
@@ -4326,6 +4335,10 @@ export async function sleepGuardGet(requireExplicitOptions = false): Promise<Sle
     retryOnEntryFailure: r.retryOnEntryFailure !== false,
     retryOnSleepTimeout: r.retryOnSleepTimeout !== false,
     retryOnNonUserWake: r.retryOnNonUserWake ?? r.resleepEnabled ?? false,
+    hibernateOnEntryRejection: typeof r.hibernateOnEntryRejection === 'boolean' ? r.hibernateOnEntryRejection : undefined,
+
+
+
     deckS3Device: r.deckS3Device === true && typeof r.deckS3Shelf === 'boolean',
     deckS3Shelf: r.deckS3Shelf === true,
     wakePasswordEnabled: typeof r.wakePasswordEnabled === 'boolean' ? r.wakePasswordEnabled : undefined,
@@ -4929,6 +4942,10 @@ export async function optimizeSleepPowerPlans(admission: StaticWakeAdmission & {
         const r = await submit(() => shell.run('powercfg', [verb, target.guid, write.sub, write.setting, String(expected)], 5000, undefined,
           { ...submitted, expectedSleepPowerPlanActiveScheme: active }));
         assertCurrent();
+        if (write.setting === 'bd3b718a-0680-4d9d-8ab2-e1d2b4ac806d' && r.exitCode === 170 && r.stderr === 'YMCC_RTC_RESERVED') {
+          skipped.push({ guid: target.guid, name: target.name, operation, reason: '唤醒定时器正由其他任务管理' });
+          continue;
+        }
         if (r.exitCode !== 0) {
           failed.push({ guid: target.guid, name: target.name, operation, exitCode: r.exitCode, detail: (r.stderr || r.stdout).trim() });
           continue;

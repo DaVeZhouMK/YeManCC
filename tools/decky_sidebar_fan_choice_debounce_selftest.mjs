@@ -13,13 +13,13 @@ for(let i=2;i<process.argv.length;i++){
  if(value!==originalUnmountCase)throw Error('FAN_CHOICE_SELECTOR_UNKNOWN');
  selectedCase=value;
 }
-const {root,task}=await import('./fixtures/decky_task_paths.mjs');
+const {root,task,writeValidation}=await import('./fixtures/decky_task_paths.mjs');
 const {load}=await import('./fixtures/decky_game_memory_store.mjs');
 const {FanChoiceDebounce,FAN_CHOICES,FAN_CHOICE_DELAY_MS}=load(fs.readFileSync(process.env.YMCC_FAN_CHOICE_SOURCE_OVERRIDE||path.join(root,'decky-plugin/src/fanChoiceDebounce.ts'),'utf8'));
 const cases=[],omitted=[],finalAdmissionBoundaries=[];
 const rawPath=path.join(task,'validation/FAN-CHOICE-DEBOUNCE.json');
 if(fs.existsSync(rawPath))throw Error('Refusing to overwrite existing fan debounce result');
-function writeRaw(failure){fs.writeFileSync(rawPath,JSON.stringify({status:failure?'failed':'passed',cases:cases.length,results:cases,selectedCase,omitted,finalAdmissionBoundaries,...(failure?{failedCase:failure.name,error:String(failure.error.stack??failure.error)}:{}),productionScheduler:true,realHardwareWrites:0},null,2),{flag:'wx'});}
+function writeRaw(failure){writeValidation(rawPath,JSON.stringify({status:failure?'failed':'passed',cases:cases.length,results:cases,selectedCase,omitted,finalAdmissionBoundaries,...(failure?{failedCase:failure.name,error:String(failure.error.stack??failure.error)}:{}),productionScheduler:true,realHardwareWrites:0},null,2),{flag:'wx'});}
 function check(name,run){if(selectedCase!==null&&name!==selectedCase){omitted.push(name);return;}try{run();cases.push(name);}catch(error){writeRaw({name,error});throw error;}}
 function fixture(){
  let now=0,id=0;const timers=new Map(),sent=[];

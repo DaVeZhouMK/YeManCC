@@ -2,6 +2,10 @@
 // Export-time file/staging evidence only; no hardware, controllers or polling.
 #include <windows.h>
 #include <bcrypt.h>
+#include <atomic>
+#include <mutex>
+#include <optional>
+#include <ostream>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -21,6 +25,46 @@
 #pragma comment(lib,"bcrypt.lib")
 namespace ymcc::logexport {
 using EvidenceJson=nlohmann::json;
+
+// Gate maintenance can temporarily close both domains. Snapshot only
+// atomics under the owner lock, never serialize or access files there.
+struct ExportGateValues { bool gyro, virtualGamepad, fan; unsigned long long lastPublished=0; };
+inline std::optional<ExportGateValues> observeExportGates(std::mutex& owner,
+        const std::atomic<bool> (&domains)[2], const std::atomic<bool>& fan,
+        const unsigned long long* lastPublished=nullptr) {
+    std::unique_lock lock(owner,std::try_to_lock);
+    if (!lock.owns_lock()) return std::nullopt;
+    return ExportGateValues{domains[0].load(std::memory_order_acquire),
+                            domains[1].load(std::memory_order_acquire),
+                            fan.load(std::memory_order_acquire),lastPublished ? *lastPublished : 0ULL};
+}
+inline void addExportGates(EvidenceJson& availability,const std::optional<ExportGateValues>& gates) {
+    if (!gates) {
+        availability["domainGateReadV1"]="gate-busy";
+        return;
+    }
+    availability["detailEnabled"]=gates->virtualGamepad;
+    availability["gyroDetailEnabled"]=gates->gyro;
+    availability["fanDiagnosticEnabled"]=gates->fan;
+    if (gates->lastPublished) {
+        try {
+            availability.emplace("domainGateAtReadV1",EvidenceJson{
+                {"direction",(gates->lastPublished&1ULL)?"enable":"disable"},
+                {"ordinal",gates->lastPublished>>1}});
+        } catch (...) { /* Optional evidence must not prevent gate export. */ }
+    }
+}
+inline void writeExportGates(std::ostream& manifest,const std::optional<ExportGateValues>& gates) {
+    if (!gates) {
+        manifest << "domainGateReadV1=gate-busy\n";
+        return;
+    }
+    manifest << "detailedLogging=" << (gates->virtualGamepad ? "on" : "off") << "\n"
+             << "domainLogsVirtual=" << (gates->virtualGamepad ? "1" : "0") << "\n"
+             << "domainLogsGyro=" << (gates->gyro ? "1" : "0") << "\n"
+             << "fanDiagnosticEnabled=" << (gates->fan ? "1" : "0") << "\n";
+}
+
 
 // Renderer observation only: do not read settings or infer hardware application.
 inline void addBootModeStartupEvidence(EvidenceJson& availability, const EvidenceJson& args) noexcept {
@@ -65,7 +109,7 @@ inline void addBootModeStartupEvidence(EvidenceJson& availability, const Evidenc
 }
 
 // An export-only byte observation, not a substitute for the Host's own gate read.
-inline const char* observeFanHostLoggingFlag(const wchar_t* path) noexcept {
+inline const char* observeHostLoggingFlag(const wchar_t* path) noexcept {
     const HANDLE file=CreateFileW(path,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
         nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
     if(file==INVALID_HANDLE_VALUE){
@@ -81,18 +125,61 @@ inline const char* observeFanHostLoggingFlag(const wchar_t* path) noexcept {
     DWORD size=0;
     if(!ReadFile(file,bytes.data(),static_cast<DWORD>(bytes.size()),&size,nullptr))return "unreadable";
     if(size==bytes.size())return "over-limit";
-    auto value=std::string_view(bytes.data(),size);
-    if(value.starts_with("\xEF\xBB\xBF"))value.remove_prefix(3);
-    constexpr std::string_view spaces=" \t\r\n\f\v";
-    const auto first=value.find_first_not_of(spaces);
-    if(first==value.npos)return "empty";
-    value=value.substr(first,value.find_last_not_of(spaces)-first+1);
-    if(value=="1")return "legacy-one";
-    constexpr std::string_view enabled="enabled";
-    if(value.size()==enabled.size()&&std::equal(value.begin(),value.end(),enabled.begin(),[](char raw,char expected){
-        return (raw>='A'&&raw<='Z'?raw+('a'-'A'):raw)==expected;
+    // Both Hosts accept BOM-aware legacy files. Detect UTF-32 LE before
+    // UTF-16 LE, never guess a wide encoding without a BOM, and reject a
+    // partial code unit rather than treating a valid prefix as consent.
+    auto raw=std::string_view(bytes.data(),size);
+    unsigned width=0;
+    bool big=false;
+    if(raw.starts_with(std::string_view("\xff\xfe\x00\x00",4)))width=4;
+    else if(raw.starts_with(std::string_view("\x00\x00\xfe\xff",4))){width=4;big=true;}
+    else if(raw.starts_with("\xff\xfe"))width=2;
+    else if(raw.starts_with("\xfe\xff")){width=2;big=true;}
+    else if(raw.starts_with("\xef\xbb\xbf"))raw.remove_prefix(3);
+    std::array<wchar_t,64> decoded{};
+    size_t used=0;
+    if(width){
+        raw.remove_prefix(width);
+        if(raw.size()%width)return "unrecognized";
+        while(!raw.empty()){
+            unsigned code=0;
+            for(unsigned i=0;i<width;++i)
+                code=(code<<8)|static_cast<unsigned char>(raw[big?i:width-1-i]);
+            // No supplementary character can be part of these tokens or padding.
+            if(code>0xffff || (code>=0xd800 && code<=0xdfff))return "unrecognized";
+            decoded[used++]=static_cast<wchar_t>(code);
+            raw.remove_prefix(width);
+        }
+    }else if(!raw.empty()){
+        const int n=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,raw.data(),static_cast<int>(raw.size()),
+                                        decoded.data(),static_cast<int>(decoded.size()));
+        if(!n)return "unrecognized";
+        used=static_cast<size_t>(n);
+    }
+    auto value=std::wstring_view(decoded.data(),used);
+    // String.Trim whitespace; zero-width space and a second BOM are not padding.
+    const auto space=[](wchar_t ch){
+        return (ch>=9 && ch<=13) || ch==32 || ch==0x85 || ch==0xa0 || ch==0x1680 ||
+               (ch>=0x2000 && ch<=0x200a) || ch==0x2028 || ch==0x2029 ||
+               ch==0x202f || ch==0x205f || ch==0x3000;
+    };
+    while(!value.empty() && space(value.front()))value.remove_prefix(1);
+    while(!value.empty() && space(value.back()))value.remove_suffix(1);
+    if(value.empty())return "empty";
+    if(value==L"1")return "legacy-one";
+    constexpr std::wstring_view enabled=L"enabled";
+    if(value.size()==enabled.size()&&std::equal(value.begin(),value.end(),enabled.begin(),[](wchar_t ch,wchar_t expected){
+        return (ch>=L'A'&&ch<=L'Z'?ch+(L'a'-L'A'):ch)==expected;
     }))return "enabled-token";
     return "unrecognized";
+}
+
+inline const char* observeFanHostLoggingFlag(const wchar_t* path) noexcept {
+    return observeHostLoggingFlag(path);
+}
+
+inline const char* observeInputHostCostFlag(const std::filesystem::path& dir) {
+    return observeHostLoggingFlag((dir / L"input-host-cost-enabled.flag").c_str());
 }
 
 struct ArchiveChildFailure {
@@ -697,6 +784,14 @@ inline EvidenceJson rendererGateStages(const EvidenceJson& source) {
             if (n==row->end() || !n->is_number_integer() || *n<0 || *n>9007199254740991ULL) return invalid();
             result[direction][key]=*n;
         }
+        // The renderer copies all stages synchronously. A pending write can
+        // lack a reply, but a single invocation cannot have two outcomes.
+        const auto count=[&](const char* key) {return row->at(key).get<std::uint64_t>();};
+        const auto invoked=count("invoked");
+        if(invoked<9007199254740991ULL &&
+           (count("powerRejected")+count("otherRejected")+count("opposite")+
+                count("replyUnknown")+count("confirmed")>invoked ||
+            count("retried")>count("powerRejected") || count("retried")*2>invoked))return invalid();
     }
     return result;
 }
@@ -713,12 +808,21 @@ inline EvidenceJson rendererGatePower(const EvidenceJson& source,const EvidenceJ
     const auto& decision=it->at("decision");
     if((direction!="enable" && direction!="disable") || !invocation.is_number_integer() ||
        invocation<1 || invocation>9007199254740991ULL ||
-       (decision!="pending" && decision!="scope-unavailable" && decision!="inactive" &&
-        decision!="unconfirmed" && decision!="scope-changed" && decision!="revision-not-newer" &&
+       (decision!="pending" && decision!="exiting" && decision!="missing-proof" &&
+        decision!="scope-unavailable" && decision!="inactive" &&
+        decision!="confirmation-deadline" && decision!="confirmation-mismatch" &&
+       decision!="unconfirmed" && decision!="scope-changed" && decision!="revision-not-newer" &&
         decision!="revoked" && decision!="retried" && decision!="rejected-again"))return invalid();
     if(!stages.contains("state") || stages.at("state")!="reported")return invalid();
     const auto& row=stages.at(direction=="enable" ? "enable" : "disable");
     const bool retried=decision=="retried" || decision=="rejected-again";
+    // Each retry consumes a distinct initial refusal and two invocations.
+    // A declined retry needs its own initial slot; a second denial is extra.
+    const auto attempts=row.at("invoked").get<std::uint64_t>();
+    const auto retries=row.at("retried").get<std::uint64_t>();
+    if(attempts<9007199254740991ULL &&
+       (attempts<2*retries+(retried?0ULL:1ULL) ||
+        row.at("powerRejected").get<std::uint64_t>()<retries+(decision=="retried"?0ULL:1ULL)))return invalid();
     if(row.at("powerRejected")<(decision=="rejected-again"?2:1) || row.at("invoked")<invocation ||
        (retried && (row.at("retried")==0 || row.at("invoked")==invocation)))return invalid();
     return {{"state","reported"},{"direction",direction},{"invocation",invocation},{"decision",decision}};
@@ -729,7 +833,8 @@ inline EvidenceJson rendererGateRecovery(const EvidenceJson& source,const Eviden
     const auto it=source.find("rendererGateRecoveryV1");
     if(it==source.end())return {{"state","not-reported"}};
     const auto invalid=[] {return EvidenceJson{{"state","invalid"}};};
-    if(!it->is_object() || it->size()!=4 || !it->contains("direction") ||
+    const bool traced=it->contains("initialInvocation");
+    if(!it->is_object() || it->size()!=(traced?5u:4u) || !it->contains("direction") ||
        !it->contains("invocation") || !it->contains("cause") || !it->contains("readback"))return invalid();
     const auto& direction=it->at("direction");
     const auto& invocation=it->at("invocation");
@@ -744,8 +849,313 @@ inline EvidenceJson rendererGateRecovery(const EvidenceJson& source,const Eviden
     if(!stages.contains("state") || stages.at("state")!="reported")return invalid();
     const auto& row=stages.at(direction=="enable" ? "enable" : "disable");
     if(row.at("replyUnknown")==0 || row.at("invoked")<invocation)return invalid();
-    return {{"state","reported"},{"direction",direction},{"invocation",invocation},
-            {"cause",cause},{"readback",readback}};
+    EvidenceJson result={{"state","reported"},{"direction",direction},{"invocation",invocation},
+                         {"cause",cause},{"readback",readback}};
+    if(traced){
+        const auto& first=it->at("initialInvocation");
+        if(!first.is_number_integer() || first<1 || first>invocation || invocation>=9007199254740991ULL ||
+           (first!=invocation ? row.at("retried")==0 :
+            2*row.at("retried").get<std::uint64_t>()==row.at("invoked")))return invalid();
+        result["initialInvocation"]=first;
+    }
+    return result;
+}
+
+// Optional labels for the same renderer action. The retry ordinal is supplied
+// by the actual write, never inferred from adjacency or Native counters.
+inline EvidenceJson rendererGateRefusal(const EvidenceJson& row,const EvidenceJson& stages,
+                                        const EvidenceJson& power) {
+    const auto invalid=[] {return EvidenceJson{{"state","invalid"}};};
+    const auto conflict=[] {return EvidenceJson{{"state","inconsistent"}};};
+    const auto known=[](const EvidenceJson& label) {
+        return label=="exiting" || label=="missing-proof" || label=="admission-rejected" ||
+               label=="retired-before-write" || label=="unspecified";
+    };
+    if(!row.is_object() || !row.contains("direction") || !row.contains("invocation") ||
+       !row.contains("initial") || !row.at("invocation").is_number_integer() ||
+       !known(row.at("initial")))return invalid();
+    if(power.at("state")!="reported" || row.at("direction")!=power.at("direction") ||
+       row.at("invocation")!=power.at("invocation") || row.at("invocation")>=9007199254740991ULL)return conflict();
+    const auto& decision=power.at("decision");
+    const auto& first=row.at("initial");
+    if((first=="exiting")!=(decision=="exiting") || (first=="missing-proof")!=(decision=="missing-proof"))
+        return conflict();
+    if(decision=="rejected-again"){
+        if(row.size()!=5 || !row.contains("retry") || !row.contains("retryInvocation") ||
+           !known(row.at("retry")) || !row.at("retryInvocation").is_number_integer() ||
+           (first=="unspecified" && row.at("retry")=="unspecified"))return invalid();
+        const auto& retry=row.at("retryInvocation");
+        const auto& counts=stages.at(row.at("direction")=="enable"?"enable":"disable");
+        if(retry<=row.at("invocation") || retry>=9007199254740991ULL || retry>counts.at("invoked"))return conflict();
+    }else if(row.size()!=3 || first=="unspecified")return invalid();
+    auto result=row;
+    result["state"]="reported";
+    return result;
+}
+
+inline EvidenceJson rendererGateRuntimeOnly(const EvidenceJson& row,const EvidenceJson& stages) {
+    if(!row.is_object() || row.size()!=2 || stages.at("state")!="reported")
+        return {{"state","invalid"}};
+    EvidenceJson result={{"state","reported"}};
+    for(const auto direction : {"enable","disable"}) {
+        const auto n=row.find(direction);
+        if(n==row.end() || !n->is_number_integer() || *n<0 || *n>stages.at(direction).at("otherRejected"))
+            return {{"state","invalid"}};
+        result[direction]=*n;
+    }
+    return result;
+}
+
+inline EvidenceJson rendererGateCause(const EvidenceJson& row,const EvidenceJson& out,bool retirement) {
+    const auto stage=retirement?"retired-before-write":"admission-rejected";
+    const auto bad=[] {return EvidenceJson{{"state","invalid"}};};
+    const auto conflict=[] {return EvidenceJson{{"state","inconsistent"}};};
+    const auto known=[retirement](const EvidenceJson& label) {
+        if(retirement)return label=="missing-binding" || label=="snapshot-unavailable" ||
+            label=="scope-changed" || label=="publication-changed" || label=="revoked";
+        return label=="snapshot-unavailable" || label=="generation" || label=="suspend-serial" ||
+               label=="notification" || label=="publication" || label=="registration" ||
+               label=="recheck-unavailable" || label=="recheck-scope" ||
+               label=="recheck-publication" || label=="final-check";
+    };
+    const auto pair=out.find("rendererGateRefusalV1");
+    if(pair==out.end() || pair->at("state")!="reported")return conflict();
+    const bool initial=row.contains("initial"),retry=row.contains("retry");
+    if(!row.is_object() || (!initial&&!retry) || !row.contains("direction") || !row.contains("invocation") ||
+       !row.at("invocation").is_number_integer() || row.size()!=2u+(initial?1u:0u)+(retry?2u:0u) ||
+       (initial&&!known(row.at("initial"))) || (retry&&(!known(row.at("retry")) ||
+       !row.contains("retryInvocation") || !row.at("retryInvocation").is_number_integer())))return bad();
+    if(row.at("direction")!=pair->at("direction") || row.at("invocation")!=pair->at("invocation") ||
+       (initial&&pair->at("initial")!=stage) ||
+       (retry&&(!pair->contains("retry") || pair->at("retry")!=stage ||
+               row.at("retryInvocation")!=pair->at("retryInvocation"))))return conflict();
+    auto result=row;
+    result["state"]="reported";
+    return result;
+}
+
+// All arguments are validated projections for one direction. A shared
+// initial ordinal spends just one pair, including when no display survives.
+inline bool rendererGateBudgetExceeded(const EvidenceJson& counts,const EvidenceJson* power,
+    const EvidenceJson* recovery,std::uint64_t displayFirst=0,bool retry=false) {
+    if(counts.at("invoked")==9007199254740991ULL)return false;
+    std::uint64_t pairs=retry?1:0,singles=displayFirst && !retry?1:0;
+    std::uint64_t recoveryFirst=0;
+    if(recovery && recovery->contains("initialInvocation")){
+        recoveryFirst=recovery->at("initialInvocation").get<std::uint64_t>();
+        if(recoveryFirst!=recovery->at("invocation"))++pairs;else ++singles;
+    }
+    if(power && power->at("invocation")!=displayFirst && power->at("invocation")!=recoveryFirst){
+        const auto& decision=power->at("decision");
+        if(decision=="retried" || decision=="rejected-again")++pairs;else ++singles;
+    }
+    const auto retries=counts.at("retried").get<std::uint64_t>();
+    return pairs>retries || singles+2*retries>counts.at("invoked");
+}
+
+inline void rendererGateOutcomes(EvidenceJson& out,const EvidenceJson& source,const EvidenceJson& stages) {
+    auto power=rendererGatePower(source,stages);
+    auto recovery=rendererGateRecovery(source,stages);
+    // Same module and direction only. Saturated ordinals may be reused;
+    // distinct invocations are not proof of a retry relationship.
+    if(power.at("state")=="reported" && recovery.at("state")=="reported" &&
+       power.at("direction")==recovery.at("direction") &&
+       power.at("invocation")<9007199254740991ULL &&
+       (power.at("invocation")==recovery.at("invocation") ||
+        (recovery.contains("initialInvocation") && power.at("invocation")==recovery.at("initialInvocation") &&
+         power.at("decision")!="retried") ||
+        rendererGateBudgetExceeded(stages.at(power.at("direction")=="enable"?"enable":"disable"),
+                                   &power,&recovery))) {
+        power=EvidenceJson{{"state","inconsistent"}};
+        recovery=power;
+    }
+    if(source.contains("rendererGateRefusalV1")){
+        auto refusal=rendererGateRefusal(source.at("rendererGateRefusalV1"),stages,power);
+        // Only a fully validated, unsaturated retry link can contradict
+        // recovery. Never leave both mutually exclusive outcomes reported.
+        if(refusal.at("state")=="reported" && refusal.contains("retryInvocation") &&
+           recovery.at("state")=="reported" && recovery.at("direction")==refusal.at("direction") &&
+           (recovery.at("invocation")==refusal.at("retryInvocation") ||
+            (recovery.contains("initialInvocation") && recovery.at("initialInvocation")==refusal.at("retryInvocation")))){
+            refusal=EvidenceJson{{"state","inconsistent"}};
+            power=refusal;
+            recovery=refusal;
+        }
+        out["rendererGateRefusalV1"]=refusal;
+    }
+    if(source.contains("rendererGateAdmissionV1"))
+        out["rendererGateAdmissionV1"]=rendererGateCause(source.at("rendererGateAdmissionV1"),out,false);
+    if(source.contains("rendererGateRetirementV1"))
+        out["rendererGateRetirementV1"]=rendererGateCause(source.at("rendererGateRetirementV1"),out,true);
+    if(source.contains("rendererGatePowerV1"))out["rendererGatePowerV1"]=power;
+    if(source.contains("rendererGateRecoveryV1"))out["rendererGateRecoveryV1"]=recovery;
+    if(source.contains("rendererGateRuntimeOnlyV1"))
+        out["rendererGateRuntimeOnlyV1"]=rendererGateRuntimeOnly(source.at("rendererGateRuntimeOnlyV1"),stages);
+
+}
+
+inline EvidenceJson rendererGateRead(const EvidenceJson& args) {
+    const auto it=args.find("rendererGateReadV1");
+    if(it==args.end())return {{"state","not-reported"}};
+    const auto invalid=[] {return EvidenceJson{{"state","invalid"}};};
+    const bool manual=it->contains("manualRefreshV1");
+    if(!it->is_object() || it->size()!=(manual?4u:3u) || !it->contains("lastRead") ||
+       !it->contains("display") || !it->contains("needsPair") ||
+       !it->at("needsPair").is_boolean())return invalid();
+    const auto& last=it->at("lastRead");
+    const auto& display=it->at("display");
+    const bool beforeRead=last=="blocked-rejected-proof" || last=="manual-ready-pending" || last=="manual-ready-deadline" || last=="manual-ready-mismatch" ||
+                          last=="manual-ready-retired";
+    if(last=="manual-ready-retired" && !manual)return invalid();
+    if((last=="pair-incomplete" && it->at("needsPair")!=true) ||
+       (beforeRead && display!="unconfirmed") ||
+       (!beforeRead && last!="not-observed" && last!="pending" && last!="no-permit" && last!="retired" &&
+        last!="retired-timeout" && last!="retired-error" &&
+        last!="invalid" && last!="conflict" && last!="pair-incomplete" && last!="gate-busy" && last!="timeout" && last!="error" && last!="on" && last!="off") ||
+       (display!="on" && display!="off" && display!="unconfirmed") ||
+       (it->at("needsPair")==true && display!="unconfirmed"))return invalid();
+    EvidenceJson result={{"state","reported"},{"lastRead",last},{"display",display},{"needsPair",it->at("needsPair")}};
+    if(manual){
+        if(it->at("manualRefreshV1")!=true || last=="not-observed")return invalid();
+        result["manualRefreshV1"]=true;
+    }
+    return result;
+}
+
+inline EvidenceJson rendererGateDisplay(const EvidenceJson& source,const EvidenceJson& read) {
+    if(!source.is_string() || (source!="read-single" && source!="read-pair" && source!="write-confirmed" &&
+       source!="write-opposite" && source!="runtime-only" && source!="unconfirmed"))return {{"state","invalid"}};
+    if(read.at("state")!="reported")return {{"state","unverified"}};
+    const auto& display=read.at("display");
+    if((source=="unconfirmed")!=(display=="unconfirmed") ||
+       ((source=="read-single" || source=="read-pair") && display!=read.at("lastRead")) ||
+       (display!="unconfirmed" && read.at("lastRead")=="pending"))return {{"state","inconsistent"}};
+    return {{"state","reported"},{"source",source}};
+}
+
+// Historical renderer observation. Never infer which Native change won the race.
+inline EvidenceJson rendererGateRecheck(const EvidenceJson& row,const EvidenceJson& out) {
+    const bool traced=row.contains("readback");
+    if(!row.is_object() || row.size()!=(traced?4u:3u) || !row.contains("direction") ||
+       !row.contains("reason") || !row.contains("reply") ||
+       (row.at("direction")!="enable" && row.at("direction")!="disable") ||
+       (row.at("reason")!="split" && row.at("reason")!="read-opposes-reply") ||
+       (row.at("reply")!="confirmed" && row.at("reply")!="opposite" && row.at("reply")!="runtime-only"))
+        return {{"state","invalid"}};
+    if(traced){
+        const auto& value=row.at("readback");
+        if(value!="pending" && value!="skipped" && value!="retired" && value!="on" && value!="off" &&
+           value!="invalid" && value!="conflict" && value!="pair-incomplete" && value!="gate-busy" &&
+           value!="retired-timeout" && value!="retired-error" && value!="timeout" && value!="error")return {{"state","invalid"}};
+    }
+    const auto* side=row.at("direction")=="enable"?"enable":"disable";
+    const auto& reply=row.at("reply");
+    const bool runtime=reply=="runtime-only";
+    const auto it=out.find(runtime?"rendererGateRuntimeOnlyV1":"rendererGateStagesV1");
+    if(it==out.end() || it->at("state")!="reported")return {{"state","unverified"}};
+    const auto& counts=it->at(side);
+    if((runtime?counts:counts.at(reply=="confirmed"?"confirmed":"opposite"))==0)
+        return {{"state","inconsistent"}};
+    EvidenceJson result={{"state","reported"},{"direction",side},{"reason",row.at("reason")},{"reply",reply}};
+    if(traced)result["readback"]=row.at("readback");
+    return result;
+}
+
+// Bind only a renderer-local unsaturated write. Never join a Native counter.
+inline EvidenceJson rendererGateDisplayWrite(const EvidenceJson& row,const EvidenceJson& out) {
+    const EvidenceJson unknown={{"state","unverified"}},conflict={{"state","inconsistent"}};
+    const bool traced=row.contains("initialInvocation");
+    if(!row.is_object() || row.size()!=(traced?3u:2u) || !row.contains("direction") || !row.contains("invocation") ||
+       (row.at("direction")!="enable" && row.at("direction")!="disable") ||
+       !row.at("invocation").is_number_integer() || row.at("invocation")<1 ||
+       row.at("invocation")>=9007199254740991ULL ||
+       (traced && (!row.at("initialInvocation").is_number_integer() || row.at("initialInvocation")<1 ||
+                   row.at("initialInvocation")>row.at("invocation"))))return {{"state","invalid"}};
+    const auto reported=[&](const char* key){
+        return out.contains(key) && out.at(key).value("state","")=="reported";
+    };
+    if(!reported("rendererGateDisplayV1") || !reported("rendererGateReadV1") ||
+       !reported("rendererGateStagesV1"))return unknown;
+    const auto& source=out.at("rendererGateDisplayV1").at("source");
+    const auto& direction=row.at("direction");
+    const auto& ordinal=row.at("invocation");
+    const char* side=direction=="enable"?"enable":"disable";
+    const auto& counts=out.at("rendererGateStagesV1").at(side);
+    const auto& initial=traced?row.at("initialInvocation"):ordinal;
+    const bool retry=initial!=ordinal;
+    if(traced && (retry ? counts.at("retried")==0 :
+        2*counts.at("retried").get<std::uint64_t>()==counts.at("invoked")))return conflict;
+    const bool opposite=source=="write-opposite";
+    const bool shown=out.at("rendererGateReadV1").at("display")=="on";
+    if((source!="runtime-only" && source!="write-confirmed" && !opposite) ||
+       ((direction=="enable")!=shown)!=opposite || ordinal>counts.at("invoked"))return conflict;
+    if(source=="runtime-only"){
+        if(!reported("rendererGateRuntimeOnlyV1"))return unknown;
+        if(out.at("rendererGateRuntimeOnlyV1").at(side)==0)return conflict;
+    }else if(counts.at(opposite?"opposite":"confirmed")==0)return conflict;
+    for(const auto* key:{"rendererGatePowerV1","rendererGateRecoveryV1","rendererGateRefusalV1"}){
+        if(!reported(key))continue;
+        const auto& item=out.at(key);
+        if(item.at("direction")!=direction)continue;
+        if((item.contains("initialInvocation") && (item.at("initialInvocation")==ordinal ||
+           item.at("initialInvocation")==initial)) || item.at("invocation")==ordinal || (item.contains("retryInvocation") &&
+           (item.at("retryInvocation")==ordinal || item.at("retryInvocation")==initial)))return conflict;
+        if(retry && item.at("invocation")==initial &&
+           (std::string_view(key)=="rendererGateRecoveryV1" ||
+            (item.contains("decision") && item.at("decision")!="retried")))return conflict;
+    }
+    if(traced){
+        const auto sameSide=[&](const char* key)->const EvidenceJson*{
+            return reported(key) && out.at(key).at("direction")==direction ? &out.at(key) : nullptr;
+        };
+        if(rendererGateBudgetExceeded(counts,sameSide("rendererGatePowerV1"),
+                sameSide("rendererGateRecoveryV1"),initial.get<std::uint64_t>(),retry))return conflict;
+    }
+    EvidenceJson result={{"state","reported"},{"direction",direction},{"invocation",ordinal}};
+    if(traced)result["initialInvocation"]=initial;
+    return result;
+}
+
+inline EvidenceJson rendererGateAppliedOrdinal(const EvidenceJson& ordinal,const EvidenceJson& out) {
+    if(!ordinal.is_number_integer() || ordinal<1 || ordinal>9007199254740991ULL)
+        return {{"state","invalid"}};
+    const auto binding=out.find("rendererGateDisplayWriteV1");
+    if(binding==out.end() || !binding->is_object() || binding->value("state","")!="reported" ||
+       !binding->contains("initialInvocation"))return {{"state","unverified"}};
+    if(out.at("rendererGateDisplayV1").at("source")=="write-opposite")
+        return {{"state","inconsistent"}};
+    return {{"state","reported"},{"ordinal",ordinal}};
+}
+
+inline EvidenceJson rendererFanWrites(const EvidenceJson& args) {
+    const auto input=args.find("rendererFanWritesV1");
+    if (input==args.end()) return {{"state","not-reported"}};
+    const auto invalid=[] { return EvidenceJson{{"state","invalid"}}; };
+    if (!input->is_object() || input->size()!=2) return invalid();
+    constexpr std::uint64_t limit=9007199254740991ULL;
+    EvidenceJson out={{"state","reported"}};
+    for (const auto lane : {"detail","lifecycle"}) {
+        const auto row=input->find(lane);
+        if (row==input->end() || !row->is_object() || row->size()!=7) return invalid();
+        for (const auto key : {"invoked","returnedTrue","returnedFalse","otherReply","timeout","error","prepareFailed"}) {
+            const auto n=row->find(key);
+            if (n==row->end() || !n->is_number_integer() || *n<0 || *n>limit) return invalid();
+            out[lane][key]=*n;
+        }
+        const auto count=[&](const char* key){return row->at(key).get<std::uint64_t>();};
+        const auto invoked=count("invoked");
+        if (invoked<limit && count("returnedTrue")+count("returnedFalse")+count("otherReply")+
+            count("timeout")+count("error")>invoked) return invalid();
+    }
+    return out;
+}
+
+inline EvidenceJson rendererFanGateRead(const EvidenceJson& args) {
+    const auto value=args.find("rendererFanGateReadV1");
+    if (value==args.end()) return {{"state","not-reported"}};
+    for (const auto label : {"not-observed","pending","on","off","invalid","rejected","timeout","error","gate-busy"})
+        if (*value==label) return {{"state","reported"},{"outcome",label}};
+    return {{"state","invalid"}};
 }
 
 inline EvidenceJson rendererFanGate(const EvidenceJson& args) {

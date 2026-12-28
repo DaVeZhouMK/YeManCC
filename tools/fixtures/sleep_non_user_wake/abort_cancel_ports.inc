@@ -236,6 +236,7 @@ static bool sameUser(HANDLE){return false;}
 }
 static std::atomic<uint64_t> g_sharedPowerSuspendSerial{0};
 #include "strict_resume_declarations.inc"
+namespace sleepBatteryHistory { static void gameLeaseFact(ULONGLONG,ULONGLONG,DWORD,ULONGLONG,bool,bool=false) noexcept {} }
 #include "sgResumeSleepTargetUnlocked.inc"
 #undef Sleep
 #undef OpenProcess
@@ -264,7 +265,7 @@ static void ipc_emit(const char* event,const json& value){
  if(std::string_view(event)=="fan.resume-ready")++fanResumeCalls;
 }
 [[maybe_unused]] static void deckySidebarResumeAfterIntent(unsigned long long){}
-static void publishSharedPowerLifecycle(const char* reason){if(std::string_view(reason)!="sleep-intent-canceled")return;
+static void publishSharedPowerLifecycle(const char* reason,bool=false){if(std::string_view(reason)!="sleep-intent-canceled")return;
 #ifdef YMCC_CANCEL_EXPORT_GATE
     g_recoveryPowerBoundary.advancePublication(g_sharedPowerPublicationRevision);
 #endif

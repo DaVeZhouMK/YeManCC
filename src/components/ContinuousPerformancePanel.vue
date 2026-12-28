@@ -12,6 +12,7 @@ import { tryAcquireQuickAction } from '@/bridge/quickActionLock';
 import GameProfileModeBanner from '@/components/GameProfileModeBanner.vue';
 import { computed, nextTick, onActivated, onMounted, onBeforeUnmount, onDeactivated, ref, watch } from 'vue';
 import Slider from './Slider.vue';
+import SwitchControl from './SwitchControl.vue';
 import {isNavigationFailure,useRouter} from 'vue-router';
 import {undervoltState as uv,undervoltLabel,undervoltAvailable,useUndervoltPresentation,toggleUndervolt} from '@/bridge/undervoltRuntime';
 import {ccdState as ccd,ccdAvailable,ccdOptions,retryCurrentCcd as retryCcd,watchCcdSettingsTopology,selectCcdMode,recordCcdVisibility} from '@/bridge/ccdRuntime';
@@ -67,14 +68,16 @@ import type { PerformancePanelSource } from '@/bridge/performancePanelSource';
 import Dropdown from './Dropdown.vue';
 import AppIcon from './AppIcon.vue';
 import { powerSourceMode } from '@/bridge/powerSource';
+import { prefs as summaryAppearance } from '@/locale/render';
 import { subscribeMonitorTdpState } from '@/bridge/monitorAppliedTdp';
 import { subscribePolicyGameReadiness, subscribePolicyGameStatus } from '@/bridge/gamePolicyTarget';
 import { getContinuousPerformanceSnapshot, updateContinuousPerformanceControls,
   allowsGameCustomAutoMemory, loadGameCustomConfig, removeGameCustomProfile, restorePerformanceScheduleIfConfigured,
+  subscribeFloatProtection, type FloatProtectionStatus,
   type GameCustomProfileTarget, type ContinuousPerformanceSnapshot, onPerformanceScheduleChanged, onGameCustomConfigChanged } from '@/bridge/performanceSchedule';
 import { onFrameRatesChanged, frameRateSetting, FRAME_RATE_CEILINGS,
   type FrameRatePair, type FrameRateSetting } from '@/bridge/frameRateLimits';
-import { CONTROL_CORE_OPTIONS, CONTROL_POWER_SCHEMES, SAVING_LEVELS, SAVING_RULES, automaticCpuControls, manualCpuMinimum, patchContinuousBank, continuousPerformanceSaveNotice, continuousPerformanceDataNotice,
+import { CONTROL_CORE_OPTIONS, CONTROL_POWER_SCHEMES, SAVING_LEVELS, SAVING_RULES, automaticCpuControls, floatProtectionAvailable, manualCpuMinimum, patchContinuousBank, continuousPerformanceSaveNotice, continuousPerformanceDataNotice,
   type ControlSide, type ManualPowerScheme, type ContinuousSideControls, type ContinuousSidePatch } from '@/bridge/performanceControls';
 const props = withDefaults(defineProps<{ scope?: 'global' | 'dedicated' | 'effective'; summaryOnly?: boolean; showSimulation?: boolean; panelSource?: PerformancePanelSource; readonlyPreview?: boolean }>(), { scope: 'global', summaryOnly: false, showSimulation: false });
 const emit = defineEmits<{ (e: 'simulation', origin: KeyFeedbackScope | null): void; (e: 'changed'): void }>();
@@ -207,8 +210,19 @@ const color = computed(() => side.value === 'dc' ? 'dc' : 'accent');
 const minimum = computed(() => snapshot.value?.hardwareMinimum ?? 1);
 const maximum = computed(() => Math.min(150, snapshot.value?.hardwareMaximum ?? 150));
 const runtimeTdp = ref<{mode: string | null; watts: number | null} | null>(null);
+const autoSummary = computed(() => !props.panelSource && !props.summaryOnly && draft.value?.mode === 'auto');
+const tdpWriteFailed = ref<ControlSide | null>(null);
+const tdpBadge = computed(() => {
+  const bank = draft.value, ack = runtimeTdp.value;
+  if (!bank || bank.tdpValid === false || !snapshot.value?.configured || !side.value) return { label: '待确认' };
+  if (side.value !== actualSide.value) return { label: '仅保存' };
+  if (tdpWriteFailed.value === side.value) return { label: '写入失败', failed: true };
+  if (ack?.mode !== side.value || ack.watts === null || !Number.isFinite(ack.watts) || ack.watts < 2) return { label: '待确认' };
+  const fixed = targetTdp.value >= bank.tdp && ack.watts === bank.tdp;
+  return { label: fixed ? '已写入' : '已写', watts: fixed ? null : ack.watts, ok: true };
+});
 const statusNotice = computed(() => {
-  const data = !props.panelSource && snapshot.value ? continuousPerformanceDataNotice(snapshot.value, runtimeTdp.value) : '';
+  const data = !props.panelSource && snapshot.value ? continuousPerformanceDataNotice(snapshot.value, runtimeTdp.value, autoSummary.value) : '';
   return [note.value, data].filter(Boolean).join('；');
 });
 const coreMaximum = computed(() => Math.max(0, Math.min(draft.value?.tdp ?? 0, maximum.value)));
@@ -224,7 +238,8 @@ const minimumState = computed(() => draft.value ? manualCpuMinimum(draft.value) 
 const ceilingOptions = computed(() => [...new Set([16, 30, 45, 55, 120, 150, draft.value?.tdpCeiling || 45, maximum.value])]
   .sort((a,b) => a-b).filter(v => v >= minimum.value && v <= maximum.value).map(value => ({value, label: `最大 ${value} W`})));
 const frameOptions = FRAME_RATE_CEILINGS.map(value => ({value, label: value === 0 ? '关闭锁帧' : `${value} FPS`}));
-const autoFrequency = computed(() => !cpu.value ? '' : cpu.value.maxMHz === 0 ? `${(cpu.value.minMHz/1000).toFixed(1)} GHz–不限` : `${(cpu.value.minMHz/1000).toFixed(1)}–${(cpu.value.maxMHz/1000).toFixed(1)} GHz`);
+const fixedCpu = computed(() => autoSummary.value && !!cpu.value && cpu.value.minMHz === cpu.value.maxMHz);
+const autoFrequency = computed(() => !cpu.value ? '' : fixedCpu.value ? `${(cpu.value.maxMHz/1000).toFixed(1)} GHz` : cpu.value.maxMHz === 0 ? `${(cpu.value.minMHz/1000).toFixed(1)} GHz–不限` : `${(cpu.value.minMHz/1000).toFixed(1)}–${(cpu.value.maxMHz/1000).toFixed(1)} GHz`);
 function merge(a: ContinuousSidePatch | null, b: ContinuousSidePatch): ContinuousSidePatch {
   return { ...a, ...b, ...(a?.auto || b.auto ? { auto: { ...a?.auto, ...b.auto } } : {}), ...(a?.manual || b.manual ? { manual: { ...a?.manual, ...b.manual } } : {}) };
 }
@@ -388,19 +403,25 @@ async function commit(patch: ContinuousSidePatch, matches?: ChoiceMatch): Promis
   try {
     while (pending && alive && ticket === epoch) {
       const submitted = pending, revision = draftRevision, identity = snapshot.value!.identity; pending = null;
-      const admit = () => alive && ticket === epoch && (!submitted.power || submitted.power.current());
+      // Once the protected bank is committed, closing the editor must not
+      // revoke its resident return steps. Power and policy checks still apply.
+      let handedOff = false;
+      const admit = () => (handedOff || alive && ticket === epoch) && (!submitted.power || submitted.power.current());
       if (!admit()) throw Error('电源状态已变化，请重新操作');
       const owner = submitted.power && { scope: submitted.power.wire.powerScope, publication: submitted.power.wire.powerPublicationRevision,
         key: submitted.power.operationKey, current: submitted.power.current };
       writingScheme = submitted.patch.powerScheme;
       const next = await (props.panelSource ? props.panelSource.commit(identity, submitted.patch) :
         updateContinuousPerformanceControls(identity, submitted.patch, admit, undefined, owner ?? undefined));
+      handedOff = !props.panelSource && next.bank?.mode === 'auto' && next.bank.auto.floatProtection === true;
       if (!alive || ticket !== epoch) return false;
       if (!admit()) { await load(true); return false; }
       if (!sameEditContext(identity, next.identity)) { await load(true); return false; }
       if (writingScheme !== undefined) { ++readEpoch; refreshPending = true; }
       snapshot.value = next;
-      savedNotice = continuousPerformanceSaveNotice(next);
+      savedNotice = continuousPerformanceSaveNotice(next, autoSummary.value && next.bank?.mode === 'auto');
+      if (autoSummary.value && next.bank?.mode === 'auto' && savedNotice === '设置已保存' &&
+          (next.tdpWriteReceipt?.ok || submitted.patch.auto?.floatProtection !== undefined)) savedNotice = '';
       // Keep the next edit exactly where the user moved it, while retaining
       // the new saved identity for its eventual compare-and-save.
       if (revision === draftRevision && !editingInput) {
@@ -418,7 +439,7 @@ async function commit(patch: ContinuousSidePatch, matches?: ChoiceMatch): Promis
         confirmed = true;
       }
     }
-    note.value = props.panelSource ? '' : savedNotice || '设置已保存';
+    note.value = props.panelSource ? '' : autoSummary.value ? savedNotice : savedNotice || '设置已保存';
     return confirmed && alive && ticket === epoch && !!snapshot.value && !!matches?.(snapshot.value);
   } catch (error) {
     if (alive && ticket === epoch) { note.value = (error as Error).message; await load(true); }
@@ -487,6 +508,38 @@ function selectPowerScheme(value: ManualPowerScheme, event: MouseEvent) {
 function selectPowerSide(value: ControlSide, event: MouseEvent) {
   return feedbackOnChange(event, 'InnerTabs', value, () => side.value, () => selectSide(value));
 }
+const protectionEnabled = computed(() => draft.value?.auto.floatProtection === true);
+const protectionPrerequisite = computed(() => {
+  if (!draft.value || !floatProtectionAvailable(draft.value)) return 'CPU 上限无需放宽';
+  return '';
+});
+const protectionReceipt = ref<FloatProtectionStatus>();
+watch(() => ccdPanelActive.value && autoSummary.value && protectionEnabled.value && !props.readonlyPreview, (needed, _, cleanup) => {
+  protectionReceipt.value = undefined;
+  if (needed) cleanup(subscribeFloatProtection(value => { protectionReceipt.value = value; }));
+}, { flush: 'sync' });
+const activeProtection = computed(() => {
+  const receipt = protectionReceipt.value, id = snapshot.value?.identity;
+  if (!receipt || !id || (id.pid && !id.processCreated) || !protectionEnabled.value || protectionPrerequisite.value ||
+      receipt.pid !== id.pid || receipt.birth !== id.processCreated || receipt.side !== side.value ||
+      side.value !== actualSide.value || receipt.baseMHz !== cpu.value?.maxMHz ||
+      draft.value?.cpuValid === false || draft.value?.tdpValid === false) return null;
+  return receipt;
+});
+const protectionReady = computed(() => protectionEnabled.value && !protectionPrerequisite.value &&
+  side.value === actualSide.value && draft.value?.tdpValid !== false && draft.value?.cpuValid !== false);
+const protectionHint = computed(() => protectionPrerequisite.value ||
+  (side.value !== actualSide.value ? '仅保存' :
+   draft.value?.tdpValid === false || draft.value?.cpuValid === false ? '待确认' :
+   '已关闭'));
+// Use aria-disabled for the transient save lock so the selected switch retains gamepad focus.
+function toggleFloatProtection(next: boolean, accepted: () => void) {
+  if (!autoSummary.value || saving.value || next === protectionEnabled.value || (next && protectionPrerequisite.value)) return;
+  const matches = (value: ContinuousPerformanceSnapshot) =>
+    value.bank?.mode === 'auto' && (value.bank.auto.floatProtection === true) === next;
+  if (snapshot.value && matches(snapshot.value)) return;
+  return commitChoice({auto:{floatProtection:next}}, matches, accepted);
+}
 function toggleManualControl(field: 'unlimited' | 'turbo', event: MouseEvent) {
   if (!draft.value) return;
   const next = !draft.value.manual[field];
@@ -518,7 +571,10 @@ onMounted(() => {
     window.removeEventListener('ipc:window.minimized', cancelActiveDraft);
     document.removeEventListener('visibilitychange', onVisibility);
   });
-  if (!props.panelSource) stops.push(subscribeMonitorTdpState(state => { runtimeTdp.value = state.status === 'applied' ? {mode:state.mode,watts:state.watts} : null; }));
+  if (!props.panelSource) stops.push(subscribeMonitorTdpState(state => {
+    runtimeTdp.value = state.status === 'applied' ? {mode:state.mode,watts:state.watts} : null;
+    tdpWriteFailed.value = state.status === 'failed' ? state.mode : null;
+  }));
   // Synchronous subscription replays are covered by the mount read below.
   let subscriptionsReady = false;
   if (props.panelSource) stops.push(props.panelSource.subscribe(() => { void load(false, true); }));
@@ -593,11 +649,18 @@ defineExpose({ reload: () => load(true) });
       <div v-if="!summaryOnly && !panelSource && draft.mode === 'manual'" class="power-schemes control-bubble" role="group" aria-label="电源方案" :aria-busy="saving" data-gp-game-row="continuous-schemes">
         <button v-for="(option,index) in CONTROL_POWER_SCHEMES" :key="option.value" :class="{active:powerScheme===option.value}" :aria-pressed="powerScheme===option.value" :data-gp-row="1.5" :data-gp-col="index" data-key-feedback-own-cue :disabled="saving || readonlyPreview || removalBusy" @click="selectPowerScheme(option.value, $event)">{{option.value==='yeman'?'野蛮系统电源':option.label}}</button>
       </div>
-      <div class="parameter-summary control-bubble" :class="{'system-managed-summary':!cpuManaged}" aria-label="当前参数概览">
-        <div v-if="nativeLayout" class="tdp-summary range-summary"><span>{{draft.mode==='auto'?'浮动 TDP 区间':'手动 TDP'}}</span><b>{{draft.mode==='auto'?`${Math.min(targetTdp,draft.tdp)}–${draft.tdp}`:draft.tdp}}<small> W</small></b></div>
+      <div class="parameter-summary control-bubble" :class="{'system-managed-summary':!cpuManaged,'auto-summary':autoSummary}" aria-label="当前参数概览">
+        <div v-if="autoSummary" class="tdp-summary range-summary">
+          <div class="tdp-heading">
+            <span>{{targetTdp >= draft.tdp ? 'TDP 目标' : 'TDP 区间'}}</span>
+            <span class="tdp-receipt turbo-badge" :class="{lit:tdpBadge.ok,failed:tdpBadge.failed}">{{tdpBadge.label}}<template v-if="tdpBadge.watts">&#8239;{{tdpBadge.watts}}W</template></span>
+          </div>
+          <b>{{targetTdp >= draft.tdp ? draft.tdp : `${targetTdp}–${draft.tdp}`}}<small> W</small></b>
+        </div>
+        <div v-else-if="nativeLayout" class="tdp-summary range-summary"><span>{{draft.mode==='auto'?'浮动 TDP 区间':'手动 TDP'}}</span><b>{{draft.mode==='auto'?`${Math.min(targetTdp,draft.tdp)}–${draft.tdp}`:draft.tdp}}<small> W</small></b></div>
         <div v-else class="tdp-summary"><div><span>浮动目标</span><b>{{draft.mode==='auto'?targetTdp:draft.tdp}}<small> W</small></b></div><span class="budget-arrow">←</span><div><span>当前 TDP</span><b>{{draft.tdp}}<small> W</small></b></div></div>
-        <div v-if="cpuManaged" class="frequency-summary"><div class="frequency-heading"><span>CPU 频率</span><span class="turbo-badge" :class="{lit:draft.mode==='auto'?cpu?.turbo:draft.manual.turbo}">{{(draft.mode==='auto'?cpu?.turbo:draft.manual.turbo)?'开睿频':'关睿频'}}</span></div><b>{{draft.mode==='auto'?autoFrequency:draft.manual.unlimited?'不限':`${(draft.manual.frequencyMHz/1000).toFixed(1)} GHz`}}</b></div>
-        <div v-if="cpuManaged" class="aggression-summary"><span>CPU 积极性</span><b>{{draft.mode==='auto'?cpu?.aggressiveness:draft.manual.aggressiveness}}%</b></div>
+        <div v-if="cpuManaged" class="frequency-summary"><div class="frequency-heading"><span>{{fixedCpu?'CPU 上限':'CPU 频率'}}</span><span class="turbo-badge" :class="{lit:draft.mode==='auto'?cpu?.turbo:draft.manual.turbo}">{{(draft.mode==='auto'?cpu?.turbo:draft.manual.turbo)?'开睿频':'关睿频'}}</span></div><b>{{draft.mode==='auto'?(activeProtection ? (activeProtection.limitMHz/1000).toFixed(1)+' GHz' : autoFrequency):draft.manual.unlimited?'不限':`${(draft.manual.frequencyMHz/1000).toFixed(1)} GHz`}}</b></div>
+        <div v-if="cpuManaged" class="aggression-summary"><span>{{autoSummary && summaryAppearance.lang==='en'?'CPU policy':'CPU 积极性'}}</span><b>{{draft.mode==='auto'?(activeProtection?.aggressiveness ?? cpu?.aggressiveness):draft.manual.aggressiveness}}%</b></div>
         <div v-if="!cpuManaged" class="system-cpu-summary"><span>CPU · 系统电源管理</span><b>{{powerScheme==='yeman'?'野蛮系统电源':CONTROL_POWER_SCHEMES.find(option=>option.value===powerScheme)?.label}}</b></div>
       </div>
       <template v-if="!summaryOnly">
@@ -615,8 +678,28 @@ defineExpose({ reload: () => load(true) });
       </div>
       <div v-if="draft.mode === 'auto'" class="control-bubble auto-bubble">
         <div class="saving-section">
-          <Slider :model-value="SAVING_LEVELS.indexOf(draft.auto.saving)" :min="0" :max="4" :step="1" v-bind="performanceSliderRepeat" :repeat-rate-percent="SAVING_LEVEL_EDIT_REPEAT_RATE" label="浮动节能" :value-text="savingText" :color="color" :gp-row="4" :gp-col="0" @update:model-value="v => change({auto:{saving:SAVING_LEVELS[v]}})" @commit="savingLevel" />
-          <div class="saving-ticks" aria-hidden="true"><span v-for="level in SAVING_LEVELS" :key="level">{{SAVING_RULES[level].label}}</span></div>
+          <section v-if="autoSummary" class="protection-row">
+            <span class="saving-title">浮动节能</span>
+            <SwitchControl class="protection-toggle" label="CPU保护" :model-value="protectionEnabled" :color="color"
+              :title="protectionReady ? undefined : protectionHint"
+              :aria-disabled="saving || undefined"
+              :disabled="readonlyPreview || removalBusy || (!protectionEnabled && !!protectionPrerequisite)"
+              :gp-row="3.5" :gp-col="0" data-key-feedback-own-cue :commit="toggleFloatProtection">
+              <template #before-track><span>CPU保护</span></template>
+              <template #after-track>
+                <span class="protection-status" :class="{ready:protectionReady, active:activeProtection}" aria-live="polite">
+                  {{activeProtection ? (activeProtection.returning?'回落中':'保护中') : protectionReady ? (snapshot?.identity.pid && frame.fps?'待命':'日常待命') : protectionPrerequisite ? '不可用' : protectionHint}}
+                </span>
+              </template>
+            </SwitchControl>
+            <b class="float-metrics" :title="savingText">
+              <span v-if="summaryAppearance.lang==='zh-CN'">{{SAVING_RULES[draft.auto.saving].label}}</span>
+              <span v-if="draft.auto.saving!=='none'">TDP ↓{{Math.round(SAVING_RULES[draft.auto.saving].ratio*100)}}%</span>
+              <span v-else-if="summaryAppearance.lang!=='zh-CN'">TDP —</span>
+            </b>
+          </section>
+          <Slider :class="{'bare-slider':autoSummary}" :model-value="SAVING_LEVELS.indexOf(draft.auto.saving)" :min="0" :max="4" :step="1" v-bind="performanceSliderRepeat" :repeat-rate-percent="SAVING_LEVEL_EDIT_REPEAT_RATE" label="浮动节能" :value-text="savingText" :color="color" :gp-row="4" :gp-col="0" @update:model-value="v => change({auto:{saving:SAVING_LEVELS[v]}})" @commit="savingLevel" />
+          <div class="saving-ticks" aria-hidden="true"><span v-for="level in SAVING_LEVELS" :key="level" :class="{selected:autoSummary && draft.auto.saving===level}">{{SAVING_RULES[level].label}}</span></div>
         </div>
         <div class="bias-section">
           <div class="bias-labels"><span>CPU 优先</span><output aria-label="当前CPU/GPU倾向">{{draft.auto.bias}}</output><span>GPU 优先</span></div>
@@ -690,9 +773,39 @@ defineExpose({ reload: () => load(true) });
 .integrated-ui .auto-bubble,.integrated-ui .manual-bubble{padding:11px 14px;background:color-mix(in srgb,var(--bg-panel) 80%,transparent)}.integrated-ui .saving-section{padding-bottom:8px}.integrated-ui .saving-ticks{font-size:11px;padding-top:0}.integrated-ui .bias-section{padding:10px 0 12px}.integrated-ui .bias-labels{font-size:13px;margin-bottom:2px}.integrated-ui .bias-ticks{height:16px;margin-top:0}.integrated-ui .bias-ticks>span{height:3px}.integrated-ui .bias-ticks>span.major{height:5px}.integrated-ui .bias-ticks small{top:7px;font-size:10px}.integrated-ui .core-section{padding-top:8px}.integrated-ui .core-heading{font-size:12px;min-height:22px}.integrated-ui .core-heading b{font-size:18px}.integrated-ui .core-heading small{font-size:11px}.integrated-ui .core-topology{font-size:11px;margin:4px 0 0}.integrated-ui .auto-core-row{gap:7px;margin-top:4px}.integrated-ui .core-choice{gap:4px}.integrated-ui .core-choice>small{font-size:11px}.integrated-ui .smt-button{font-size:12px;padding-inline:8px}.integrated-ui .bias-slider :deep(input[type=range]::-webkit-slider-thumb),.integrated-ui .core-slider :deep(input[type=range]::-webkit-slider-thumb){box-shadow:0 0 0 1.5px var(--text-dim)}.integrated-ui .core-section.unavailable{display:grid;grid-template-columns:1fr auto;gap:7px;align-items:center}.integrated-ui .core-section.unavailable .core-heading,.integrated-ui .core-section.unavailable .core-slider,.integrated-ui .core-section.unavailable .core-choice{display:none}.integrated-ui .core-section.unavailable .core-topology{margin:0;color:var(--text-dim);opacity:.6}.integrated-ui .core-section.unavailable .auto-core-row{display:block;margin:0}.integrated-ui .core-section.unavailable .smt-button{min-width:92px;min-height:30px}
 .integrated-ui .manual-sliders{gap:14px}.integrated-ui .manual-frequency-heading{font-size:11px;margin-bottom:5px}.integrated-ui .manual-actions-grid{gap:8px;margin-top:11px}.integrated-ui .manual-actions-grid .toggle{min-height:32px;padding:6px 9px;font-size:12px}.integrated-ui .save-note{font-size:11px;min-height:16px}.integrated-ui :deep(.core-active .dd-trigger:not(:disabled)){color:var(--control-accent)}.integrated-ui button:focus-visible{outline:2px solid var(--control-accent);outline-offset:2px}
 .integrated-ui .save-note:empty{display:block;visibility:hidden}
+.integrated-ui .parameter-summary.auto-summary{grid-template-columns:1.15fr 1.12fr .85fr;padding:9px 10px 7px;background:color-mix(in srgb,var(--bg-panel) 80%,transparent);border:1px solid var(--border)}
+.integrated-ui .auto-summary .tdp-heading{display:flex;align-items:center;justify-content:center;gap:4px;white-space:nowrap}
+.integrated-ui .auto-summary .tdp-heading .tdp-receipt{flex:none;line-height:1.2;padding-inline:3px;font-variant-numeric:tabular-nums}
+.integrated-ui .parameter-summary.auto-summary:not(.system-managed-summary):lang(en){grid-template-columns:38% 38% 24%}
+.integrated-ui .auto-summary .frequency-heading:lang(en){gap:2px}
+.integrated-ui .auto-summary .tdp-receipt.failed{color:var(--danger,#ff8d86)}
+.integrated-ui .parameter-summary.auto-summary:not(.system-managed-summary){grid-template-columns:37% 37% 26%;padding-inline:4px}
+.integrated-ui .parameter-summary.auto-summary>div{padding-inline:2px}
+.auto-summary svg{width:1em;height:1em;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;fill:none}
+.saving-section{container-type:inline-size;min-width:0}
+.protection-row{display:flex;align-items:center;gap:clamp(4px,1.6cqi,8px);white-space:nowrap;line-height:1.25;font-size:clamp(10px,3cqi,13px);margin-bottom:4px}
+.saving-title{font-size:1.06em;font-weight:500;color:var(--text);margin-right:.25em}
+.float-metrics{margin-left:auto;display:inline-flex;align-items:center;color:var(--control-accent);font-variant-numeric:tabular-nums}
+.float-metrics span+span::before{content:'·';margin:0 .4em}
+.saving-ticks .selected{color:var(--control-accent);font-weight:600}
+/* Keep the complete inline control clickable; the shared switch owns track, knob and focus. */
+.protection-row .protection-toggle{flex:0 1 auto;width:auto;min-width:0;height:30px;min-height:30px;gap:6px;padding-inline:7px;white-space:nowrap;border:1px solid var(--console-line);border-radius:var(--radius-ctrl);color:var(--text);font:inherit;font-size:13px;font-weight:500}
+.protection-row .protection-toggle:enabled:hover{border-color:var(--control-accent)}
+.protection-row .protection-toggle[aria-disabled="true"]{cursor:wait}
+.protection-row:lang(en){gap:4px}
+.protection-row:lang(en) .protection-toggle{padding-inline:4px;gap:4px}
+.protection-status{min-width:4em;text-align:center;color:var(--text-dim)}
+.protection-status.ready{color:var(--counter,var(--control-accent))}
+.protection-status.active{color:var(--readout,var(--control-accent))}
+@container (max-width:390px){
+  .float-metrics span:first-child:not(:only-child){display:none}
+  .protection-row .protection-toggle{padding-inline:4px;gap:4px}
+  .float-metrics span+span::before{display:none}
+}
 .uv-quick-button{display:flex;align-items:center;justify-content:space-between;gap:4px;width:100%;min-width:0;min-height:var(--performance-control-h);padding-inline:7px;font-size:12px;white-space:nowrap}
 .uv-quick-button b{font-size:11px}
 .integrated-ui .parameter-summary:not(.system-managed-summary):lang(ja){grid-template-columns:31% 39% 30%}
+.integrated-ui .parameter-summary.auto-summary:not(.system-managed-summary):lang(ja){grid-template-columns:36% 40% 24%}
 .integrated-ui .parameter-summary:lang(ja)>div{padding-inline:2px}
 .integrated-ui .parameter-summary .frequency-heading:lang(ja){gap:4px;white-space:nowrap}
 .integrated-ui .parameter-summary .frequency-heading:lang(ja) .turbo-badge{padding-inline:2px}

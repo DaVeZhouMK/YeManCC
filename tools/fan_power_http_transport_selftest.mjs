@@ -53,6 +53,12 @@ const server=createServer((req,res)=>{const kind=String(req.headers['x-yeman-fan
   if(mode==='rejected-code'){body.ok=false;body.error={code:'HC_RESUME_SUPERSEDED'};}
   wireResponse=body;
  }
+ if(kind.startsWith('asus-history-')){
+  Object.assign(wireResponse.state,{mockZeroHardwareEvidence:false,lastControlWriteEvidence:'partial-channel-evidence-not-success',
+   oemReleaseActionEvidence:'primary[hc-profile verdict=partial receipts=3 explicitFailure=False unknown=False noneTransported=False detail=operation=oem-restore scope=scope-2 receipts=[CPU:TransportedComplete,GPU:TransportedComplete,Mid:InitiatedFailed/win32=1] explicitFailures=[Mid:InitiatedFailed] unknown=[] transported=2] fallback[skipped-hc-native-path-available] merged=proven-by-scope-receipts'})
+  if(kind==='asus-history-dedup')wireResponse.deduplicated=true
+  if(kind==='asus-history-other')delete wireResponse.state.oemReleaseActionEvidence
+ }
  const b=JSON.stringify(wireResponse);
  if(req.method==='GET'&&kind!=='f5-original-deadline-get'&&kind!=='get-partial'&&kind!=='partial-denied'&&kind!=='denied'&&kind!=='get-slow'&&kind!=='partial'&&kind!=='partial-chunked'){res.end(b);return;}
  if(kind==='partial'||kind==='f5-ready-retains-unknown'&&req.method==='POST'||kind==='get-partial'||kind==='post-partial'&&req.method==='POST'||kind==='partial500'||kind==='partial404'||kind==='partial-denied'){res.writeHead(status,{'Content-Length':Buffer.byteLength(b)+40});res.write(b);setTimeout(()=>res.destroy(),30).unref();return;}
@@ -179,6 +185,13 @@ try{
  await attempt('missing-token',()=>test('missing-token','get',r=>{assert.equal(r.ok,false);assert.equal(Object.keys(r.requests).length,0);}));
  await attempt('malformed-safe',()=>test('malformed','post-safe',r=>assert.equal(r.ok,false)));
  await attempt('oversized',()=>test('oversized','post-any',r=>{assert.equal(r.ok,false);assert.equal(r.bodyBytes,0);}));
+ for(const [name,code] of [['mid',2],['dedup',0],['other',1]]){
+  const key='asus-history-'+name
+  await attempt(key,()=>test(key,'suspend',r=>{
+   assert.equal(r.ok,true);assert.equal(r.historyPartial,code);assert.equal(r.historyReturned,0)
+   assert.equal(r.requests['/api/suspend'],1);assert.equal(r.requests['/api/close']??0,0)
+  }))
+ }
  await attempt('suspend-truncated-no-fallback',()=>test('partial','suspend',r=>{assert.equal(r.ok,false);assert.equal(r.requests['/api/close']??0,0);assert.equal(r.requests['/api/suspend'],1);}));
  await attempt('legacy404-fallback',()=>test('legacy404','suspend',r=>{assert.equal(r.ok,true);assert.equal(r.requests['/api/close'],1);}));
  await attempt('resume-truncated-then-valid-observation',()=>test('partial','resume',r=>{assert.equal(r.leaseArms,0);const terminal=r.lifecycle.find(x=>x.event==='fan-host-resume-native-trigger');assert.equal(terminal?.details.terminal,'exhausted');}));

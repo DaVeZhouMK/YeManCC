@@ -1,7 +1,7 @@
 import { http } from './api';
 import { observeFanFault } from '../bug-report/client';
 import { BUG_REPORTING_AVAILABLE } from '../bug-report/availability';
-import { fanDiagnosticLogLazy, fanDiagnosticLoggingEnabled, fanDiagnosticStateKey, getFanDiagnosticLoggingEpoch, getFanDiagnosticPowerGeneration } from './fanDiagnostics';
+import { type FanSnapshotOffer, fanDiagnosticLogLazy, fanDiagnosticLoggingEnabled, fanDiagnosticStateKey, getFanDiagnosticLoggingEpoch, getFanDiagnosticPowerGeneration } from './fanDiagnostics';
 
 /** Main-program boundary for the imported Fan API. Disabled by default. */
 export type FanPreset = 'soft' | 'balanced' | 'aggressive';
@@ -56,6 +56,8 @@ export interface FanHandshake {
   reason?: string;
 }
 export interface FanLease {
+  /** Renderer heartbeat hint only. Never a write grant or proof of fan activity. */
+  temperatureRecoveryId?: string;
   leaseId: string;
   generation?: number;
   expiresAtMonoMs?: number;
@@ -425,7 +427,7 @@ export class HttpFanApiAdapter implements FanApiAdapter {
   readonly enabled = true;
   private sessionToken?: string;
   private requestHeaders: Readonly<Record<string, string>>;
-  private telemetryLogAnchor?: { key: string; requestId: string; generation: number; loggingEpoch: number; repeats: number };
+  private telemetryLogAnchor?: FanSnapshotOffer & { key: string; requestId: string; generation: number; loggingEpoch: number; repeats: number };
   constructor(private readonly baseUrl: string, sessionToken?: string) {
     this.sessionToken = sessionToken;
     this.requestHeaders = this.createRequestHeaders();
@@ -531,6 +533,9 @@ export class HttpFanApiAdapter implements FanApiAdapter {
       const code = typeof hostError?.code === 'string' ? hostError.code : undefined;
       const receiptValid = validFanResponseReceipt(path, parsed, body);
       if (fanDiagnosticLoggingEnabled.value) {
+        // Set only for the new full row. A late reply can touch only its
+        // own anchor, never the one installed by a later observation.
+        let offeredSnapshot: FanSnapshotOffer | undefined;
         fanDiagnosticLogLazy('api.response', () => {
           const durationMs = Date.now() - startedAt;
           const generation = getFanDiagnosticPowerGeneration();
@@ -559,7 +564,7 @@ export class HttpFanApiAdapter implements FanApiAdapter {
               && diagnosticRequestId && /^[a-f0-9]{32}$/.test(diagnosticRequestId)
               ? fanDiagnosticStateKey(responseState, receipt) : undefined;
             const previous = this.telemetryLogAnchor;
-            if (key !== undefined && diagnosticRequestId && previous?.key === key && previous.requestId !== diagnosticRequestId
+            if (key !== undefined && diagnosticRequestId && previous?.acknowledged && previous.key === key && previous.requestId !== diagnosticRequestId
                 && previous.generation === generation && previous.loggingEpoch === loggingEpoch && previous.repeats < 15) {
               previous.repeats += 1;
               stateSnapshot = { kind: 'unchanged', baselineRequestId: previous.requestId };
@@ -572,7 +577,8 @@ export class HttpFanApiAdapter implements FanApiAdapter {
             } else {
               stateSnapshot = { kind: 'full' };
               this.telemetryLogAnchor = key !== undefined && diagnosticRequestId
-                ? { key, requestId: diagnosticRequestId, generation, loggingEpoch, repeats: 0 } : undefined;
+                ? { key, requestId: diagnosticRequestId, generation, loggingEpoch, repeats: 0, acknowledged: false } : undefined;
+              offeredSnapshot = this.telemetryLogAnchor;
             }
           }
           const request = summarizeRequestBody(body);
@@ -600,7 +606,7 @@ export class HttpFanApiAdapter implements FanApiAdapter {
             ...(diagnosticSource ? { diagnosticSource } : {}),
             ...(stateSnapshot ? { stateSnapshot } : {}),
           };
-        });
+        }, telemetry ? () => offeredSnapshot : undefined);
       }
       if (response.status < 200 || response.status >= 300 || parsed.ok === false) {
         if (needsConflictCode && !code?.trim()) throw this.invalidResponse(path, method, response.status);

@@ -4,17 +4,17 @@ import path from 'node:path';
 import test from 'node:test';
 import {bindPsExitArmEvidence} from './ps_exit_receipt_projection.mjs';
 
-const workspace=path.resolve(import.meta.dirname,'../../../../../../Testing/YMCC/Workspace');
+import {receiptSlot} from './receipt-slot.mjs';
 const makePower=()=>({bound:true,terminal:true,currentSlots:0,retiredSlots:0,currentBorrowers:0,retiredBorrowers:0,pendingLocalReturns:0,
  importInFlight:false,commandBorrower:false,closeRefreshBorrower:false,originalHasBorrowers:false,originalLocalReturnPending:false});
 
 function prepare(t,{negative=false,editNative=()=>{},editManaged=()=>{},writeManaged=true}={}){
- const base=fs.realpathSync(workspace),out=fs.mkdtempSync(path.join(base,'ps-exit-receipt-'));
+ const {root:out,create,check}=receiptSlot('ps-exit-receipt');
  const rootIdentity=fs.lstatSync(out,{bigint:true});
  const mode=negative?'full-pipe-core-negative':'full-pipe-core',dir=path.join(out,mode);
- fs.mkdirSync(dir);
+ create(dir);
  t.after(()=>{
-  assert.equal(fs.realpathSync(out),out);assert.equal(path.dirname(out),base);
+  check();
   const now=fs.lstatSync(out,{bigint:true});
   assert(now.isDirectory()&&now.dev===rootIdentity.dev&&now.ino===rootIdentity.ino&&now.birthtimeNs===rootIdentity.birthtimeNs);
   assert.equal(fs.realpathSync(dir),dir);

@@ -48,6 +48,35 @@ var engine=Activator.CreateInstance(T("FanHostEngine"),[hostOptions,null])!;
 var state=Field(engine,"state");var engineGate=Field(engine,"gate");var source=Sample();
 foreach(var p in stateType.GetProperties(flags).Where(p=>p.SetMethod is not null&&!p.SetMethod.IsStatic))p.SetValue(state,p.GetValue(source));
 Require(engine.GetType().GetField("realBackend",flags)!.GetValue(engine) is null,"must have no HC backend");
+Check("Win5 same-awake safety handoff requires two advancing readings and a live matching lease",()=>{
+ var now=Environment.TickCount64;
+ var lease=Activator.CreateInstance(T("FanLease"),"thermal-fixture",1L,now+60000,"fixture")!;
+ var proof=Activator.CreateInstance(T("FanTemperatureSafetyHandoff"),1L,0L,new string('a',32))!;
+ var s=Activator.CreateInstance(stateType)!;
+ Set(s,"State","Ready");Set(s,"PowerState","Unknown");Set(s,"Lease",lease);Set(s,"LeaseGeneration",1L);
+ Set(s,"OemRestoreConfirmed",true);Set(s,"RecoveryReadbackRequired",false);Set(s,"TemperatureSafetyHandoff",proof);
+ Set(s,"LastError",T("FanHostEngine").GetField("TemperatureSafetyHandoffStatus",flags)!.GetRawConstantValue());
+ object? Read(long at)=>T("FanHostEngine").GetMethod("ReadTemperatureSafetyHandoff",flags)!.Invoke(null,[s,at]);
+ Equal(Read(now),proof);Equal(Read(now+60000),null);
+ foreach(var key in new[]{"HardwareWritesEnabled","RecoveryReadbackRequired","UnknownState","CloseCalled","HcCloseCleanupPending"}){
+  Set(s,key,true);Equal(Read(now),null);Set(s,key,false);
+ }
+ Set(s,"LeaseGeneration",2L);Equal(Read(now),null);Set(s,"LeaseGeneration",1L);
+ Set(s,"PowerOperationGeneration",1L);Equal(Read(now),null);
+ int reads=0;
+ object? Hint(long delay,ulong stamp,object? receipt=null){
+  var copy=Call(engine,"ProbeTemperatureReturn",lease,receipt??proof,now+delay,(Func<ulong>)(()=>{reads++;return stamp;}))!;
+  Equal(Get(lease,"TemperatureRecoveryId"),null);
+  return Get(copy,"TemperatureRecoveryId");
+ }
+ var epoch=(ulong)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+ Equal(Hint(0,epoch-5),null);Equal(Hint(200,epoch-4),null);Equal(reads,1);
+ Equal(Hint(5000,epoch-5),null);Equal(Hint(10000,0),null);
+ Equal(Hint(15000,epoch-4),null);Equal(Hint(20000,epoch-3),new string('a',32));
+ Equal(Hint(25000,epoch-2,Activator.CreateInstance(T("FanTemperatureSafetyHandoff"),1L,0L,new string('b',32))),null);
+ Equal(Hint(30000,ulong.MaxValue),null);Equal(Hint(35000,epoch-1),null);
+ Equal(Hint(51000,epoch),null);
+});
 Check("long-running fan host disables tiered compilation in build output",()=>{
  using var config=JsonDocument.Parse(File.ReadAllBytes(Path.ChangeExtension(hostPath,".runtimeconfig.json")));
  var properties=config.RootElement.GetProperty("runtimeOptions").GetProperty("configProperties");
@@ -391,6 +420,42 @@ Check("mock loopback heartbeat accounts only delivered renewals",()=>{
    n,bytes,cpuMs,elapsedMs=clock.Elapsed.TotalMilliseconds,handlerMs=end.ms-start.ms
   }));
  }
+ // Reproduce the cold Win5 snapshot on the original HTTP handler, with
+ // private shared memory only. Never access a live HWiNFO producer.
+ var names=(string[])T("HWiNFOTemperatureMonitor").GetField("SharedMemoryNames",flags)!.GetValue(null)!;
+ var savedNames=names.ToArray();var mapName=@"Local\YMCC-TemperatureReturn-"+Guid.NewGuid().ToString("N");
+ using var map=System.IO.MemoryMappedFiles.MemoryMappedFile.CreateNew(mapName,2048);
+ using var view=map.CreateViewAccessor();
+ try{
+  Array.Fill(names,mapName);
+  var stamp=(ulong)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+  view.Write(0,0x53695748U);view.Write(4,2U);view.Write(8,1U);view.Write(12,stamp-2);
+  view.Write(20,48U);view.Write(24,392U);view.Write(28,0U);view.Write(32,64U);view.Write(36,316U);
+  view.Write(40,1U);view.Write(44,500U);
+  var label=System.Text.Encoding.ASCII.GetBytes("CPU Package");view.WriteArray(76,label,0,label.Length);view.Write(348,61d);
+  var liveState=Field(mock,"state");var receiptId=new string('e',32);
+  Set(liveState,"State","Ready");Set(liveState,"PowerState","Unknown");
+  Set(liveState,"OpenCalled",true);Set(liveState,"OpenEventsCalled",true);
+  Set(liveState,"HardwareWritesEnabled",false);Set(liveState,"OemRestoreConfirmed",true);
+  Set(liveState,"RecoveryReadbackRequired",false);
+  Set(liveState,"LastError",T("FanHostEngine").GetField("TemperatureSafetyHandoffStatus",flags)!.GetRawConstantValue());
+  Set(liveState,"TemperatureSafetyHandoff",Activator.CreateInstance(T("FanTemperatureSafetyHandoff"),
+    lease.GetProperty("generation").GetInt64(),0L,receiptId));
+  JsonElement Beat(string origin)=>Request("api/heartbeat",new{leaseId,heartbeatOrigin=origin}).GetProperty("lease");
+  Require(!Beat("renderer").TryGetProperty("temperatureRecoveryId",out _));
+  view.Write(12,stamp-1);
+  T("FanHostEngine").GetField("temperatureProbeAt",flags)!.SetValue(mock,Environment.TickCount64-5000);
+  Require(!Beat("native").TryGetProperty("temperatureRecoveryId",out _));
+  Equal(Beat("renderer").GetProperty("temperatureRecoveryId").GetString(),receiptId);
+  var before=Request("api/state").GetProperty("state");
+  Equal(before.GetProperty("temperatureSafetyHandoff").GetProperty("receiptId").GetString(),receiptId);
+  Require(!before.GetProperty("lease").TryGetProperty("temperatureRecoveryId",out _));
+  var nodes=new[]{new{tempC=0,dutyPercent=0},new{tempC=40,dutyPercent=30},
+   new{tempC=70,dutyPercent=65},new{tempC=90,dutyPercent=100}};
+  Request("api/enable",new{leaseId,nodes,temperatureSafetyReceiptId=receiptId});
+  Equal(Get(liveState,"TemperatureSafetyHandoff"),null);
+  Require(!Beat("renderer").TryGetProperty("temperatureRecoveryId",out _));
+ }finally{savedNames.CopyTo(names,0);}
 });
 Check("HC loop stop retains settle and pending verification guards",()=>{
  var checks=(IReadOnlyList<string>)T("RealHcBackend").GetMethod("RunHcLoopTargetASelfTest",flags)!.Invoke(null,null)!;

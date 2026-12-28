@@ -5,11 +5,15 @@ using ymcc::deckS3::Cycle;
 static constexpr UINT_PTR timer=0xA21B;
 static Cycle pending{};
 static ULONGLONG considered=0;
+// A repair which immediately wakes again cannot start a chain of retries.
+// Re-arm only after a new input or an explicit preference change.
+static ULONGLONG lastRepair=0,lastRepairPreference=0;
 static void record(const Cycle& c,const char* reason,bool called=false,bool accepted=false) noexcept {
     try { sgRecordFact("sleep-deck-s3-shelf",{{"reason",reason},{"generation",c.generation},
         {"suspendSerial",c.serial},{"notificationSequence",c.notification},{"suspendSequence",c.suspendSequence},
         {"suspendFileTime100ns",c.suspendTime},{"resumeFileTime100ns",c.resumeTime},
         {"original107FileTime100ns",c.original107},{"elapsedMs",c.resumeTick-c.suspendTick},
+        {"enabled",bool(c.preference&1)},{"profile","all-s3-durations"},
         {"graceMs",ymcc::deckS3::graceMs},{"wakeSourceProven",false},{"apiCalled",called},
         {"apiAccepted",accepted},{"detailLogsRequired",false},{"mandatoryEvidence",true}}); } catch(...) {}
 }
@@ -34,23 +38,13 @@ static Cycle capture(const ymcc::sleeppower::SharedPowerV1& power) {
             suspend.tick,suspend.fileTime100ns,resume.tick,resume.fileTime100ns,original,
             source.revision,g_sgDeckS3Preference.load()};
 }
-// One read on the matching long return, not a wake-source attribution or
-// a plan edit. The user's 96 h Hibernate timeout can otherwise be invisible.
-static void planEvidence(const Cycle& c) noexcept {
-    try {
-        GUID* active=nullptr;
-        if(PowerGetActiveScheme(nullptr,&active)!=ERROR_SUCCESS||!active)return;
-        const GUID scheme=*active;
-        LocalFree(active);
-        const auto read=[&](const GUID& setting){
-            DWORD value=0;
-            return PowerReadDCValueIndex(nullptr,&scheme,&GUID_SLEEP_SUBGROUP,&setting,&value)==ERROR_SUCCESS?
-                json(value):json(nullptr);
-        };
-        sgRecordFact("sleep-deck-s3-plan",{{"generation",c.generation},{"scope","DC-after-resume-not-cause"},
-            {"hibernateSeconds",read(GUID_HIBERNATE_TIMEOUT)},{"standbySeconds",read(GUID_STANDBY_TIMEOUT)},
-            {"rtcWakePolicy",read(GUID_ALLOW_RTC_WAKE)},{"powerActionAuthorized",false}});
-    }catch(...){}
+static bool repairAlreadyTried(const Cycle& c) {
+    if(!lastRepair||lastRepairPreference!=c.preference||g_sgDeckPadActivity.load()>lastRepair)return false;
+    LASTINPUTINFO input{sizeof(input)};
+    if(!GetLastInputInfo(&input)||!input.dwTime)return true;
+    const auto now=GetTickCount64();
+    const auto age=static_cast<DWORD>(now)-input.dwTime;
+    return now<=lastRepair||now-lastRepair>=0x80000000ULL||age>=now-lastRepair;
 }
 static bool idle(const Cycle& c) {
     LASTINPUTINFO input{sizeof(input)};
@@ -65,9 +59,10 @@ static void ready(HWND window,const ymcc::sleeppower::SharedPowerV1& power) noex
         if(!c.original107)return;
         considered=c.serial;
         if(pending.serial){KillTimer(window,timer);pending={};}
-        if(!c.candidate()||sgModernStandbyRepairCapability()!=false)return;
-        planEvidence(c);
-        if(!(c.preference&1)){record(c,"opt-in-off");return;}
+        if(!(c.preference&1)){record(c,"disabled");return;}
+        if(!c.candidate()){record(c,"inconsistent-cycle");return;}
+        if(sgModernStandbyRepairCapability()!=false){record(c,"not-classic");return;}
+        if(repairAlreadyTried(c)){record(c,"already-tried-without-input");return;}
         const auto now=GetTickCount64();
         if(now<c.resumeTick||now-c.resumeTick>5000||!idle(c)){record(c,"late-or-input");return;}
         if(!SetTimer(window,timer,static_cast<UINT>(graceMs-(now-c.resumeTick)),nullptr)){
@@ -121,9 +116,14 @@ static void due(HWND window) noexcept {
         };
         if(!current(false)){record(c,"final-policy-veto");return;}
         using Mode=ymcc::sleeprequest::Mode;
+        const auto attemptTick=GetTickCount64();
         const auto result=sgRequestSystemSleep(Mode::Sleep,Mode::Sleep,true,nullptr,0,0,0,nullptr,nullptr,nullptr,current);
         const auto& call=result.apiCalls[static_cast<unsigned>(Mode::Sleep)];
-        if(call.called)sleepBatteryHistory::retry(call.beforeCallFileTime,"unexpected-wake",!result.accepted);
+        if(call.called){
+            lastRepair=attemptTick;
+            lastRepairPreference=c.preference;
+            sleepBatteryHistory::retry(call.beforeCallFileTime,"unexpected-wake",!result.accepted);
+        }
         record(c,call.called?"request-returned":veto,call.called,result.accepted);
     } catch(...) {record(c,"observation-error");}
 }

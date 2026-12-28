@@ -1,8 +1,8 @@
 // Actual host, authenticated relay, profile adapter and original queued store; memory IO only.
-import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';
+import path from 'node:path';import assert from 'node:assert/strict';
 import {createMirrorHostFixture} from './fixtures/decky_mirror_host_fixture.mjs';
 import {base,seed,main,performanceControlsModule} from './fixtures/decky_game_memory_store.mjs';
-import {validation} from './fixtures/decky_task_paths.mjs';
+import {validation,writeValidation} from './fixtures/decky_task_paths.mjs';
 const same=(a,b)=>assert.deepEqual(structuredClone(a),structuredClone(b));
 const runId='a'.repeat(32),peer={connection:'1',runId,connected:true},cases=[];
 const flush=async()=>{for(let i=0;i<220;i++)await Promise.resolve();};
@@ -215,5 +215,5 @@ await check('an input-only edit cannot silently migrate or create continuous per
  same(after,before);assert.equal(f.state.input.outputTarget.persona,'elite');assert.equal(after.controls,undefined,'controller intent must not create TDP/performance memory');same(after.ac,before.ac);same(after.dc,before.dc);assert.equal(f.counts.inputSaves,1);f.stop();
 });
 
-fs.writeFileSync(path.join(validation,'PROFILE-IMPORT-REMOVE.json'),JSON.stringify({status:'passed',cases:cases.length,results:cases,productionHost:true,productionRelay:true,productionProfileAdapter:true,productionQueuedStore:true,realHardwareWrites:0},null,2)+'\n',{flag:'wx'});
+writeValidation(path.join(validation,'PROFILE-IMPORT-REMOVE.json'),JSON.stringify({status:'passed',cases:cases.length,results:cases,productionHost:true,productionRelay:true,productionProfileAdapter:true,productionQueuedStore:true,realHardwareWrites:0},null,2)+'\n',{flag:'wx'});
 console.log('Profile import/remove PASS '+cases.length);

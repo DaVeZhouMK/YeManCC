@@ -1072,6 +1072,8 @@ struct Native {
             if(kind=="timers") {
                 GUID scheme{},current{};const auto mode=t.value("mode",std::string{}),text=t.value("scheme",std::string{});
                 if(!guidParse(text,scheme)||(mode!="AC"&&mode!="DC")){e="invalid-timer-target";return false;}
+                ymcc::rtcowner::Reservation timerWrite;
+                if(!timerWrite.admit(scheme,rtcWake)){e="sleep-timer-reserved";return false;}
                 if(value==item["expected"]&&(!active(current,e)||!IsEqualGUID(scheme,current))){e="active-scheme-changed-before-apply";return false;}
                 if(!command({mode=="AC"?L"/setacvalueindex":L"/setdcvalueindex",U2W(text),U2W(guidText(sleepGroup)),U2W(guidText(rtcWake)),std::to_wstring(value.get<DWORD>())},out,e))return false;
                 // Apply only if it is STILL current. Never switch an external plan.

@@ -3051,6 +3051,93 @@ int wmain(int argc,wchar_t** argv){std::cout<<std::unitbuf;assert(argc==9);base=
   assert(scopeCalls==1&&!running&&inputCalls==0);
   complete(false);assert(!SleepRecoveryAuto::get()["steamRecovery"].value("associationVerified",false)&&scopeCalls==1&&inputCalls==0);
   pass("Win5 wake 12523239 sends the exact contact power and both process identities, and a stopped reply stays unconfirmed");
+  // Win5 12/28: wall-clock deltas between the first loss observation and
+  // the original-route receipt. Keep the fixture's own original identity.
+  const auto setupPeer=[](){
+    reset();running=true;inputContextAvailable=true;controllersObserved=false;
+    foregroundPid=selected.pid;steamOverlayApp=steamFocusedApp=2399932135U;
+    begin(true,94);job();assert(scopeCalls==0&&inputCalls==0);
+    running=false;localStatus=11;
+  };
+  const auto peer=[](bool completed){
+    const auto c=SleepSteamRecovery::capturedFor(7);
+    SleepRecoveryAuto::noteContactPeer(7,c.configEpoch,2399932135U,c.game.pid,c.game.created,c.client,completed);
+  };
+  const auto observeAt=[](ULONGLONG ms){tick=ms;sleepRecoveryAutoTick();job();};
+  struct PeerOrder {ULONGLONG loss,reply;};
+  for(const auto order:{PeerOrder{1766,5237},PeerOrder{15391,18878},PeerOrder{23156,22450},
+                        PeerOrder{6485,6986},PeerOrder{8032,9553}}){
+    for(const bool lateRunning:{false,true}){
+      setupPeer();peer(false);bool delivered=false;
+      onSteamCall=[&](const auto& op){if(op=="sleep.reconcile"&&lateRunning&&tick>=order.reply+5000)localStatus=4;};
+      ULONGLONG sent=0;
+      for(auto ms=order.loss;ms<order.loss+12000;ms+=ymcc::sleepsteam::kWakePollMs){
+        if(!delivered&&order.reply<=ms){tick=order.reply;peer(true);delivered=true;}
+        const auto reads=steamReads;observeAt(ms);
+        if(scopeCalls){sent=ms;break;}
+        assert(steamReads==reads+1&&inputCalls==0&&!SleepRecoveryAuto::state.listAttempted);
+      }
+      std::cout<<"WIN5_CONTACT_ORDER "<<order.loss<<" "<<order.reply<<" "<<sent<<" "<<lateRunning<<"\n";
+      if(!delivered||sent<order.reply+5000||sent>=order.reply+5000+ymcc::sleepsteam::kWakePollMs)return 23;
+      assert(scopeCalls==1&&inputCalls==0&&running==lateRunning);
+      complete(false);assert(scopeCalls==1&&inputCalls==0&&SleepRecoveryAuto::get()["steamRecovery"].value("associationVerified",false)==lateRunning);
+    }
+  }
+  pass("Win5 010152/010843/012822 automatic and loss owners spend separate windows; late Running succeeds, persistent 11 never passes");
+  setupPeer();peer(false);observeAt(1800);observeAt(3300);observeAt(4800);
+  assert(scopeCalls==0);observeAt(6300);assert(scopeCalls==1&&!running);complete(false);assert(scopeCalls==1);
+  setupPeer();peer(false);observeAt(1800);localStatus=4;observeAt(3300);
+  assert(scopeCalls==1&&running&&inputCalls==0);
+  setupPeer();peer(false);observeAt(1800);running=true;localStatus=4;complete(false);assert(!scopeCalls&&!inputCalls);
+  setupPeer();peer(false);observeAt(1800);tick=1900;peer(true);observeAt(3300);
+  tick=6500;peer(true);observeAt(6900);assert(scopeCalls==1);
+  pass("Missing loss notification has a finite grace; list-only is immediate, spontaneous recovery sends nothing, duplicate cannot slide the window");
+  for(int mode=0;mode<8;++mode){
+    setupPeer();auto c=SleepSteamRecovery::capturedFor(7);
+    if(mode==0)++c.game.created;if(mode==1)++c.client.created;if(mode==2)++c.client.account;
+    if(mode==3)++c.configEpoch;if(mode==4)++c.generation;if(mode==5)++c.game.pid;
+    if(mode==6)c.client.root+=L"-other";
+    SleepRecoveryAuto::noteContactPeer(c.generation,c.configEpoch,mode==7?730u:2399932135U,c.game.pid,c.game.created,c.client,true);
+    observeAt(1800);assert(scopeCalls==1&&inputCalls==0);
+  }
+  for(int mode=0;mode<7;++mode){
+    setupPeer();peer(false);observeAt(1800);assert(!scopeCalls);tick=1900;peer(true);
+    if(mode==0)++selected.processCreated;if(mode==1)++steamCreated;if(mode==2)++steamAccount;
+    if(mode==3)generation=8;if(mode==4)steamOverviewGameid="wrong";if(mode==5)SleepRecoveryAuto::set({{"enabled",false}});
+    if(mode==6){tick=61000;sleepRecoveryAutoTick();}
+    complete(false);assert(!scopeCalls&&!inputCalls);
+  }
+  // Win5 075209: RunningLost completed at +8.55s, then manual QAM
+  // and Home pushed the replay window past the original +14.17s poll.
+  for(bool late:{false,true}){
+    setupPeer();peer(false);observeAt(7921);tick=8553;peer(true);observeAt(9453);
+    const auto captured=SleepSteamRecovery::capturedFor(7);
+    const auto manual=[&](ULONGLONG ms){
+      tick=ms;SleepRecoveryAuto::noteManualContact(7,captured.configEpoch,2399932135U,captured.game.pid,captured.game.created);
+    };
+    manual(10048);observeAt(10984);manual(12038);observeAt(12500);observeAt(14171);observeAt(15687);
+    assert(!scopeCalls&&!SleepRecoveryAuto::state.listAttempted&&inputCalls==0);
+    onSteamCall=[&](const auto& op){if(op=="sleep.reconcile"&&late)localStatus=4;};
+    observeAt(17218);
+    assert(scopeCalls==1&&SleepRecoveryAuto::state.listAttempted&&running==late&&!inputCalls);
+    std::cout<<"WIN5_MANUAL_ORDER "<<tick<<" "<<late<<"\n";
+    complete(false);assert(scopeCalls==1&&running==late&&!inputCalls);
+  }
+  for(int mode=0;mode<9;++mode){
+    setupPeer();const auto c=SleepSteamRecovery::capturedFor(7);if(mode!=0)peer(false);
+    if(mode==6)SleepRecoveryAuto::state.listAttempted=true;
+    if(mode==7)SleepRecoveryAuto::state.commandInFlight=true;
+    if(mode==8)SleepRecoveryAuto::state.observeOnlyAfterActionBoundary=true;
+    SleepRecoveryAuto::noteManualContact(7+(mode==1),c.configEpoch+(mode==2),2399932135U+(mode==3),
+        c.game.pid+(mode==4),c.game.created+(mode==5));
+    assert(!SleepRecoveryAuto::state.contactPeerComplete&&!inputCalls&&!scopeCalls);
+  }
+  pass("Win5 075209 manual QAM/Home complete receipts pace only the original matching pending automatic slot");
+  setupPeer();observeAt(30000); // No peer: preserve the existing immediate path.
+  assert(scopeCalls==1);
+  setupPeer();running=true;localStatus=4;observeAt(30000);peer(false);running=false;localStatus=11;observeAt(58000);
+  assert(scopeCalls==1&&!inputCalls);
+  pass("Foreign peer cannot hold the list slot; new power/account/Steam/game, disabled, expired and changed GameID cannot spend deferred work");
   reset();localStatus=11;onSteamCall=[](const auto& op){if(op=="sleep.reconcile")localStatus=4;};begin();job();assert(scopeCalls==1&&SleepRecoveryAuto::get()["steamRecovery"]["contactConnected"]==true);complete(false);assert(SleepRecoveryAuto::get()["steamRecovery"]["associationVerified"]==true&&inputCalls==0);pass("R47 exact contact proof permits one Valve scope and requires Running readback before any input path");
   reset();localStatus=11;steamOverviewGameid="wrong";begin();job();assert(g_sleepRecoveryAutoPending);complete(false);assert(scopeCalls==0&&SleepRecoveryAuto::get()["phase"]=="blocked");tick=999999;sleepRecoveryAutoTick();assert(jobs.empty());pass("backend-not-running without exact contact proof is visible blocked, terminal, and never loops/restarts Steam");
  reset();steamAvailable=false;begin();job();complete(false);assert(SleepRecoveryAuto::get()["phase"]=="blocked"&&scopeCalls==0);pass("missing Steam read channel remains unknown/blocked, never auto-enables CDP");

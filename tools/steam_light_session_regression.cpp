@@ -38,7 +38,8 @@ double sgNowEpoch(){return double(tick)/1000.0;}
 namespace ymcc::deckymirror{std::string randomHex(int){return "test";}}
 bool available=false,deck=true;int calls=0;
 struct Session{int pid=0,created=1,account=1;std::wstring root=L"x";bool operator==(const Session&)const=default;};
-struct Observer{Session sessionSnapshot(){return {available};}}g_steamSettingsObserver;
+int refreshHints=0;
+struct Observer{bool requestIdentityRefresh(){++refreshHints;return true;}Session sessionSnapshot(){return {available};}}g_steamSettingsObserver;
 bool deckLightSteamSessionReady(){return deck&&available;}
 std::string W2U(std::wstring){return "x";}
 bool sleepSteamLiveProcessMatches(json,std::wstring){return available;}
@@ -81,6 +82,22 @@ int main(int argc,char** argv){
  mode=argv[1];deck=mode!="other";
  g_focusLightIsolationTicket.store(std::make_shared<FocusLightIsolationTicket>());
  auto ui=steamLightGamepadUiChanged;
+ if(mode=="startup-hint"||mode=="startup-expire"){
+   deck=false;available=false;ui();run();
+   const auto lease=g_steamLightGamepadLeaseState.load();
+   assert(refreshHints==1 && calls==0 && !lease->acknowledgedDeadline && !lease->fallback);
+   const auto original=lease->initialDeadline;
+   tick+=750;ui();run();
+   assert(refreshHints==1 && calls==0 && lease->initialDeadline==original && !lease->acknowledgedDeadline);
+   if(mode=="startup-hint"){
+     available=true;tick+=750;ui();run();
+     assert(refreshHints==1 && calls==1 && lease->acknowledgedDeadline>tick && !lease->fallback);
+   }else{
+     tick=original;ui();if(job)run();
+     assert(refreshHints==1 && calls==0 && lease->fallback && !lease->acknowledgedDeadline);
+   }
+   return 0;
+ }
  if(mode=="deck-busy"||mode=="deck-close"||mode=="deck-expired"||mode=="deck-session"){
    available=true;ui();run();
    const auto on=g_steamLightGamepadIntent.load();

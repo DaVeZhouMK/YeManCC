@@ -19,11 +19,16 @@ $original=@{};foreach($file in Get-ChildItem -LiteralPath $script:ThemeRoot -Fil
 $empty=@(Get-ThemeRows)
 Assert ($empty.Count -eq 7 -and @($empty|Where-Object configured).Count -eq 7 -and @($empty|Where-Object installed).Count -eq 0) 'New profile selects all seven defaults without claiming installed files or creating themes'
 Assert (!(Test-Path -LiteralPath (Join-Path $script:ThemeRoot 'Round'))) 'Reading defaults never installs or starts anything'
-$before=Get-AppearanceStatus;Assert ($before.packAvailable -and !$before.packPrepared -and $before.foreignActiveCount -eq 3) 'New user is detected with active foreign, duplicate and malformed configurations'
+$before=Get-AppearanceStatus;Assert ($before.packAvailable -and !$before.packPrepared -and $before.foreignActiveCount -eq 2) 'Only duplicate and malformed configurations block takeover, not the active independent theme'
 $prepared=Invoke-PresetPrepare $false $before.revision
 Assert ($prepared.ok -and $prepared.snapshot.packPrepared -and $prepared.snapshot.canRestore -and $prepared.snapshot.backendReloadRequired) 'One prepare installs a complete bundled preset with verified backup and reload requirement'
 Assert (@($prepared.snapshot.themes|Where-Object installed).Count -eq $script:ThemeNames.Count) 'All managed themes are installed without relying on DaVe user paths'
-$c=[IO.File]::ReadAllText((Join-Path $foreign 'config_USER.json'))|ConvertFrom-Json;Assert (!$c.active -and $c.Tone -eq 'custom' -and $c.nested.keep -eq 23) 'YMCC wins while foreign parameter values are preserved and inactive'
+$c=[IO.File]::ReadAllText((Join-Path $foreign 'config_USER.json'))|ConvertFrom-Json;Assert ($c.active -and $c.Tone -eq 'custom' -and $c.nested.keep -eq 23) 'Active CSS Loader themes keep their independent settings'
+$foreignConfig=Join-Path $foreign 'config_USER.json'
+Assert ([Convert]::ToBase64String([IO.File]::ReadAllBytes($foreignConfig)) -ceq $original[$foreignConfig] -and !$prepared.snapshot.foreignActiveCount) 'No rewrite or remaining foreign blocker after preparation'
+$custom='{"active":true, "Tone":"edited since takeover", "nested":{"keep":97}}'
+[IO.File]::WriteAllText($foreignConfig,$custom)
+$original[$foreignConfig]=[Convert]::ToBase64String([IO.File]::ReadAllBytes($foreignConfig))
 $j=[IO.File]::ReadAllText((Join-Path $duplicate 'theme.json'))|ConvertFrom-Json;Assert ($j.name -like '_ymcc-paused-*') 'Duplicate managed theme names are quarantined reversibly instead of deleting user folders'
 Assert (([IO.File]::ReadAllText((Join-Path $broken 'config_USER.json'))|ConvertFrom-Json).active -eq $false) 'Malformed foreign config is safely paused while raw original is backed up'
 $round=Join-Path $script:ThemeRoot 'Round\config_USER.json';$c=[IO.File]::ReadAllText($round)|ConvertFrom-Json;$c.active=$false;$c.Intensity='30px';Write-ConfigAtomic $round ($c|ConvertTo-Json -Compress)
@@ -37,6 +42,7 @@ Assert ((Get-Content -LiteralPath (Join-Path $script:ThemeRoot 'Art Hero\config_
 foreach($name in $script:ThemeNames){Assert ((Get-ConfigHash (Join-Path $script:ThemeRoot ($name+'\config_USER.json'))) -eq (Get-ConfigHash (Join-Path $script:PackRoot ('themes\'+$name+'\config_USER.json')))) ('Reset copies exact bundled default bytes: '+$name)}
 $c=[IO.File]::ReadAllText($round)|ConvertFrom-Json
 Assert ($reset.ok -and $c.Intensity -eq '10px' -and $c.active) 'Explicit reset restores the packaged enabled defaults and exact user preset parameters'
+Assert ([IO.File]::ReadAllText($foreignConfig) -ceq $custom) 'Both managed repair and explicit reset leave later third-party edits unchanged'
 $restored=Invoke-PresetRestore
 Assert ($restored.ok -and !$restored.snapshot.packPrepared) 'Restore returns ownership to pre-YMCC configuration'
 foreach($entry in $original.GetEnumerator()){Assert ([Convert]::ToBase64String([IO.File]::ReadAllBytes($entry.Key)) -eq $entry.Value) ('Original foreign/duplicate/malformed bytes restored exactly: '+[IO.Path]::GetFileName([IO.Path]::GetDirectoryName($entry.Key))+'/'+[IO.Path]::GetFileName($entry.Key))}
@@ -91,12 +97,12 @@ if($Case -eq 'ForeignBounded'){
   foreach($row in (Get-ForeignThemeRows @([pscustomobject]@{name='Backend Only';enabled=$true}))){$rows[$row.folder]=$row}
  }finally{Remove-Item -LiteralPath Function:\Get-Item}
  Assert ($rows.Count -eq 6) 'ForeignBounded returns all six fixture rows'
- $row=$rows['exact'];Assert ($row.name -ceq $foreignName -and $row.active -and $row.needsDisable -and !$row.invalid -and !$row.manifestInvalid) 'ForeignBounded preserves BOM decoding and accepts both JSON files at the inclusive limit'
+ $row=$rows['exact'];Assert ($row.name -ceq $foreignName -and $row.active -and !$row.needsDisable -and !$row.invalid -and !$row.manifestInvalid) 'ForeignBounded preserves BOM decoding and accepts both JSON files at the inclusive limit'
  $row=$rows['large-manifest'];Assert ($row.name -ceq 'large-manifest' -and $row.manifestInvalid -and $row.needsDisable -and !$row.invalid) 'ForeignBounded oversized manifest gets the normal invalid-manifest fallback'
  $row=$rows['large-config'];Assert ($row.invalid -and !$row.active -and $row.needsDisable -and !$row.manifestInvalid) 'ForeignBounded oversized config is invalid rather than parsed as active'
  $row=$rows['bad-active'];Assert ($row.invalid -and !$row.active -and $row.needsDisable) 'ForeignBounded rejects string active values'
  $row=$rows['missing-config'];Assert (!$row.invalid -and !$row.active -and !$row.needsDisable) 'ForeignBounded missing config remains inactive and valid'
- $row=$rows['backend-only'];Assert ($row.live -and !$row.active -and $row.needsDisable) 'ForeignBounded backend-only conflict is still detected'
+ $row=$rows['backend-only'];Assert ($row.live -and !$row.active -and !$row.needsDisable) 'ForeignBounded backend-only user theme is observed without pausing it'
 
  $backendOnly=[pscustomobject]@{name='bAcKeNd OnLy';enabled=$true}
  $disabled=[pscustomobject]@{name='Backend Only';enabled=$false}
@@ -109,7 +115,7 @@ if($Case -eq 'ForeignBounded'){
    @{label='large response containing a legacy truthy flag';themes=$otherFlags+@([pscustomobject]@{name='Backend Only';enabled='false'});expected=$true}
  )){
   $probe=@(Get-ForeignThemeRows $example.themes|Where-Object folder -ceq 'backend-only')
-  Assert ($probe.Count -eq 1 -and $probe[0].live -eq $example.expected -and $probe[0].needsDisable -eq $example.expected) ('ForeignBounded preserves backend conflict detection: '+$example.label)
+  Assert ($probe.Count -eq 1 -and $probe[0].live -eq $example.expected -and !$probe[0].needsDisable) ('ForeignBounded preserves backend observations without claiming independent themes: '+$example.label)
  }
 
  $hint=Join-Path $Out 'bounded-hint.json'

@@ -50,7 +50,7 @@ export interface MonitorFpsPayload {
   ts: number;
   fps: number;
   fps1: number;
-  fps1Source?: 'hwinfo-presented-1percent-low' | 'hwinfo-displayed-1percent-low' | 'pm-display-low' | 'pm-lossless-low';
+  fps1Source?: 'hwinfo-presented-1percent-low' | 'hwinfo-displayed-1percent-low' | 'pm-display-low' | 'pm-game-low' | 'pm-lossless-low';
   fps1ObservedAt?: number;
   fps1ValidUntil?: number;
   fps1PollPeriodMs?: number;
@@ -60,7 +60,7 @@ export interface MonitorFpsPayload {
   hardwareValidUntil?: number;
   hardwarePollPeriodMs?: number;
   frametime?: number;
-  frameTimeSource?: 'hwinfo-presented-avg' | 'pm-display-change' | 'pm-present-start';
+  frameTimeSource?: 'hwinfo-presented-avg' | 'pm-display-change' | 'pm-present-start' | 'pm-ls-present' | 'pm-game-present';
   fpsSource?: MonitorFpsSource;
   fpsObservedAt?: number;
   fpsValidUntil?: number;

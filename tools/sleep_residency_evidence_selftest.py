@@ -482,7 +482,7 @@ if late_enabled:
                    'end':len(resume_source[:end].encode()),'sha256':hashlib.sha256(payload[:-1]).hexdigest()}]})
 timeout_slices('production_late_wake_s4_state.inc',['SgFailedS4Delivery-and-original-ingress'],'late-s4-state',late_artifacts)
 timeout_slices('production_late_wake_s4_veto.inc',['sgKernelEventSupersededByS4'],'function',late_artifacts)
-timeout_slices('production_late_wake_bindings.inc',['sgRetireCompletedTimeoutRetry','sgInternalSleepRequestMatches506','sgSleepTriggerOrigin','sgRefreshSleepTriggerOrigin','sgNonUserWakeGuardEnabled','sgConfirmedUnexpectedRetryEntry', 'sgExternalDeviceWakeIntentAgeAt','sgExternalDeviceWakeIntentAge','sgClearUnexpectedWake','sgArmNonUserWakeGuard','sgEvaluateExternalDeviceWake','sgObserveNonUserWake','sgNoteExternalDeviceNodeChange','sgNoteExternalDeviceAcDcChange','sgNoteExternalDeviceKernel507Reason5','sgNoteExternalDeviceKernel507Reason7','sgEntryFailureWindowEligible','sgS0EntryFailureEligible','sgRenewCancellationReady'],'function',late_artifacts)
+timeout_slices('production_late_wake_bindings.inc',['sgRetireCompletedTimeoutRetry','sgInternalSleepRequestMatches506','sgSleepTriggerOrigin','sgRefreshSleepTriggerOrigin','sgNonUserWakeGuardEnabled','sgConfirmedUnexpectedRetryEntry', 'sgExternalDeviceWakeIntentAgeAt','sgExternalDeviceWakeIntentAge','sgClearUnexpectedWake','sgArmNonUserWakeGuard','sgEvaluateExternalDeviceWake','sgObserveNonUserWake','sgNoteExternalDeviceNodeChange','sgNoteExternalDeviceAcDcChange','sgNoteExternalDeviceKernel507Reason5','sgNoteExternalDeviceKernel507Reason7','sgEntryFailureWindowEligible','sgS0EntryFailureEligible','sgRenewCancellationReady','sgButtonDisplaySend'],'function',late_artifacts)
 timeout_slices('production_late_wake_message.inc',['WM_SG_S0_WAKE-complete-body'],'late-message',late_artifacts)
 timeout_slices('production_late_wake_manual_callback.inc',['manual507-time-qualification','manual507-callback-before-log-UI'],'late-manual',late_artifacts)
 timeout_slices('production_late_wake_publication_guard.inc',['s0-wake-publication-guard'],'late-publication-guard',late_artifacts)
@@ -514,10 +514,10 @@ if args.mutation=='callback-success-ignored':
     runtime.write_text(text.replace(anchor,'(void)origin;',1),encoding='utf-8');expected_failure='callback-side Windows success immediately revokes dispatch before UI queue'
 elif args.mutation=='accepted-s4-shutdown':
     text=policy.read_text('utf-8-sig');anchor='if(stage==3&&(!hibernateRejected||hibernateAccepted))';assert text.count(anchor)==1
-    policy.write_text(text.replace(anchor,'if(false)'),encoding='utf-8');expected_failure='accepted-but-unconfirmed S4 never authorizes shutdown'
+    policy.write_text(text.replace(anchor,'if(false)'),encoding='utf-8');expected_failure='accepted-but-unconfirmed S4 cannot enter rejected-only cleanup'
 elif args.mutation=='terminal-cleanup-removed':
-    text=runtime.read_text('utf-8-sig');anchor='sgAbnormalStop("normal-poweroff-attempt");';assert text.count(anchor)==1
-    runtime.write_text(text.replace(anchor,'// intentionally removed terminal cleanup'),encoding='utf-8');expected_failure='shutdown success or failure is terminal with no source or timer'
+    text=runtime.read_text('utf-8-sig');anchor='sgAbnormalStop("terminal-observation");';assert text.count(anchor)==1
+    runtime.write_text(text.replace(anchor,'// intentionally removed terminal cleanup'),encoding='utf-8');expected_failure='terminal observation retires without power action or timer'
 elif args.mutation=='stale-evidence-permitted':
     text=policy.read_text('utf-8-sig');anchor='const bool fresh=badEnd&&fileTime>=badEnd&&fileTime-badEnd<=freshMs*10000;';assert text.count(anchor)==1
     policy.write_text(text.replace(anchor,'const bool fresh=true;'),encoding='utf-8');expected_failure='stale positive evidence cannot authorize action'

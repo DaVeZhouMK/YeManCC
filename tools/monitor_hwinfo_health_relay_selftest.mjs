@@ -20,7 +20,19 @@ if(parent && process.env.YMCC_SIM_MANAGED_RUN){
   assert(!path.relative(run,parent)||parent.toLowerCase().startsWith(run.toLowerCase()+path.sep),'FIXTURE_STORAGE_OUTPUT_ESCAPE');
 }
 const child=trackChild();
-if(parent) runRelay(fs.mkdtempSync(path.join(parent,'ymcc-hw-health-')));
+if(parent){
+  // Retained evidence is never overwritten. One slot per allowed variant,
+  // and no silent restart alongside a legacy random directory.
+  const slot=path.join(parent,'ymcc-hw-health-'+(mutation?.slice(2)??'baseline'));
+  const legacy=fs.readdirSync(parent).find(n=>/^ymcc-hw-health-[a-z0-9]{6}$/i.test(n));
+  if(legacy)throw Error('RELAY_LEGACY_OUTPUT_PRESENT: '+path.join(parent,legacy));
+  try{fs.mkdirSync(slot);}
+  catch(error){
+    if(error.code==='EEXIST')throw Error('RELAY_OUTPUT_ALREADY_PRESENT: '+slot);
+    throw error;
+  }
+  runRelay(displayOwnerDirectory(slot));
+}
 else await withHwinfoFixtureOutput(null,'health-relay',runRelay,{retainScratch:child.pending});
 
 function runRelay(out) {

@@ -139,9 +139,9 @@
     },
     {
       "path": "Centered Game Text/shared.css",
-      "sha256": "54f0cf5b1c2ba47eb54db313b1c4cdb53bd399b144afddf363465fbeacf841ea",
-      "bytes": 2939,
-      "contentProperty": "--ymcc-content-4eed98fe28b7060c"
+      "sha256": "29588d166e5f3803ac62427d5d680d18862a8104677647042641df5fc7c81899",
+      "bytes": 2753,
+      "contentProperty": "--ymcc-content-7f1158dd239f4da9"
     },
     {
       "path": "Centered Game Text/theme.json",

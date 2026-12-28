@@ -1,9 +1,26 @@
 // Exact local anchored component, not a desktop-only native position assumption.
-import assert from 'node:assert/strict';import fs from 'node:fs';import path from 'node:path';import vm from 'node:vm';import {createRequire} from 'node:module';import {root,task} from './fixtures/decky_task_paths.mjs';
+import assert from 'node:assert/strict';import fs from 'node:fs';import path from 'node:path';import vm from 'node:vm';import {createRequire} from 'node:module';import {root,task,writeValidation} from './fixtures/decky_task_paths.mjs';
 const require=createRequire(path.join(root,'package.json')),{transformSync}=require('esbuild'),source=fs.readFileSync(process.env.YMCC_ANCHORED_SOURCE_OVERRIDE||path.join(root,'decky-plugin/src/AnchoredDropdown.tsx'),'utf8');
 const refs=[{current:{querySelector:()=>({focus:()=>optionFocus++}),querySelectorAll:()=>options,ownerDocument:{visibilityState:'visible',get activeElement(){return active;}}}},{current:{element:{focus:()=>triggerFocus++}}},{current:false}];let ri=0,optionFocus=0,triggerFocus=0,active=null,opened=0,cancelled=0,changes=[];const effects=[],layoutEffects=[],options=[0,1,2].map(index=>({focus:()=>active=options[index]}));
 const react={createElement:(type,props,...children)=>({type,props,children}),useRef:initial=>{const i=ri++;return refs[i]??= {current:initial};},useEffect:fn=>effects.push(fn),useLayoutEffect:fn=>layoutEffects.push(fn)},DFL={DropdownItem:'DropdownItem',Focusable:'Focusable'},module={exports:{}};
-vm.runInNewContext(transformSync(source,{loader:'tsx',format:'cjs',jsxFactory:'SP_REACT.createElement'}).code,{module,exports:module.exports,SP_REACT:react,DFL});
+let languageCode;
+function loadLanguage(globals){
+ const require=createRequire(path.join(root,'package.json'));
+ languageCode??=require('esbuild').buildSync({entryPoints:[path.join(root,'decky-plugin/src/language.ts')],
+  bundle:true,write:false,platform:'node',format:'cjs',external:['vue']}).outputFiles[0].text;
+ const module={exports:{}};
+ vm.runInNewContext(languageCode,{module,exports:module.exports,SP_REACT:globals.SP_REACT,DFL:globals.DFL,
+  require:name=>{assert.equal(name,'vue');return require('vue');}});
+ return module.exports;
+}
+const componentCode=transformSync(source,{loader:'tsx',format:'cjs',jsxFactory:'SP_REACT.createElement'}).code;
+function mountModule(module,SP_REACT,language='zh-CN'){
+ const locale=loadLanguage({SP_REACT,DFL});
+ locale.setDeckyLanguage(language);
+ vm.runInNewContext(componentCode,{module,exports:module.exports,SP_REACT,DFL,
+  require:name=>{assert.equal(name,'./language');return locale;}});
+}
+mountModule(module,react);
 const props={label:'core',selectedOption:'a',rgOptions:[{data:'a',label:'first'},{data:'b',label:'last'},{data:'follow',label:'global',disabled:true}],disabled:false,opened:false,onMenuWillOpen:show=>{opened++;show();return false;},onCancel:()=>cancelled++,onChange:choice=>changes.push(choice.data)};
 const render=()=>{ri=0;effects.length=0;layoutEffects.length=0;const tree=module.exports.AnchoredDropdown({...props});layoutEffects.forEach(fn=>fn());return tree;};const cases=[];const check=(name,fn)=>{fn();cases.push(name);};
 check('native trigger intercept always returns false: centered Steam menu is never called',()=>{const tree=render(),trigger=tree.children[0];assert.equal(trigger.props.controlled,true);assert.equal(trigger.props.onMenuWillOpen(),false);assert.equal(opened,1);assert.equal(tree.children[1],false);});
@@ -28,7 +45,7 @@ check('selected pending menu defers trigger focus while disabled and restores it
 });
 // Fresh component openings with real hook dependency/cleanup semantics. These
 // are the original anchored consumer, not a second detached selection model.
-function guardedDropdown(){let cursor=0,values=[],effects=[],cleanups=new Map(),selected=[],opens=0,cancels=0;const options=[{data:'a',label:'A'},{data:'b',label:'B'},{data:'off',label:'Disabled',disabled:true}];const props={label:'触摸板',selectedOption:'a',rgOptions:options,disabled:false,opened:false,onMenuWillOpen(){opens++;return false;},onCancel(){cancels++;},onChange(option){selected.push(option.data);}};const React={createElement:(type,props,...children)=>({type,props,children}),useRef(initial){const n=cursor++;return values[n]??={current:initial};},useEffect(fn,deps){const n=cursor++,old=values[n];if(!old||deps.some((v,i)=>v!==old[i])){values[n]=deps;effects.push(()=>{cleanups.get(n)?.();cleanups.set(n,fn());});}}};const m={exports:{}};vm.runInNewContext(transformSync(source,{loader:'tsx',format:'cjs',jsxFactory:'SP_REACT.createElement'}).code,{module:m,exports:m.exports,SP_REACT:React,DFL});const render=()=>{cursor=0;const tree=m.exports.AnchoredDropdown({...props});while(effects.length)effects.shift()();return tree;};return {props,selected,render,option(data){return render().children[1].children[0].find(o=>o.children[0]===options.find(o=>o.data===data).label);},counts:()=>({opens,cancels}),unmount(){for(const stop of cleanups.values())stop?.();}};}
+function guardedDropdown(language='zh-CN'){let cursor=0,values=[],effects=[],cleanups=new Map(),selected=[],opens=0,cancels=0;const options=[{data:'a',label:'A'},{data:'b',label:'B'},{data:'off',label:'Disabled',disabled:true}];const props={label:'触摸板',selectedOption:'a',rgOptions:options,disabled:false,opened:false,onMenuWillOpen(){opens++;return false;},onCancel(){cancels++;},onChange(option){selected.push(option.data);}};const React={createElement:(type,props,...children)=>({type,props,children}),useRef(initial){const n=cursor++;return values[n]??={current:initial};},useEffect(fn,deps){const n=cursor++,old=values[n];if(!old||deps.some((v,i)=>v!==old[i])){values[n]=deps;effects.push(()=>{cleanups.get(n)?.();cleanups.set(n,fn());});}}};const m={exports:{}};mountModule(m,React,language);const render=()=>{cursor=0;const tree=m.exports.AnchoredDropdown({...props});while(effects.length)effects.shift()();return tree;};return {props,selected,render,option(data){return render().children[1].children[0].find(o=>o.children[0]===options.find(o=>o.data===data).label);},counts:()=>({opens,cancels}),unmount(){for(const stop of cleanups.values())stop?.();}};}
 check('a trigger-only status is not an inline choice or a native command',()=>{
  const f=guardedDropdown();
  Object.assign(f.props,{selectedOption:'idle',selectedLabel:'未启用加速',opened:true});
@@ -46,4 +63,21 @@ check('a stale closed native selection cannot open a menu and submit a value',()
 check('old inline option cannot select into a second opening with the same field',()=>{const f=guardedDropdown();f.props.opened=true;const old=f.option('b');f.props.opened=false;f.render();f.props.opened=true;f.render();old.props.onActivate();assert.equal(f.selected.length,0);f.option('b').props.onActivate();assert.deepEqual(f.selected,['b']);f.unmount();});
 check('unmount fences already captured native option callbacks',()=>{const f=guardedDropdown();f.props.opened=true;const old=f.option('b');f.unmount();old.props.onActivate();assert.equal(f.selected.length,0);});
 check('an option disabled by current props cannot be applied by a previous render callback',()=>{const f=guardedDropdown();f.props.opened=true;const old=f.option('b');f.props.rgOptions=f.props.rgOptions.map(o=>o.data==='b'?{...o,disabled:true}:o);f.render();old.props.onActivate();assert.equal(f.selected.length,0);f.unmount();});
-fs.writeFileSync(path.join(task,'validation/MAINLINE22-ANCHORED-DROPDOWN.json'),JSON.stringify({cases:cases.length,results:cases,productionComponent:true,actualSteamFocus:false,hardwareWrites:0},null,2));console.log('Anchored dropdown PASS '+cases.length);
+check('localized listbox preserves option identities and disabled selection guards',()=>{
+ for(const [lang,label,cancel] of [['zh-CN','方案选项','取消'],['en','Options','Cancel'],['ja','設定選択','取消']]){
+  const f=guardedDropdown(lang);
+  try{
+   f.props.opened=true;
+   const list=f.render().children[1];
+   assert.equal(list.props['aria-label'],label);
+   assert.equal(list.children[1].children[0],cancel);
+   assert.deepEqual(f.props.rgOptions.map(o=>o.data),['a','b','off']);
+   list.children[0][2].props.onActivate();
+   assert.deepEqual(f.selected,[]);
+   const pick=list.children[0][1].props.onActivate;
+   pick();pick();
+   assert.deepEqual(f.selected,['b']);
+  }finally{f.unmount();}
+ }
+});
+writeValidation(path.join(task,'validation/MAINLINE22-ANCHORED-DROPDOWN.json'),JSON.stringify({cases:cases.length,results:cases,productionComponent:true,actualSteamFocus:false,hardwareWrites:0},null,2));console.log('Anchored dropdown PASS '+cases.length);

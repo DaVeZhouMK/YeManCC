@@ -16,6 +16,7 @@
      mint is the filled portion of an adjustable scale, not a health warning. */
   --console-line: #584047;
   --edge-light: 213 222 247;
+  --key-line:rgb(255 154 149 / .17);
   --surface-top: 30 33 42;
   --surface-base: 13 16 23;
   --plate-top: 37 40 49;
@@ -35,7 +36,7 @@
   --console-hero:var(--cells),linear-gradient(120deg,#202630,#0e1118);
   --meter-ticks: repeating-linear-gradient(90deg,#ff6f30 0 1px,transparent 1px 6px);
   --lit-tab: linear-gradient(135deg,#160305 5px,transparent 5px),
-             linear-gradient(-45deg,#160305 5px,transparent 5px),var(--accent);
+             linear-gradient(-45deg,#160305 5px,transparent 5px),var(--key-sheen),var(--accent);
   --hex-sign: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 75 32'%3E%3Cg stroke='%23ff4028' stroke-width='1.4' fill='%231c0607'%3E%3Cpath d='M2 12l6-10h12l6 10-6 10H8zM25 20l6-10h12l6 10-6 10H31z'/%3E%3Cpath d='M48 12l6-10h12l6 10-6 10H54z' fill='%23ff4929'/%3E%3C/g%3E%3Cpath d='M7 12h14m9 6h14m-14 4h14' stroke='%23ff5838' stroke-width='2'/%3E%3Cpath d='M53 9h14m-14 3h14m-14 3h14' stroke='%23270301' stroke-width='1.7'/%3E%3C/svg%3E");
 }
 :root[data-theme="cyberpunk"] {
@@ -48,7 +49,7 @@
   --console-surface-alt: #19232c;
   --frame: #847938;
   --trace: #ed6059;
-  --lit-tab:linear-gradient(-45deg,#101417 6px,var(--accent) 6px);
+  --lit-tab:linear-gradient(-45deg,#101417 6px,transparent 6px),var(--key-sheen),var(--accent);
   --console-heading:var(--accent);
   --console-rule:linear-gradient(90deg,var(--readout) 4px,transparent 4px) left center / 100% 4px no-repeat,
                  linear-gradient(var(--trace) 0 0) center / 100% 1px no-repeat;
@@ -63,15 +64,17 @@
 :root:is([data-theme="red-black"],[data-theme="cyberpunk"]) {
   --veil-alpha:var(--wall-veil,.8);
   --rail-alpha:var(--wall-railShade,.9);
-  --card-alpha:var(--wall-cardShade,.95);
+  --card-alpha:var(--wall-cardShade,.8);
+  --veil-paint:radial-gradient(ellipse 70% 36% at 90% 0%,rgb(var(--edge-light) / calc(var(--veil-alpha)*.105)),transparent),
+             linear-gradient(155deg,rgb(7 11 18 / var(--veil-alpha)),rgb(6 10 16 / var(--veil-alpha)) 48%,rgb(4 7 13 / var(--veil-alpha)));
   /* Static, neutral highlights. Share the wallpaper controls, not the selection tint. */
-  --instrument-panel:linear-gradient(155deg,rgb(var(--edge-light) / calc(var(--card-alpha)*.075)),transparent 42%,rgb(var(--edge-light) / calc(var(--card-alpha)*.018))),
+  --instrument-panel:radial-gradient(ellipse at 2% -40%,rgb(var(--edge-light) / calc(var(--card-alpha)*.17)),transparent 62%),
                      linear-gradient(135deg,rgb(var(--surface-top) / var(--card-alpha)),rgb(var(--surface-base) / var(--card-alpha)) 76%);
-  --plate:linear-gradient(147deg,rgb(var(--plate-top) / var(--card-alpha)),rgb(var(--surface-top) / var(--card-alpha)) 70%);
+  --plate:var(--key-glass);
   --rail-paint:linear-gradient(175deg,rgb(var(--surface-top) / var(--rail-alpha)),rgb(7 11 17 / var(--rail-alpha)) 72%,rgb(var(--surface-base) / var(--rail-alpha)));
   --panel-wash:radial-gradient(ellipse 85% 40% at 6% 18%,rgb(var(--edge-light) / .075),transparent),
                linear-gradient(162deg,var(--bg-panel),var(--bg-solid) 73%,var(--bg-nav));
-  --skin-edge:inset 0 1px #e2f1ff12,inset 0 -1px #0003,0 3px 8px #02060d24;
+  --skin-edge:inset 0 1px #e2f1ff2b,inset 0 -1px #b3c9e518,0 3px 8px #02060d24;
   --console-surface: rgb(var(--surface-base) / var(--card-alpha));
   --border: var(--console-line);
   --accent-surface: color-mix(in srgb,var(--accent) 13%,var(--bg-panel));
@@ -83,8 +86,7 @@
 
 /* Tint the wallpaper once, behind both columns. Keep overlays and text opaque. */
 :root:is([data-theme="red-black"],[data-theme="cyberpunk"]) .app-root .app-backdrop {
-  background:radial-gradient(ellipse 70% 36% at 90% 0%,rgb(var(--edge-light) / calc(var(--veil-alpha)*.105)),transparent),
-             linear-gradient(155deg,rgb(7 11 18 / var(--veil-alpha)),rgb(6 10 16 / var(--veil-alpha)) 48%,rgb(4 7 13 / var(--veil-alpha))) !important;
+  background:var(--veil-paint) !important;
   box-shadow:inset 0 1px #dff6ff1f,inset 1px 0 #a4dbff20,inset -1px 0 #a4dbff16;
 }
 
@@ -145,7 +147,7 @@
     & .bias-slider .slider-track-bg { background:linear-gradient(90deg,var(--signal),var(--counter)); }
     & .core-slider .slider-track-bg { background:linear-gradient(90deg,var(--counter) 0 var(--core-split),var(--signal) var(--core-split) 100%); }
     & :is(.simulation-entry,.dd-trigger,.toggle,.profile-delete) { border-radius:var(--radius-ctrl); }
-    & :is(.simulation-entry,.dd-trigger,.toggle:not(.active)) { background:var(--bg-input);border-color:var(--console-line); }
+    & :is(.simulation-entry,.dd-trigger,.toggle:not(.active)) { background:var(--plate);border-color:var(--key-line); }
     & :is(.core-active .dd-trigger:not(:disabled),.toggle.active) { color:var(--control-accent);border-color:var(--accent-border);background:var(--accent-surface); }
     & .profile-editing-notice { margin-block:0;border-radius:var(--radius-card);background:var(--accent-surface);border-color:var(--accent-border); }
   }
@@ -165,7 +167,7 @@
     & .game-quick-footer .quick-key-b {background:#fb5960;color:white;}
     & :where(.quick-game-controls button,.quick-action,.quick-speed,.y-lossless-gear,
            .display-cell .dd-trigger,.dual-tools .game-rules-head:not(.recording),.wireless,.game-quick-footer button) {
-      border-radius:var(--radius-ctrl);border-color:var(--console-line);background:var(--plate);
+      border-radius:var(--radius-ctrl);border-color:var(--key-line);background:var(--plate);
     }
     & :is(.menu-level,.custom-profile-actions,.custom-auto-memory,.custom-profile-actions button,.radio-power,.radio-label) {
       border-radius:var(--radius-ctrl);
@@ -175,7 +177,8 @@
       border-color:var(--accent);
       background:var(--accent-surface);
     }
-    & .custom-profile-actions {background:var(--bg-panel);}
+    & .custom-profile-actions {background:var(--plate);}
+    & .custom-auto-memory:not([aria-pressed=true]) {background:var(--plate);}
     & :is(.custom-profile-actions button,.custom-auto-memory)[aria-pressed="true"] {
       background:var(--accent-surface);color:var(--accent);border-color:var(--accent-border);
     }
@@ -255,7 +258,7 @@
       color:#150100;background:var(--lit-tab) border-box;border-color:transparent;
     }
     & .power-modes .active svg {color:inherit}
-    &.dc .power-modes button.active {background:var(--dc-accent);}
+    &.dc .power-modes button.active {background:var(--key-sheen),var(--dc-accent);}
 
     /* Three actual summary values, no duplicated text or decorative readings. */
     & .parameter-summary {
@@ -301,11 +304,11 @@
     }
     & .metric-label small {color:#ffbc68;letter-spacing:0;}
     & .range-ends {color:#ffad78}
-    & .dd-trigger {color:#ffddd2;background:var(--bg-input);border-color:var(--console-line)}
+    & .dd-trigger {color:#ffddd2;background:var(--plate);border-color:var(--key-line)}
     & .dd-caret {color:var(--signal)}
     & .core-heading b,& .bias-labels output {color:var(--readout)}
     & :is(.core-active .dd-trigger:not(:disabled),.toggle.active) {
-      border-color:#ba4622;color:#ffb058;background:var(--bg-input);
+      border-color:#ba4622;color:#ffb058;background:var(--plate);
     }
     & .bias-slider .slider-track-bg {
       background:linear-gradient(90deg,#ff7130,var(--readout) 50%,var(--counter));
@@ -341,7 +344,7 @@
     }
     & .quick-game-controls button {
       background:linear-gradient(#fa3d26 0 0) top center / 22% 2px no-repeat,var(--plate);
-      border-color:#af3222;border-radius:3px;
+      border-color:rgb(255 70 48 / .52);border-radius:3px;
     }
     & .quick-game-controls button.danger {
       background:var(--stripes) left top / 100% 5px no-repeat,#241820;
@@ -359,7 +362,7 @@
       background:linear-gradient(#ff4326 0 0) left center / 3px 22px no-repeat,var(--plate);
     }
     & :is(.display-cell .dd-trigger,.game-rules-head:not(.recording),.wireless) {
-      border-color:#842b21;
+      border-color:rgb(255 70 48 / .39);
     }
     & .radio-power[aria-checked=true] {color:var(--counter);background:#0c241e;}
     & .game-quick-footer {
@@ -368,7 +371,7 @@
                  var(--stripes) left top / 15% 4px no-repeat,
                  linear-gradient(#a82013 0 0) center top / 100% 1px no-repeat;
     }
-    & .game-quick-footer button {color:var(--text);background:var(--plate);border-color:var(--console-line)}
+    & .game-quick-footer button {color:var(--text);background:var(--plate);border-color:var(--key-line)}
   }
 }
 
@@ -376,7 +379,7 @@
 :root[data-theme="cyberpunk"] :is(.app-body,#ymcc-game-dock,.ts-native-window) {
   & .nav-items .nav-item.active {
     box-shadow:none;
-    border-radius:0;background:linear-gradient(-45deg,#101417 8px,var(--accent) 8px) border-box;
+    border-radius:0;background:linear-gradient(-45deg,#101417 8px,transparent 8px) border-box,var(--key-sheen),var(--accent);
   }
   & .nav-items .nav-item.active :is(.nav-icon,.nav-label) { color:#101315; }
   & .nav-items .nav-item.active::before {
@@ -399,7 +402,7 @@
     }
     & .simulation-entry {order:2;}
     & :is(.control-modes,.power-modes,.power-schemes) .active {
-      background:linear-gradient(135deg,#14191b 5px,var(--control-accent) 5px) border-box;
+      background:linear-gradient(135deg,#14191b 5px,transparent 5px) border-box,var(--key-sheen),var(--control-accent);
       border-color:transparent;
     }
     & .power-modes .active svg {color:var(--text-on-accent);}
@@ -418,7 +421,7 @@
     }
     & .metric-label strong {color:var(--accent);font-style:italic;}
     & .core-heading b {color:var(--readout);}
-    & .dd-trigger {color:var(--text);border-color:#495459;background:var(--bg-solid);}
+    & .dd-trigger {color:var(--text);border-color:var(--key-line);background:var(--plate);}
     & .dd-caret {color:var(--readout);}
     & .profile-editing-notice {box-shadow:inset 3px 0 var(--accent);border-color:var(--frame);background:#29271a}
   }
@@ -442,7 +445,7 @@
       background:linear-gradient(-45deg,#191d21 7px,transparent 7px) border-box,var(--accent);
     }
     & .quick-game-controls button:not(.danger):is(.focused,:focus-visible) :is(svg,.app-icon) {color:var(--text-on-accent);}
-    & .custom-profile-actions button[aria-pressed=true] {background:var(--accent);border-color:var(--accent);color:#0b0f11;}
+    & .custom-profile-actions button[aria-pressed=true] {background:var(--key-sheen),var(--accent);border-color:var(--accent);color:#0b0f11;}
     & :is(.quick-action,.quick-speed,.display-cell .dd-trigger,.dual-tools .game-rules-head:not(.recording)) {
       background:linear-gradient(-45deg,#596469 5px,transparent 5px),var(--plate);
     }
@@ -516,7 +519,7 @@
         .wall-ui .speeds,.wall-ui .files,.persona-actions,.boot-mode-strip,.boot-scope) button,
   & :is(.integrated-page-body,.mhome,.mwing,.editor-dialog,.boot-workbench,.gyro-simulation-window) .seg-btn {
     border-radius:var(--radius-ctrl);
-    background:var(--plate);border-color:var(--console-line);color:var(--text-dim);
+    background:var(--plate);border-color:var(--key-line);color:var(--text-dim);
   }
   & :is(.settings-section-tabs,.controller-page-tabs,.touch-mouse-tabs,.gyro-scene-tabs,
         .custom-template-tabs,.mouse-policy-modes,.window-placement-options,.wall-ui .modes,
@@ -549,7 +552,7 @@
   }
   & :is(.app-content,.standalone-body,.mwing,.boot-workbench,.editor-dialog,.gyro-simulation-window,
         .radial-editor-window,.editor-backdrop,.keyboard-output-dialog,.y-ls-settings) .dd .dd-trigger {
-    border-radius:var(--radius-ctrl);background:var(--bg-input);border-color:var(--console-line);
+    border-radius:var(--radius-ctrl);background:var(--plate);border-color:var(--key-line);
     color:var(--text);
   }
   & .dd-trigger .dd-caret {color:var(--dd-accent,var(--accent))}
@@ -658,7 +661,7 @@
       .custom-layout-open,.mouse-rule-heading button,.fan-log-action,.monitor-data-level,.wake-dialog button,
       .release-actions button,.quick-btn,.add-app-btn:not(.restore-default-btn),.topology-btn,.support-links button,
       .launch-apps-head .add-app-btn:not(.restore-default-btn),.debug-card .action-btn,.radial-settings-card button) {
-    border-color:var(--console-line);color:var(--text);background:var(--plate);
+    border-color:var(--key-line);color:var(--text);background:var(--plate);
   }
   & .app-content :is(.shortcut-editor-open,.gyro-simulation-open,.steam-power-button,.mapping-button,
       .mouse-backend-buttons button.active,.release-actions button[aria-pressed=true],
@@ -709,7 +712,7 @@
     & .custom-library-open-button {background:var(--lit-tab) border-box;color:var(--text-on-accent);border-color:transparent}
     & .custom-library-open-button svg {color:inherit}
     & :is(.custom-library-subtitle,.plugin-copy small) {color:var(--text-dim)}
-    & .theme-grid>div {border-color:var(--console-line);background:var(--plate);border-radius:var(--radius-ctrl)}
+    & .theme-grid>div {border-color:var(--key-line);background:var(--plate);border-radius:var(--radius-ctrl)}
     & :is(.plugin-line,.steam-quick-mapping,.steam-option-row) {border-color:var(--console-line)}
     & .store-icon {background:var(--bg-input);border-radius:var(--radius-ctrl)}
     & :is(.sc-action,.mapping-value,.decky-repair-button,.steam-wallpaper-download-now) {color:var(--readout)}
@@ -738,13 +741,13 @@
   }
   & :is(.mhome,.mwing) {
     & :is(.hw-buttons button,.cpu-entry,.eco,.pair.links .entry,.pair.foot button,.chips button,.action-btn) {
-      border-color:var(--console-line);background:var(--plate);color:var(--text);
+      border-color:var(--key-line);background:var(--plate);color:var(--text);
     }
     & .pair.links .entry svg {color:var(--signal)}
     & .pair.links .entry.lit small {color:var(--text-dim)}
     & :is(.entry.lit,.hw-data[aria-checked=true],.eco[aria-pressed=true],.cpu-entry.enabled,
         .chips button[aria-checked=true],.cpu-limit.enabled .dd-trigger) {
-      color:var(--accent);background:var(--accent-surface);border-color:var(--accent-border);
+      color:var(--accent);background:var(--key-sheen),var(--accent-surface);border-color:var(--accent-border);
     }
     & :is(.region>strong,.region>b,.scaleBox b,.monitor-compact-title strong) {color:var(--readout)}
     & :is(.pair,.region,.allmetrics) {border-color:var(--console-line)}
@@ -769,7 +772,7 @@
     & .gyro-space-caption {border-color:var(--console-line)}
     & .trigger-visual rect[fill="#101a29"] {fill:var(--bg-solid);stroke:var(--console-line)}
     & .gyro-signal.powered .toggle-desc {color:var(--counter)}
-    & .calib-btn {border-color:var(--console-line);background:var(--plate)}
+    & .calib-btn {border-color:var(--key-line);background:var(--plate)}
     & :is(.axis-letter,.drag-hint,.trigger-caption) {fill:var(--text-dim)}
   }
   & .app-content :is(.fan-card .stats,.controller-channel-list,.session,.recent-sleep header,.boot-current) {
@@ -808,9 +811,9 @@
     & .channel-name {white-space:normal;text-wrap:balance;line-height:1.12}
   }
   & .quick-app-page {
-    & .launch-card {border-color:var(--console-line);background-color:transparent;color:var(--text)}
+    & .launch-card {border-color:var(--key-line);background:var(--plate);color:var(--text)}
     & .launch-icon {background-color:var(--bg-input)}
-    & .display-block .sub-head button {border-color:var(--console-line);background:var(--plate);color:var(--text)}
+    & .display-block .sub-head button {border-color:var(--key-line);background:var(--plate);color:var(--text)}
     & .music-folder-btn {background:var(--accent-surface);border-color:var(--accent-border)}
   }
 }
@@ -869,7 +872,7 @@
          .radial-editor-properties button,.gyro-simulation-heading button,.mapping-controls button,.sweep-button,
          .baseline-button,.workbench-header button,.machine-picker button,.editor-close-actions button,.creation-controls button,
          .output-choice,.monitor-editor-close):not(.ymcc-switch,.dd-trigger,.danger,.primary,.remove-child,[aria-pressed=true],.active) {
-      background:var(--plate);color:var(--text);border-color:var(--console-line);
+      background:var(--plate);color:var(--text);border-color:var(--key-line);
     }
     & :is(.boot-workbench-columns nav button,.boot-mode-fields button,.layers button,.controller-channel,
         .radial-editor-list button,.output-choice,.rule-item,.binding button,.mapping-controls button)
@@ -892,7 +895,7 @@
     & .mirror-legend .live-dot {background:var(--counter)}
     & .gyro-scene-tabs button.active {color:var(--text-on-accent);background:var(--lit-tab) border-box}
     & .gyro-scene-viewport {border-color:var(--frame)}
-    & .gyro-game-pedal:not(.held) {background:var(--plate);color:var(--text);border-color:var(--console-line)}
+    & .gyro-game-pedal:not(.held) {background:var(--plate);color:var(--text);border-color:var(--key-line)}
     & .gyro-play-button:not(.active) {background:var(--lit-tab) border-box;color:var(--text-on-accent);border-color:transparent}
   }
   & .boot-workbench {

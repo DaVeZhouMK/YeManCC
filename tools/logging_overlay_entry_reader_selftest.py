@@ -30,7 +30,7 @@ class OverlayEntryTests(unittest.TestCase):
   row=self.row();self.value(row)['status']='unsupported-schema';self.assertEqual(a.renderer_overlay_session_entry_evidence(row)['state'],'unsupported-schema')
  def test_archive_integration(self):
   source=(Path(__file__).resolve().parents[1]/'native/main.cpp').read_text('utf-8-sig')
-  with fixture_temporary_directory(Path(__file__).absolute().parents[1],prefix='ymcc-overlay-reader-') as d:
+  with fixture_temporary_directory(Path(__file__).absolute().parents[1],prefix='ymcc-overlay-reader-', single_slot=True) as d:
    p=Path(d)/'evidence.zip'
    with zipfile.ZipFile(p,'w') as z:z.writestr('log-export-availability.json',json.dumps(self.row()))
    r=a.audit_zip(p,a.source_policy(source))
@@ -48,7 +48,7 @@ class OverlayEntryTests(unittest.TestCase):
   self.value(zero)['snapshotAtomicWithNative']=False
   invalid=copy.deepcopy(zero)
   self.value(invalid)['counts']['activePass']=False
-  with fixture_temporary_directory(Path(__file__).absolute().parents[1],prefix='ymcc-overlay-joint-') as d:
+  with fixture_temporary_directory(Path(__file__).absolute().parents[1],prefix='ymcc-overlay-joint-', single_slot=True) as d:
    p=Path(d)/'evidence.zip'
 
    def write(*rows):

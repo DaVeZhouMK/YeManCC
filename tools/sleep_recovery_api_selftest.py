@@ -154,6 +154,9 @@ static FARPROC WINAPI sleepFixtureResolve(HMODULE,LPCSTR name){
 static HANDLE WINAPI sleepFixtureNoSnapshot(DWORD,DWORD){++sleepFixtureDeniedOsCalls;std::fputs("SLEEP_API_REAL_ENUMERATION_REFUSED\n",stderr);ExitProcess(91);}
 static HANDLE WINAPI sleepFixtureNoThread(DWORD,BOOL,DWORD){++sleepFixtureDeniedOsCalls;std::fputs("SLEEP_API_REAL_THREAD_REFUSED\n",stderr);ExitProcess(91);}
 #define GetProcAddress sleepFixtureResolve
+#ifdef CreateToolhelp32Snapshot
+#undef CreateToolhelp32Snapshot
+#endif
 #define CreateToolhelp32Snapshot sleepFixtureNoSnapshot
 #define OpenThread sleepFixtureNoThread
 #endif
@@ -224,10 +227,12 @@ ULONGLONG sgNowFileTime(){return 134362144573220276ULL+GetTickCount64()*10000;}
 #include "sleep_steam_command_attempt.h"
 namespace SleepSteamRecovery {
 bool sameClientEvidence(const json& a,const json& b){return a==b;}
+/* EXACT_SESSION_DECLARATION */
 struct CaptureRequest {ULONGLONG serial=0;};
-struct Captured {ULONGLONG generation=0,configEpoch=0,boundaryGeneration=0,powerBoundaryFileTime=0;struct Game {DWORD pid=0;ULONGLONG created=0;}game;std::shared_ptr<CaptureRequest> request;};
+struct Captured {ULONGLONG generation=0,configEpoch=0,boundaryGeneration=0,powerBoundaryFileTime=0;struct Game {DWORD pid=0;ULONGLONG created=0;}game;Session client;std::shared_ptr<CaptureRequest> request;};
 bool originalTargetCurrent(const Captured&){return false;} // Fixed inactive API port, never action authority.
-Captured capturedFor(ULONGLONG){return {};}
+static Captured fixtureCapture;
+Captured capturedFor(ULONGLONG gen){return gen==fixtureCapture.generation?fixtureCapture:Captured{};}
 Captured wakeBoundaryFor(ULONGLONG){return {};}
 void prepareSuspend(ULONGLONG,ULONGLONG=0,PowerLifecycle=PowerLifecycle::Ready){}
 void cancelPreparedSuspend(){}
@@ -277,6 +282,10 @@ void beginAuto(){SleepRecoveryAuto::set({{"enabled",true}});sleepRecoveryAutoArm
 native=(root/'native/main.cpp').read_text('utf-8-sig')
 worker=extract_native_function(native,'inputHostPerformSleepRepair')
 episode_source=(root/'native/sleep_steam_recovery.h').read_text('utf-8-sig')
+session_defs=re.findall(r'^struct Session \{[^{}]*\};',episode_source,re.M)
+if len(session_defs)!=1 or mocks.count('/* EXACT_SESSION_DECLARATION */')!=1:
+    raise RuntimeError('expected one plain Steam session declaration')
+mocks=mocks.replace('/* EXACT_SESSION_DECLARATION */',session_defs[0],1)
 episode_close=extract_native_function(episode_source,'closeSuspendEpisode')
 assert 'std::lock_guard<std::mutex> lock(captureMx);' in episode_close
 assert 'repeatedSuspendGeneration=0;repeatedSuspendEpoch=0;' in episode_close
@@ -292,7 +301,7 @@ assert '!g_inputHostFaultHoldsStart.load()' in worker and 'sleepRecoveryAutoAllo
     'exactFunctionText':worker,'uniqueCompleteDefinition':True,'allCurrentGuardsRetained':True,
     'unrelatedNeighborCodeIncluded':False,'productSourceChanged':False,
     'memoryDependencies':['native/input_host_transaction_mutex.h','native/input_host_lifecycle_claim.h'],
-    'steamEpisodeClose':{'source':'native/sleep_steam_recovery.h','sourceSha256':hashlib.sha256((root/'native/sleep_steam_recovery.h').read_bytes()).hexdigest(),'exactFunctionText':episode_close,'functionSha256':hashlib.sha256(episode_close.encode('utf-8')).hexdigest(),'memoryContextOnly':True,'realSteamExecuted':False}
+    'steamEpisodeClose':{'source':'native/sleep_steam_recovery.h','sourceSha256':hashlib.sha256((root/'native/sleep_steam_recovery.h').read_bytes()).hexdigest(),'sessionDeclarationSha256':hashlib.sha256(session_defs[0].encode('utf-8')).hexdigest(),'exactFunctionText':episode_close,'functionSha256':hashlib.sha256(episode_close.encode('utf-8')).hexdigest(),'memoryContextOnly':True,'realSteamExecuted':False}
 },indent=2)+'\n',encoding='utf-8')
 assert 'static auto fixtureSleepRepairAdmission()' in cpp, 'wake CPP reference predates public admission'
 cpp=cpp.replace('int passed=0;','void reset();\n'+mocks+'\n'+worker+r'''
@@ -463,6 +472,27 @@ tests=r'''
  resetApi();marker(100);report=sleepRecoveryInspect({});assert(!report["games"][0]["threadsKnown"]&&!report["games"][0]["allRunning"]&&!report["healthVerified"]);
  assert(procs[100].calls==0&&queuedInput.empty());
  pass("actual diagnostic query returns unknown at its unavailable OS port without fabricating running or input success");
+ {
+  auto& capture=SleepSteamRecovery::fixtureCapture;
+  capture.generation=7;capture.configEpoch=9;capture.game={100,101};
+  capture.request=std::make_shared<SleepSteamRecovery::CaptureRequest>();
+  auto& client=capture.client;client.account=19;client.pid=23;client.created=42;client.root=L"fixture";
+  auto& peer=SleepRecoveryAuto::state;peer.generation=7;peer.configEpoch=9;
+  const bool pending=g_sleepRecoveryAutoPending.exchange(true);
+  auto offer=[&](auto session){SleepRecoveryAuto::noteContactPeer(7,9,33,100,101,session,true);};
+  auto other=client;other.created++;offer(other);
+  other=client;other.account++;offer(other);
+  other=client;other.root=L"other";offer(other);
+  SleepRecoveryAuto::noteContactPeer(7,9,33,100,102,client,true);
+  assert(!peer.contactPeerApp&&!peer.contactPeerComplete);
+  SleepRecoveryAuto::noteContactPeer(7,9,33,100,101,client,false);
+  assert(peer.contactPeerApp==33&&!peer.contactPeerComplete);
+  SleepRecoveryAuto::noteContactPeer(7,9,34,100,101,client,true);
+  assert(!peer.contactPeerComplete);
+  offer(client);assert(peer.contactPeerComplete.has_value()&&!peer.listAttempted&&!peer.inputAttempted);
+  capture={};peer={};g_sleepRecoveryAutoPending=pending;
+  pass("Steam peer pacing rejects reused PID, wrong account, root, game birth and app; matching receipt is not an action");
+ }
  SleepSteamRecovery::repeatedSuspendGeneration=7;SleepSteamRecovery::repeatedSuspendEpoch=9;
  sleepRecoveryAutoCloseSuspendEpisode();assert(SleepSteamRecovery::repeatedSuspendGeneration==0&&SleepSteamRecovery::repeatedSuspendEpoch==0);
  SleepSteamRecovery::repeatedSuspendGeneration=8;SleepSteamRecovery::repeatedSuspendEpoch=10;

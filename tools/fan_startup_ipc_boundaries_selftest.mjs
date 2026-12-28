@@ -32,6 +32,9 @@ function fixture(options={}){
  const deliver=(message,result,error)=>listener?.({data:error?{id:message.id,error}:{id:message.id,result}});
  const invoke=message=>{
   const {cmd,args={}}=message;calls.push({cmd,args});if(cmd==='shell.hidden'&&options.launchBeforeDrop)resident=true;if(cmd===drop&&(!options.dropPathSuffix||String(args.path).endsWith(options.dropPathSuffix))&&dropSeen++>=(options.dropAfter??0)&&dropsRemaining>0){dropsRemaining--;lateDroppedMessage=message;if(options.authStatusAfterDrop!==undefined)authStatus=options.authStatusAfterDrop;return;}
+  if(cmd==='proc.findExact'&&options.inventoryMisses>0){--options.inventoryMisses;
+   const miss=()=>deliver(message,null,'PROCESS_INVENTORY_UNAVAILABLE');
+   if(options.inventoryDelay)timer(miss,options.inventoryDelay);else miss();return;}
   if(cmd===options.rejectCommand){deliver(message,null,options.nativeError??'inert native permission failure');return;}
   if(cmd==='app.prepareFormalFanSession'&&args.token!==undefined&&options.rejectPublication){deliver(message,null,'inert-session-publication-denied');return;}
   let result;
@@ -244,6 +247,53 @@ await check('unknown AI-mode capability cannot use the real Fan directory timeou
 });
 // FAN1286: no-reply process discovery cannot authorize payload mutation or token rotation.
 async function reachProcessLookup(f,count=1){for(let n=0;n<200&&f.calls.filter(c=>c.cmd==='proc.findExact').length<count;n++)await f.flush();assert(f.calls.filter(c=>c.cmd==='proc.findExact').length>=count,'fixture did not reach its process-query fault before advancing time');}
+for(const scenario of ['temporary','persistent','canceled','resident'])await check('inventory startup bounded observation: '+scenario,async()=>{
+ const f=fixture({inventoryMisses:scenario==='persistent'?9:1,authStatus:503,resident:true});
+ const launcher=new f.api.NativeFanHostLauncher(),config=f.api.resolveFanHostConfig('C:\\fixture');
+ config.hostExecutable=EXE;config.hostDirectory='C:\\fixture\\fan-host';config.sessionToken=TOKEN;
+ let retired=false,deploy=0,recovered=0;
+ launcher.ensureFanHostDeployment=async()=>{deploy++;throw Error('fixture-deployment-boundary')};
+ launcher.recoverPreviousHost=async()=>{recovered++;throw Error('fixture-resident-boundary')};
+ const p=f.observe(launcher.start(config,()=>{if(retired)throw Error('fixture-retired')}));
+ await reachProcessLookup(f);await f.flush();assert.equal(deploy,0);assert.equal(recovered,0);
+ if(scenario==='canceled')retired=true;
+ f.setResident(scenario==='resident');
+ await f.advance(500);await f.flush();
+ const reads=f.calls.filter(c=>c.cmd==='proc.findExact');
+ // After an explicit absence the pre-existing second adoption check
+ // sees connection refusal and performs its own independent lookup.
+ assert.equal(reads.length,scenario==='canceled'?1:scenario==='resident'?2:3);
+ if(scenario==='temporary'){
+  const order=f.calls.filter(c=>c.cmd==='proc.findExact'||c.cmd==='http.request').map(c=>c.cmd);
+  assert.deepEqual(order.slice(-4),['proc.findExact','proc.findExact','http.request','proc.findExact']);
+ }
+ assert(reads.every(c=>c.args.path===EXE));assert.equal(deploy,Number(scenario==='temporary'));
+ assert.equal(recovered,Number(scenario==='resident'));assert.equal(p.status,'rejected');
+ if(scenario==='persistent')assert.match(p.error,/PROCESS_INVENTORY_UNAVAILABLE/);
+ if(scenario==='canceled')assert.match(p.error,/fixture-retired/);
+ assert(!f.calls.some(c=>c.cmd==='shell.hidden'||c.cmd==='fs.writeTextFileAtomic'||(c.cmd==='app.prepareFormalFanSession'&&c.args.token!==undefined)||c.cmd.startsWith('process.terminate')));
+ assert.equal(f.timers.size,0);
+});
+for(const [scenario,delay,expectedReads] of [['late',2952,2],['late-retired',2952,1],['late-persistent',900,2],['limit',4000,1],['near-limit',3970,1]]){
+ await check('inventory late reply: '+scenario,async()=>{
+  const f=fixture({inventoryMisses:scenario==='late-persistent'?3:1,inventoryDelay:delay,authStatus:503,resident:true});
+  const launcher=new f.api.NativeFanHostLauncher(),config=f.api.resolveFanHostConfig('C:\\fixture');
+  config.hostExecutable=EXE;config.hostDirectory='C:\\fixture\\fan-host';config.sessionToken=TOKEN;
+  let retired=false,recovered=0,deploy=0;
+  launcher.ensureFanHostDeployment=async()=>{deploy++;throw Error('unexpected deployment')};
+  launcher.recoverPreviousHost=async()=>{recovered++;throw Error('resident boundary')};
+  const p=f.observe(launcher.start(config,()=>{if(retired)throw Error('fixture-retired')}));
+  await reachProcessLookup(f);await f.advance(delay);
+  if(scenario==='late-retired')retired=true;
+  await f.advance(1200);await f.flush();
+  const reads=f.calls.filter(c=>c.cmd==='proc.findExact');
+  assert.equal(reads.length,expectedReads);assert(reads.every(c=>c.args.path===EXE));
+  assert.equal(recovered,Number(scenario==='late'));assert.equal(deploy,0);assert.equal(p.status,'rejected');
+  assert.match(p.error,scenario==='late'?/resident boundary/:scenario==='late-retired'?/fixture-retired/:/PROCESS_INVENTORY_UNAVAILABLE/);
+  assert(!f.calls.some(c=>c.cmd==='shell.hidden'||c.cmd==='fs.writeTextFileAtomic'||(c.cmd==='app.prepareFormalFanSession'&&c.args.token!==undefined)||c.cmd.startsWith('process.terminate')));
+  assert.equal(f.timers.size,0);
+ });
+}
 await check('unknown exact-process query blocks deployment before any absent-owner inference',async()=>{
  const f=fixture({drop:'proc.findExact',authStatus:503}),launcher=new f.api.NativeFanHostLauncher(),config=f.api.resolveFanHostConfig('C:\\fixture');config.hostExecutable=EXE;config.hostDirectory='C:\\fixture\\fan-host';config.sessionToken=TOKEN;
  let deployment=0;launcher.ensureFanHostDeployment=async()=>{deployment++}; // Only observe entry to deployment; never execute installer I/O.
@@ -259,6 +309,38 @@ for(const options of [{authStatus:401},{authStatus:503,authStatusAfterDrop:403},
  const f=fixture({drop:'proc.findExact',...options}),launcher=new f.api.NativeFanHostLauncher(),config=f.api.resolveFanHostConfig('C:\\fixture');config.hostExecutable=EXE;config.hostDirectory='C:\\fixture\\fan-host';config.sessionToken=TOKEN;
  let deployment=0;launcher.ensureFanHostDeployment=async()=>{deployment++};const p=f.observe(launcher.start(config));await reachProcessLookup(f);await f.advance(16001);for(let n=0;n<200&&p.status==='pending';n++)await f.flush();
  assert.equal(deployment,0,'unresolved query reached deployment');assert.equal(p.status,'rejected');assert(!f.calls.some(c=>c.cmd==='shell.hidden'||c.cmd==='fs.writeTextFileAtomic'||(c.cmd==='app.prepareFormalFanSession'&&c.args.token!==undefined)||c.cmd.startsWith('process.terminate')));if(options.foreign)assert.equal(f.calls.filter(c=>c.cmd==='proc.findExact').length,1,'definite foreign identity must not request another process lookup');assert.equal(f.timers.size,0);
+});
+for(const scenario of ['persistent','resident','retired','path-changed','late-path','absent'])await check('inventory before credential rotation: '+scenario,async()=>{
+ const options={resident:false,content:'',rejectPublication:true};
+ const f=fixture(options),launcher=new f.api.NativeFanHostLauncher(),config=f.api.resolveFanHostConfig('C:\\fixture');
+ config.hostExecutable=EXE;config.hostDirectory='C:\\fixture\\fan-host';config.sessionToken=undefined;
+ let deployments=0;
+ const reads=()=>f.calls.filter(c=>c.cmd==='proc.findExact');
+ const publications=()=>f.calls.filter(c=>c.cmd==='app.prepareFormalFanSession'&&c.args.token!==undefined);
+ launcher.ensureFanHostDeployment=async()=>{deployments++;options.inventoryMisses=scenario==='persistent'?9:1;};
+ const p=f.observe(launcher.start(config,()=>{
+  if(scenario==='retired'&&reads().length===2)throw Error('rotation-retired');
+  if(scenario==='late-path'&&reads().length===3)config.hostExecutable+='-changed';
+ }));
+ await reachProcessLookup(f,2);await f.advance(59);
+ assert.equal(deployments,1);assert.equal(reads().length,2);assert.equal(publications().length,0);
+ if(scenario==='resident')f.setResident(true);
+ if(scenario==='path-changed')config.hostExecutable+='-changed';
+ await f.advance(180);
+ const early=['retired','path-changed'].includes(scenario);
+ assert.equal(reads().length,early?2:3);
+ if(scenario==='persistent')assert.equal(publications().length,0);
+ await f.advance(1);await f.flush();
+ assert.equal(reads().length,early?2:scenario==='persistent'?4:3);
+ assert(reads().every(c=>c.args.path===EXE));assert.equal(deployments,1);
+ assert.equal(p.status,'rejected');assert.equal(publications().length,Number(scenario==='absent'));
+ if(scenario==='retired')assert.match(p.error,/rotation-retired/);
+ if(scenario==='late-path')assert.match(p.error,/FAN_STARTUP_TARGET_CHANGED/);
+ if(scenario==='persistent'||scenario==='path-changed')assert.match(p.error,/PROCESS_INVENTORY_UNAVAILABLE/);
+ if(scenario==='resident')assert.match(p.error,/pid=10571/);
+ assert.equal(config.sessionToken??'','');
+ assert(!f.calls.some(c=>c.cmd==='shell.hidden'||c.cmd==='fs.writeTextFileAtomic'||c.cmd.startsWith('process.terminate')));
+ assert.equal(f.timers.size,0);
 });
 await check('unknown second resident query cannot rotate a previously missing credential',async()=>{
  const f=fixture({drop:'proc.findExact',dropAfter:1,resident:false,content:''}),launcher=new f.api.NativeFanHostLauncher(),config=f.api.resolveFanHostConfig('C:\\fixture');config.hostExecutable=EXE;config.hostDirectory='C:\\fixture\\fan-host';config.sessionToken=undefined;

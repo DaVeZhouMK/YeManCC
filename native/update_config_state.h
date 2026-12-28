@@ -202,10 +202,19 @@ inline Json exportEvidence(const Json& progress,const Json& state,const Json& jo
         }
         return out;
     };
+    // Only the install-bound effective journal supplies this diagnostic.
+    // FinalizeCleanup removes the bit. Never infer a clean commit from
+    // writable progress, helper state, or absence of a usable journal.
+    auto protectedState=row(journal,!journal.empty()&&journal.is_object());
+    if(protectedState.contains("version") && protectedState.value("phase","")=="committed"){
+        const auto pending=journal.find("repairPending");
+        if(pending==journal.end() || pending->is_boolean())
+            protectedState["repairPendingV1"]=pending!=journal.end() && pending->get<bool>();
+    }
     return {{"schemaVersion",1},{"scope","retained-ymcc-update-snapshots-not-atomic"},
         {"progress",row(progress,!progress.empty()&&diagnosticsValid(progress))},
         {"helperState",row(state,!state.empty()&&diagnosticsValid(state,true))},
-        {"protectedJournal",row(journal,!journal.empty()&&journal.is_object())}};
+        {"protectedJournal",std::move(protectedState)}};
 }
 // Correlate with the authorization epoch too: a retry can reuse its operation ID.
 // This projection is informational; none of these fields can authorize repair.
@@ -248,7 +257,9 @@ inline Json exportInstallTrace(const Image& image,const Json& journal) {
              "plan-decky","apply-decky","decky-lease","apply-input","apply-fan-hc","cleanup-old-hc",
              "apply-tdp","rollback-tdp","rollback-file","child-health","restore-file-attributes",
              "recover-ordinary-files","recover-ordinary-conflict","invalid-ordinary-undo","cleanup-ordinary-undo",
-             "cleanup-old-input-archive","verify-core-after-start"}) {
+             "cleanup-old-input-archive","verify-core","verify-core-after-start","maintenance-refresh",
+             "clear-directory-intent","restore-retired-directory","invalid-rename-intent","recover-forward-directory",
+             "recover-reverse-file","recover-tdp-intent","tdp-cleanup-backup"}) {
             const auto& issues=row["issues"];
             if (issues.contains(key)&&integer(issues[key],1000000)) counts[key]=issues[key];
         }

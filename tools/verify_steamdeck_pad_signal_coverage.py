@@ -132,7 +132,64 @@ def run_probe(out, name, kind, frozen, mutation=None, observer=None, *, retain=T
     return receipt
 
 
+def gate_paths(frozen):
+    """Check ordered statements in their own methods, not coincidental file-wide matches."""
+    def ordered(file, signature, *statements):
+        text = frozen[file].decode('utf-8-sig')
+        match = list(re.finditer(r'^([ \t]*)' + re.escape(signature) + r'[^\n]*$', text, re.M))
+        if len(match) != 1:
+            raise RuntimeError(f'Gate definition changed: {signature}')
+        start = match[0].end()
+        end = re.search(r'^' + match[0][1] + r'\}[ \t\r]*$', text[start:], re.M)
+        if not end:
+            raise RuntimeError(f'Gate boundary changed: {signature}')
+        body = re.sub(r'//[^\n]*|/\*.*?\*/', '', text[start:start+end.start()], flags=re.S)
+        offset = 0
+        for statement in statements:
+            pos = body.find(statement, offset)
+            if pos < 0:
+                raise RuntimeError(f'Gate order changed in {signature}: {statement}')
+            offset = pos + len(statement)
+    ordered('native/main.cpp', 'static void domainLogsLoadConfig() {',
+            'bool primaryRead = false;',
+            'ymSettingsFields("domainLogs", {"virtual"}, &primaryRead);',
+            'const bool selectedOn = logSettingExplicitlyEnabled(section, "virtual");',
+            'const bool unifiedEnabled = primaryRead && selectedOn;',
+            'g_oemShortcutTrace.setGate(g_domainLogEnabled[1], unifiedEnabled);',
+            'inputHostCostFlagSync();')
+    ordered('native/main.cpp', 'static void inputHostCostFlagSync() {',
+            'const bool enabled = g_domainLogEnabled[1].load(std::memory_order_acquire);',
+            'input-host-cost-enabled.flag', 'outcome.store(syncDiagnosticHostFlag(flag, enabled),')
+    ordered('native/main.cpp', 'static const char* syncDiagnosticHostFlag(',
+            'if (!enabled) {', 'if (DeleteFileW(flag.c_str())) return "delete-returned";',
+            'CreateFileW(flag.c_str()', 'FILE_FLAG_OPEN_REPARSE_POINT', 'info.nNumberOfLinks != 1',
+            'SetEndOfFile(file)', 'WriteFile(file, "enabled", 7, &written, nullptr)', 'CloseHandle(file)')
+    program = 'InputHost/Program.cs'
+    ordered(program, 'public HostSession(', '_msiCostDeferredRequested = true;',
+            'if (_msiCostDeferredRequested)', '_msiCostDiagnostics = new(_costFlagEnabled, CostStateDir,')
+    ordered(program, 'private void MaybeEmitCostWindow()', 'if (windowMs < 1000) return;',
+            'if (_msiCostDeferredRequested)', 'QueueMsiCostWindow(now, windowMs);', 'return;',
+            '_costFlagEnabled = CostLoggingRequestedByFlag();')
+    ordered(program, 'private void QueueMsiCostWindow(',
+            '_costFlagEnabled = diagnostic?.LoggingEnabled ?? false;', 'if (diagnostic is null) return;',
+            'if (diagnostic.TryRejectBeforeSnapshot()) return;', 'diagnostic.TryRecord(new(',
+            'PadCaptureGate = _costFlagEnabled,',
+            'SteamDeckPadSubmissions = _costFlagEnabled && _tuple?.Persona == "steamdeck"',
+            '? ScreenPadSubmissionEvidence.Capture() : null,')
+    worker = 'InputHost/MsiCostWindowDiagnostics.cs'
+    ordered(worker, 'internal static bool ReadFlag(string stateDir)',
+            'if (!File.Exists(flag)) return false;', 'const int limit = 4096;',
+            'FileShare.ReadWrite | FileShare.Delete', 'input.ReadAtLeast(bytes, bytes.Length,',
+            'if (count > limit) return false;', 'encoding.GetString(raw[skip..]).Trim()')
+    for method, sink in [('private void ConsumeWindow(', 'var runtime = _readRuntime();'),
+                         ('private void ConsumeWorkItem(', '_writeSignalLog!(')]:
+        ordered(worker, method, 'var enabled = _readFlag();',
+                'Volatile.Write(ref _loggingEnabled, enabled ? 1 : 0);',
+                'if (!enabled)', 'ResetRuntimeBaseline();', 'return;', sink)
+
+
 def gate_audit(out, frozen, *, retain=True):
+    gate_paths(frozen)
     patterns = {
         'InputHost/ScreenTouchpadReport.cs': [
             'bool observePadData = false', 'controller.SubmitRawReport(report);',
@@ -142,7 +199,7 @@ def gate_audit(out, frozen, *, retain=True):
             'SubmitSteamDeckWithScreenPads(_controller, profile, envelope, _costFlagEnabled, signalSession: this, signalCause: envelope)',
             'SubmitSteamDeckWithScreenPads(_controller, profile, neutral, _costFlagEnabled, isNeutralCommand: true,',
             'signalSession: this, signalCause: diagnosticEnvelope, signalReason: diagnosticReason)',
-            'if (!File.Exists(flag)) return false;',
+            'return MsiCostWindowDiagnostics.ReadFlag(CostStateDir);',
             'if (_msiCostDeferredRequested) MaybeEmitCostWindow();',
             'if (windowMs < 1000) return;',
             '_costFlagEnabled = CostLoggingRequestedByFlag();',
@@ -156,8 +213,10 @@ def gate_audit(out, frozen, *, retain=True):
             'steamDeckPadSubmissions = window.SteamDeckPadSubmissions,'],
         'native/main.cpp': [
             'static void inputHostCostFlagSync() {',
-            'if (g_domainLogEnabled[1].load(std::memory_order_acquire)) {',
-            'const bool unifiedEnabled = logSettingExplicitlyEnabled(section, "virtual");',
+            'outcome.store(syncDiagnosticHostFlag(flag, enabled), std::memory_order_relaxed);',
+            'ymSettingsFields("domainLogs", {"virtual"}, &primaryRead);',
+            'const bool selectedOn = logSettingExplicitlyEnabled(section, "virtual");',
+            'const bool unifiedEnabled = primaryRead && selectedOn;',
             'inputHostCostFlagSync();',
             'addFile(dataDir + L"\\\\input-host-cost.log");']}
     evidence = []
@@ -182,12 +241,13 @@ def gate_audit(out, frozen, *, retain=True):
         raise RuntimeError('Submission observer moved before successful API return')
     audit = {'kind': 'static-production-source-audit; no Host/SDK or flag I/O executed', 'sources': evidence,
         'successfulApiReturnPrecedesRecord': True, 'frameAndNeutralPassCostFlag': True,
-        'flagAuthority': 'domainLogs.virtual; explicit opt-in; missing/false => derived flag removed',
+        'flagAuthority': 'Startup requires primary domainLogs.virtual=true; off requests flag removal, not proof of removal or Host observation.',
+        'hostSessionPath': 'Deferred requested for all personas including Steam Deck. Worker construction may fail; a missing worker clears the producer gate at the next due window.',
         'defaultNormalUseCollectsHostSignalHistory': False,
         'offRecordBehavior': 'No decode/count/edge; clears latest/continuity; retains historical ring until Reset.',
         'enabledBehavior': 'Every successful Host API return decoded; ring holds finite edges; export on existing ~1Hz cost window.',
-        'offToOnSynchronous': 'RecordCostFrame returns when cached flag is false; no further flag refresh through this branch. New HostSession or other external refresh is needed.',
-        'offToOnDeferredMsi': 'Off frames still reach MaybeEmitCostWindow; worker reads flag on admitted queued windows, later producer windows copy LoggingEnabled. Requires frames and worker progress; no strict latency bound.',
+        'offToOnSynchronous': 'Inactive branch under current HostSession constructor; not evidence that a Steam Deck session must restart.',
+        'offToOnDeferredMsi': 'Off frames reach MaybeEmitCostWindow. Worker publishes flag reads from consumed cost windows or signal work. A later due producer window copies LoggingEnabled before snapshot admission. No strict latency bound.',
         'onToOff': 'Sampling follows cached gate until flag refresh; after next disabled Record latest/continuity clear. No historical backfill.',
         'cachedObservation': 'Cost window/lifecycle only; also gated; not per-report history or Steam receipt.',
         'exportGap': 'Ordinary export copies existing input-host-cost.log; it does not enable Host recording or recover off-gate history.',

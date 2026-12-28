@@ -205,6 +205,9 @@ let pendingNativePadPresence: NativePadPresence | null = null;
 // renderer only advances its browser snapshot and never dispatches actions;
 // YeManCC native has already forwarded the semantic action to the child.
 let nativeChildInputOwned = false;
+// A queued action belongs to one uninterrupted ownership interval. Comparing
+// only the final owner misses a handoff and return while the serial lane waits.
+let nativeUiOwnerInterval = {};
 // A physical-only summon must tolerate the transient WM_KILLFOCUS generated
 // while WebView2/ROG compositor focus is settling. Treat blur as a terminal
 // owner boundary only after the canonical InputHost has actually admitted a
@@ -256,9 +259,12 @@ function traceGamepadAdmission(stage: string, action: string, detail: Record<str
   }
 }
 type NativeUiActionLink = Readonly<{ schema: 1; session: string; sequence: number }>;
+function hasNativeUiActionIdentity(uiSeq: number, session: unknown): session is string {
+  return typeof session === 'string' && session.length <= 31 && /^[1-9][0-9]{0,9}:[1-9][0-9]{0,19}$/.test(session) && Number.isSafeInteger(uiSeq) && uiSeq > 0;
+}
 function nativeUiActionLink(uiSeq: number, prov: Record<string, unknown>): NativeUiActionLink | undefined {
   const session = prov.session;
-  if (typeof session === 'string' && session.length <= 31 && /^[1-9][0-9]{0,9}:[1-9][0-9]{0,19}$/.test(session) && Number.isSafeInteger(uiSeq) && uiSeq > 0) {
+  if (hasNativeUiActionIdentity(uiSeq, session)) {
     return { schema: 1, session, sequence: uiSeq };
   }
 }
@@ -276,10 +282,20 @@ function traceGamepadOwnerResult(transition: 'start' | 'stop' | 'summon' | 'sour
 }
 // GP-UIINPUT-2: preserve the operator-confirmed GP-UIINPUT-1 duplicate-event guard.
 let lastUiActionKey = '';
+// Native assigns a process-session sequence once per action, including repeats.
+// Keep a fixed recent window: an intervening move must not make a replayed
+// confirm actionable. Do not reject previously unseen out-of-order events.
+const recentUiActionKeys = new Array<string>(32);
+let recentUiActionCursor = 0;
 function isDuplicateUiAction(prov: Record<string, unknown>, uiSeq: number): boolean {
   if (!uiSeq) return false;
   const key = `${String(prov.session ?? '')}:${uiSeq}`;
   if (key === lastUiActionKey) return true;
+  if (hasNativeUiActionIdentity(uiSeq, prov.session)) {
+    if (recentUiActionKeys.includes(key)) return true;
+    recentUiActionKeys[recentUiActionCursor] = key;
+    recentUiActionCursor = (recentUiActionCursor + 1) % recentUiActionKeys.length;
+  }
   lastUiActionKey = key;
   return false;
 }
@@ -412,6 +428,7 @@ if (typeof window !== 'undefined') {
     const action = e.detail?.action as NativeUiAction | undefined;
     const uiSeq = typeof e.detail?.uiSeq === 'number' ? e.detail.uiSeq : 0;
     const prov = e.detail?.provenance ?? {};
+    const ownerAtEntry = nativeUiOwnerInterval;
     const overlayAtEntry=overlayPresentationSession;
     const overlayActiveAtEntry=overlayPresentationActive;
     const overlayEntryRejected=overlayActiveAtEntry ? prov.overlaySession!==overlayAtEntry : typeof prov.overlaySession==='string';
@@ -434,6 +451,9 @@ if (typeof window !== 'undefined') {
       traceNativeGamepadAction('entry-drop', action, uiSeq, prov, { entryGate: 'power-scope-changed' });
       return;
     }
+    // Native A/B are press edges. A held replay must not reach a newly
+    // exposed layer, even if it carries a fresh sequence number.
+    if (e.detail.repeat === true && (action === 'back' || action === 'confirm')) return;
     nativeUiInputActive = true;
     const admission = inputOwnerRuntime.semanticAction();
     const feedbackPresentation = captureKeyFeedbackInputPresentation();
@@ -469,6 +489,10 @@ if (typeof window !== 'undefined') {
         traceNativeGamepadAction('exec-drop', action, uiSeq, prov, { entryGate: 'engine-gone-at-exec' });
         return;
       }
+      if (ownerAtEntry !== nativeUiOwnerInterval) {
+        traceNativeGamepadAction('exec-drop', action, uiSeq, prov, { entryGate: 'input-owner-changed' });
+        return;
+      }
       const livePower = getSharedPowerLifecycle();
       if (isNativeRuntime === true && (!gamepadUiActionPowerCurrent(prov, livePower) ||
           (entryPower?.admissionRevision ?? 0) !== (livePower?.admissionRevision ?? 0))) {
@@ -489,7 +513,9 @@ if (typeof window !== 'undefined') {
     });
   }) as EventListener);
   window.addEventListener('ipc:gamepad.input-owner', ((e: CustomEvent<{ owner?: string }>) => {
-    nativeChildInputOwned = e.detail?.owner === 'custom-steam-library';
+    const childOwned = e.detail?.owner === 'custom-steam-library';
+    if (nativeChildInputOwned !== childOwned) nativeUiOwnerInterval = {};
+    nativeChildInputOwned = childOwned;
     traceGamepadAdmission('child-owner-change', '', { owner: e.detail?.owner ?? '' });
     if (nativeChildInputOwned) {
       prevButtons = [];
@@ -542,7 +568,9 @@ if (typeof window !== 'undefined') {
   window.addEventListener('ipc:window.overlayPresentation', ((e: CustomEvent<{active?: boolean;session?: string}>) => {
     const session=e.detail?.session;
     overlayPresentationActive=e.detail?.active===true&&typeof session==='string'&&/^[1-9]\d{0,19}$/.test(session);
-    overlayPresentationSession=overlayPresentationActive?session!:'';
+    const nextSession = overlayPresentationActive ? session! : '';
+    if (overlayPresentationSession !== nextSession) nativeUiOwnerInterval = {};
+    overlayPresentationSession = nextSession;
   }) as EventListener);
   window.addEventListener('ipc:gamepad.summon', () => {
     inputOwnerRuntime.summon();
@@ -754,11 +782,16 @@ async function navigateNow(opts: GamepadEngineOptions, dir: -1 | 1, link: Native
     if (ownsArrival()) sendKeyFeedback('ChangeTabs', null, power);
     failureAt = 'after-push';
     await new Promise<void>((resolve) => window.setTimeout(resolve, 80));
-    const initialFocusApplied = ownsArrival() && document.activeElement === focusAtArrival && focusFirst();
+    // Preserve short-circuit order; report only a bounded reason, never DOM data.
+    const initialFocusReason = !ownsArrival() ? 'arrival-invalid'
+      : document.activeElement !== focusAtArrival ? 'focus-changed'
+      : !focusFirst() ? 'focus-not-established' : undefined;
+    const initialFocusApplied = initialFocusReason === undefined;
     tracePageNavigation(routerFailure === null ? 'nav-done' : 'nav-rejected', dir, link, {
       from: cur, to: String(target), route: opts.router.currentRoute.value.path,
       ms: Math.round(performance.now() - startedAt),
       initialFocusApplied,
+      ...(initialFocusReason ? { initialFocusReason } : {}),
       ...(routerFailure === null ? {} : { routerFailure }),
     });
   } catch (error) {
@@ -2192,6 +2225,7 @@ export function stopGamepad() {
   overlayPresentationActive = false;
   overlayPresentationSession = '';
   nativeUiInputActive = false;
+  nativeUiOwnerInterval = {};
   nativeChildInputOwned = false;
   inputHostTargetActiveScope = undefined;
   engineOpts = null;

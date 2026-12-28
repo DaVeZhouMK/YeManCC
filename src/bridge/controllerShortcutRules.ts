@@ -590,6 +590,16 @@ export function defaultParameters(actionId: string): Record<string, string | num
   const action = actionById(actionId);
   return Object.fromEntries((action?.parameters || []).map((parameter) => [parameter.id, parameter.default]));
 }
+export const standaloneLeftHint = '鼠标左键不能单独用作全局快捷键，请搭配其他按键。';
+export function isStandaloneLeft(inputs: readonly ControllerShortcutInput[]): boolean {
+  return inputs.length === 1 && inputs[0].source === 'mouse' && inputs[0].code === 'MouseLeft';
+}
+// Project the native safety gate into editable drafts, not the raw storage/CAS baseline.
+// Keep the action and inputs for repair; opening a page must never save a migration.
+export function protectMouseShortcuts(rules: readonly ControllerShortcutRule[]): ControllerShortcutRule[] {
+  return rules.map(rule => rule.enabled && isControllerShortcutActionVisible(rule.actionId) && isStandaloneLeft(rule.inputs)
+    ? { ...rule, enabled: false } : rule);
+}
 export function validateControllerShortcutRules(rules: ControllerShortcutRule[], oemKeys?: OemKeysSnapshot): string[] {
   const problems: string[] = [];
   const seenIds = new Set<string>();
@@ -609,6 +619,7 @@ export function validateControllerShortcutRules(rules: ControllerShortcutRule[],
     // Disabled records can be retained for another device or repaired later.
     // They must not prevent disabling/removing an unavailable input.
     if (!rule.enabled) continue;
+    if (isStandaloneLeft(rule.inputs)) problems.push(standaloneLeftHint);
     if (!triggerSet.has(rule.trigger)) problems.push('请选择有效的触发方式。');
     if (rogBoard) {
       for (const input of rule.inputs) {

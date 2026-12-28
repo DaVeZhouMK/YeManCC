@@ -24,7 +24,7 @@ ROW = dict(event='input-edge-window', schemaVersion=1, writerEnvelopeSchema=1,
 
 class FocusDrainTests(unittest.TestCase):
     def setUp(self):
-        folder = self.enterContext(fixture_temporary_directory(PROJECT, prefix='ymcc-focus-drain-'))
+        folder = self.enterContext(fixture_temporary_directory(PROJECT, prefix='ymcc-focus-drain-', single_slot=True))
         self.path = Path(folder) / 'export.zip'
 
     def read(self, *, members=None, legacy=False, op=OP, receipt=RECEIPT, include_activity_lanes=False):

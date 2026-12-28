@@ -247,6 +247,98 @@ static void shortcutSummonFrontendCases() {
     fixtureLegacyEval(XINPUT_GAMEPAD_LEFT_SHOULDER|XINPUT_GAMEPAD_RIGHT_SHOULDER,11400);
     fixtureLegacyEval(XINPUT_GAMEPAD_LEFT_SHOULDER|XINPUT_GAMEPAD_RIGHT_SHOULDER,11901);
     check(fixtureOwnActions.size()==2 && fixtureOwnActions.back()=="window.summon","release/repress LB+RB restores hidden maximized window");
+#if defined(YMCC_SHORTCUT_SONY_CONTINUITY_SOURCE)
+    {
+        constexpr WORD pair=XINPUT_GAMEPAD_LEFT_SHOULDER|XINPUT_GAMEPAD_RIGHT_SHOULDER;
+        resetRoute(json::array());tick(0,10000);fixtureLegacyReset();fixtureWindowZoomed=true;
+        fixtureLegacyEval(pair,10100,71);
+        ++g_inputCaptureGamepadSnapshot.readContinuityGeneration;
+        fixtureLegacyEval(pair,10601,71);
+        check(fixtureOwnActions==std::vector<std::string>{"window.hideToTray"},
+              "stable Sony hold ignores disconnected XInput counter");
+        resetRoute(json::array());tick(0,10000);fixtureLegacyReset();fixtureWindowZoomed=true;
+        fixtureLegacyEval(pair,10100,71);
+        fixtureLegacyEval(pair,10601,72);
+        fixtureLegacyEval(pair,11200,72);
+        check(fixtureOwnActions.empty(),"Sony revision change cancels hold until release");
+        fixtureLegacyEval(0,11300,72);
+        fixtureLegacyEval(pair,11400,72);
+        fixtureLegacyEval(pair,11901,72);
+        check(fixtureOwnActions==std::vector<std::string>{"window.hideToTray"},
+              "fresh Sony shoulder press admitted after release");
+        resetRoute(json::array());tick(0,10000);fixtureLegacyReset();fixtureWindowZoomed=true;
+        fixtureLegacyEval(pair,10100);
+        ++g_inputCaptureGamepadSnapshot.readContinuityGeneration;
+        fixtureLegacyEval(pair,10601);
+        check(fixtureOwnActions.empty(),"non-Sony hold still respects XInput continuity");
+#if defined(YMCC_SHORTCUT_PHYSICAL_HOLD_SOURCE)
+        check(fixturePhysicalProof(0)==21,"physical proof admits a single stable matched XInput source");
+        constexpr const char* invalidProof[]={"","missing shoulder","offline","unstable context","foreign source",
+            "physical reader","raw substitution","Neptune backend","invalid slot","wrong primary","multiple slots","missing path"};
+        for(unsigned fault=1;fault<12;++fault)
+            check(fixturePhysicalProof(fault)==0,std::string("physical proof rejects ")+invalidProof[fault]);
+        // Keep the chord down while the producer loses and regains proof.
+        // A new token alone cannot rearm a spent press without a release.
+        for(unsigned fault=0;fault<12;++fault){
+            resetRoute(json::array());tick(0,10000);fixtureLegacyReset();fixtureWindowZoomed=true;
+            ymcc::PhysicalSummonPress press;
+            constexpr auto hold=ymcc::kDefaultSummonHoldMs;
+            auto feed=[&](unsigned step,unsigned gate){
+                const auto now=10100+step*hold;
+                auto& snapshot=g_inputCaptureGamepadSnapshot;
+                snapshot.summonPress=fixturePhysicalProof(gate,press,21+step,now);
+                ++snapshot.readContinuityGeneration;
+                fixtureLegacyEval(pair,now,0,true);
+                return snapshot.summonPress;
+            };
+            const auto first=feed(0,0),boundary=feed(1,fault),restored=feed(2,0),later=feed(3,0);
+            if(!fault){
+                check(first==21 && boundary==21 && restored==21 && later==21 &&
+                      fixtureOwnActions==std::vector<std::string>{"window.hideToTray"},
+                      "physical pipeline stable proof dispatches exactly once");
+            }else{
+                check(first==21 && !boundary && restored==23 && later==23 && fixtureOwnActions.empty(),
+                      std::string("physical pipeline no stale dispatch after ")+invalidProof[fault]);
+                const auto released=fixturePhysicalProof(1,press,25,10100+4*hold);
+                g_inputCaptureGamepadSnapshot.summonPress=released;
+                fixtureLegacyEval(XINPUT_GAMEPAD_LEFT_SHOULDER,10100+4*hold,0,true);
+                const auto fresh=feed(5,0),confirmed=feed(6,0);
+                check(!released && fresh==26 && confirmed==26 &&
+                      fixtureOwnActions==std::vector<std::string>{"window.hideToTray"},
+                      std::string("physical pipeline release rearms after ")+invalidProof[fault]);
+            }
+        }
+        // Feed synthetic proof fields through the real press tracker and the
+        // extracted consumer. This is not proof of a physical device path.
+        for(unsigned fault=0;fault<9;++fault){
+            resetRoute(json::array());tick(0,10000);fixtureLegacyReset();fixtureWindowZoomed=true;
+            ymcc::PhysicalSummonPress press;
+            auto sample=[&](unsigned step,ULONGLONG now){
+                const bool change=step!=0;
+                auto& snapshot=g_inputCaptureGamepadSnapshot;
+                snapshot.summonPress=press.observe(20+step+(change&&fault==1),now,
+                    3+(change&&fault==2),4+(change&&fault==3),5+(change&&fault==4),
+                    change&&fault==5?1u:0u,!(change&&fault==6));
+                ++snapshot.readContinuityGeneration;
+                fixtureLegacyEval(pair,now,0,!(change&&fault==7));
+            };
+            sample(0,10100);
+            constexpr auto hold=ymcc::kDefaultSummonHoldMs;
+            sample(1,10100+hold+(fault==8));
+            sample(2,10100+2*hold);
+            sample(3,10100+3*hold);
+            if(!fault)check(fixtureOwnActions==std::vector<std::string>{"window.hideToTray"},
+                "physical hold survives counter changes at exact threshold and fires once");
+            else {
+                constexpr const char* reasons[]={"","sequence gap","generation change","identity change",
+                    "power change","slot change","proof loss","sample loss","threshold overrun"};
+                check(fixtureOwnActions.empty(),std::string("physical hold blocks held retries after ")+reasons[fault]);
+            }
+        }
+#endif
+        fixtureLegacyReset();
+    }
+#endif
     for (const auto& [button,action] : std::array<std::pair<WORD,const char*>,3>{{
         {XINPUT_GAMEPAD_B,"game.killCurrent"},{XINPUT_GAMEPAD_X,"os.openTouchKeyboard"},{XINPUT_GAMEPAD_Y,"mouse.toggle"}}}) {
         resetRoute(json::array());tick(0,10000);fixtureLegacyReset();

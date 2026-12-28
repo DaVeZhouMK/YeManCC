@@ -3825,8 +3825,8 @@ add('ROG stopped game menu shows the hidden browser and releases it on close',as
 },'wake-qam-handoff');
 // ROG 42492973: one host, no Running row, game still foreground. Model
 // Steam's input focus independently of the menu flag and the display request.
-function wakeMenuFixture(menu,app=3648250230,id='15669115425508032512'){
- const f=identityFixture({registration:{logical:app,full:id,app,registered:id}});
+function wakeMenuFixture(menu,app=3648250230,id='15669115425508032512',displayApp=app,displayId=id){
+ const f=identityFixture({registration:{logical:app,full:id,app:displayApp,registered:displayId}});
  const w=f.overlay,m=w.MenuStore,ui=f.window.SteamUIStore,cs=w.CompositionStateStore;
  const doc={visibilityState:'hidden'},observers=new Set(),timers=[],composition=[];
  const card=f.window.appStore.m_mapApps.get(app);
@@ -3838,12 +3838,12 @@ function wakeMenuFixture(menu,app=3648250230,id='15669115425508032512'){
  w.BrowserWindow={browserInfo:w.params.browserInfo,document:doc,closed:false,SteamClient:{Window:{
   SetComposition(mode){composition.push(mode);if(!mode)f.onCompositionClose?.();}
  }}};
- let focus=app,closes=0;
- f.window.FocusedAppWindowStore={GetFocusedAppID:()=>focus,GetFocusedOverlayAppID:()=>app,GetFocusedOverlayPID:()=>0};
+ let focus=displayApp,closes=0;
+ f.window.FocusedAppWindowStore={GetFocusedAppID:()=>focus,GetFocusedOverlayAppID:()=>displayApp,GetFocusedOverlayPID:()=>0};
  f.client.Overlay.SetOverlayState=(game,mode)=>{
-  assert.equal(game,id);f.states.push(mode);
+  assert.equal(game,displayId);f.states.push(mode);
   if(!mode&&++closes<=(f.drop??1))return;
-  doc.visibilityState=mode?'visible':'hidden';focus=mode?769:app;
+  doc.visibilityState=mode?'visible':'hidden';focus=mode?769:displayApp;
  };
  const notify=()=>{for(const observer of [...observers])observer({newValue:f.overlayMenu});};
  const holder={observe_(fn){observers.add(fn);return ()=>observers.delete(fn)}};
@@ -4496,6 +4496,362 @@ add('A confirmed QAM close survives a card and tracker handoff before a fast reo
   }else if(kind==='changed')check(tag+'-cancel',!r.keyDelivered&&!f.droppedKey&&r.menuTarget.buttonDispatch==='not-invoked');
   else check(tag+'-native',!r.runtimeAccepted&&f.droppedKey&&!r.menuTarget.gameKeyDelayMs);
   check(tag+'-done',!f.timers.length&&!f.observers.size&&f.focus()===app&&!f.window.__YMCC_GAME_MENU_CLOSED__);
+ }
+},'wake-qam-handoff');
+// Same Win5 writer: DD2 requests 34-41 were refused before either key;
+// D2R 45-51 had the same status 11 but an exact browser registration.
+function splitWakeMenu(menu){
+ const f=wakeMenuFixture(menu,2552554602,'10963138536877850624',2054970,'2054970'),{ui,w}=f;
+ const host=13928,browser=4718597,app=f.proof.registeredAppid;
+ Object.assign(f.proof,{gamePid:13676,gameCreated:'134428643169931797',hostPid:host,hostCreated:'134428643213051736',
+  steamPid:9504,steamCreated:'134428396895658930',browserId:browser});
+ Object.assign(f.rows[0],{unPID:host,nBrowserID:browser});
+ Object.assign(w.params.browserInfo,{m_unPID:host,m_nBrowserID:browser});
+ ui.WindowStore.GetInstanceForPID=pid=>pid===host?w:null;
+ ui.WindowStore.GetOverlayInstance=(id,pid)=>id===app&&(!pid||pid===host)?w:null;
+ ui.WindowStore.OnOverlayBrowserCreated=()=>assert.fail('lost card must never create a window');
+ const api=w.BrowserWindow.SteamClient.Window,set=api.SetComposition;
+ f.queues=[];api.SetComposition=(mode,queue,focused)=>{f.queues.push([mode,...queue,focused]);set(mode);};
+ f.window.__YMCC_DECKY_MIRROR__={runId:'fixture'};
+ f.window.__YMCC_DECKY_FRONTEND__={active:true,qamCommitSerial:1,qamCommitAfter:n=>n===1&&f.overlayMenu===2?'committed':null};
+ f.m.GetQuickAccessTab=()=>100019;
+ f.drop=0;
+ return f;
+}
+add('Win5 DD2 lost shortcut opens and releases only its held base registration',async()=>{
+ for(const menu of [2,1])for(const kind of ['registered','steam','override','back','dropped-close','refresh','new-game','replaced','old-alias','no-card']){
+  const f=splitWakeMenu(menu),{ui,w,card,app}=f,reg=f.proof.registeredAppid,tag='split-wake-'+menu+'-'+kind;
+  const focus=f.window.FocusedAppWindowStore,apps=f.window.appStore.m_mapApps;
+  if(kind==='steam')focus.GetFocusedAppID=()=>f.states.length?f.focus():769;
+  if(kind==='override')card.shortcut_override_appid=reg;
+  if(kind==='no-card')apps.delete(app);
+  if(kind==='dropped-close')f.drop=1;
+  if(kind==='old-alias'){
+   ui.m_runningAppIDs=[app];card.local_per_client_data.display_status=4;w.MainRunningApp=card;w.MainRunningAppID=app;
+   const prior=await strict(f);
+   check(tag+'-normal',prior.runtimeAccepted&&prior.menuTarget.routing.identity==='native-registration-alias'&&!!f.window.__ymccMenuGameAlias);
+   f.change(0);w.MainRunningApp=w.MainRunningAppID=undefined;ui.m_runningAppIDs=[];card.local_per_client_data.display_status=11;
+   f.states.length=0;f.keyCalls.length=0;f.nativeReads=0;f.doc.visibilityState='hidden';f.advance(5000);
+  }
+  const r=await f.send();
+  check(tag+'-key',r.keyDelivered&&r.runtimeAccepted&&r.menu===menu&&f.keyCalls.length===1&&f.keyCalls[0][0]==='overlay'&&
+    f.nativeReads===1&&f.menu===0&&!r.menuTarget.gameState.stateWritten&&!f.window.__ymccMenuGameAlias);
+  check(tag+'-display',r.menuTarget.routing.overlayFallback?.registration==='base'&&r.menuTarget.stoppedDisplay.documentVisible&&
+    f.queues[0].join()==='2,2054970,769,0'&&f.states.join()==='2'&&f.focus()===769&&f.observers.size===1);
+  check(tag+'-no-card-writes',card.local_per_client_data.display_status===11&&!ui.m_runningAppIDs.length&&
+    apps.size===Number(kind!=='no-card')&&(menu===1||r.menuTarget.panelCommit==='committed'));
+  if(kind==='refresh'){card.local_per_client_data.display_status=4;ui.m_runningAppIDs=[app];}
+  if(kind==='new-game')ui.m_runningAppIDs=[reg];
+  if(kind==='replaced')w.params.browserInfo.m_nBrowserID++;
+  const button=['registered','steam','override'].includes(kind);
+  if(button){
+   f.advance(73);const close=await f.send();
+   check(tag+'-close-key',close.runtimeAccepted&&close.menu===0&&close.menuTarget.gameKeyDelayMs>0&&f.keyCalls.length===2&&!f.droppedKey);
+  }else f.change(0);
+  await Promise.resolve();await f.flush();
+  const revoke=kind==='new-game'||kind==='replaced';
+  check(tag+'-return',!f.observers.size&&!f.timers.length&&!f.menu&&f.keyCalls.length===1+Number(button)&&
+    f.states.join()===(revoke?'2':kind==='dropped-close'?'2,0,0':'2,0')&&f.queues.length===f.states.length&&f.queues.every(row=>row.slice(1).join()==='2054970,769,0')&&
+    (revoke||f.focus()===reg&&f.doc.visibilityState==='hidden'));
+ }
+},'wake-qam-handoff');
+add('Win5 DD2 split wake refuses a foreign or changed owner without dispatch',async()=>{
+ for(const menu of [2,1])for(const kind of ['other-card','registered-running','other-running','two-hosts','other-host','extra-cache','focus','pid','foreign-game',
+    'desktop','main','inactive','wrong-override','bad-app','partial','document','alias','locked','modal','keyboard','account','expired','untracked','no-edge']){
+  const f=splitWakeMenu(menu),{ui,w,card}=f,tag='split-veto-'+menu+'-'+kind,focus=f.window.FocusedAppWindowStore;
+  if(kind==='other-card')card.gameid='730';
+  if(kind==='registered-running')ui.m_runningAppIDs=[2054970];
+  if(kind==='other-running')ui.m_runningAppIDs=[730];
+  if(kind==='two-hosts')f.rows.push({...f.rows[0],unPID:888,nBrowserID:987});
+  if(kind==='other-host')f.rows[0].unPID++;
+  if(kind==='extra-cache')f.window.overlayStore.m_mapBrowserInfo.set('other',{...w.params.browserInfo,m_unPID:888});
+  if(kind==='focus')focus.GetFocusedOverlayAppID=()=>730;
+  if(kind==='pid')focus.GetFocusedOverlayPID=()=>888;
+  if(kind==='foreign-game')focus.GetFocusedAppID=()=>730;
+  if(kind==='desktop')w.IsGamepadUIOverlayWindow=()=>false;
+  if(kind==='main')ui.WindowStore.GamepadUIMainWindowInstance=w;
+  if(kind==='inactive')ui.ActiveWindowInstance=f.main;
+  if(kind==='wrong-override')card.shortcut_override_appid=730;
+  if(kind==='bad-app')card.appid=2054970;
+  if(kind==='partial')w.MainRunningAppID=2054970;
+  if(kind==='document')w.BrowserWindow.closed=true;
+  if(kind==='alias')f.window.__ymccMenuGameAlias={};
+  if(kind==='locked')ui.GetShowingLockScreen=()=>true;
+  if(kind==='modal')w.GetShowingGlobalModal=()=>true;
+  if(kind==='keyboard')w.VirtualKeyboardManager.IsShowingVirtualKeyboard.Value=true;
+  if(kind==='account')f.onRead=()=>f.window.settingsStore.m_CMInterface.steamid={GetAccountID:()=>42};
+  if(kind==='expired')f.onRead=()=>f.advance(3001);
+  const r=kind==='untracked'?await strict(f,undefined,{menuGameExistingReceiverOnly:true}):kind==='no-edge'?
+   await f.fn({operation:'menu.button',menu:menu===1?'main':'quick-access',menuGame:f.proof}):await f.send();
+  check(tag,!r.ok&&!r.keyDelivered&&!f.keyCalls.length&&!f.states.length&&!f.composition.length&&!f.observers.size&&
+   !f.overlayMenu&&!f.menu&&!f.window.__ymccSteamLiveBusy);
+ }
+},'wake-qam-handoff');
+// Win5 075209 #4..6 (base registration), #12..13 (exact shortcut),
+// and 1224-194717 #26..36 (native Isaac). Preserve the successful keys
+// separately from the missed #3. B closes between sequences are modeled.
+add('Win5 075209 retains both lost-card menus and native Steam repeated opens',async()=>{
+ for(const [app,id,reg,actions] of [
+  [2552554602,'10963138536877850624',2054970,[[0,2],[586,2],[1277,2]]],
+  [2149811888,'9233371751545569280',2149811888,[[0,2],[1990,1]]],
+  [250900,'250900',250900,[[0,2],[467,2],[1012,2],[95047,2,true],[566,2],[1538,2],[48187,2,true],[427,2],[884,2],[444,2],[707,2]]]
+ ]){
+  const native=app===250900,f=wakeMenuFixture(2,app,id,reg,reg===app?id:String(reg)),{ui,w,card}=f;
+  f.drop=0;
+  f.window.__YMCC_DECKY_MIRROR__={runId:'fixture'};
+  f.window.__YMCC_DECKY_FRONTEND__={active:true,qamCommitSerial:1,qamCommitAfter:n=>n===1&&f.overlayMenu===2?'committed':null};
+  f.m.GetQuickAccessTab=()=>100019;
+  if(native){
+   card.app_type=1;card.local_per_client_data.display_status=4;
+   w.MainRunningApp=card;w.MainRunningAppID=app;ui.m_runningAppIDs=[app];
+  }
+  Object.freeze(card.local_per_client_data);Object.freeze(ui.m_runningAppIDs);
+  const original=w.BUseSeparateOverlayWindows;
+  for(const [i,[ms,key,closed]] of actions.entries()){
+   if(closed){f.change(0);await Promise.resolve();await f.flush();}
+   f.advance(ms);
+   const before=f.overlayMenu,expected=before===key?0:key,tag='win5-preserve-'+app+'-'+i;
+   const r=key===2?await strict(f):await f.fn({operation:'menu.button',menu:'main',menuGame:f.proof,
+    homeOverlayEdge:{issuedAt:f.now,deadline:f.now+3000}});
+   check(tag+'-one',r.keyDelivered&&r.runtimeAccepted&&r.menu===expected&&f.overlayMenu===expected&&!f.menu&&
+    f.nativeReads===i+1&&f.keyCalls.length===i+1&&w.BUseSeparateOverlayWindows===original);
+   check(tag+'-route',r.menuTarget.routing.identity===(native?'exact-gameid-confirmed':'active-shortcut-overlay-only')&&
+    (expected!==2||r.menuTarget.selectedTab===100019&&r.menuTarget.panelCommit==='committed'));
+   await Promise.resolve();await f.flush();
+  }
+  f.change(0);await Promise.resolve();await f.flush();
+  check('win5-preserve-end-'+app,f.focus()===reg&&!f.observers.size&&!f.timers.length&&!f.window.__ymccMenuGameAlias&&
+   card.local_per_client_data.display_status===(native?4:11)&&ui.m_runningAppIDs.length===Number(native)&&(!native||!f.states.length));
+ }
+},'wake-qam-handoff');
+function withBackgroundGame(f,menu){
+ const {ui,w,app}=f,ws=ui.WindowStore,apps=f.window.appStore.m_mapApps;
+ const peer={hostPid:15232,browserId:6160389,appid:4128400,gameid64:'4128400'};
+ const row={unPID:peer.hostPid,nBrowserID:peer.browserId,appID:peer.appid,gameID:peer.gameid64,eBrowserType:0,eUIMode:4};
+ const cache={m_unPID:row.unPID,m_nBrowserID:row.nBrowserID,m_unAppID:row.appID,m_gameID:row.gameID,m_eBrowserType:0,m_eUIMode:4};
+ const background={appid:peer.appid,gameid:peer.gameid64,app_type:1,local_per_client_data:{display_status:4}};
+ apps.set(peer.appid,background);ui.m_runningAppIDs=[peer.appid];
+ f.rows.unshift(row);f.window.overlayStore.m_mapBrowserInfo.set('background',cache);
+ const other={params:{browserInfo:cache,appid:peer.appid,gameid:peer.gameid64},BrowserWindow:{browserInfo:cache,closed:false,document:{}},
+   MenuStore:{GetOpenSideMenu:()=>0},IsAnyVRWindow:()=>false,IsGamepadUIOverlayWindow:()=>true,GetShowingGlobalModal:()=>false,
+   VirtualKeyboardManager:{IsShowingVirtualKeyboard:{Value:false}},CompositionStateStore:{GetOverridingComposition:()=>null}};
+ const original=w.BUseSeparateOverlayWindows;
+ ws.GetInstanceForPID=pid=>pid===peer.hostPid?other:pid===f.proof.hostPid?w:null;
+ ws.GetOverlayInstance=(id,pid)=>id===peer.appid&&pid===peer.hostPid?other:id===f.proof.registeredAppid&&pid===f.proof.hostPid?w:null;
+ Object.defineProperties(w,{
+  MainRunningAppID:{get(){return this.BUseSeparateOverlayWindows()?this.params.appid:ui.m_runningAppIDs[0];}},
+  MainRunningApp:{get(){return apps.get(this.MainRunningAppID);}}
+ });
+ f.cs.ComputeOverallMinimumRequestedComposition=()=>w.MainRunningApp?2:3;
+ f.drop=0;
+ const send=()=>f.fn({operation:'menu.button',menuGame:f.proof,menuGameBackgroundBrowser:peer,...(menu===2?
+  {menu:'quick-access',qamRoute:'game',qamEdge:{issuedAt:f.now,deadline:f.now+3000}}:
+  {menu:'main',homeOverlayEdge:{issuedAt:f.now,deadline:f.now+3000}})});
+ return Object.assign(f,{original,peer,row,cache,other,background,send});
+}
+add('Win5 background Steam game cannot take the foreground shortcut menu or its release',async()=>{
+ for(const menu of [2,1])for(const title of ['dd2','d2r','gbo'])for(const mode of ['normal','key-close','stale','first-running','first-running-relogin',
+  'first-running-toggle','first-running-no-notice','changed-focus','changed-account','retired','pagehide','exit-frame','exit-reopen']){
+  const f=withBackgroundGame(title==='dd2'?splitWakeMenu(menu):title==='gbo'?wakeMenuFixture(menu,4181988636,'17961504423897202688'):wakeMenuFixture(menu,2711390594,'11645333927945568256'),menu);
+  const {ui,w,card,app,peer,other,proof,background}=f,tag='peer-'+title+'-'+menu+'-'+mode;
+  const running=mode.startsWith('first-running'),toggle=mode==='key-close'||mode==='first-running-toggle'||mode==='first-running-no-notice';
+  const revoked=['changed-focus','changed-account','retired','pagehide'].includes(mode);
+  const extended=mode.startsWith('exit-'),animations=new Set();
+  const signal=count=>{
+   f.m.m_cSideMenuExtendedVisibilityRequests=count;
+   for(const observer of [...animations])observer({newValue:count});
+  };
+  if(extended){
+   const admin=Object.getOwnPropertySymbols(f.m).find(k=>k.description==='mobx administration');
+   f.m[admin].values_.set('m_cSideMenuExtendedVisibilityRequests',{observe_(fn){animations.add(fn);return ()=>animations.delete(fn);}});
+  }
+  let hide;
+  if(mode==='pagehide'){
+   w.BrowserWindow.addEventListener=(name,fn)=>{if(name==='pagehide')hide=fn;};
+   w.BrowserWindow.removeEventListener=(name,fn)=>{if(name==='pagehide'&&hide===fn)hide=null;};
+  }
+  if(running){
+   card.local_per_client_data.display_status=4;ui.m_runningAppIDs.unshift(app);
+   f.client.Overlay.SetOverlayState(proof.registeredGameid64,2);f.states.length=0;
+  }
+  let switches=0;
+  if(mode==='stale'){
+   const old={RootWindow:other.BrowserWindow,ActiveWindow:other.BrowserWindow,BIsVR:()=>false,
+    FindNavTreeInFocusedWindow:()=>({Window:other.BrowserWindow}),OnDeactivate(root){assert.equal(root,this.RootWindow);this.ActiveWindow=null;}};
+   const target={RootWindow:w.BrowserWindow,BIsVR:()=>false,BIsGamepadInputSuppressed:()=>false,
+    OnActivate(root){assert.equal(root,this.RootWindow);active=this;ui.ActiveWindowInstance=w;++switches;}};
+   let active=old;
+   other.GetFocusNavContext=()=>old;w.GetFocusNavContext=()=>target;ui.ActiveWindowInstance=other;
+   ui.NavigationManager={GetActiveContext:()=>active,BCanActivateContext:c=>c===target,m_nSystemKeyAppIDHint:undefined,
+    m_fnSystemKeyContextResolver:id=>id===proof.registeredAppid?target:null,BatchedUpdate:fn=>fn(),
+    SetSystemKeyAppIDHint(){assert.fail('old tree is focused')},GetEventTarget(){assert.fail('no synthetic button')}};
+  }
+  const r=await f.send();
+  check(tag+'-sent',r.keyDelivered&&r.runtimeAccepted&&f.keyCalls.length===1&&f.overlayMenu===menu&&!f.menu&&switches===Number(mode==='stale'));
+  if(running){
+   if(mode==='first-running-relogin')f.window.settingsStore.m_CMInterface.steamid={GetAccountID:()=>42};
+   ui.m_runningAppIDs.splice(0,1);card.local_per_client_data.display_status=11;
+   // Simulate the next original composition computation after the change.
+   if(title==='dd2'&&mode!=='first-running-no-notice')f.client.Overlay.SetOverlayState(proof.registeredGameid64,2);
+   check(tag+'-not-hidden',!f.states.includes(0));
+  }else check(tag+'-display',r.menuTarget.stoppedDisplay?.overlaySubmitted&&f.states.join()==='2');
+  check(tag+'-isolated',w.MainRunningAppID===proof.registeredAppid&&ui.m_runningAppIDs.join()==='4128400'&&
+   background.local_per_client_data.display_status===4&&card.local_per_client_data.display_status===11);
+  if(mode==='changed-focus')f.window.FocusedAppWindowStore.GetFocusedOverlayAppID=()=>peer.appid;
+  if(mode==='retired')f.cache.m_nBrowserID++;
+  if(mode==='changed-account')f.window.settingsStore.m_CMInterface.steamid={GetAccountID:()=>43};
+  if(mode==='pagehide'){hide();w.BrowserWindow.closed=true;check(tag+'-detached',hide===null&&w.BUseSeparateOverlayWindows===f.original);}
+  if(revoked)check(tag+'-revoked',w.MainRunningAppID===peer.appid);
+  if(extended)signal(1);
+  if(toggle){f.advance(running?600:50);const close=await f.send();check(tag+'-toggle',close.runtimeAccepted&&f.overlayMenu===0&&f.keyCalls.length===2);}
+  else f.change(0);
+  await Promise.resolve();await f.flush();
+  if(extended){
+   f.advance(menu===2?100:500);
+   check(tag+'-exit-frame',w.MainRunningAppID===proof.registeredAppid&&animations.size===1);
+   if(mode==='exit-reopen')f.change(menu);
+   signal(0);
+   check(tag+'-last-compose',w.MainRunningAppID===proof.registeredAppid);
+   await Promise.resolve();
+   if(mode==='exit-reopen'){
+    check(tag+'-reopened-owner',w.MainRunningAppID===proof.registeredAppid);
+    f.change(0);await Promise.resolve();
+   }
+  }
+  check(tag+'-clean',w.BUseSeparateOverlayWindows===f.original&&w.MainRunningApp===background&&!f.observers.size&&!animations.size&&
+   !f.timers.length&&f.keyCalls.length===(toggle?2:1));
+  if(running)check(tag+'-no-stranded-input',f.focus()===proof.registeredAppid&&f.doc.visibilityState==='hidden'&&
+    f.states.filter(state=>state===0).length===1);
+  else check(tag+'-return',f.states.join()===(revoked?'2':'2,0'));
+  if(toggle){
+   f.advance(800);
+   const next=await f.send();check(tag+'-reopen',next.runtimeAccepted&&f.overlayMenu===menu&&f.keyCalls.length===3);
+   f.change(0);await Promise.resolve();await f.flush();
+   check(tag+'-second-return',w.BUseSeparateOverlayWindows===f.original&&!f.observers.size&&!f.timers.length&&
+    f.focus()===proof.registeredAppid&&f.doc.visibilityState==='hidden'&&f.keyCalls.length===3);
+  }
+ }
+},'wake-qam-handoff');
+add('Win5 two-game exclusion does not authorize ambiguous or other focused browsers',async()=>{
+ for(const menu of [1,2])for(const mode of ['collision','same-id','cache','foreign','pid','running','mismatch','lock','third','modal',
+  'peer-menu','peer-keyboard','peer-override','expired','unheld','no-receiver','wrong-owner']){
+  const f=withBackgroundGame(splitWakeMenu(menu),menu),{ui,w,peer,other}=f;
+  if(mode==='collision')f.row.nBrowserID=f.proof.browserId;
+  if(mode==='same-id')f.row.gameID=f.proof.registeredGameid64;
+  if(mode==='cache')f.cache.m_unPID++;
+  if(mode==='foreign')f.window.FocusedAppWindowStore.GetFocusedOverlayAppID=()=>peer.appid;
+  if(mode==='pid')f.window.FocusedAppWindowStore.GetFocusedOverlayPID=()=>peer.hostPid;
+  if(mode==='running')ui.m_runningAppIDs.push(f.proof.registeredAppid);
+  if(mode==='mismatch')peer.appid=730;
+  if(mode==='lock')ui.GetShowingLockScreen=()=>true;
+  if(mode==='third')f.rows.push({...f.row,unPID:3344});
+  if(mode==='modal'){other.GetShowingGlobalModal=()=>true;ui.ActiveWindowInstance=other;}
+  if(mode==='peer-menu'){other.MenuStore.GetOpenSideMenu=()=>1;ui.ActiveWindowInstance=other;}
+  if(mode==='peer-keyboard'){other.VirtualKeyboardManager.IsShowingVirtualKeyboard.Value=true;ui.ActiveWindowInstance=other;}
+  if(mode==='peer-override'){other.CompositionStateStore.GetOverridingComposition=()=>3;ui.ActiveWindowInstance=other;}
+  if(mode==='expired')f.onRead=()=>f.advance(3100);
+  if(mode==='unheld')peer.browserId++;
+  if(mode==='no-receiver')ui.WindowStore.GetInstanceForPID=()=>null;
+  if(mode==='wrong-owner')f.background.gameid='730';
+  const r=await f.send();
+  check('peer-block-'+menu+'-'+mode,!r.keyDelivered&&!f.keyCalls.length&&!f.states.length&&!f.menu&&!f.overlayMenu&&
+    w.BUseSeparateOverlayWindows===f.original&&!f.observers.size);
+ }
+},'wake-qam-handoff');
+add('Win5 DD2 can ask Steam for its idle game navigation context once before dispatch',async()=>{
+ for(const menu of [2,1])for(const kind of ['none','stale-main','queued','tree','focus-other','hint','modal','menu','root','vr','suppressed',
+      'resolver','changed','expired','not-activated','throw','other-key','replacement','disabled','suppress','os-keyboard','retired-tree','late-hint']){
+  const f=splitWakeMenu(menu),{ui,w,main}=f,tag='split-navigation-'+menu+'-'+kind;
+  const nav={RootWindow:w.BrowserWindow,BIsVR:()=>kind==='vr',BIsGamepadInputSuppressed:()=>kind==='suppressed'};
+  main.BrowserWindow={};main.GetShowingGlobalModal=()=>kind==='modal';
+  ui.BHomeAndQuickAccessButtonsEnabled=()=>kind!=='disabled';
+  ui.WindowStore.BHasStandaloneKeyboard=()=>kind==='os-keyboard';
+  if(kind==='suppress')f.m.m_cSuppressRequests=1;
+  if(kind==='retired-tree')nav.m_LastActiveFocusNavTree={Window:{closed:true},WindowContext:nav};
+  if(kind==='root')nav.RootWindow=main.BrowserWindow;
+  if(kind==='menu')f.setMenu(1);
+  const prior={RootWindow:main.BrowserWindow,FindNavTreeInFocusedWindow:()=>kind==='tree'?{}:null,BIsVR:()=>false};
+  let active=kind==='none'?null:prior,targets=0;
+  ui.ActiveWindowInstance=kind==='none'?null:kind==='focus-other'?{}:main;
+  w.GetFocusNavContext=()=>nav;
+  const initial=kind==='hint'?730:undefined;
+  const manager=ui.NavigationManager={GetActiveContext:()=>active,BCanActivateContext:c=>c===nav,
+    m_nSystemKeyAppIDHint:initial,SetSystemKeyAppIDHint(id){this.m_nSystemKeyAppIDHint=kind==='late-hint'&&id===undefined?730:id;},
+    m_fnSystemKeyContextResolver:id=>id===2054970&&kind!=='resolver'?nav:null,
+    GetEventTarget(key,source,find){
+     ++targets;assert.equal(this.m_nSystemKeyAppIDHint,2054970);
+     assert.deepEqual([key,source,find],[menu===2?28:27,2,false]);
+     if(kind==='throw')throw Error('uncertain');
+     if(kind==='replacement')this.m_nSystemKeyAppIDHint=730;
+     if(kind!=='not-activated'){active=nav;ui.ActiveWindowInstance=w;}
+     if(kind==='other-key')w.m_flLastHomePressMS=f.now;
+     return [undefined,active];
+    }};
+  const pidLookup=ui.WindowStore.GetInstanceForPID;
+  let scheduled=false;
+  ui.WindowStore.GetInstanceForPID=id=>{
+   if(!scheduled){scheduled=true;Promise.resolve().then(()=>{
+    if(kind==='queued'){active=nav;ui.ActiveWindowInstance=w;}
+    if(kind==='changed')w.BrowserWindow.document={};
+    if(kind==='expired')f.advance(3100);
+   });}
+   return pidLookup(id);
+  };
+  const r=await f.send(),accept=['none','stale-main','queued'].includes(kind);
+  check(tag+'-actions',targets===Number(['none','stale-main','not-activated','throw','other-key','replacement','late-hint'].includes(kind))&&
+    manager.m_nSystemKeyAppIDHint===(kind==='replacement'||kind==='late-hint'?730:initial)&&!f.window.__ymccMenuInputPreparation&&
+    f.nativeReads===1&&f.keyCalls.length===Number(accept)&&f.menu===Number(kind==='menu'));
+  if(accept){
+   check(tag+'-key',r.runtimeAccepted&&r.keyDelivered&&f.overlayMenu===menu&&active===nav&&
+    r.menuTarget.routing.wakeActivationHandoff===(kind==='queued'?'same-active-receiver':'registered-system-key-target'));
+   f.change(0);await Promise.resolve();await f.flush();
+   check(tag+'-release',!f.observers.size&&!f.timers.length&&f.states.join()==='2,0'&&f.focus()===2054970);
+  }else check(tag+'-refused',!r.ok&&!r.keyDelivered&&!f.overlayMenu&&!f.states.length&&!f.observers.size);
+ }
+ // Win5 075209: request 3 right after the other overlay disappeared:
+ // Steam selected the right context but the manager can still be empty.
+ for(const menu of [2,1])for(const kind of ['orphan','deactivated','foreign','popup','other-key','expired','unregistered',
+   'retired','swapped','modal','wrong-focus','suppressed','unmounted','inactive','no-effect','throws','replaced-hint']){
+  const f=splitWakeMenu(menu),{ui,w,main}=f,tag='win5-orphan-'+menu+'-'+kind;
+  main.BrowserWindow={};ui.ActiveWindowInstance=main;
+  const old={RootWindow:main.BrowserWindow,FindNavTreeInFocusedWindow:()=>null,BIsVR:()=>false,BIsActive:()=>kind==='inactive'};
+  let active=old,rejoined=0,resolved=0;
+  const nav={RootWindow:w.BrowserWindow,ActiveWindow:w.BrowserWindow,BIsActive:()=>kind!=='deactivated',
+   BIsVR:()=>false,BIsGamepadInputSuppressed:()=>false,m_bMounted:true,
+   SetActive(enabled,root){
+    ++rejoined;assert.equal(enabled,true);assert.equal(root,this.RootWindow);assert.equal(active,null);
+    if(kind==='throws')throw Error('uncertain');
+    if(kind!=='no-effect')active=this;
+   }};
+  w.GetFocusNavContext=()=>nav;
+  const manager=nav.m_controller=ui.NavigationManager={GetActiveContext:()=>active,BCanActivateContext:c=>c===nav,
+   m_nSystemKeyAppIDHint:undefined,SetSystemKeyAppIDHint(id){this.m_nSystemKeyAppIDHint=id;},
+   m_fnSystemKeyContextResolver:id=>id===2054970?nav:null,
+   GetEventTarget(key,source,find){
+    ++resolved;assert.deepEqual([key,source,find],[menu===2?28:27,2,false]);
+    active=kind==='foreign'?{}:null;ui.ActiveWindowInstance=w;
+    if(kind==='popup')nav.ActiveWindow={};
+    if(kind==='other-key')w.m_flLastQuickAccessPressMS=f.now;
+    if(kind==='expired')f.advance(3001);
+    if(kind==='unregistered')this.m_fnSystemKeyContextResolver=()=>null;
+    if(kind==='retired')w.BrowserWindow.closed=true;
+    if(kind==='swapped')nav.m_controller={};
+    if(kind==='modal')w.GetShowingGlobalModal=()=>true;
+    if(kind==='wrong-focus')f.window.FocusedAppWindowStore.GetFocusedOverlayAppID=()=>4128400;
+    if(kind==='suppressed')nav.BIsGamepadInputSuppressed=()=>true;
+    if(kind==='unmounted')nav.m_bMounted=false;
+    if(kind==='replaced-hint')this.m_nSystemKeyAppIDHint=730;
+    return [undefined,nav];
+   }};
+  const r=await f.send(),ok=kind==='orphan';
+  check(tag+'-action',resolved===1&&rejoined===Number(ok||kind==='no-effect'||kind==='throws')&&
+    f.nativeReads===1&&f.keyCalls.length===Number(ok)&&!f.menu&&manager.m_nSystemKeyAppIDHint===(kind==='replaced-hint'?730:undefined));
+  if(ok){
+   check(tag+'-accepted',r.keyDelivered&&r.runtimeAccepted&&f.overlayMenu===menu&&active===nav&&
+    r.menuTarget.routing.wakeActivationHandoff==='registered-context-rejoined');
+   f.change(0);await Promise.resolve();await f.flush();
+   check(tag+'-released',!f.observers.size&&!f.timers.length&&f.focus()===2054970&&f.states.join()==='2,0');
+  }else check(tag+'-refused',!r.keyDelivered&&!f.overlayMenu&&!f.states.length&&!f.observers.size);
  }
 },'wake-qam-handoff');
 add('Steam Home reports a stopped shortcut before delivery',async()=>{

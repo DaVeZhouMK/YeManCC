@@ -1646,6 +1646,9 @@ internal sealed class HostDiagnosticLog
     internal void SetPowerBoundaryTerminalContextProvider(Func<object?> provider) => powerBoundaryTerminalContextProvider = provider;
 
     /** 日志门当前是否开启（flag 缺失/内容非显式真值 ⇒ 关）。 */
+    private FileStream OpenGateFlagUnlocked() => new(enabledFlagPath, FileMode.Open, FileAccess.Read,
+        FileShare.ReadWrite | FileShare.Delete, bufferSize: 1);
+
     private bool IsGateEnabledUnlocked()
     {
         if (!File.Exists(enabledFlagPath)) return false;
@@ -1653,9 +1656,22 @@ internal sealed class HostDiagnosticLog
         // "1" readable for existing installs so diagnostics never
         // disappear merely because the two processes use different
         // representations of the same explicit user choice.
-        // Keep a fresh full BOM-aware read; the flag is normally just "enabled".
-        using var input = new StreamReader(enabledFlagPath, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 128);
-        var enabledValue = input.ReadToEnd().Trim();
+        // Read one extra byte so a valid prefix never authorizes an oversized
+        // file. Preserve the raw IO exception contract for the existing callers.
+        const int limit = 4096;
+        using var input = OpenGateFlagUnlocked();
+        Span<byte> bytes = stackalloc byte[limit + 1];
+        int count = input.ReadAtLeast(bytes, bytes.Length, throwOnEndOfStream: false);
+        if (count > limit) return false;
+        ReadOnlySpan<byte> raw = bytes[..count];
+        var encoding = Encoding.UTF8;
+        int skip = 0;
+        if (raw.StartsWith(Encoding.UTF8.Preamble)) skip = 3;
+        else if (raw.StartsWith(Encoding.UTF32.Preamble)) { encoding = Encoding.UTF32; skip = 4; }
+        else if (raw.StartsWith(new byte[] { 0, 0, 0xFE, 0xFF })) { encoding = new UTF32Encoding(true, true); skip = 4; }
+        else if (raw.StartsWith(Encoding.Unicode.Preamble)) { encoding = Encoding.Unicode; skip = 2; }
+        else if (raw.StartsWith(Encoding.BigEndianUnicode.Preamble)) { encoding = Encoding.BigEndianUnicode; skip = 2; }
+        var enabledValue = encoding.GetString(raw[skip..]).Trim();
         return string.Equals(enabledValue, "enabled", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(enabledValue, "1", StringComparison.Ordinal);
     }
@@ -2152,7 +2168,12 @@ internal sealed class HostDiagnosticLog
     }
 }
 
-internal sealed record FanLease(string LeaseId, long Generation, long ExpiresAtMonoMs, string Owner);
+internal sealed record FanLease(string LeaseId, long Generation, long ExpiresAtMonoMs, string Owner)
+{
+    // Only a renderer response copy carries this hint. Never stored on the live lease.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? TemperatureRecoveryId { get; init; }
+}
 
 /**
  * FAN-931 P0：**有限、固定字段**的请求入口与重复工作计数（只诊断）。
@@ -13731,6 +13752,18 @@ internal sealed class HWiNFOTemperatureMonitor : IDisposable
         }
     }
 
+    // No timer, subscriptions or HC calls. Reuse normal validation of both
+    // the producer header and the CPU reading, then release the mapping.
+    internal static ulong ReadRecoveryStamp()
+    {
+        try
+        {
+            using var probe = new HWiNFOTemperatureMonitor();
+            return probe.ReadSnapshot() is not null ? probe.lastProducerPollTime : 0;
+        }
+        catch (Exception) { return 0; } // An unavailable sensor cannot invalidate a renewal.
+    }
+
     private HWiNFOSnapshot? ReadSnapshot()
     {
         lock (mappingGate)
@@ -16194,6 +16227,37 @@ internal sealed partial class FanHostEngine : IDisposable
         lock (heartbeatDeliveryGate) return (heartbeatHttpDelivered, heartbeatHttpDeliveredWallMs);
     }
 
+    // Only a proven OEM temperature handoff enters this slow path. Two
+    // advancing, fresh samples on separate renewals prevent frozen mappings
+    // from causing periodic re-enable / fallback cycles. No new polling loop.
+    private readonly object temperatureProbeGate = new();
+    private string? temperatureProbeReceipt;
+    private long temperatureProbeAt;
+    private ulong temperatureProbeStamp;
+    private FanLease ProbeTemperatureReturn(FanLease renewed, FanTemperatureSafetyHandoff handoff,
+        long now, Func<ulong> readStamp)
+    {
+        if (!Monitor.TryEnter(temperatureProbeGate)) return renewed;
+        try
+        {
+            if (temperatureProbeReceipt != handoff.ReceiptId)
+            {
+                temperatureProbeReceipt = handoff.ReceiptId;
+                temperatureProbeStamp = 0;
+                temperatureProbeAt = -5000;
+            }
+            if (now - temperatureProbeAt < 4000) return renewed;
+            var previous = now - temperatureProbeAt <= 15000 ? temperatureProbeStamp : 0;
+            temperatureProbeAt = now;
+            var stamp = readStamp();
+            var utc = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            temperatureProbeStamp = utc > 0 && stamp <= (ulong)utc ? stamp : 0;
+            return previous > 0 && temperatureProbeStamp > previous && renewed.ExpiresAtMonoMs > MonoMs()
+                ? renewed with { TemperatureRecoveryId = handoff.ReceiptId } : renewed;
+        }
+        finally { Monitor.Exit(temperatureProbeGate); }
+    }
+
     internal FanLease HeartbeatFromHttp(string leaseId, JsonElement body)
     {
         // Caller-reported diagnostics only. Count attempts, not successful renewals.
@@ -16204,12 +16268,20 @@ internal sealed partial class FanHostEngine : IDisposable
             Interlocked.Increment(ref heartbeatRendererRequests);
         else
             Interlocked.Increment(ref heartbeatUnmarkedRequests);
-        return Heartbeat(leaseId, body.TryGetProperty("msiFirmwareModeRevision", out var modeRevision) &&
-            modeRevision.TryGetInt64(out var revision) ? revision : 0);
+        var renderer = origin.ValueKind == JsonValueKind.String && origin.ValueEquals("renderer"u8);
+        var renewed = RenewHeartbeat(leaseId, body.TryGetProperty("msiFirmwareModeRevision", out var modeRevision) &&
+            modeRevision.TryGetInt64(out var revision) ? revision : 0, renderer, out var handoff);
+        return handoff is null ? renewed :
+            ProbeTemperatureReturn(renewed, handoff, MonoMs(), HWiNFOTemperatureMonitor.ReadRecoveryStamp);
     }
 
-    public FanLease Heartbeat(string leaseId, long msiFirmwareModeRevision = 0)
+    public FanLease Heartbeat(string leaseId, long msiFirmwareModeRevision = 0) =>
+        RenewHeartbeat(leaseId, msiFirmwareModeRevision, false, out _);
+
+    private FanLease RenewHeartbeat(string leaseId, long msiFirmwareModeRevision, bool renderer,
+        out FanTemperatureSafetyHandoff? handoff)
     {
+        handoff = null;
         // ── Q1-c：取锁前快速判定（不等 gate / 不调 HC / 不续租 / 不写曲线 / 不建第二 owner）──
         // 负例开关（仅 mock）：`--mock-heartbeat-legacy-gate` 退回修复前的"直接进 gate"行为，
         // 使 AC15d 的快速判定断言失败 —— 证明该判定不空转。
@@ -16338,6 +16410,8 @@ internal sealed partial class FanHostEngine : IDisposable
             if (state.HardwareWritesEnabled && state.State == "Ready")
                 realBackend?.NotifyMsiFirmwareModeChanged(msiFirmwareModeRevision);
             BuildMonitorFanSnapshot(state); // Existing gate owner; reads cached producer receipt only.
+            if (renderer && !controlIntentCancelled && state.TemperatureSafetyHandoff is not null)
+                handoff = ReadTemperatureSafetyHandoff(state, renewedAt);
             return lease;
         }
     }

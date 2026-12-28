@@ -4,6 +4,11 @@ import { feedbackOnSwitch, type KeyFeedbackSwitchCommit } from '@/bridge/keyFeed
 const props = withDefaults(defineProps<{ modelValue: boolean; label?: string; disabled?: boolean; color?: 'ac'|'dc'|'accent'|'danger'; mixed?: boolean; gpRow?: number|string; gpCol?: number|string; commit?: KeyFeedbackSwitchCommit }>(), { disabled:false, color:'accent', mixed:false });
 const emit = defineEmits<{ (event:'update:modelValue',value:boolean):void }>();
 const colorValue = computed(() => props.color==='dc'?'var(--dc-accent)':props.color==='danger'?'var(--danger)':'var(--accent)');
+// A native button synthesizes a click on every Enter keydown, including
+// auto-repeat. Preserve the first click and the normal Space keyup.
+function onEnter(event: KeyboardEvent) {
+  if (event.repeat) event.preventDefault();
+}
 function toggle(event: MouseEvent) {
   event.stopPropagation();
   if (props.disabled) return;
@@ -14,7 +19,11 @@ function toggle(event: MouseEvent) {
 }
 </script>
 <template>
-  <button type="button" class="ymcc-switch" :class="{on:modelValue,mixed}" role="switch" :aria-checked="modelValue" :aria-label="label" :disabled="disabled" :data-gp-row="gpRow" :data-gp-col="gpCol" :style="{'--switch-color':colorValue}" @click="toggle"><span class="ymcc-switch-track" aria-hidden="true"><span class="ymcc-switch-knob" /></span></button>
+  <button type="button" class="ymcc-switch" :class="{on:modelValue,mixed}" role="switch" :aria-checked="modelValue" :aria-label="label" :disabled="disabled" :data-gp-row="gpRow" :data-gp-col="gpCol" :style="{'--switch-color':colorValue}" @keydown.enter="onEnter" @click="toggle">
+    <slot name="before-track"/>
+    <span class="ymcc-switch-track" aria-hidden="true"><span class="ymcc-switch-knob" /></span>
+    <slot name="after-track"/>
+  </button>
 </template>
 <style scoped>
 .ymcc-switch{box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;flex:0 0 52px;width:52px;min-width:52px;height:36px;min-height:36px;max-height:36px;padding:0;margin:0;border:0;border-radius:9px;background:transparent;color:inherit;cursor:pointer;touch-action:manipulation;vertical-align:middle}

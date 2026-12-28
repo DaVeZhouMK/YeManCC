@@ -15,6 +15,15 @@ FIELDS = ('hostFaultLedgerStatus', 'hostFaultLedgerPacked', 'hostFaultLedgerSize
 READ_ERRORS = (OSError, BadZipFile, zlib.error, EOFError, RuntimeError, UnicodeError)
 MODE_LINE_LIMIT = 1024 * 1024
 MODE_SCOPE_LIMIT = 8192
+# Only fixed event labels may become report keys. Never reproduce custom names.
+VOLUME_EVENTS = frozenset((
+    'oem.power-boundary', 'oem.power-boundary-sample', 'oem.power-hook-unavailable',
+    'power.remote-resource-settlement', 'power.suspend-preclose-release-decision',
+    'power.resume-placeholder-lease-created', 'power.resume-placeholder-lease-revoked',
+    'parent-exit-handoff.bound', 'parent-exit-handoff.accepted',
+    'parent-exit-handoff.already-settled', 'parent-exit-handoff.recovery-begin',
+    'hc.initialization.failure', 'host.instance-started',
+))
 
 
 def _same_file_snapshot(before, after):
@@ -22,9 +31,11 @@ def _same_file_snapshot(before, after):
             (before.st_size, before.st_mtime_ns) == (after.st_size, after.st_mtime_ns))
 
 
-def audit(archive_path, budget_bytes, *, include_background_modes=False):
+def audit(archive_path, budget_bytes, *, include_background_modes=False, previous=None):
     if type(budget_bytes) is not int or budget_bytes <= 0:
         raise ValueError('budget_bytes must be a positive integer')
+    # Only caller-selected archives. Never discover a baseline by timestamp.
+    baseline = audit(previous, budget_bytes) if previous is not None else None
     result = dict(schemaVersion=1, budgetBytes=budget_bytes, budgetState='unverified',
                   scope='Active root fault member only; uncompressed bytes, not a production cap, '
                         'complete fault history, or evidence of device outcome.')
@@ -39,7 +50,9 @@ def audit(archive_path, budget_bytes, *, include_background_modes=False):
             stream.seek(0)
             try:
                 with ZipFile(stream) as archive:
-                    if include_background_modes:
+                    if baseline is not None:
+                        report = _audit_members(archive, dict(result), include_background_modes=True, baseline=baseline)
+                    elif include_background_modes:
                         report = _audit_members(archive, dict(result), include_background_modes=True)
                     else:
                         report = _audit_members(archive, dict(result))
@@ -63,7 +76,7 @@ def audit(archive_path, budget_bytes, *, include_background_modes=False):
         return dict(result, state='read-failed')
 
 
-def _background_mode_scan(stream):
+def _background_mode_scan(stream, baseline=None):
     from ai_log_reader import evidence_json_loads
     from log_lane_audit import FanHostOutcomeEvidence, fan_background_submitted_mode
 
@@ -71,29 +84,105 @@ def _background_mode_scan(stream):
         MAX_BOUNDARY_SCOPES = MODE_SCOPE_LIMIT
 
     pairs = LedgerPairs(())
+    # Keep the first suffix line even if the three retained witnesses for
+    # this key are already in the prefix. A fourth endpoint is not a new pair.
+    touched = {}
+
+    def observe_suffix(event, row, details):
+        item = touched.setdefault(event, dict(rows=0, unkeyed=0, first={}))
+        item['rows'] += 1
+        key = pairs._boundary_pair_key(row, details)
+        if key is None:
+            item['unkeyed'] += 1
+        elif not pairs.boundary_pairs[event]['limitExceeded']:
+            item['first'].setdefault(key, line)
+
+    def suffix_pairs():
+        result = {}
+        for event, item in touched.items():
+            view = pairs.boundary_pairs[event]
+            summary = result[event] = dict(endpointRows=item['rows'], unkeyedRows=item['unkeyed'])
+            if view['limitExceeded']:
+                summary['state'] = 'scope-limit-exceeded'
+                continue
+            summary['state'] = 'observed-within-limit'
+            # Use the original whole-ledger witness lists so duplicate
+            # endpoints on either side prevent paired duration credit.
+            for label, across in (('spanning', True), ('suffixOnly', False)):
+                selected = {}
+                for key in item['first']:
+                    witnesses = view['groups'][key]
+                    if (witnesses[0][0] <= matched_line) == across:
+                        selected[key] = witnesses
+                if not selected:
+                    continue
+                subset = LedgerPairs(())
+                subset.boundary_pairs[event] = dict(groups=selected, limitExceeded=False, unkeyedRows=0)
+                evidence = subset._boundary_pair_evidence()[event]
+                evidence['firstSuffixLine'] = item['first'][next(iter(selected))]
+                summary[label] = evidence
+        return dict(prefixLines=matched_line, byEvent=result,
+                    scope='Schema-2 diagnostic-1 retained endpoints touching the suffix. Spanning keys '
+                          'include prefix witnesses. Absolute lines; unkeyed rows counted separately. '
+                          'Not distinct hardware actions, success, latency of the suffix alone or rates.')
+
     hasher = hashlib.sha256()
     total = oversized = line = 0
     discarding = tail = False
     groups, invalid = {}, 0
     contexts = {}
+    volume, suffix = {}, {}
+    comparison = None
+    cut = matched_line = None
+    if baseline is not None:
+        comparison = dict(state='previous-unverified', previousState=baseline['state'],
+                          previousArchiveSha256=baseline.get('archiveSha256'),
+                          scope='Exact nonempty LF prefix only. Suffix locators are absolute. '
+                                'Not a time window, host attribution, event rate or unique actions.')
+        if baseline['state'] == 'receipt-bytes-match':
+            cut = baseline['memberBytes']
+            comparison.update(previousMemberBytes=cut, previousMemberSha256=baseline['memberSha256'],
+                              state='empty-prefix' if not cut else 'not-lf-boundary')
+
+    def add(bucket, label, chunk, continuation):
+        if label not in bucket:
+            bucket[label] = dict(rows=0, bytes=0, firstLine=line, firstByteOffset=total-len(chunk))
+        bucket[label]['rows'] += int(not continuation)
+        bucket[label]['bytes'] += len(chunk)
+
+    def account(label, chunk, continuation=False):
+        add(volume, label, chunk, continuation)
+        if matched_line is not None and line > matched_line:
+            add(suffix, label, chunk, continuation)
+
     while raw := stream.readline(MODE_LINE_LIMIT + 1):
         line += not discarding
         hasher.update(raw)
         total += len(raw)
         tail = not raw.endswith(b'\n')
+        if total == cut and not tail:
+            if hasher.hexdigest() == baseline['memberSha256']:
+                matched_line = line
+            else:
+                comparison['state'] = 'prefix-mismatch'
         if discarding or len(raw) > MODE_LINE_LIMIT:
+            account("oversized", raw, discarding)
             oversized += not discarding
             discarding = tail
             continue
         if tail:
+            account("unterminated", raw)
             continue
         try:
             row = evidence_json_loads(raw.decode('utf-8-sig' if total == len(raw) else 'utf-8'))
             if not isinstance(row, dict):
                 raise ValueError('expected object')
-        except (ValueError, RecursionError):
+        except (ValueError, RecursionError, OverflowError):
+            account('invalid-json-object', raw)
             invalid += 1
             continue
+        name = row.get('eventName')
+        account(name if isinstance(name, str) and name in VOLUME_EVENTS else 'other-object', raw)
         details = row.get('details')
         phase = details.get('state') if isinstance(details, dict) else None
         if (row.get('eventName') not in ('oem.power-boundary', 'oem.power-boundary-sample') or
@@ -104,6 +193,8 @@ def _background_mode_scan(stream):
         if type(schema) is int and schema == 2 and type(diagnostic) is int and diagnostic == 1:
             # Establish endpoint uniqueness before filtering by owner or mode.
             pairs._observe_boundary_pair(event, line, row, details)
+            if matched_line is not None and line > matched_line:
+                observe_suffix(event, row, details)
         mode = fan_background_submitted_mode(row)
         if mode is not None:
             modes = groups.setdefault(event, {}).setdefault(phase, {})
@@ -115,19 +206,33 @@ def _background_mode_scan(stream):
             context_bucket = by_state.setdefault(state, dict(rows=0, rawRowBytes=0))
             context_bucket['rows'] += 1
             context_bucket['rawRowBytes'] += len(raw)
+    if cut is not None and cut > total:
+        comparison['state'] = 'current-shorter'
+    if matched_line is not None:
+        comparison.update(state='identical' if total == cut else 'exact-lf-prefix',
+                          suffix=dict(rows=line-matched_line, bytes=total-cut, byLabel=suffix),
+                          boundaryCutV1=suffix_pairs())
     return total, hasher.hexdigest(), dict(
+        **({'previousLedgerV1': comparison} if comparison is not None else {}),
         scope='Retained submitted profile modes only; not hardware readback or complete callback history.',
+        physicalVolumeV1=dict(rows=line, bytes=total, byLabel=volume,
+            scope='All retained physical records, not just background modes. Includes BOM and LF. '
+                  'Oversized takes precedence over unterminated. Event labels only, not validated '
+                  'faults, distinct actions, current-run attribution or event rates.'),
         lineLimitBytes=MODE_LINE_LIMIT, oversizedLinesSkipped=oversized, invalidCompleteRows=invalid,
         unterminatedTailSkipped=tail, byEvent=groups, contextCoverageByEvent=contexts,
         boundaryPairingScope='All retained schema-2 diagnostic-1 boundary endpoints; mode credit requires matching background labels.',
         boundaryPairingByEvent=pairs._boundary_pair_evidence())
 
 
-def _audit_members(archive, result, *, include_background_modes=False):
+def _audit_members(archive, result, *, include_background_modes=False, baseline=None):
     names = defaultdict(list)
     for entry in archive.infolist():
-        if entry.filename in (MANIFEST, LEDGER):
-            names[entry.filename].append(entry)
+        for canonical in (MANIFEST, LEDGER):
+            if entry.filename.casefold() == canonical.casefold():
+                if entry.orig_filename != canonical or entry.filename != canonical:
+                    return dict(result, state='ambiguous-root-member')
+                names[canonical].append(entry)
     if any(len(names[name]) > 1 for name in (MANIFEST, LEDGER)):
         return dict(result, state='ambiguous-root-member')
     if not names[MANIFEST]:
@@ -155,7 +260,7 @@ def _audit_members(archive, result, *, include_background_modes=False):
         member_bytes = 0
         with archive.open(member) as stream:
             if include_background_modes:
-                member_bytes, member_sha, mode_report = _background_mode_scan(stream)
+                member_bytes, member_sha, mode_report = _background_mode_scan(stream, baseline)
             else:
                 while chunk := stream.read(256 * 1024):
                     member_bytes += len(chunk)
@@ -194,10 +299,12 @@ def main():
     parser.add_argument('--budget-bytes', type=int, required=True, help='Explicit review threshold, not production policy.')
     parser.add_argument('--background-submitted-modes', action='store_true',
                         help='stream bounded background-mode row and byte totals from a verified ledger')
+    parser.add_argument('--previous', type=Path, help='explicit earlier ZIP; implies --background-submitted-modes '
+                        'and compares verified ledger bytes, not event timestamps')
     args = parser.parse_args()
     if args.budget_bytes <= 0:
         parser.error('--budget-bytes must be positive')
-    report = audit(args.archive, args.budget_bytes, include_background_modes=args.background_submitted_modes)
+    report = audit(args.archive, args.budget_bytes, include_background_modes=args.background_submitted_modes, previous=args.previous)
     print(json.dumps(report, indent=2))
     return 0 if report['state'] == 'receipt-bytes-match' and report['budgetState'] == 'within' else 1
 

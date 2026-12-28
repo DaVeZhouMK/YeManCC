@@ -23,13 +23,23 @@ def main():
         stop = source.index('        if (abnormal) {', start)
         dispatch = source[start:stop]
         base = extract(source, 'static bool nativeLifecycleEventIsBase(const char* event) {')
-        return dispatch, base
+        start=source.index('static unsigned long long g_busOemBranchSamples')
+        counters=source[start:source.index(';',start)+1]
+        start=source.index('    const bool oemOnlyAtGuard=')
+        guard=source[start:source.index('    // HC',start)]
+        assert source[:start].rstrip().splitlines()[-2].strip()=='preambleOemPumpsCost.finish();'
+        assert guard.count('g_oemInputCaptureOnly.load(')==1
+        start=source.index('    const auto continued=std::exchange(g_busOemBranchSamples')
+        emission=source[start:source.index('    tickDetail["callbackProvenance"]',start)]
+        return dispatch, base, counters, guard, emission
 
-    dispatch, base = selected_source()
+    dispatch, base, counters, guard, emission = selected_source()
     code = r'''
 #include "json.hpp"
 #include "log_frequency_policy.h"
 #include <cstring>
+#include <atomic>
+#include <cassert>
 #include <iostream>
 #include <utility>
 using json=nlohmann::json;
@@ -59,9 +69,44 @@ static void step(unsigned long long duration,unsigned long long readyPower,unsig
     };
 ''' + dispatch + r'''
 }
+''' + counters + r'''
+static std::atomic<bool> g_oemInputCaptureOnly{false};
+static unsigned passedGuard=0;
+static void branch(bool sampled){
+    struct Scope { bool enabled; bool samplesCycles() const {return enabled;} } preambleOemPumpsCost{sampled};
+''' + guard + r'''
+    ++passedGuard;
+}
+static json emit(){
+    json tickDetail=json::object();
+''' + emission + r'''
+    return tickDetail;
+}
 int main(){
+    for(bool oem:{false,true}){
+        g_oemInputCaptureOnly=oem;
+        branch(false);
+        assert(emit().empty());
+        branch(true);
+        assert(emit().at("oemBranchSamplesV1")==json::array({oem?0:1,oem?1:0}));
+        assert(emit().empty());
+    }
+    assert(passedGuard==2);
+    branch(true);
+    g_oemInputCaptureOnly=false;
+    branch(false);branch(true);branch(true);
+    assert(passedGuard==5);
+    assert(emit().at("oemBranchSamplesV1")==json::array({2,1}) && emit().empty());
     for(bool enabled:{false,true}) {
         detailEnabled=enabled;
+        rows=json::array();
+        appendNativeLifecycleLog("input-capture-resume-storm",json{{"killResult",0}});
+        appendNativeLifecycleLog("input-capture-resume-storm",json{{"killResult",11}});
+        appendNativeLifecycleLog("input-capture-resume-storm-sample",json::object());
+        assert(rows.size()==(enabled?3u:2u));
+        assert(rows[0]["lane"]=="resident" && rows[1]["lane"]=="resident");
+        assert(rows[0]["killResult"]==0 && rows[1]["killResult"]==11);
+        if(enabled)assert(rows[2]["lane"]=="detail");
         busFixtureState={}; busFixtureState.beginWindow(1); rows=json::array();
         step(1000,1,2); step(2001,1,0); step(2100,1,0);
         step(1000,0,0); step(1000,2,4); step(2001,2,0);
@@ -92,8 +137,9 @@ int main(){
         ('power-context-changed', 'window-too-long', 2, 2)]
     samples = [row for row in high if row['lane'] == 'detail']
     assert all(row['event'] == edge + '-sample' and 'previousWindowInterruption' not in row for row in samples)
-    assert selected_source() == (dispatch, base) and policy_path.read_bytes() == policy_before
+    assert selected_source() == (dispatch, base, counters, guard, emission) and policy_path.read_bytes() == policy_before
     receipt = dict(passed=True, noDeviceIo=True, residentBoundaries=3, residentRateTransitions=3, detailSamples=9,
+                   sampledOemGuardSha256=hashlib.sha256((counters+guard+emission).encode()).hexdigest(),
                    dispatchSha256=hashlib.sha256(dispatch.encode()).hexdigest(),
                    policySha256=hashlib.sha256(policy_before).hexdigest())
     (out / 'receipt.json').write_text(json.dumps(receipt, indent=2) + '\n', encoding='utf-8')

@@ -64,7 +64,7 @@ function Get-BackendProcesses {if($script:Live){[pscustomobject]@{Id=42;Path=$sc
  $legacyPack=Join-Path $Out 'legacy-pack';Copy-Item -LiteralPath $currentPack -Destination $legacyPack -Recurse
  $artHeroPath='themes\Art Hero\shared.css'
  $currentArtHero=[IO.File]::ReadAllText((Join-Path $currentPack $artHeroPath))
- $inactiveRule='(?s)\.gamepadhomerecentgames_RecentGamesBackgroundImage_3Mp8R\.gamepadhomerecentgames_OffScreen_Yk-I2\s*\{\s*opacity:\s*0!important;\s*\}'
+ $inactiveRule='(?s):is\(\.gamepadhomerecentgames_RecentGamesBackgroundImage_3Mp8R,\._--wf8MurgEk-\):is\(\.gamepadhomerecentgames_OffScreen_Yk-I2,\.NXfsmc--N-U-\)\s*\{\s*opacity:\s*0!important;\s*\}'
  if([regex]::Matches($currentArtHero,$inactiveRule).Count -ne 1){throw 'Current Art Hero inactive-background rule missing or ambiguous'}
  [IO.File]::WriteAllText((Join-Path $legacyPack $artHeroPath),([regex]::Replace($currentArtHero,$inactiveRule,'')),(New-Object Text.UTF8Encoding($false)))
  $legacyCss="/* isolated previous package */`n.BasicUI .appdetails_Header_2gZXh{--ymcc-details-hero-height:min(70vh, calc(100vh - 12rem));}`n"
@@ -74,7 +74,7 @@ function Get-BackendProcesses {if($script:Live){[pscustomobject]@{Id=42;Path=$sc
  [IO.File]::WriteAllText($legacyFocusPath,'.BasicUI .appportrait_LibraryItemBox_WYgDg {filter:brightness(var(--ren-game-tile-brightness)) saturate(var(--ren-game-tile-saturate));}')
  $roundPath='themes\Round\round-outline.css'
  $roundCss=[IO.File]::ReadAllText((Join-Path $currentPack $roundPath))
- $roundFallback='(?s)/\* Keep the gamepad outline inside the scroll clip across DOM focus handoff\. \*/.*?(?=/\* YMCC file receipt:)'
+ $roundFallback='(?s)/\* Keep the selected setting edge inside the scroll clip during focus handoff\. \*/.*?(?=/\* YMCC file receipt:)'
  if([regex]::Matches($roundCss,$roundFallback).Count -ne 1){throw 'Current Round paint fallback missing or ambiguous'}
  $legacyRound=[regex]::Replace($roundCss,$roundFallback,'')
  $marker=[regex]::Match($legacyRound,'(?m)^/\* YMCC content receipt: exact bundled file revision\. \*/\r?\n:root \{ (--ymcc-content-[a-f0-9]{16}): 1; \}')
@@ -140,7 +140,15 @@ function Get-BackendProcesses {if($script:Live){[pscustomobject]@{Id=42;Path=$sc
   Invoke-PresetRestore|Out-Null;Assert (!(Test-Path -LiteralPath (Join-Path $script:ThemeRoot 'YMCC Game Details\shared.css')) -and (Test-Path -LiteralPath (Join-Path $script:ThemeRoot 'User Custom Theme\config_USER.json'))) 'Original rollback remains usable after an owned package resource upgrade'
   New-Scenario 'read-only';$tree=Hashes (Join-Path $Out 'read-only');$status=Invoke-AppearanceControl 'Status';Assert ($status.snapshot.packUpdateAvailable -and (Same $tree (Hashes (Join-Path $Out 'read-only'))) -and $script:Reloads -eq 0) 'Status reports a pending resource update without applying or reloading it'
   New-Scenario 'editor';$script:Editing=$true;$tree=Hashes (Join-Path $Out 'editor');Invoke-AppearanceControl 'Ensure'|Out-Null;Assert ((Same $tree (Hashes (Join-Path $Out 'editor'))) -and $script:Reloads -eq 0) 'Desktop editor ownership postpones resource upgrade without rewriting files'
-  New-Scenario 'foreign';$foreignFile=Join-Path $script:ThemeRoot 'User Custom Theme\config_USER.json';[IO.File]::WriteAllText($foreignFile,'{"active":true,"nested":{"value":"keep active"}}');$tree=Hashes (Join-Path $Out 'foreign');Invoke-AppearanceControl 'Ensure'|Out-Null;Assert ((Same $tree (Hashes (Join-Path $Out 'foreign'))) -and $script:Reloads -eq 0) 'New active foreign theme requires explicit reapply; automatic upgrade does not disable it'
+  New-Scenario 'foreign';$foreignFile=Join-Path $script:ThemeRoot 'User Custom Theme\config_USER.json';[IO.File]::WriteAllText($foreignFile,'{"active":true,"nested":{"value":"keep active"}}')
+  $foreignDir=Split-Path -Parent $foreignFile
+  $tree=Hashes $foreignDir
+  $upgrade=Invoke-AppearanceControl 'Ensure'
+  Assert ($upgrade.ok -and (Same $tree (Hashes $foreignDir)) -and $script:Reloads -eq 1 -and $script:Loads[0] -eq $expected) 'Active user theme survives an owned upgrade while the new YMCC assets load exactly once'
+  New-Scenario 'foreign-conflict'
+  [IO.File]::WriteAllText((Join-Path $script:ThemeRoot 'User Custom Theme\theme.json'),'{"name":"rOuNd","manifest_version":1,"inject":{}}')
+  $tree=Hashes (Join-Path $Out 'foreign-conflict');Invoke-AppearanceControl 'Ensure'|Out-Null
+  Assert ((Same $tree (Hashes (Join-Path $Out 'foreign-conflict'))) -and $script:Reloads -eq 0) 'A duplicate managed name still blocks an unqualified owned upgrade'
   New-Scenario 'unowned' -NoOwner;$tree=Hashes (Join-Path $Out 'unowned');Invoke-AppearanceControl 'Ensure'|Out-Null;Assert ((Same $tree (Hashes (Join-Path $Out 'unowned'))) -and !(Read-PresetState)) 'An unowned profile never becomes owned merely from Ensure'
   Assert (Rejected {Invoke-PresetPrepare $false (Get-AppearanceStatus).revision -OwnedResourcesOnly}) 'Resource-only path cannot bypass explicit initial takeover'
   New-Scenario 'disabled' -DisableDetails;Invoke-AppearanceControl 'Ensure'|Out-Null;$d=Get-Content -LiteralPath (Join-Path $script:ThemeRoot 'YMCC Game Details\config_USER.json') -Raw|ConvertFrom-Json;Assert (!$d.active -and !($script:Rows|Where-Object name -eq 'YMCC Game Details').enabled -and (Get-ConfigHash (Join-Path $script:ThemeRoot 'YMCC Game Details\shared.css')) -eq $expected) 'Upgrading a disabled details theme preserves its disabled selection'

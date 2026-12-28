@@ -164,7 +164,9 @@ if($ready.Contains($latestEntryCall) -or $s0Case.Groups['before'].Value.Contains
 # Exercise the production veto, including the exact original button exception.
 $negative=[regex]::Match($s0Arms[0].Groups['body'].Value,'(?ms)^        const auto noSleepUs=wakeReason==1 .*?^            \}\r?$(?=\n            // The corroborating broadcast)')
 if(!$negative.Success){throw 'production no-sleep veto missing'}
-$negativePolicy='const auto eventFileTime=displayExitAt;const auto hasOriginalButtonWake=[&]{return g_sgKernelCycles.originalButtonWakeCurrent(eventFileTime,fanDeliveryGeneration);};'+$negative.Value+"`n}"
+$intentRead=[regex]::Matches($s0Arms[0].Groups['body'].Value,'(?m)^        const auto currentIntent=g_sgLastPowerButtonSleepIntentFileTime\.load\(std::memory_order_acquire\);\r?$')
+if($intentRead.Count -ne 1){throw 'production standalone intent read missing/ambiguous'}
+$negativePolicy=$intentRead[0].Value+"`n"+'const auto eventFileTime=displayExitAt;const auto hasOriginalButtonWake=[&]{return g_sgKernelCycles.originalButtonWakeCurrent(eventFileTime,fanDeliveryGeneration);};'+$negative.Value+"`n}"
 $publish+="`nstatic LRESULT fanSharedS0(WPARAM w, LPARAM l) {"+$s0Case.Groups['before'].Value+"const auto applySharedWakePolicy=[&]() -> LRESULT {${negativePolicy}fanStartupEligible=fixtureAcceptUserS0&&w==1;return fixtureSharedS0Policy(w,l);};`n"+$s0Case.Groups['after'].Value+"}`n"
 $readyDispatch=[regex]::Match($native,'(?ms)^    case WM_POWER_RESUME_READY: \{(?<body>.*?)^    \}\r?$')
 $publicFan=[regex]::Match($native,'(?ms)^(?:    constexpr unsigned fanBit=512;|    // \[LIFECYCLE:FAN:POST-GATE\] Continue the original F5 owner after Native)(?<body>(?:(?!^\}).)*?)^    // A cancelled suspend can publish admitted Ready')

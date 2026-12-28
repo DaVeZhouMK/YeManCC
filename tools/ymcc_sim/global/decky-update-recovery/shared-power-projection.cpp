@@ -151,7 +151,7 @@ static std::vector<std::pair<WPARAM,LPARAM>> rawReceiptQueue;
 static std::vector<ymcc::sleeppower::Dispatch::Receipt>* rawReceiptClaims=nullptr;
 static bool failProjectionPost=false,failProjectionTimer=false;
 static unsigned failProjectionPostOnce=0;
-static void publishSharedPowerLifecycle(const char*);
+static void publishSharedPowerLifecycle(const char*,bool=false);
 static void queueSharedPowerPublication(HWND);
 static void sleepPowerArmRedelivery(HWND);
 struct Call{std::string name;uint64_t generation,publication;};
@@ -251,7 +251,7 @@ static bool fixtureStartupCurrent(const ymcc::sleeppower::SharedPowerV1& power) 
 namespace ymcc::sleeppower::task {
 [[maybe_unused]] static bool allowed() noexcept {SharedPowerV1 power;return captureSharedPowerLifecycle(power);}
 }
-static void notifySharedMediaSleepPower() noexcept {}
+static void notifySharedMediaSleepPower(bool) noexcept {}
 static bool gameRecoveryParked=false;
 static void sgNotifyParkedWakeGameRecovery() {
  if(gameRecoveryParked)stage("game-recovery-power",g_powerGeneration.load());

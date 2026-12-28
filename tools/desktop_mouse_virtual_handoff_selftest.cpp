@@ -369,7 +369,7 @@ static void desktopMouseBoundary(){++gameProofRevocations;}
 static std::atomic<std::uint64_t> g_desktopMouseSafety{1},g_desktopMouseFocusEpoch{1};
 static std::atomic<bool> g_desktopMouseBackendSelected{false},g_desktopMouseFseParked{false};
 static std::atomic<bool> g_focusIsolationPrepared{false},g_msiNativeForegroundWaitingForLight{false},g_msiNativeForegroundDesiredUi{false};
-static struct {std::string deviceClass;} g_machineIdentity;
+static struct {std::string deviceClass;int family=1;} g_machineIdentity;
 static bool radialOwns=false,libraryOwns=false,overlayOwns=false,qualified=false;
 static bool radialHasInputOwner(){return radialOwns;}
 static bool customSteamLibraryInputSuppressed(){return libraryOwns;}
@@ -384,6 +384,7 @@ struct FocusLightIsolationTicket {
     std::uint64_t power=0,intent=0,logSerial=0,rules=0,host=0,source=0;
     ymcc::sleeppower::SharedPowerV1 sharedPower;
     unsigned topology=0;
+    int family=0;
 };
 static std::atomic<std::shared_ptr<const FocusLightIsolationTicket>> g_focusLightIsolationTicket;
 static unsigned long long g_focusSessionSequence=0;

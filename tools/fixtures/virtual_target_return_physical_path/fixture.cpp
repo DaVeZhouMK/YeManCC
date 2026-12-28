@@ -79,6 +79,22 @@ void shape(const Reader& reader){
 void run(const char* name,const std::function<void()>& body){current=name;const auto before=failures.size();try{body();}catch(const std::exception& e){failures.push_back({{"case",name},{"exception",e.what()}});}cases.push_back({{"name",name},{"basis","controlled CM reader; no physical-device API executed"},{"pass",failures.size()==before}});}
 int wmain(int argc,wchar_t** argv){
     if(argc!=2)return 2;
+    run("ancestry/deck-composite-vs-second-endpoint",[]{
+        const std::string root="USB\\VID_28DE&PID_1205\\DECK";
+        const std::string endpoint="HID\\VID_28DE&PID_1205&MI_00\\COLLECTION_A";
+        for(int mode=0;mode<3;++mode){
+            auto r=unrelated();
+            r.nodes[1].id=wide(endpoint);
+            r.nodes[2].id=wide(mode==0?root:"USB\\VID_28DE&PID_1205\\SECOND");
+            if(mode==2)r.nodes[2].parentResult=CR_FAILURE;
+            const auto result=physical::verify(root,endpoint,r);
+            if(mode==0)expect(result,physical::State::Proven,physical::Reason::RootMatched,2,CR_SUCCESS);
+            if(mode==1)expect(result,physical::State::Rejected,physical::Reason::TreeEnded,3,CR_NO_SUCH_DEVNODE);
+            if(mode==2)expect(result,physical::State::Unknown,physical::Reason::ParentQueryFailed,2,CR_FAILURE);
+            shape(r);
+            check(r.requestedTarget==wide(endpoint)&&r.targetLocates==1,"read the exact Deck collection");
+        }
+    });
     run("ancestry/exact-parent-chain",[]{auto r=exact();expect(physical::verify(rootId,targetId,r),physical::State::Proven,physical::Reason::RootMatched,3,CR_SUCCESS);shape(r);check(r.targetLocates==1&&r.rootLocates==0&&r.idCalls==3&&r.parentCalls==2,"exact selected root reached by actual reader path, not inferred");check(r.requestedTarget==wide(targetId)&&r.readNodes==std::vector<DEVINST>({1,2,3}),"locate only exact target then follow parent order");});
     run("ancestry/direct-root-still-read",[]{auto r=direct();expect(physical::verify(rootId,rootId,r),physical::State::Proven,physical::Reason::RootMatched,1,CR_SUCCESS);shape(r);check(r.targetLocates==1&&r.idCalls==1&&r.parentCalls==0,"equal strings still locate and confirm actual ID");});
     run("ancestry/case-insensitive",[]{auto r=exact();expect(physical::verify("usb\\vid_8086&pid_0028\\physical_root","hid\\vid_8086&pid_0028&mi_00\\collection_a",r),physical::State::Proven,physical::Reason::RootMatched,3,CR_SUCCESS);shape(r);check(r.targetLocates==1&&r.idCalls==3,"case folding does not bypass any actual leaf read");});

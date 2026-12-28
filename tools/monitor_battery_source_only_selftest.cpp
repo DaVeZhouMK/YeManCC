@@ -13,10 +13,13 @@ std::array<Pack,2> packs{};
 ULONG design[2]={50000,75000};
 unsigned statusQueries=0, closes=0;
 int failSlot=-1;
+unsigned packCount=2;
+BATTERY_WAIT_STATUS lastCondition{};
+unsigned conditionalReads=0;
 HANDLE handle(unsigned slot){return reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(slot+1));}
 HDEVINFO discover(const GUID*,PCWSTR,HWND,DWORD){return handle(2);}
 BOOL enumerate(HDEVINFO,PSP_DEVINFO_DATA,const GUID*,DWORD i,PSP_DEVICE_INTERFACE_DATA out){
-    if(i>=packs.size()){SetLastError(ERROR_NO_MORE_ITEMS);return FALSE;}
+    if(i>=packCount){SetLastError(ERROR_NO_MORE_ITEMS);return FALSE;}
     out->Reserved=i;return TRUE;
 }
 BOOL detail(HDEVINFO,PSP_DEVICE_INTERFACE_DATA item,PSP_DEVICE_INTERFACE_DETAIL_DATA_W out,DWORD,DWORD* bytes,PSP_DEVINFO_DATA){
@@ -40,6 +43,10 @@ BOOL ioctl(HANDLE h,DWORD code,LPVOID in,DWORD,LPVOID out,DWORD bytes,LPDWORD wr
         }
         case IOCTL_BATTERY_QUERY_STATUS:
             if(static_cast<BATTERY_WAIT_STATUS*>(in)->BatteryTag!=i+1)std::abort();
+            if(static_cast<BATTERY_WAIT_STATUS*>(in)->Timeout){
+                lastCondition=*static_cast<BATTERY_WAIT_STATUS*>(in);
+                ++conditionalReads;
+            }
             ++statusQueries;if(static_cast<int>(i)==failSlot)return FALSE;
             *static_cast<BATTERY_STATUS*>(out)=pack.status;break;
         default:std::abort();
@@ -110,5 +117,36 @@ int main(){
     check(relative.sampleSource(1000)==-1,"relative rate never proves DC");
     packs[0].status=status(BATTERY_DISCHARGING,0);
     check(relative.sampleSource(2000)==0,"relative pack hardware discharge still proves DC");
+    check(!relative.dischargeCounters().tag,"multi-pack cannot supply an entry counter");
+    packCount=1;
+    WindowsBattery one;
+    packs[0]={true,status(BATTERY_DISCHARGING,-4000)};
+    const auto originalQueries=statusQueries;
+    one.sample(12000,true,false);
+    const auto counters=one.dischargeCounters();
+    check(counters.tag==1&&counters.full==40000&&counters.remaining==24000&&statusQueries==originalQueries+1,
+        "absolute counters use the same single IOCTL");
+    one.sampleSource(13000);
+    check(!one.dischargeCounters().tag,"source-only never retains entry capacity");
+    for(const ULONG flags:{ULONG(BATTERY_DISCHARGING|BATTERY_CRITICAL),ULONG(BATTERY_POWER_ON_LINE|BATTERY_DISCHARGING),ULONG(0)}){
+        packs[0].status=status(flags,-5000);
+        one.sample(14000,true,false);
+        check(!one.dischargeCounters().tag,"ambiguous or critical pack");
+    }
+    for(const ULONG units:{ULONG(0),ULONG(40001),ULONG(BATTERY_UNKNOWN_CAPACITY)}){
+        packs[0].status=status(BATTERY_DISCHARGING,-4000);packs[0].status.Capacity=units;
+        one.sample(15000,true,false);
+        check(!one.dischargeCounters().tag,"no estimate or overfull counter");
+    }
+    packs[0].status=status(BATTERY_DISCHARGING,1000);
+    one.sample(16000,true,false);
+    check(!one.dischargeCounters().tag,"conflicting positive power");
+    packs[0].status=status(BATTERY_DISCHARGING,-4000);
+    one.sample(17000,true,false);one.stop();
+    check(!one.dischargeCounters().tag,"stop drops entry counter");
+    packs[0].absolute=false;
+    one.sample(19000,true,false);
+    check(!one.dischargeCounters().tag,"relative single battery");
     std::printf("Source-only battery sampling: %u checks passed\n",checks);
+    return 0;
 }

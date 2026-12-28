@@ -122,6 +122,8 @@ async function fixture() {
         assert.equal(args.expectedPowerSuspendSerial, ready.suspendSerial);
         assert.equal(args.requireSleepPowerPlanEnabled, true);
         assert.equal(args.expectedSleepPowerPlanActiveScheme, scheme);
+        if (fx.rtcReserved && setting === 'bd3b718a-0680-4d9d-8ab2-e1d2b4ac806d')
+          return {exitCode:170,stdout:'',stderr:'YMCC_RTC_RESERVED'};
         fx.writes.push(args);
         const name = verb === '/setacvalueindex' ? 'ACSettingIndex' : 'DCSettingIndex';
         if (!fx.ignoreFirstWrite || fx.writes.length !== 1)
@@ -352,6 +354,15 @@ for (const [key, setter] of [
     assert.equal(JSON.parse(fx.encoded).sleep[key],expectedCommits===0);
   });
 }
+
+await check('Reserved RTC skips only AC and DC timers', async ({fx,optimize}) => {
+  fx.rtcReserved = true;
+  const result = await optimize();
+  assert.equal(result.skipped.filter(row => row.reason === '唤醒定时器正由其他任务管理').length,2);
+  assert.equal(fx.writes.length,10);
+  assert.ok(fx.writes.every(row=>row.args[3] !== 'bd3b718a-0680-4d9d-8ab2-e1d2b4ac806d'));
+  assert.equal(result.failed.length,0);
+});
 
 for (const [name, activeAfter, writes] of [
   ['before first write', '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c', 0],

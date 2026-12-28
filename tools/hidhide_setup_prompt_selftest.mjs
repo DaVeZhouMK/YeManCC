@@ -4,18 +4,25 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:http';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { calibrationToolchainPreamble } from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const out = path.resolve(process.argv[2] || path.join(root, '../../../_scratch/hidhide-setup-prompt-20261013'));
-fs.mkdirSync(out, { recursive: true });
+import {withFreshFixtureOutput,withHwinfoFixtureOutput,fixtureBrowserExecutable,resolveHwinfoInput} from './fixtures/hwinfo_fixture_output.mjs';
+if(process.argv.length>3)throw Error('Expected at most one fresh evidence directory');
+if(process.argv[2])await withFreshFixtureOutput(path.resolve(process.argv[2]),run,{boundedOutput:true});
+else await withHwinfoFixtureOutput(null,'standalone-output',run);
+async function run(out){
+const previous={TEMP:process.env.TEMP,TMP:process.env.TMP,TMPDIR:process.env.TMPDIR};
+try{
+process.env.TEMP=process.env.TMP=process.env.TMPDIR=out;
 const req = createRequire(path.join(root, 'package.json'));
 const { build, transformSync } = req('esbuild');
 const { parse, compileScript, compileStyle } = req('vue/compiler-sfc');
-const runtime = process.env.YMCC_UI_BROWSER_MODULE_DIR || 'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
+const runtime = process.env.YMCC_UI_BROWSER_MODULE_DIR || path.resolve(root,'../../../Temp/YMCC-StaticBlockedUI-Dependencies/node_modules');
+resolveHwinfoInput(path.join(runtime,'playwright/package.json'));
 const { chromium } = createRequire(path.join(runtime, '_hidhide-ui-selftest.cjs'))('playwright');
 const cases = [], screenshots = [], errors = [];
 
@@ -93,7 +100,7 @@ fs.writeFileSync(compile, calibrationToolchainPreamble(vcvars) + `cl /nologo /st
 const compiled = spawnSync('cmd.exe', ['/d', '/c', compile], { encoding: 'utf8', timeout: 90000 });
 fs.writeFileSync(path.join(nativeDir, 'compile.log'), (compiled.stdout || '') + (compiled.stderr || ''));
 assert.equal(compiled.status, 0, compiled.stdout + compiled.stderr);
-const fixtureRun = path.join(nativeDir, 'fixtures-' + randomUUID());
+const fixtureRun = path.join(nativeDir, 'fixtures-single');
 const nativeRun = spawnSync(fixture, [fixtureRun], { encoding: 'utf8', timeout: 45000 });
 assert.equal(nativeRun.status, 0, nativeRun.stdout + nativeRun.stderr);
 const nativeResults = JSON.parse(fs.readFileSync(path.join(fixtureRun, 'native-results.json'), 'utf8'));
@@ -125,7 +132,13 @@ fixtureState.sound=(sound)=>publishKeyFeedbackSettings({...feedback,sound},false
 fixtureState.feedbackReady=()=>!!sharedPowerWriteScope(getSharedPowerLifecycle());
 startGamepad({router:{currentRoute:{value:{path:'/controller'}},push:async()=>{}},onAction(){}});
 fixtureState.ready=()=>window.dispatchEvent(new Event('app-startup-ready'));
-fixtureState.action=(action,stamp=sharedPowerWriteScope(getSharedPowerLifecycle()))=>fixtureState.message({event:'gamepad.ui-input',data:{action,uiSeq:++fixtureState.sequence,provenance:{session:'fixture',keyFeedbackPower:stamp}}});
+fixtureState.action=(action,stamp,input={})=>{
+ const power=getSharedPowerLifecycle(),scope=sharedPowerWriteScope(power);
+ fixtureState.message({event:'gamepad.ui-input',data:{action,uiSeq:++fixtureState.sequence,provenance:{
+  session:'1:1',keyFeedbackPower:stamp===undefined?scope:stamp,
+  inputPowerScope:scope,inputPowerPublicationRevision:power?.publicationRevision,...input
+ }}});
+};
 fixtureState.unmount=()=>app.unmount();
 fixtureState.remount=()=>{app.unmount();app=createApp(Prompt);app.mount('#app')};
 nextTick(()=>fixtureState.mounted=true);
@@ -176,7 +189,7 @@ const server = createServer((q,r)=>{r.setHeader('Content-Type',q.url==='/fixture
 await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
 let browser;
 try {
-  browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
+  browser=await chromium.launch({headless:true,executablePath:fixtureBrowserExecutable(process.env.YMCC_UI_BROWSER_EXE)});
   const page=await browser.newPage({hasTouch:true});page.on('pageerror',e=>errors.push(e.message));
   const url='http://127.0.0.1:'+server.address().port;
   const dialog=page.getByRole('alertdialog');
@@ -201,6 +214,10 @@ try {
   for(const height of [720,800]){
     await page.setViewportSize({width:1280,height});
     await openPrompt();await feedback([]);
+    await page.evaluate(()=>{
+      window.__fixture.action('confirm',undefined,{inputPowerScope:[1,1,1]});
+      window.__fixture.action('confirm',undefined,{inputPowerPublicationRevision:2});
+    });
     await action('nav-left');await page.waitForFunction(()=>document.activeElement?.textContent==='取消');
     await feedback(['BasicNav']);
     await action('nav-right');await page.waitForFunction(()=>document.activeElement?.textContent==='确定');
@@ -413,3 +430,9 @@ files.push('src/bridge/ipc.ts','src/bridge/keyFeedback.ts','src/bridge/powerLife
 const witnesses=files.map(file=>({file,sha256:createHash('sha256').update(fs.readFileSync(path.join(root,file))).digest('hex')}));
 fs.writeFileSync(path.join(out,'results.json'),JSON.stringify({passed:true,nativeChecks:nativeResults.checks,browserAndPolicyChecks:cases.length,publicationWitness,cases,screenshots,errors,witnesses,deviceOperations:0,limitations:'Actual setup status functions/native launcher, frontend IPC bridge and gamepad engine; the browser transport asserts feedback IPC emission, not native playback or audibility. No real driver installation, elevation or deployment.'},null,2));
 console.log(`HIDHIDE_SETUP_PROMPT_PASS native=${nativeResults.checks} browserAndPolicy=${cases.length} deviceOperations=0`);
+} finally {
+ for(const [key,value] of Object.entries(previous)){
+  if(value===undefined)delete process.env[key];else process.env[key]=value;
+ }
+}
+}

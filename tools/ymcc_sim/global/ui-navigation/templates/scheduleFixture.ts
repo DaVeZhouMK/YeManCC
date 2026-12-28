@@ -17,6 +17,16 @@ const configListeners = new Set();
 export const onGameCustomConfigChanged = cb => {configListeners.add(cb);return()=>configListeners.delete(cb)};
 async function publish() { const config=await loadGameCustomConfig();for(const cb of [...configListeners])cb(config);for(const cb of fixture().listeners)cb(); }
 window.__profileChanged = publish;
+// Memory-only display inputs. No resident monitor or power commands in the UI fixture.
+export function subscribeFloatProtection(listener) {
+ const replay=()=>listener(fixture().floatProtectionStatus);
+ fixture().listeners.add(replay);replay();return()=>fixture().listeners.delete(replay);
+}
+import {tdpRuntimeStore} from '@/bridge/tdpRuntimeState';
+window.__previewTdpReceipt = (side, watts, ok=true) => {
+ tdpRuntimeStore.powerMode(side);
+ tdpRuntimeStore.finish(tdpRuntimeStore.begin(side,watts),ok,watts);
+};
 const key=game=>(game?.path||game?.name||'').split(/[\\/]/).pop().toLowerCase();
 const profile=()=>fixture().profileDeleted?undefined:{...copy(fixture().profileInput),displayName:fixture().profileInput.displayName||'Cyberpunk 2077',controls:copy(fixture().dedicatedControls),ac:{},dc:{}};
 export async function getContinuousPerformanceSnapshot(scope='global', editSide) {

@@ -680,10 +680,13 @@ static void timeoutObservationQueryFailure(bool active){
    check(timeoutQueryFailureFullBranch(failure),"full query failure did not consume its receipt");
    g_sleepPowerDispatch.complete(failure,nowTick);
    if(kind=="button"){
-    check(sgSleepRetryActive()&&timerDue,"current original physical query failure did not schedule repair");
-    // This extracted notification leaf does not run the queued pause worker.
-    g_sgPauseWorkCompletedGeneration=generation;
-    dispatch();check(requestCount==1&&g_sgAutomaticSleepBudget.requests()==1,"physical query failure did not use the original sender once");
+    check(!requestCount&&!fixtureDisplayCalls&&!g_sgAutomaticSleepBudget.requests()&&
+          !timerDue&&!sgSleepRetryActive()&&abortCount==aborts+1&&
+          g_powerLifecycle.load()==PowerLifecycle::Ready&&!g_sgLastPowerButtonSleepIntentFileTime.load(),
+          "query failure without a matching kernel 507 must release ownership without a power action");
+    sgDispatchSameModeRetry();sgButtonDisplayTick();
+    check(!requestCount&&!fixtureDisplayCalls&&abortCount==aborts+1,
+          "stale timer after query rejection must not send or recover twice");
    }else if(kind=="later-ingress"||kind=="pending-suspend"){
     check(!sgSleepRetryActive()&&!timerDue&&!requestCount&&!g_sgAutomaticSleepBudget.requests()&&abortCount==aborts&&
           g_sgLastPowerButtonSleepIntentFileTime.load()==oldIntent&&timeoutTimerDue==oldTimer,

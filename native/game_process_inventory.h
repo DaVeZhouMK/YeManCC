@@ -546,9 +546,16 @@ inline std::vector<const ymcc::processInventory::Entry*> orderFreshRows(
         order[i] = &rows[memo.rawOrder[i] - base];
     return order;
 }
+inline constexpr ULONGLONG workingSetIntervalMs(bool lightProof, bool foreground, bool manual) noexcept {
+    // Active light isolation needs a fresh result BEFORE its 30 s proof expires.
+    // Reserve one existing topology interval for discovery and publication.
+    constexpr ULONGLONG backstop = 30000;
+    static_assert(topologyIntervalMs < backstop);
+    return lightProof && !foreground && !manual ? backstop - topologyIntervalMs : backstop;
+}
 inline const Memo& inventory(const RuleKeyView& rules, bool actualForeground, TopologyFilter topologyFilter = nullptr,
     WorkingSetReader workingSetReader = nullptr, WorkingSetBatchReader workingSetBatchReader = nullptr,
-    SIZE_T quietThreshold = 0) {
+    SIZE_T quietThreshold = 0, bool lightProof = false) {
     static Memo memo;
     const auto ticket = invalidation.load(std::memory_order_acquire);
     const auto now = GetTickCount64();
@@ -630,9 +637,11 @@ inline const Memo& inventory(const RuleKeyView& rules, bool actualForeground, To
         }
         // Unknown Basic data is never a confirmed empty topology. Keep the
         // foreground's 5s data cadence and background's 30s WS backstop.
-        if (!mandatory && !actualForeground && unchanged && memo.available && now - memo.fullAt < 30000)
+        // Never redate a cached empty result. Pending/unknown still revokes.
+        const auto refreshAt = workingSetIntervalMs(lightProof, actualForeground, manualDepth != 0);
+        if (!mandatory && !actualForeground && unchanged && memo.available && now - memo.fullAt < refreshAt)
             return memo;
-        const bool periodicWorkingSetRefresh = memo.available && now >= memo.fullAt && now - memo.fullAt >= 30000;
+        const bool periodicWorkingSetRefresh = memo.available && now >= memo.fullAt && now - memo.fullAt >= refreshAt;
         const bool topologyWorkingSetRefresh = memo.available && memo.topologyAvailable && basicValid && !unchanged;
         auto* const capture = fallbackEvidence::current;
         fallbackEvidence::Row evidence;

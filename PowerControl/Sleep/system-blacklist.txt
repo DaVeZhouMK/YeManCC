@@ -297,6 +297,9 @@ AOKZOE Player Center.exe
 GPD WinControls.exe
 MotionAssistant.exe
 GPDTool.exe
+GPDToolService.exe
+GPDKeyboardTools.exe
+GPD.KeyboardSrv.exe
 # ---- VPN / 代理 / 网络工具 ----
 Astar.exe
 v2rayN.exe
@@ -329,4 +332,4 @@ SteamLibraryWorkspace.exe
 # ---- 备注 ----
 # csrss / winlogon / lsass / services / smss / System / Idle / dwm / explorer、
 # WebView2、通用运行时以及部分远程控制/虚拟化进程仍由 native 硬编码保护。
-# 用户白名单优先于系统黑名单；确有同名游戏时可通过白名单显式恢复识别。
+# 用户白名单通常优先；内置不可作为游戏的设备工具（如上述 GPD 键盘助手、工具和服务）除外。

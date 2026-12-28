@@ -33,3 +33,5 @@ Release is `/O2 /MT /W4 /WX`; Checked is `/Od /RTC1 /MT /W4 /WX`, an MSVC runtim
 The `productionReaderCompileOnly` export retains the real default verify overload and ProductionReader ABI as compiled code. It is **never called** by fixture entry or cases. PE imports must be exactly kernel32.dll and cfgmgr32.dll, and the named export must exist. This proves production reader compilation/import binding, not a real PnP query or hardware acceptance. The tests distinguish controlled reader observations from real OS observations throughout.
 
 Three separately compiled semantic controls must fail original assertions: ignore the exact ancestor comparison; promote an ID-read failure to Proven; bypass locate/read for target=root strings. The original assertions and fake topology remain unchanged. All historical failed runs remain separate, and the coordinator owns runtime/session integration and physical tests.
+
+日常离线入口：node tools/virtual_target_return_physical_path_selftest.mjs --workspace-msvc 。复用工作区 SDK 和 hwinfo-cold-return-single 固定临时槽。Steam Deck 模拟设备树分别验证本地复合根、同型号第二端点和父节点查询错误。仅执行受控读取器，真实 CM 入口只编译不调用。保留证据仍使用 --out 和 --toolchain。

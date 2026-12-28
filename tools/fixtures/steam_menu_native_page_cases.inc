@@ -37,7 +37,8 @@ struct PageState {
     unsigned focusCalls=0,buttonCalls=0,keys=0,otherCalls=0,publicationWaits=0;
     std::int64_t coarseWallOffset=0,preciseWallOffset=0;
     unsigned coarseReads=0,preciseReads=0;
-    json wire;
+    json wire,backgroundWire;
+    bool olderNative=false;
     PageBrowser browser=PageBrowser::Ready;
     unsigned browserReads=0;
     DWORD browserBudget=0;
@@ -81,7 +82,7 @@ struct PageState {
     bool home=false,stopped=false,listed=false,skipDeadline=false;
     unsigned wakeHints=0;
     ULONGLONG wakeEdge=0;
-    unsigned contact=0,refreshes=0;
+    unsigned contact=0,refreshes=0,manualReceipt=0,manualNotes=0;
 };
 static constexpr unsigned pageNativeApp=1643320u,pageShortcutApp=4064044731u,pageOtherNativeApp=730u,pageOtherShortcutApp=3109003312u;
 static constexpr std::uint64_t pageType2(unsigned app){return (std::uint64_t{app}<<32)|0x02000000ULL;}
@@ -231,10 +232,15 @@ struct PageProcess {
                 facts::HostRejection::ArgumentsInvalid,std::nullopt,{pid,10u}};
             if(s.hostCommand==PageHostCommand::Unreadable||(!s.browserReads&&s.hostCommand!=PageHostCommand::Ready))
                 return {nullptr,facts::RegistrationFact::Unknown,facts::HostRejection::CommandLineUnavailable,std::nullopt,{pid,10u}};
+            if(s.heldRegistration==PageShortcutRegistration::Base&&s.contact==39)
+                return {&lease,facts::RegistrationFact::ReportedAliasBoundToHeldGame,
+                    facts::HostRejection::None,std::nullopt,{pid,10u}};
             return {&lease,s.splitTracker?facts::RegistrationFact::NativeTrackerShortcutBrowserBoundToHeldGame:
                 facts::RegistrationFact::Exact,facts::HostRejection::None,std::nullopt,
                 {pid,s.browserReads&&s.hostCommand==PageHostCommand::NewBirth?11u:10u}};
         }
+        if(s.olderNative&&pid==1600u&&s.helperCreated)
+            return {nullptr,facts::RegistrationFact::Unknown,facts::HostRejection::HostBirthMismatch,std::nullopt,{pid,s.helperCreated}};
         if((s.initial==PageInitial::SameCardHelper||pageInitialOverlap(s.initial)||s.initial==PageInitial::OldAndOther)&&pid==1600u&&s.helperCreated){
             auto pin=pinOlder?std::make_shared<const int>(0):std::shared_ptr<const int>{};
             if(pin){s.olderPin=pin;++s.olderPinsProduced;}
@@ -313,13 +319,14 @@ static json steamLiveRequest(DWORD account,const json& request,const std::functi
     s.wire=request.value("qamEdge",json());
     s.olderWire=request.value("menuGameOlderBrowser",json());
     s.otherWire=request.value("menuGameOtherBrowser",json());
+    s.backgroundWire=request.value("menuGameBackgroundBrowser",json());
     s.otherPinnedAtDispatch=!s.otherPin.expired();
     s.olderPinnedAtDispatch=!s.olderPin.expired();
     if(s.focus==PageChange::AtDispatch)s.foreground=s.foreign;
     if(s.selection==PageChange::AtDispatch)s.selected=false;
     if(s.thread==PageChange::AtDispatch)++s.windowThread;
     if(!admitted()||!owner())return {{"ok",false},{"mutated",false},{"requestDispatched",false},{"reason","transport-gate-revoked"}};
-    if(s.contact==39&&s.home&&request.contains("homeOverlayEdge")){
+    if((s.contact==39||s.manualReceipt)&&s.home&&request.contains("homeOverlayEdge")){
         s.wire=request.at("homeOverlayEdge");
         ++s.keys;
         return {{"ok",true},{"keyDelivered",true},{"runtimeAccepted",true},{"before",0},{"menu",1},
@@ -417,6 +424,16 @@ static json liveRequest(const Instance&,const json& request,const std::function<
     json after={{"overviews",json::array({card})}};
     if(pageState->contact==26)after=nullptr;
     if(pageState->contact==27)after["overviews"].push_back(card);
+    if(const auto kind=pageState->manualReceipt){
+        if(kind==3)contact["proofAccepted"]=false;
+        contact["accepted"]=false;
+        json contract={{"overviewRefresh",kind==2?"coalesced":kind==4?"timeout":"complete"},{"overviewTarget","local-11"}};
+        if(kind==5)contract=nullptr;
+        if(kind==6)card["appid"]=730u;
+        card["localDisplayStatus"]=11;card["localRunning"]=false;card["inRunningList"]=false;
+        return {{"ok",false},{"reason","steam-contact-rescope-not-confirmed"},{"mutated",kind!=2},
+            {"contactRecovery",contact},{"rescopeContract",contract},{"after",{{"overviews",json::array({card})}}}};
+    }
     return {{"ok",true},{"runtimeAccepted",true},{"contactRecovery",contact},{"after",after}};
 }
 }
@@ -428,6 +445,12 @@ enum class PowerLifecycle { Ready };
 static const std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Ready};
 static bool sleepSteamWakeOperationAllows(ULONGLONG generation,ULONGLONG config){
     return pageState->contact!=16&&generation==3&&config==1;
+}
+namespace SleepRecoveryAuto {
+[[maybe_unused]] static void noteManualContact(ULONGLONG generation,ULONGLONG epoch,DWORD app,DWORD pid,ULONGLONG born){
+    if(generation==3&&epoch==1&&app==pageShortcutApp&&pid==500&&born==9)++pageState->manualNotes;
+    else pageState->manualNotes+=100;
+}
 }
 #include "page-contact-refresh.inc"
 static json menuNativePageExercise(PageState& s,NativeSteamQamOrigin::Source source){
@@ -563,6 +586,7 @@ static json menuNativePageExercise(PageState& s,NativeSteamQamOrigin::Source sou
     case PageInitial::OldAndOther:initialRows=json::array({pageShortcutHelperRow(s),pageBrowserRow(1700u,pageOtherShortcutApp,pageType2(pageOtherShortcutApp))});break;
     default:break;
     }
+    if(s.olderNative)initialRows=json::array({pageAliasRow(s),pageHeldRow(s)});
     if(s.matchingCardHelper){
         initialRows=json::array({pageShortcutHelperRow(s)});
         s.negativeBrowserRows=initialRows;
@@ -739,6 +763,20 @@ static int menuNativePageFixture(int argc,char**argv){
             {"refreshes",s.refreshes},{"result",result}});
         ok=ok&&pass;
     }
+    // Win5 075209: an intervening QAM or Guide read moves only the
+    // coalescing clock; it cannot mark the card recovered or replay the key.
+    for(bool home:{false,true})for(unsigned variant=1;variant<=7;++variant){
+        PageState s;s.home=home;s.native=false;s.shortcut=false;s.stopped=true;s.foreground=s.window;
+        s.contact=variant==7?39:1;s.manualReceipt=variant;s.edgeTick=s.now=3000000+variant*10000+home*100000;
+        const auto result=menuNativePageExercise(s,Source::Foreground);
+        const auto target=result.value("menuTarget",json::object());
+        const bool pass=s.buttonCalls==1&&s.keys==1&&s.refreshes==1&&s.manualNotes==unsigned(variant==1)&&
+            target.value("cardRefresh","")=="not-confirmed"&&
+            (variant!=1||target.value("cardOverview","")=="complete-local-11")&&
+            (variant!=2||target.value("cardOverview","")=="coalesced");
+        rows.push_back({{"name",std::string("win5-075209-")+(home?"home-":"qam-")+std::to_string(variant)},
+            {"ok",pass},{"hints",s.manualNotes},{"refreshes",s.refreshes},{"result",result}});ok=ok&&pass;
+    }
     for(bool home:{false,true})for(unsigned variant=0;variant<6;++variant){
         PageState s;s.home=home;s.native=false;s.shortcut=false;s.stopped=true;s.foreground=s.window;
         s.browser=PageBrowser::Empty;
@@ -767,6 +805,38 @@ static int menuNativePageFixture(int argc,char**argv){
         rows.push_back({{"name",std::string("rog-two-instances-")+(home?"home":"qam")+(old?"-older":"-foreign")+(stopped?"-stopped":"-running")},
             {"ok",pass},{"keys",s.keys},{"inspections",s.hostInspections},{"older",s.olderWire},{"other",s.otherWire},{"result",result}});
         ok=ok&&pass;
+    }
+    // The sole registered base host may receive a stopped shortcut Home edge.
+    // Keep the original deadline; never extend the privilege to a second row.
+    for(bool extra:{false,true})for(const auto delay:{250u,3100u}){
+        PageState s;s.home=true;s.native=false;s.shortcut=false;s.stopped=true;s.foreground=s.window;
+        s.heldRegistration=PageShortcutRegistration::Base;s.contact=39;s.firstReadDelay=delay;
+        s.edgeTick=s.now=2750000+delay*10+(extra?40000:0);
+        if(extra){s.initial=PageInitial::HeldAndOther;s.alias=PageAlias::Foreign;}
+        const auto result=menuNativePageExercise(s,Source::Foreground);
+        const bool send=!extra&&delay<3000;
+        const bool pass=s.keys==unsigned(send)&&(!send||(
+            s.wire.at("deadline").get<ULONGLONG>()-s.wire.at("issuedAt").get<ULONGLONG>()<=3000-delay&&
+            s.wakeHints==1&&s.refreshes==1&&result.value("keyDelivered",false)));
+        rows.push_back({{"name",std::string("win5-base-home-")+(extra?"extra-":"held-")+std::to_string(delay)},
+            {"ok",pass},{"keys",s.keys},{"wire",s.wire},{"refreshes",s.refreshes},{"result",result}});
+        ok=ok&&pass;
+    }
+    // Win5 02:15: the other AppID belongs to an older Steam game, not
+    // another copy of this shortcut. Only a verified foreground host is sent.
+    for(bool stopped:{true,false})for(bool home:{false,true})for(bool baseId:{false,true})for(const auto birth:{8u,10u}){
+        PageState s;s.home=home;s.native=false;s.shortcut=false;s.foreground=s.window;
+        s.stopped=stopped;s.runningBeforeBrowser=!stopped;s.olderNative=true;s.helperCreated=birth;s.contact=39;
+        if(baseId)s.heldRegistration=PageShortcutRegistration::Base;
+        s.edgeTick=s.now=2810000+birth*10+home*200+baseId*1000;
+        const auto result=menuNativePageExercise(s,Source::Foreground);
+        const bool proven=birth==8;
+        const bool pass=s.firstReads==1&&s.hostInspections==2&&s.buttonCalls==1&&
+            s.backgroundWire.is_object()==proven&&s.otherWire.is_null()&&s.olderWire.is_null()&&
+            (!proven||(s.wire.is_object()&&s.keys==1&&s.backgroundWire.at("appid")==pageOtherNativeApp&&
+                s.backgroundWire.at("hostPid")==1600u&&s.backgroundWire.at("browserId")==1612u));
+        rows.push_back({{"name",std::string("win5-peer-")+(stopped?"":"running-")+(home?"home-":"qam-")+(baseId?"base-":"exact-")+std::to_string(birth)},
+            {"ok",pass},{"keys",s.keys},{"wire",s.wire},{"peer",s.backgroundWire},{"result",result}});ok=ok&&pass;
     }
     // ROG 22:31:03: the original inventory was running, but the same host
     // observed status 11 before dispatch. Never require a second press.

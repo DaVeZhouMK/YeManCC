@@ -10,7 +10,7 @@ $source = Join-Path $project 'native/main.cpp'
 $receipt = [ordered]@{
     status='RUNNING'; mainSha256=(Get-FileHash -LiteralPath $source).Hash
     policy='NOT_RUN'; cache='NOT_RUN'; manifest='NOT_RUN'; manifestUI='NOT_RUN'; pump='NOT_RUN'; rollback='NOT_RUN'
-    archiveRetry='NOT_RUN'; policyRace='NOT_RUN'; manualPriority='NOT_RUN'; archivePower='NOT_RUN'; traceProjection='NOT_RUN'
+    archiveRetry='NOT_RUN'; networkRetry='NOT_RUN'; policyRace='NOT_RUN'; manualPriority='NOT_RUN'; archivePower='NOT_RUN'; traceProjection='NOT_RUN'
     productInstall='NOT_RUN'; hardware='NOT_RUN'
 }
 try {
@@ -33,7 +33,8 @@ try {
         # Reuse the existing UI bundle; a fresh manager per ordering prevents
         # an earlier test's successful offer from hiding a cold-cache fault.
         foreach($case in @(
-            @{ key='archiveRetry'; mode='--saved-archive-failure'; terminal='UPDATER_SAVED_ARCHIVE_RETRY_OK' },
+            @{ key='archiveRetry'; mode='--saved-archive-failure'; terminal='UPDATER_SAVED_ARCHIVE_RETRY_OK' }
+            @{ key='networkRetry'; mode='--saved-network-failure'; terminal='UPDATER_SAVED_NETWORK_RETRY_OK' },
             @{ key='policyRace'; mode='--policy-hint-race'; terminal='UPDATER_POLICY_HINT_RACE_OK' }
         )){
             $receipt[$case.key]='RUNNING'

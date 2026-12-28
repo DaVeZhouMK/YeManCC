@@ -8,6 +8,13 @@ export const sleepHistoryUpdatedAt=shallowRef(0)
 const storageKey='ymcc.sleep-history.v1'
 type History={enabled:boolean;points:Point[]}
 let lane=Promise.resolve()
+let pending:Promise<History>|undefined
+let lastReadFailed=false
+export function ensureSleepHistory(){
+ if(pending)return pending
+ if(!lastReadFailed&&sleepHistoryUpdatedAt.value)return Promise.resolve({enabled:recording,points:sleepHistoryPoints.value})
+ return readSleepHistory()
+}
 let boot=true
 let recording=true
 export function readSleepHistory():Promise<History>{
@@ -36,7 +43,11 @@ export function readSleepHistory():Promise<History>{
   }catch{ /* A full or disabled cache must not hide the native readings. */ }
   return state
  })
- lane=task.then(()=>{},()=>{})
+ pending=task
+ const settled=(failed:boolean)=>{
+  if(pending===task){pending=undefined;lastReadFailed=failed}
+ }
+ lane=task.then(()=>settled(false),()=>settled(true))
  return task
 }
 export function startSleepHistory(){

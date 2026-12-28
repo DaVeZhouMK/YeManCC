@@ -23,7 +23,7 @@ sha = lambda data: hashlib.sha256(data).hexdigest()
 
 class LightingFieldTests(unittest.TestCase):
     def setUp(self):
-        temp = fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='controller-lighting-field-')
+        temp = fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='controller-lighting-field-', single_slot=True)
         self.addCleanup(temp.cleanup)
         self.directory = Path(temp.name)
         self.source = self.directory / 'main.cpp'

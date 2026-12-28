@@ -44,7 +44,7 @@ struct SgSystemSleepRequestResult{
 static void sgAbnormalSuspendBoundary();
 static bool sgAbnormalDispatchReady();
 static void sgAbnormalPostCompleted(const std::string&,ULONGLONG);
-static bool sgPrepareSleepPrivilege(SgSystemSleepRequestResult& result){
+[[maybe_unused]] static bool sgPrepareSleepPrivilege(SgSystemSleepRequestResult& result){
     testTick+=testPrivilegeDelayMs;testFileTime+=testPrivilegeDelayMs*10000;
     if(testWakeDuringPrivilege)g_sgLastPowerButtonWakeEventFileTime=testFileTime;
     if(testSuccessDuringPrivilege)sgAbnormalPostCompleted("<Event><EventData><Data Name=\"DurationInUs\">20000000</Data><Data Name=\"DripsResidencyInUs\">1000000</Data><Data Name=\"HwDripsResidencyInUs\">900000</Data><Data Name=\"SleepEntered\">true</Data></EventData></Event>",testFileTime);
@@ -80,8 +80,8 @@ static BOOL testKillTimer(HWND,UINT_PTR){testDue=0;return TRUE;}
 static UINT_PTR testSetTimer(HWND,UINT_PTR id,UINT ms,TIMERPROC){++testTimerWrites;if(!testTimerAvailable)return 0;testDue=testTick+ms;return id;}
 static BOOL testPost(HWND h,UINT id,WPARAM w,LPARAM l){if(!testPostAvailable)return FALSE;MSG m{};m.hwnd=h;m.message=id;m.wParam=w;m.lParam=l;testMessages.push_back(m);return TRUE;}
 static BOOL testPeek(LPMSG m,HWND,UINT,UINT,UINT){if(testMessages.empty())return FALSE;*m=testMessages.front();testMessages.pop_front();return TRUE;}
-static BOOL testPowerOff(UINT flags,DWORD){check(flags==EWX_POWEROFF,"normal shutdown never forces applications");++testPowerOffCalls;return testPowerOffAccepted;}
-static void testSetError(DWORD v){testError=v;}
+[[maybe_unused]] static BOOL testPowerOff(UINT flags,DWORD){check(flags==EWX_POWEROFF,"normal shutdown never forces applications");++testPowerOffCalls;return testPowerOffAccepted;}
+[[maybe_unused]] static void testSetError(DWORD v){testError=v;}
 static DWORD testGetError(){return testError;}
 
 // All ETW/TDH/thread boundaries are inert. No OS source or worker is started.
@@ -324,12 +324,12 @@ static unsigned abnormalRuntimeTests(const json& fixture){
         testReset();testArmHistoricalStaged(1,testEpoch);testBad(30000,30000);testBad(230000,30000);
         testAccepted=false;testBad(330000,30000);check(testSleepCalls==3&&g_sgAutomaticSleepBudget.requests()==3,"two resleeps and S4 share existing three-call budget");
         testPowerOffAccepted=accepted;testBad(340000,10000);testBad(350000,10000);testBad(360000,10000);
-        check(testPowerOffCalls==1&&!g_sgAbnormalOrigin.load()&&!testDue&&!g_sgAbnormalEtw.session,"shutdown success or failure is terminal with no source or timer");
-        sgAbnormalTick();testBad(361000,1000);check(testPowerOffCalls==1,"terminal shutdown never attempts twice");
+        check(!testPowerOffCalls&&!g_sgAbnormalOrigin.load()&&!testDue&&!g_sgAbnormalEtw.session,"terminal observation retires without power action or timer");
+        sgAbnormalTick();testBad(361000,1000);check(!testPowerOffCalls,"no poweroff after terminal cleanup");
     }
     testReset();testArmHistoricalStaged(1,testEpoch);testBad(30000,30000);testBad(230000,30000);testBad(330000,30000);
     testBad(340000,10000);testBad(350000,10000);testBad(360000,10000);
-    check(!testPowerOffCalls,"accepted-but-unconfirmed S4 never authorizes shutdown");
+    check(!testPowerOffCalls&&std::none_of(captured.begin(),captured.end(),[](const auto& row){return row.first=="abnormal-sleep-terminal";}),"accepted-but-unconfirmed S4 cannot enter rejected-only cleanup");
     testReset();testArmHistoricalStaged(1,testEpoch);testBad(30000,30000);testBad(230000,30000);testSuspendOnHibernate=true;testBad(330000,30000);
     check(!g_sgAbnormalEpisode.active()&&!testDue,"Windows hibernate suspend boundary ends pending shutdown");
     for(const bool failSourceReceipt:{true,false}) {
@@ -428,7 +428,7 @@ static unsigned abnormalRuntimeTests(const json& fixture){
     testReset();testArmHistoricalStaged(1,testEpoch);testBad(30000,30000);testBad(230000,30000);testAccepted=false;testBad(330000,30000);
     testBad(340000,10000);testBad(350000,10000);
     runtimeFactObserver=[](const char* event,const json& details){
-        if(std::string(event)=="abnormal-sleep-finished"&&details.value("trigger",std::string{})=="normal-poweroff-attempt")
+        if(std::string(event)=="abnormal-sleep-finished"&&details.value("trigger",std::string{})=="terminal-observation")
             ymcc::abnormalsleep::publishConfirmedWake(g_sgLastPowerButtonWakeEventFileTime,testFileTime);
     };
     testBad(360000,10000);
@@ -636,8 +636,8 @@ static unsigned abnormalRuntimeTests(const json& fixture){
         testBad(360000,10000);
         check(!testPowerOffCalls&&!testDue&&!g_sgAbnormalEtw.session&&!g_sgAbnormalEtw.worker,
             "shutdown rechecks original evidence after StopTrace CloseTrace join and required journal drain");
-        const auto powerResult=std::find_if(captured.begin(),captured.end(),[](const auto& row){return row.first=="abnormal-sleep-poweroff-result";});
-        check(powerResult!=captured.end()&&powerResult->second["error"]==ERROR_CANCELLED&&powerResult->second["finalReason"]=="unknown-or-stale",
+        const auto powerResult=std::find_if(captured.begin(),captured.end(),[](const auto& row){return row.first=="abnormal-sleep-terminal";});
+        check(powerResult!=captured.end()&&powerResult->second["apiCalled"]==false&&powerResult->second["finalReason"]=="unknown-or-stale",
             "terminal stale drain keeps an ordinary explicit final-reason receipt");
     }
     prepareStage(3);testPrivilegeDelayMs=5001;testBad(360000,10000);

@@ -581,6 +581,26 @@ static void resumeBurstCases() {
     check(calls.bus==bus+1 && calls.supplied==1 && calls.cycleReads==reads+6,"timer change resamples before BUS");
     invoke(4008012,79,124);
     check(calls.bus==bus+2 && calls.cycleReads==reads+7,"ordinary tick resumes sampling");
+    // Replay the same arrivals through the whole callback, not only Backlog.
+    // At the expiry boundary the fifth arrival merges; one us later it passes.
+    for(unsigned detailed=0;detailed<2;++detailed)for(unsigned late=0;late<2;++late){
+        g_domainLogEnabled[1].store(detailed!=0);
+        const UINT id=90+2*detailed+late;
+        const auto epoch=dispatchUs+1000000ULL;
+        invoke(epoch,id,124);
+        invoke(epoch+1000000,id,124);
+        const auto baseline=snapshot();
+        const auto priorBus=calls.bus;
+        for(unsigned i=0;i<64;++i)invoke(epoch+1249996+late+i,id,124);
+        const auto final=snapshot();
+        const unsigned admitted=late?64:4;
+        check(calls.bus-priorBus==admitted,"full callback expiry boundary");
+        check(count(final,"entered")-count(baseline,"entered")==64*detailed,"entry gate");
+        check(count(final,"exited")-count(baseline,"exited")==64*detailed,"exit gate");
+        check(count(final,"coalesced")-count(baseline,"coalesced")==detailed*(64-admitted),"merge conservation");
+        check(count(final,"busCalled")-count(baseline,"busCalled")==detailed*admitted,"dispatch conservation");
+    }
+    g_domainLogEnabled[1].store(true);
 }
 int main() {
     try {
@@ -680,7 +700,7 @@ def main():
     parser.add_argument('--extract-only',action='store_true',help='Freeze/validate sources without compiling; not a passing receipt')
     args = parser.parse_args()
     if args.output_root is None:
-        with fixture_temporary_directory(ROOT,prefix='ymcc-timer-adapter-') as folder:
+        with fixture_temporary_directory(ROOT,prefix='ymcc-timer-adapter-',single_slot=True) as folder:
             return run_checks(Path(folder),extract_only=args.extract_only,retain=False)
     output = checked_output(parser,project_workspace(ROOT),args.output_root)
     return run_checks(output,extract_only=args.extract_only,retain=True)
@@ -688,7 +708,7 @@ def main():
 
 def run_checks(output, *, extract_only, retain):
     from fixtures.sleep_residency.output_scope import bind_output_environment
-    run = output/('run-'+dt.datetime.now().strftime('%Y%m%d-%H%M%S-%f')+'-'+str(os.getpid()))
+    run = output/('run-'+dt.datetime.now().strftime('%Y%m%d-%H%M%S-%f')+'-'+str(os.getpid()) if retain else 'work')
     run.mkdir(parents=True)
     receipt = {'pass':False,'status':'RUNNING','run':str(run),'repo':str(ROOT),
                'scope':'offline actual callback/wrapper/anomaly bank plus persona getter/refresh and extracted one-second window+owner gate; real Recorder/persona mapping; fake Win32/full BUS/role/cost',

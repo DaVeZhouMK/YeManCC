@@ -55,10 +55,17 @@ static unsigned fanBoundaryOpenCalls=0;
 #define openJsonLineAppend countedFanBoundaryOpen
 // ACTUAL_WRITER
 #undef openJsonLineAppend
-static bool g_fanLogEnabled=false;
+static std::atomic<bool> g_fanLogEnabled{false};
 static unsigned fixtureDetailedWrites=0,fixtureCoordinatorWrites=0;
-static void writeFanDiagnosticLog(const std::string&,const json&){++fixtureDetailedWrites;}
-static void writeCoordinatorDiagnosticLog(const std::string&,const json&){++fixtureCoordinatorWrites;}
+static std::uint64_t detailOfferSerial=0,coordinatorOfferSerial=0;
+static bool writeFanDiagnosticLog(const std::string&,const json&,std::uint64_t serial){
+    ++fixtureDetailedWrites;detailOfferSerial=serial;
+    ymcc::logging::replayEpoch::retireFanDetail();
+    return true;
+}
+static void writeCoordinatorDiagnosticLog(const std::string&,const json&,std::uint64_t serial){
+    ++fixtureCoordinatorWrites;coordinatorOfferSerial=serial;
+}
 // ACTUAL_HANDLER
 static std::vector<json> readRows(){
     std::ifstream in(fspath::path(fixtureRoot)/L"fan-lifecycle.log",std::ios::binary);
@@ -276,6 +283,18 @@ int wmain(int argc,wchar_t** argv){
             !afterHeartbeat.back().contains("elapsedMs")&&!afterHeartbeat.back().contains("error")&&
             !afterHeartbeat.back().contains("leaseId"));
         fixtureRoot=previousRoot;
+    }
+    g_fanLogEnabled=true;
+    const auto priorDetail=ymcc::logging::replayEpoch::detail.load();
+    const auto priorAll=ymcc::logging::replayEpoch::all.load();
+    for(int i=0;i<2;++i){
+        const auto serial=ymcc::logging::replayEpoch::fanDetail.load();
+        const auto reply=fanLogWrite({{"event","api.owned-offer"}});
+        check("one-offer-shares-pre-clear-serial-without-stale-ack",reply==false&&
+              detailOfferSerial==serial&&coordinatorOfferSerial==serial&&
+              ymcc::logging::replayEpoch::fanDetail.load()==serial+1&&
+              ymcc::logging::replayEpoch::detail.load()==priorDetail&&
+              ymcc::logging::replayEpoch::all.load()==priorAll);
     }
     unsigned failures=0;for(const auto& row:checks)failures+=!row["pass"].get<bool>();
     std::cout<<json{{"checks",checks},{"failures",failures},{"rows",readRows().size()},

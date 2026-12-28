@@ -7,7 +7,8 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import {createHash} from 'node:crypto';
 const cases = process.env.YMCC_SHORTCUT_CASES || 'all';
-import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+import {displayOwnerDirectory} from './boot_modes_fixture/harness.mjs';
+import {calibrationFixtureChildEnvironment,calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const virtualRearFirstFrame = process.env.YMCC_SHORTCUT_VIRTUAL_REAR_ONLY === 'first-frame';
 const virtualRearUiFirstCross = process.env.YMCC_SHORTCUT_VIRTUAL_REAR_ONLY === 'ui-first-cross';
@@ -40,19 +41,35 @@ const nativeGateTestMode=gateCases||cases==='native-oem-queued-owner'||cases==='
 const nativeGateDependencies=nativeGateTestMode||wmiMaintenance;
 assert(['legacy-idle-cost','native-recorded-mouse-only-hooks','native-recorded-mouse-only-retry','native-recorded-mouse-only-cold','native-recorded-mouse-independent-owner','native-recorded-mouse-publication','native-recorded-mouse-prior-owner','native-recorded-mouse-partial-hook','native-recorded-mouse-pulses','native-recorded-mouse-guards','native-recorded-mouse-replay','native-recorded-mouse-oem-compat','native-recorded-keyboard-diagnostics','native-recorded-keyboard-definitions','native-recorded-keyboard-preheld','native-recorded-keyboard-fallback-control','native-recorded-keyboard-guards-tail','native-recorded-keyboard-guards','native-recorded-keyboard-consume','native-recorded-keyboard-chord','native-rog-held-return','native-rog-source-owner','native-rog-held-boundaries','native-rog-held-source','native-rog-ll-fallback-transition','native-rog-ll-fallback','native-desktop-chord-shape','native-desktop-chord-admission','native-desktop-chord-guards','native-desktop-function-teardown-gate','native-desktop-function-teardown','all','frontend-buttons','retired-start-f7','baseline-without-retirement','summon-action-shield','summon-action-shield-custom','summon-action-shield-ordinary-key','onex-consumption','wmi-maintenance','native-oem-click-actions','native-oem-owner-boundary','native-oem-queued-owner','native-oem-ui-mailbox','native-oem-keyboard-worker-owner','native-oem-keyboard-worker-revision','native-oem-keyboard-worker','native-oem-keyboard-suppression','native-desktop-function','native-desktop-function-boundaries','native-desktop-function-final','native-desktop-function-final-tail','native-desktop-function-proof','native-desktop-function-proof-tail','native-desktop-function-proof-final','native-oem-aya-consumption','native-oem-aya-extensions','native-oem-gate-transitions','native-oem-gate-transitions-tail','joyxoff-session-cleanup'].includes(cases), 'Unknown shortcut case selection');
 function shortcutEvidenceDirectory(explicitOut) {
+  const base = path.resolve(root, '../../../Testing/YMCC/Evidence/InputShortcut');
   if (!explicitOut) {
-    const base = path.resolve(root, '../../../Testing/YMCC/Evidence/InputShortcut');
+    displayOwnerDirectory(base);
     fs.mkdirSync(base, { recursive: true });
-    return fs.mkdtempSync(path.join(base, 'input-shortcut-' + cases + '-'));
+    displayOwnerDirectory(base);
+    const slot=path.join(base,'input-shortcut-single');
+    if(fs.readdirSync(base).some(name=>/^input-shortcut-.*-[a-z0-9]{6}$/i.test(name)))
+      throw Error('SHORTCUT_LEGACY_EVIDENCE_PRESENT: '+base);
+    try{fs.mkdirSync(slot);}
+    catch(error){
+      if(error.code==='EEXIST')throw Error('SHORTCUT_EVIDENCE_PRESENT: '+slot);
+      throw error;
+    }
+    return displayOwnerDirectory(slot);
   }
-  const directory = path.resolve(explicitOut);
-  if (fs.existsSync(directory)) {
-    assert(fs.statSync(directory).isDirectory(), 'Shortcut output must be a directory');
-    for (const name of ['capability-headers','SOURCE-BINDINGS.json','PREPARED.json','RESULT.json','input-shortcut-real-route.fixture.cpp','input-shortcut-real-route.fixture.obj','input-shortcut-real-route.fixture.exe','compile-native-fixture.cmd','native-fixture-build.log','native-fixture-results.log','joyxoff-session-cleanup.current.inc'])
-      assert(!fs.existsSync(path.join(directory, name)), 'Fresh shortcut output required: ' + name);
+  const directory = displayOwnerDirectory(explicitOut);
+  const rel=path.relative(path.join(base,'input-shortcut-single'),directory);
+  assert(path.isAbsolute(rel)||rel==='..'||rel.startsWith('..'+path.sep),'SHORTCUT_RESERVED_SLOT');
+  // A filename denylist misses compiler intermediates and alternate modes.
+  // Claim the leaf atomically so two producers cannot both pass preflight.
+  const parent=path.dirname(directory);
+  fs.mkdirSync(parent,{recursive:true});
+  displayOwnerDirectory(directory);
+  try{fs.mkdirSync(directory);}
+  catch(error){
+    if(error.code==='EEXIST')throw Error('Fresh shortcut output required: '+directory);
+    throw error;
   }
-  fs.mkdirSync(directory, { recursive: true });
-  return directory;
+  return displayOwnerDirectory(directory);
 }
 const out = shortcutEvidenceDirectory(process.env.YMCC_SHORTCUT_OUT);
 const mainPath = process.env.YMCC_SHORTCUT_SOURCE || path.join(root, 'native/main.cpp');
@@ -63,7 +80,12 @@ if (process.env.YMCC_SHORTCUT_CASES === 'joyxoff-session-cleanup') {
 } else {
 const invocationStarted=Date.now();
 const regressionPath = fileURLToPath(new URL('./input_shortcut_toggle_selftest.cpp', import.meta.url));
+// Explicit evidence elsewhere stays intact. Only this invocation's freshly
+// created, fixed transient child can release intermediates before validation.
+const transientShortcut=!path.relative(path.resolve(root,
+  '../../../Testing/YMCC/Evidence/Build/Sim/Temp/hwinfo-native-scratch-single/shortcut'),out);
 const bindingFiles=new Set([mainPath,fileURLToPath(import.meta.url),regressionPath,
+  ...(transientShortcut?[path.join(root,'tools/fixtures/baseline_build_storage.mjs')]:[]),
   ...['tools/shortcut_summon_frontend_cases.h',
     'tools/fixtures/hc_reviewed_calibration/toolchain.mjs'].map(file=>path.join(root,file))]);
 const inlineHeaders=['oem_vendor_stack.h','shortcut_feedback_native.h','shortcut_steam_buttons.h','shortcut_action_runtime.h',
@@ -82,6 +104,16 @@ const compileHeaders=[...(hasDeckProof?['desktop_mouse_deck_proof.h']:[]),
 const volumePath=path.join(path.dirname(mainPath),'rog_volume_input.h');
 const volumeActive=cases==='native-oem-click-actions' && !virtualRearOnly && fs.existsSync(volumePath) && source.includes('#include "rog_volume_input.h"');
 if(volumeActive) bindingFiles.add(volumePath);
+const sonyUiPath=path.join(root,'native/sony_dual_ui.h');
+const sonyContinuity=source.includes('ymcc::sonydual::summonContinuity(');
+let continuitySource='';
+if(sonyContinuity){
+ bindingFiles.add(sonyUiPath);
+ bindingFiles.add(path.join(root,'native/sony_dual_surface.h'));
+ const body=fs.readFileSync(sonyUiPath,'utf8').match(/^inline uint64_t summonContinuity\([^{}]+\{[^{}]+\}/gm);
+ assert.equal(body?.length,1,'Sony summon continuity contract changed');
+ continuitySource=body[0];
+}
 const pendingHeaders=[...inlineHeaders,...compileHeaders].map(file=>path.join(root,'native',file));
 pendingHeaders.push(path.join(root,'capabilities/HcOemInputCapabilityBinding.h'));
 pendingHeaders.push(path.join(root,'capabilities/OneXRearRoute.h'));
@@ -316,6 +348,7 @@ ${cases==='native-recorded-keyboard-chord'&&source.includes('nativeDesktopChordP
 #include <string>
 #include <vector>
 #include "input_shortcut_toggle.h"
+${sonyContinuity ? '#include "sony_dual_surface.h"' : ''}
 #include "mouse_mode_policy.h"
 #include "shortcut_window_toggle.h"
 #include "shortcut_frontend_button.h"
@@ -444,7 +477,7 @@ static void focusPrepareIsolationBeforeShow() {
     if (first || fixtureFocusGameOpen) g_focusIsolationGameOpen.store(fixtureFocusGameOpen, std::memory_order_release);
 }
 static bool focusLightNoGameQualified(ULONGLONG) { return fixtureFocusNoGameQualified && !g_focusIsolationGameOpen.load(std::memory_order_acquire); }
-static bool focusLightIsolationCurrent() { return fixtureFocusIsolationCurrent && !g_focusIsolationGameOpen.load(std::memory_order_acquire); }
+static bool focusLightIsolationCurrent(bool* deferred=nullptr) { if(deferred)*deferred=false; return fixtureFocusIsolationCurrent && !g_focusIsolationGameOpen.load(std::memory_order_acquire); }
 static bool steamLightGamepadAttemptActive() { return fixtureSteamLightAttemptActive; }
 static bool steamLightGamepadFallbackRequired() { return fixtureSteamLightFallbackRequired; }
 ${extract('focusLightMayRefocus')}
@@ -1025,12 +1058,25 @@ static bool nativeKeyboardSequenceDispatch(const NativeKeyboardShortcutRule&,uin
 static std::function<void()> nativeShortcutTdpJob(int, const ymcc::sleeppower::SharedPowerV1* = nullptr);
 `;
 const hasDefaultOwner = source.includes('static int nativeShortcutLegacyDefaultSlot(');
+const physicalProofBlocks=[...source.matchAll(/auto& summonSample=g_inputCaptureGamepadSnapshot;[\s\S]*?summonSample\.summonPress=physicalSummon\.observe\([^;]+\);/g)];
+if(sonyContinuity && hasWindowKeyFeedback && source.includes('physicalSummon.observe(')){
+ assert.equal(physicalProofBlocks.length,1,'Physical summon proof boundary changed');
+ assert(physicalProofBlocks[0][0].length<1600,'Physical summon proof projection too wide');
+}
 const legacyStart = source.indexOf('    const bool shoulderDown = ', source.search(/^static void gamepadEval(?:Impl)?\([^;\r\n]*\)\s*\{/m));
 let legacyEnd = source.indexOf('    gamepadProcessUiInput(w, now', legacyStart);
 // The UI-input cost scope belongs to the following excluded consumer, not the
 // retained shoulder shortcut. Do not leave its opening brace in this slice.
-const legacyUiCostScope = source.slice(legacyStart,legacyEnd).match(/[ \t]*\{\r?\n\s*UiCostGamepadSpan uiInputCost\(kUiCostGamepadUiInput,uiStageCostOn\);\s*$/);
-if(legacyUiCostScope)legacyEnd=legacyStart+legacyUiCostScope.index;
+assert(legacyEnd>legacyStart,'Missing UI consumer boundary');
+const legacyPrefix=source.slice(legacyStart,legacyEnd);
+const uiScopes=[...legacyPrefix.matchAll(/^[ \t]*\{\r?\n\s*UiCostGamepadSpan uiInputCost\(kUiCostGamepadUiInput,uiStageCostOn\);/gm)];
+assert(uiScopes.length<=1,'Ambiguous UI input scope');
+if(uiScopes.length){
+ const scope=uiScopes[0];
+ const following=legacyPrefix.slice(scope.index+scope[0].length).trim();
+ assert(!following||following.includes('ymcc::sonydual::taps::take('),'Unknown UI input prelude');
+ legacyEnd=legacyStart+scope.index;
+}
 assert(legacyStart > 0 && legacyEnd > legacyStart);
 const tdpMailboxRoute=cases==='native-oem-ui-mailbox';
 const tdpWindowCase=tdpMailboxRoute?source.match(/^    case WM_GAMEPAD_TDP_DELTA: \{\r?\n[\s\S]*?^    \}/m)?.[0]:'';
@@ -1062,17 +1108,54 @@ ${tdpWindowCase}
 }
 `:'static void nativeAdjustTdp(int delta, const ymcc::sleeppower::SharedPowerV1&) { fixtureOwnActions.push_back("legacy.tdp"); fixtureDeltas.push_back(delta); }'}
 static void nativeAdjustBrightness(int delta) { fixtureOwnActions.push_back("legacy.brightness"); fixtureDeltas.push_back(delta); }
+// Only the continuity selector consumes this simulated Sony revision.
+${sonyContinuity ? '#define YMCC_SHORTCUT_SONY_CONTINUITY_SOURCE' : ''}
+${sonyContinuity ? `namespace ymcc::sonydual { struct Frame { uint64_t revision{}; }; ${continuitySource} }` : ''}
 static void fixtureLegacyReset() {
  ${hasWindowKeyFeedback ? 'g_inputCaptureGamepadSnapshot={}; g_inputCaptureGamepadSnapshot.readContinuityGeneration=1;' : ''}
  ${hasMouseDenial ? 'gpKyFirstThresholdGateDeniedTick=0; gpKyFirstThresholdGateDeniedReason=nullptr;' : ''}
  g_defaultSummonHold.release();gpKbArmed=gpKxArmed=gpKyArmed=true;gpPrevB=g_bClosePending=false;
  gpLastBPress=gpKbHoldStart=gpKxHoldStart=gpKyHoldStart=g_bClosePendingSince=g_bCloseReadyAt=s_dpHeldStart=s_dpLastEmit=s_brightnessHeldStart=s_brightnessLastEmit=0;g_prevW=0;
 }
-static void fixtureLegacyEval(WORD w, ULONGLONG now) {
- ${hasWindowKeyFeedback ? 'const InputCaptureGamepadSnapshot* windowKeySample=nullptr;' : ''}
+${sonyContinuity && hasWindowKeyFeedback && source.includes('physicalSummon.observe(') ? `
+#define YMCC_SHORTCUT_PHYSICAL_HOLD_SOURCE
+static uint64_t fixturePhysicalProof(unsigned fault,ymcc::PhysicalSummonPress& physicalSummon,
+                                     uint64_t diagnosticReadSequence,uint64_t canonicalReadCompleted){
+    InputCaptureGamepadSnapshot g_inputCaptureGamepadSnapshot{};
+    auto& sample=g_inputCaptureGamepadSnapshot;
+    sample.readContextStable=fault!=3;
+    sample.primarySlot=fault==8?4:fault==9?1:0;
+    sample.feedbackSource={fault==7?ymcc::touchhaptic::Backend::Neptune:ymcc::touchhaptic::Backend::XInput,
+                           3,4,5,fault==8?4u:0u};
+    const unsigned admittedMask=fault==8?16u:fault==10?3u:1u;
+    const bool live=fault!=2,usedPhysicalReader=fault==5,rogRawInputSubstitution=fault==6;
+    const std::string inputSource=fault==4?"other":"xinput";
+    XINPUT_GAMEPAD pad{};
+    pad.wButtons=XINPUT_GAMEPAD_LEFT_SHOULDER|(fault==1?0:XINPUT_GAMEPAD_RIGHT_SHOULDER);
+    struct Identity {
+        bool present=false;
+        std::string physicalPath(uint64_t id,uint64_t power)const{
+            return present&&id==4&&power==5?"fixture":"";
+        }
+    };
+    // Match every other gate for invalid slot 4 without risking an out-of-bounds read.
+    std::array<Identity,5> g_xinputFeedbackIdentity{};
+    g_xinputFeedbackIdentity[4].present=true;
+    g_xinputFeedbackIdentity[0].present=fault!=11;
+    ${physicalProofBlocks[0][0]}
+    return sample.summonPress;
+}
+static uint64_t fixturePhysicalProof(unsigned fault){
+    ymcc::PhysicalSummonPress press;
+    return fixturePhysicalProof(fault,press,21,10100);
+}
+` : ''}
+static void fixtureLegacyEval(WORD w, ULONGLONG now${sonyContinuity ? ', uint64_t sonyRevision=0, bool samplePresent=false' : ''}) {
+ ${hasWindowKeyFeedback ? 'const InputCaptureGamepadSnapshot* windowKeySample='+(sonyContinuity?'samplePresent ? &g_inputCaptureGamepadSnapshot : nullptr;':'nullptr;') : ''}
  fixtureTick=now;
  const ULONGLONG HOLD_MS=500,B_DOUBLE_MS=500;
  const WORD shoulderBits=XINPUT_GAMEPAD_LEFT_SHOULDER|XINPUT_GAMEPAD_RIGHT_SHOULDER;
+ ${sonyContinuity ? 'const struct { bool sony; ymcc::sonydual::Frame dual; } externalUi{sonyRevision!=0,{sonyRevision}};' : ''}
  const bool both=(w&shoulderBits)==shoulderBits;
  const bool bPressed=(w&XINPUT_GAMEPAD_B)!=0,aPressed=(w&XINPUT_GAMEPAD_A)!=0,startHeld=(w&XINPUT_GAMEPAD_START)!=0,selectHeld=(w&XINPUT_GAMEPAD_BACK)!=0,xPressed=(w&XINPUT_GAMEPAD_X)!=0,yPressed=(w&XINPUT_GAMEPAD_Y)!=0;
  const bool dpUp=(w&XINPUT_GAMEPAD_DPAD_UP)!=0,dpDown=(w&XINPUT_GAMEPAD_DPAD_DOWN)!=0,dpLeft=(w&XINPUT_GAMEPAD_DPAD_LEFT)!=0,dpRight=(w&XINPUT_GAMEPAD_DPAD_RIGHT)!=0;
@@ -1412,14 +1495,26 @@ if (process.env.YMCC_SHORTCUT_PREPARE_ONLY === '1') {
     generated,batch,sourceBinding,compiled:false,executed:false,actualPassedThisRun:false,normalProductStarted:false},null,2)+'\n');
   process.exit(0);
 }
-const compile = spawnSync('cmd.exe', ['/d', '/c', batch], { encoding: 'utf8', cwd: out,timeout:60000 });
+const buildStorage=transientShortcut?await import('./fixtures/baseline_build_storage.mjs'):null;
+if(transientShortcut)for(const name of ['input-shortcut-real-route.fixture.obj','input-shortcut-real-route.fixture.exe','linked-artifacts.json']){
+  assert(!fs.lstatSync(path.join(out,name),{throwIfNoEntry:false}),'Unexpected preexisting shortcut artifact');
+}
+const childEnv=calibrationFixtureChildEnvironment(out);
+const compile = spawnSync('cmd.exe', ['/d', '/c', batch], { encoding: 'utf8', cwd: out,env:childEnv,windowsHide:true,timeout:60000 });
 fs.writeFileSync(path.join(out, 'native-fixture-build.log'), (compile.stdout || '') + (compile.stderr || ''));
 process.stdout.write(compile.stdout || ''); process.stderr.write(compile.stderr || '');
+assert.ifError(compile.error);
+assert.equal(compile.signal,null);
 assert.equal(compile.status, 0, 'Native fixture compilation failed');
-const run = spawnSync(exe, [], { encoding: 'utf8', cwd: out,timeout:60000 });
+const linked=buildStorage?.pinShortcutBuild(out);
+linked?.releaseObject();
+const run = spawnSync(exe, [], { encoding: 'utf8', cwd: out,env:childEnv,windowsHide:true,timeout:60000 });
 fs.writeFileSync(path.join(out, 'native-fixture-results.log'), (run.stdout || '') + (run.stderr || ''));
 process.stdout.write(run.stdout || ''); process.stderr.write(run.stderr || '');
+assert.ifError(run.error);
+assert.equal(run.signal,null);
 assert.equal(run.status, 0, 'Native route/model regression failed');
+linked?.retire(false);
 assert.equal((source.match(/ymcc\.effectiveGameInput\(ymSettingsSection/g) || []).length, 0, 'An effective reader bypasses the runtime switch');
 assert(source.includes('"input.shortcutRuntime.clear"'));
 const action = extract('nativeInputShortcutToggle');
@@ -1439,7 +1534,45 @@ console.log('PASS Guide integration shares existing frame/target lock, source/ne
 
 assert(sourceBinding.every(row=>createHash('sha256').update(fs.readFileSync(row.path)).digest('hex')===row.sha256),
   'Source or declared dependency changed during shortcut consumer verification');
-const passCount=Number((run.stdout||'').match(/(?:frontend buttons|summon action shield|input shortcut native model\/real route|retired Start F7 real consumer|onex consumption|WMI maintenance actual route|desktop explicit key route): (\d+) cases passed/)?.[1]||0);
+function shortcutReceipt(stdout,selection,requirePhysical){
+  const labels=['frontend buttons','summon action shield','input shortcut native model/real route',
+    'retired Start F7 real consumer','onex consumption','WMI maintenance actual route','desktop explicit key route'];
+  const expected=new Map([['frontend-buttons',labels[0]],['all',labels[2]],['onex-consumption',labels[4]],['wmi-maintenance',labels[5]]]);
+  const lines=stdout.trimEnd().split(/\r?\n/);
+  const summaries=lines.filter(line=>line.endsWith(' cases passed'));
+  assert.equal(summaries.length,1,'Missing or repeated shortcut summary');
+  const match=/^(.+): ([1-9][0-9]*) cases passed$/.exec(lines.at(-1));
+  assert(match&&labels.includes(match[1]),'Malformed shortcut terminal summary');
+  if(expected.has(selection))assert.equal(match[1],expected.get(selection),'Shortcut selection mismatch');
+  const passed=lines.filter(line=>line.startsWith('PASS '));
+  assert.equal(passed.length,Number(match[2]),'Shortcut assertion count mismatch');
+  assert(!lines.some(line=>line.startsWith('FAIL ')),'Unexpected shortcut failure');
+  if(requirePhysical){
+    // Counts alone cannot distinguish a missing case from a renamed substitute.
+    const faults=['missing shoulder','offline','unstable context','foreign source','physical reader',
+      'raw substitution','Neptune backend','invalid slot','wrong primary','multiple slots','missing path'];
+    const breaks=['sequence gap','generation change','identity change','power change',
+      'slot change','proof loss','sample loss','threshold overrun'];
+    const required=[
+      'stable Sony hold ignores disconnected XInput counter','Sony revision change cancels hold until release',
+      'fresh Sony shoulder press admitted after release','non-Sony hold still respects XInput continuity',
+      'physical proof admits a single stable matched XInput source',
+      'physical pipeline stable proof dispatches exactly once',
+      'physical hold survives counter changes at exact threshold and fires once',
+      ...faults.flatMap(reason=>['physical proof rejects ','physical pipeline no stale dispatch after ',
+        'physical pipeline release rearms after '].map(prefix=>prefix+reason)),
+      ...breaks.map(reason=>'physical hold blocks held retries after '+reason)
+    ];
+    const counts=new Map();
+    for(const line of passed)counts.set(line,(counts.get(line)??0)+1);
+    for(const label of required)assert.equal(counts.get('PASS '+label),1,'Missing or repeated shortcut check: '+label);
+    assert.equal(passed.filter(line=>/^PASS physical (pipeline|proof|hold) /.test(line)).length,44,
+      'Unexpected physical shortcut checks');
+  }
+  return passed.length;
+}
+const passCount=shortcutReceipt(run.stdout,cases,!virtualRearOnly&&['all','frontend-buttons'].includes(cases)&&
+  path.relative(path.join(root,'native/main.cpp'),mainPath)==='');
 fs.writeFileSync(path.join(out,'RESULT.json'),JSON.stringify({status:'PASS',selectedCases:cases,selectedVariant:virtualRearUiFirstMixed?'virtual-rear-ui-first-mixed-'+virtualRearUiFirstMixedNames[virtualRearUiFirstMixedKind]:virtualRearUiFirstClickExtra?'virtual-rear-ui-first-click-extra':virtualRearUiFirstClick?'virtual-rear-ui-first-click':virtualRearUiFirstCross?'virtual-rear-ui-first-cross':virtualRearUiFirstTailIo?'virtual-rear-ui-first-tail-io':virtualRearUiFirstTailMsi?'virtual-rear-ui-first-tail-msi':virtualRearUiFirstTail?'virtual-rear-ui-first-tail':virtualRearUiFirst?'virtual-rear-ui-first':virtualRearFirstFrame?'virtual-rear-first-frame':virtualRearKeyboardMsiTail?'virtual-rear-keyboard-msi-tail':virtualRearKeyboardMsi?'virtual-rear-keyboard-msi':virtualRearSourceLife?'virtual-rear-source-life':virtualRearGestures?'virtual-rear-gestures':virtualRearUnknown?'virtual-rear-unknown':virtualRearOnly?'virtual-rear-consumption':null,checks:passCount,
   elapsedMs:Date.now()-invocationStarted,sourceStable:true,sourceBinding,actualProducerFunctions:functions,normalProductStarted:false,deviceIo:false,
   scope:cases==='wmi-maintenance'?'Both original WMI sink/click/pulse/lifecycle and QS mirror groups; real consumers with memory WMI/OS boundaries; other shortcut groups not executed':cases==='onex-consumption'?'Selected OneX real binding/profile/hook/HID/evaluator/dispatch/serial-action consumers; OS/Host, recording, model audit and motion boundaries are memory-only; common full suite not accepted':'Real shortcut parser/evaluator/dispatch/summon/UI ownership and final-frame consumers with declared memory OS/Host ports'},null,2)+'\n');

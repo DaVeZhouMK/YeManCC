@@ -1526,7 +1526,7 @@
   },
   "added": {
     "source": "tools/fixtures/xinput_identity_feedback_lifecycle_fixture.cpp",
-    "sourceSha256": "cc854e4060f65457890523c56a3ca7a1af37c51b4fa1bfe1a37743bbfb6bd072",
+    "sourceSha256": "7a068cda9fd60eb03ce6ebd341b9fd3959804e0532d3892d5175fd960df19601",
     "names": [
       "touch-output-episode-baseline-is-not-per-move",
       "touch-output-resume-api-success-is-not-motor-proof",
@@ -1550,13 +1550,38 @@
       6
     ]
   },
+  "oneX": {
+    "name": "onex-manual-output-observation-preserves-writes",
+    "checks": [
+      {
+        "name": "OneX manual preserves the original pulse and zero writes",
+        "expected": true
+      },
+      {
+        "name": "OneX manual stop reports matching request and elapsed time",
+        "expected": true
+      },
+      {
+        "name": "OneX zero acceptance still is not hardware proof",
+        "expected": true
+      },
+      {
+        "name": "OneX read-only capability delay cannot write after a power change",
+        "expected": true
+      },
+      {
+        "name": "other-family manual stop has its own receipt without changing output",
+        "expected": true
+      }
+    ]
+  },
   "current": {
-    "cases": 76,
-    "checks": 381
+    "cases": 77,
+    "checks": 386
   },
   "manual": {
     "source": "tools/fixtures/xinput_identity_feedback_lifecycle_fixture.cpp",
-    "sourceSha256": "cc854e4060f65457890523c56a3ca7a1af37c51b4fa1bfe1a37743bbfb6bd072",
+    "sourceSha256": "7a068cda9fd60eb03ce6ebd341b9fd3959804e0532d3892d5175fd960df19601",
     "cases": 3,
     "checks": 59,
     "shape": [

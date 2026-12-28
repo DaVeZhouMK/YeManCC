@@ -95,7 +95,7 @@ const controlChannel=controlFeedModule.createMonitorControlFeed({
  invoke:async(command,args)=>{if(command==='monitor.controlFeed.set'){if(args.enabled)controlNonce=args.nonce;else if(args.nonce===controlNonce)controlNonce=null;}return true},
  decode:admitNativePacket,now:()=>now,monotonicNow:()=>now,nonce:()=>String(++controlNonceCounter),
 });
-const monitorControlListeners=new Set();let monitorReads=0,monitorDemandOwners=0;
+const monitorControlListeners=new Set();let lastDemand;let monitorReads=0,monitorDemandOwners=0;
 const ordinaryMonitorSample=()=>({topActive:true,fpsActive:true,collectedAt:now,heartbeatAt:now,hwinfoOkAt:now,hwDown:false,top:{tdpW:packagePower,cpuPowerValid:powerValid,hwDown:monitorDown,displayedFramerate:{source:'hwinfo-displayed',fps,fps1:low,pid:packetPid,processCreated:fixtureBirth,game:'fixture.exe',observedAt:frameAt??now,validUntil:(frameAt??now)+5000,pollPeriodMs:1000},cpuUsageValid:cpuValid,cpuUsageTs:now,ts:hardwareAt??now,cpuUsage:cpuBusy,freqMhz:5000,cpuClockValid:true,gpuSelectionPresent:gpu!==null,gpuName:'Selected iGPU',gpuUsagePct:gpu},
  fps:{ts:frameAt??now,fps,fps1:low,gpu:95,game:'fixture.exe',pid:packetPid,processCreated:fixtureBirth,fpsSource:'hwinfo-presented',fpsObservedAt:frameAt??now,fpsValidUntil:now+5000,fpsPollPeriodMs:1000,fps1Source:'hwinfo-presented-1percent-low',fps1ObservedAt:frameAt??now,fps1ValidUntil:now+5000,fps1PollPeriodMs:1000,hardwareObservedAt:hardwareAt??now,hardwareValidUntil:now+5000,hardwarePollPeriodMs:1000}});
 const monitorSample=()=>monitorRead?monitorRead():ordinaryMonitorSample();
@@ -107,7 +107,7 @@ const runtime=evaluate(runtimeSource,{
  './api':{fs:{writeTextFile:async(file)=>{fileWrites.push(file)},remove:async(file)=>{fileRemoves.push(file)}}},'./ipc':{invoke:async()=>true},'./yeman':yeman,
  './settingsRepository':repository,
  './powerLifecycleState':{...controlPower,getSharedPowerLifecycle:()=>floatPower},
- './monitorData':{acquireMonitorDemand:()=>{monitorDemandOwners++;return()=>{monitorDemandOwners--}},monitorDemandConfirmed:()=>({fps:true}),monitorSnapshotEpoch:()=>1,setMonitorDataPowerControlDir(){},
+ './monitorData':{acquireMonitorDemand:(_key,demand)=>{lastDemand=demand;monitorDemandOwners++;return()=>{monitorDemandOwners--}},monitorDemandConfirmed:()=>({fps:true}),monitorSnapshotEpoch:()=>1,setMonitorDataPowerControlDir(){},
  readMonitorSnapshot:async()=>{monitorReads++;return monitorSample()},subscribeMonitorControlSnapshot:listener=>{monitorControlListeners.add(listener);const stop=controlChannel.subscribe(listener);return()=>{monitorControlListeners.delete(listener);stop()}}},
 },'export const __test={tick,drain:async()=>{if(tickWork)await tickWork},applyCtl,applyTdpLimit,rtssSettled:()=>rtssSyncQueue,corruptBank:value=>{if(continuousOwner)continuousOwner.bank.tdp=value},settled:async()=>{await peripheralInit},bank:()=>continuousOwner?.bank,state:()=>continuousOwner?.state,vendor:()=>tdpVendor,force:state=>{if(continuousOwner){Object.assign(continuousOwner.state,state);if(state.watts!==undefined)tdpLimit=state.watts}}};');
 const cases=[],notRun=[];let failed=false;
@@ -116,11 +116,12 @@ const filterIndex=process.argv.indexOf('--filter'),filter=filterIndex<0?null:pro
 async function check(name,run){if(failed||filter&&!name.includes(filter)){notRun.push(name);return;}try{await run();cases.push({name,pass:true})}catch(error){failed=true;cases.push({name,pass:false,error:error.stack})}}
 const step=async()=>{now+=1000;await runtime.__test.tick()};
 function resetState(saved=120){fileWrites=[];fileRemoves=[];parameterWrites=[];tdpWrites=[];side='ac';packagePower=0;powerValid=true;hardwareAt=null;monitorDown=false;ownerValid=true;game={pid:101,processCreated:fixtureBirth,name:'fixture.exe'};fps=60;low=60;cpuBusy=20;cpuValid=true;gpu=null;frameAt=null;packetPid=101;cpuFailure=false;tdpFailure=false;holdTdp=false;releaseTdp=null;rejectTdp=null;acceptedCeiling=35;savedTdp=saved;acceptedDelta=0;holdTdpDispatch=false;releaseTdpDispatch=null;now+=20000;}
-async function start(bias=50,watts=35,saving='aggressive',initial=true,saved=120,onTdpAccepted,noGame=false){
+async function start(bias=50,watts=35,saving='aggressive',initial=true,saved=120,onTdpAccepted,noGame=false,protect=false,target=60){
  await runtime.disableFloat();resetState(saved);
  if(noGame)game=null;
  const bank=controls.defaultContinuousBank('ac');bank.tdp=watts;bank.auto.bias=bias;bank.auto.saving=saving;
- await runtime.enableContinuousFloat(bank,'ac',60,Object.assign(async()=>side==='ac'&&ownerValid,{isCurrent:()=>side==='ac'&&ownerValid}),async()=>{}, initial?{requested:120,accepted:watts}:undefined,onTdpAccepted);await runtime.__test.settled();initialParameterWrites=structuredClone(parameterWrites);parameterWrites=[];tdpWrites=[];return bank;
+ bank.auto.floatProtection=protect;
+ await runtime.enableContinuousFloat(bank,'ac',target,Object.assign(async()=>side==='ac'&&ownerValid,{isCurrent:()=>side==='ac'&&ownerValid}),async()=>{}, initial?{requested:120,accepted:watts}:undefined,onTdpAccepted);await runtime.__test.settled();initialParameterWrites=structuredClone(parameterWrites);parameterWrites=[];tdpWrites=[];return bank;
 }
 // The original memory ports may be shared with the actual performance service.
 // Importing this module only supplies this fixture; direct execution runs tests.
@@ -718,7 +719,7 @@ await check('全21档手动倾向直接决定CPU上限/积极性/睿频；不再
 });
 await check('原掌机/台式AC与DC默认参数恢复，已有手动倾向不被默认覆盖',()=>{
  for(const [side,template,bias,watts] of [['ac','portable',25,55],['ac','desktop',0,120],['dc','portable',50,30],['dc','desktop',50,30]]){
-  const b=controls.defaultContinuousBank(side,template);assert.equal(b.auto.bias,bias);assert.equal(b.tdp,watts);assert.equal(b.tdpCeiling,watts);
+  const b=controls.defaultContinuousBank(side,template);assert.equal(b.auto.floatProtection,true);assert.equal(b.auto.bias,bias);assert.equal(b.tdp,watts);assert.equal(b.tdpCeiling,watts);
   assert.equal(controls.normalizeContinuousBank({...b,auto:{...b.auto,bias:90}},side).auto.bias,90);
  }
 });
@@ -1131,6 +1132,595 @@ await check('finite CPU selection bounds stale high/unlimited state and rollback
   const result=controls.stepContinuousFloat(bank,state,{now:100000,fps:null,low:null,target:60,minimum:2,cpuBusy:null});
   assert(result.frequencyMHz>0&&result.frequencyMHz<=cpu.maxMHz);assert(result.aggressiveness<=cpu.aggressiveness);assert(!result.trial||result.trial.frequencyMHz>0&&result.trial.frequencyMHz<=cpu.maxMHz);
  }
+});
+// The HUD can be healthy while original game frames are slow. The exception
+// consumes only the admitted game receipt and existing Windows CPU deltas.
+async function withGuard(run,{bias=65,enabled=true,saving='aggressive',noGame=false,watts=30}={}){
+ const originalActivate=yeman.setActiveSchemeForPowerScope,originalPower=floatPower;
+ const bank=await start(bias,watts,saving,true,120,undefined,noGame,enabled);
+ const snapshot=JSON.stringify(bank),writes=[];
+ fps=43;low=32;gpu=50;cpuBusy=15;
+ const input={top:{},frame:{},hardware:{}};
+ monitorRead=()=>{
+  const view=ordinaryMonitorSample();
+  Object.assign(view.top,{coreUsage:[3,6,78.5,13],coreUsageTs:now},input.top);
+  Object.assign(view.top.displayedFramerate,{source:'pm-game-app',frameCount:43,validUntil:(frameAt??now)+2500},input.frame);
+  Object.assign(view.fps,{fps:120,fps1:100},input.hardware);
+  return view;
+ };
+ holdCpu=admission=>{writes.push({at:now,max:admission.maxMHz,current:admission.isCurrent()})};
+ try{await run({bank,input,writes});assert.equal(JSON.stringify(bank),snapshot);}
+ finally{holdCpu=null;monitorRead=null;yeman.setActiveSchemeForPowerScope=originalActivate;floatPower=originalPower;await runtime.disableFloat();}
+}
+await check('后台原生推送: 浮动保护仅一次越限，三次间隔五秒回落，不新增采样或修改配置',()=>withGuard(async({bank,writes})=>{
+ const reads=monitorReads,demands=monitorDemandOwners,initial=activationPublications.length;
+ const policy=controls.automaticCpuControls(bank),t=now+1000;
+ runtime.__test.force({frequencyMHz:1800,watts:24,aggressiveness:37});
+ await publishMonitor();
+ assert.equal(runtime.getFloatInfo().protection?.limitMHz,3800);
+ assert.equal(runtime.getFloatInfo().protection?.baseMHz,2300);
+ assert.equal(floatCpuReceipts.at(-1).detail.action,'protect-cpu');
+ assert.equal(floatCpuReceipts.at(-1).detail.note,'float-protection baseMHz=2300 level=3 reason=deficit ageMs(cpu/fps/gpu)=0/0/0 cmdMs(batch/refresh)=0/0');
+ await runtime.reapplyFloat();
+ fps=low=60;
+ for(let i=1;i<=15;i++){
+  await publishMonitor();
+  assert.equal(parameterWrites.length,1+Math.floor(i/5));
+  if(i===5)assert.equal(runtime.getFloatInfo().protection.returning,true);
+ }
+ assert.deepEqual(writes.map(w=>[w.at-t,w.max,w.current]),[[0,3800,true],[5000,3300,true],[10000,2800,true],[15000,2300,true]]);
+ assert.deepEqual(parameterWrites.map(p=>p.acFreq),[3800,3300,2800,2300]);
+ for(const p of parameterWrites){
+  assert.deepEqual(p.sides,['ac']);assert.equal(p.acFreq,p.dcFreq);
+  const [aggr,min]=({3800:[73,70],3300:[64,60],2800:[55,50],2300:[policy.aggressiveness,policy.minState]})[p.acFreq];
+  assert.equal(p.acAggr,aggr);assert.equal(p.acMinState,min);assert.equal(p.acTurbo,policy.turbo);
+  assert.equal(p.dcAggr,aggr);assert.equal(p.dcMinState,min);
+ }
+ assert.equal(activationPublications.length-initial,4);assert.deepEqual(tdpWrites.map(w=>w.requested),[30]);
+ assert.equal(runtime.getFloatInfo().protection,undefined);assert.equal(runtime.__test.state().frequencyMHz,2300);
+ assert.equal(monitorReads,reads);assert.equal(monitorDemandOwners,demands);
+ assert.equal(JSON.stringify(runtime.__test.bank()),JSON.stringify(bank));
+}));
+await check('浮动保护: 低频联合策略三档随滑块曲线，确认后回显，撤回后恢复全部参数',()=>withGuard(async({input})=>{
+ await step();
+ assert.equal(runtime.getFloatInfo().protection.aggressiveness,51);
+ fps=low=60;
+ for(let i=0;i<10;i++)await step();
+ assert.equal(runtime.getFloatInfo().protection.aggressiveness,28);
+ input.top.thermalThrottleFound=true;input.top.thermalThrottleNow=1;await step();
+ assert.deepEqual(parameterWrites.map(p=>[p.acFreq,p.acAggr,p.acMinState,p.acTurbo]),
+  [[2700,51,45,false],[2200,42,35,false],[1700,28,20,false],[1200,10,0,false]]);
+ assert.equal(runtime.getFloatInfo().protection,undefined);
+},{bias:100}));
+await check('浮动保护: 各倾向与节能档联合写入不降低既有下限，不改睿频，保留原设置',()=>{
+ for(let bias=5;bias<=100;bias+=5)for(const saving of controls.SAVING_LEVELS){
+  const b=controls.defaultContinuousBank('ac');Object.assign(b.auto,{bias,saving,floatProtection:true});
+  const prev=JSON.stringify(b),c=controls.automaticCpuControls(b);
+  for(let level=1;level<=3;level++){
+   const limit=c.maxMHz+level*controls.floatProtectionHeadroom(b)/3;
+   const p=controls.guardedCpuResponse(b,limit);
+   assert(p.minState>=c.minState&&p.minState<=100);assert(p.aggressiveness>=c.aggressiveness&&p.aggressiveness<=100);
+   assert.equal(p.turbo,c.turbo);assert.equal(p.maxMHz,limit);
+   if(limit>c.maxMHz){
+    const match=controls.automaticCpuControls({...b,auto:{...b.auto,bias:Math.max(5,100-5*Math.round((limit-800)/210))}});
+    assert.equal(p.aggressiveness,match.aggressiveness);
+   }
+  }
+  assert.equal(JSON.stringify(b),prev);
+ }
+});
+await check('浮动保护: 沿用旧触发，68%忙核即使掉帧也不额外试探，75%仍按旧规则直达',()=>withGuard(async({input})=>{
+ input.top.coreUsage=[68,5];fps=43;
+ for(let i=0;i<15;i++)await step();
+ assert.equal(parameterWrites.length,0);
+ input.top.coreUsage=[75,5];await step();
+ assert.deepEqual(parameterWrites.map(p=>[p.acFreq,p.acAggr,p.acMinState]),[[2700,51,45]]);
+},{bias:100}));
+await check('后台原生推送: 浮动保护只对明确选中的核显约束最小状态，不改独显及未知设备',async()=>{
+ for(const [name,watts,minimum] of [['iGPU [#0]: AMD Radeon',10,20],['iGPU [#1]: Intel',15,20],['iGPU [#0]: AMD',20,30],['iGPU [#0]: AMD',25,30],['dGPU [#0]: AMD Radeon',15,45],['eGPU [#2]: AMD Radeon',15,45],['AMD Radeon',10,45],['iGPU [#1]: AMD',30,45]]){
+  await withGuard(async({input})=>{
+   const reads=monitorReads,demands=monitorDemandOwners;
+   input.top.gpuName=name;await publishMonitor();
+   assert.deepEqual(parameterWrites.map(p=>[p.acFreq,p.acAggr,p.acMinState,p.dcMinState,p.acTurbo]),[[2700,51,minimum,minimum,false]],name);
+   for(let n=0;n<30;n++)await publishMonitor();
+   assert.equal(parameterWrites.length,1);assert.equal(tdpWrites.length,0);
+   assert.equal(monitorReads,reads);assert.equal(monitorDemandOwners,demands);
+   fps=low=60;for(let n=0;n<15;n++)await publishMonitor();
+   assert.deepEqual(parameterWrites.map(p=>p.acMinState),minimum===20?[20,15,10,0]:minimum===30?[30,25,15,0]:[45,35,20,0]);
+  },{bias:100,watts});
+ }
+});
+await check('浮动保护: 核显负载80%限档、低于75%再放宽、90%饱和逐档释放',async()=>{
+ for(const watts of [10,15,20,25])await withGuard(async({input})=>{
+  input.top.gpuName='iGPU [#0]: AMD Radeon';gpu=80;await step();
+  const capped=watts<=15?1700:2200;
+  assert.equal(parameterWrites.at(-1).acFreq,capped);
+  gpu=75;for(let i=0;i<10;i++)await step();assert.equal(parameterWrites.length,1);
+  gpu=74;for(let i=0;i<5;i++)await step();assert.equal(parameterWrites.at(-1).acFreq,2700);
+  gpu=88;for(let i=0;i<5;i++)await step();assert.equal(parameterWrites.at(-1).acFreq,2200);
+  for(let i=0;i<5;i++)await step();assert.equal(parameterWrites.at(-1).acFreq,capped);
+  gpu=90;for(let i=0;i<15;i++)await step();assert.equal(parameterWrites.at(-1).acFreq,1200);
+  assert.equal(parameterWrites.at(-1).acMinState,0);assert.equal(tdpWrites.length,0);
+ },{bias:100,watts});
+});
+await check('浮动保护: 核显断流不借缺失加档，恢复后按原门槛升档，换独显不继承',()=>withGuard(async({input})=>{
+ input.top.gpuName='iGPU [#0]: AMD';input.top.coreUsage=[90,1];input.top.gpuUsagePct=null;
+ for(let n=0;n<15;n++)await step();
+ assert.deepEqual(parameterWrites.map(p=>[p.acFreq,p.acMinState]),[[1700,10]]);
+ delete input.top.gpuUsagePct;
+ for(let n=0;n<5;n++)await step();
+ assert.equal(parameterWrites.at(-1).acFreq,2700);
+ input.top.gpuName='dGPU [#1]: NVIDIA';await step();
+ assert.equal(parameterWrites.at(-1).acFreq,1200);
+},{bias:100,watts:15}));
+await check('浮动保护: 核显只限制额外下限，原无浮动下限和安全退回不变',()=>withGuard(async({input})=>{
+ input.top.gpuName='iGPU [#0]: AMD';gpu=85;await step();
+ assert.deepEqual(parameterWrites.map(p=>[p.acFreq,p.acMinState]),[[1700,100]]);
+ input.top.thermalThrottleFound=true;input.top.thermalThrottleNow=1;await step();
+ assert.equal(parameterWrites.at(-1).acFreq,1200);assert.equal(parameterWrites.at(-1).acMinState,100);
+},{bias:100,watts:10,saving:'none'}));
+await check('浮动保护: 核显按真实 TDP 回执收紧，不能用请求值或整机瞬时功率抬高下限',()=>withGuard(async({input})=>{
+ input.top.gpuName='iGPU [#0]: AMD';gpu=85;acceptedCeiling=15;
+ runtime.__test.force({watts:24});await step();
+ assert.deepEqual(tdpWrites.map(w=>w.requested),[30]);
+ assert.deepEqual(parameterWrites.map(p=>[p.acFreq,p.acMinState]),[[1700,10]]);
+ assert.match(floatCpuReceipts.at(-1).detail.note,/apuW=15 gpu=85 min=10/);
+},{bias:100}));
+await check('浮动保护: 核显同档 TDP 改动只更新一次最小状态，失联恢复原值',()=>withGuard(async({input})=>{
+ input.top.gpuName='iGPU [#1]: Intel';await step();
+ const edit=await runtime.pauseContinuousFloatForTdpEdit(15);assert(edit);edit.accept(15,15);edit.release();
+ for(let n=0;n<16;n++)await step();
+ assert.deepEqual(parameterWrites.map(p=>[p.acFreq,p.acMinState]),[[2700,30],[2700,20]]);
+ assert.match(floatCpuReceipts.at(-1).detail.note,/reason=apu-min/);
+ monitorRead=()=>null;for(let n=0;n<5;n++)await step();
+ assert.equal(parameterWrites.at(-1).acFreq,1200);assert.equal(parameterWrites.at(-1).acMinState,0);
+},{bias:100,watts:20}));
+await check('浮动保护: 日常核显单帧丢失不撤销，连续断流最多保留一档，GPU恢复再升',()=>withGuard(async({input})=>{
+ input.top.gpuName='iGPU [#0]: AMD';input.top.coreUsage=[98,1];
+ await step();for(let n=0;n<4;n++)await step();
+ input.top.gpuUsagePct=null;await step();
+ assert.deepEqual(parameterWrites.map(p=>p.acFreq),[2700]);
+ for(let n=0;n<11;n++)await step();
+ assert.deepEqual(parameterWrites.map(p=>p.acFreq),[2700,2200,1700]);
+ delete input.top.gpuUsagePct;for(let n=0;n<5;n++)await step();
+ assert.equal(parameterWrites.at(-1).acFreq,2700);
+},{bias:100,watts:15,noGame:true}));
+await check('浮动保护: 核显保底缺帧但有GPU余量可升二档，GPU过期则回到一档',()=>withGuard(async({input})=>{
+ input.top.gpuName='iGPU [#0]: AMD';input.top.coreUsage=[85,9];const read=monitorRead;
+ monitorRead=()=>{const v=read();v.top.displayedFramerate=null;return v;};
+ for(let n=0;n<10;n++)await step();
+ assert.deepEqual(parameterWrites.map(p=>[p.acFreq,p.acMinState]),[[1700,10],[2200,15]]);
+ for(let n=0;n<11;n++){input.hardware.hardwareObservedAt=now-1500;await step();}
+ assert.deepEqual(parameterWrites.map(p=>p.acFreq),[1700,2200,1700]);
+ assert.equal(tdpWrites.length,0);
+},{bias:100,watts:15}));
+await check('浮动保护: 延迟的 TDP 写入不能让已过期的低帧样本越限',()=>withGuard(async()=>{
+ runtime.__test.force({watts:24,frequencyMHz:1800});frameAt=now-500;holdTdp=true;
+ let pending;
+ try{
+  pending=step();
+  for(let i=0;i<100&&!releaseTdp;i++)await Promise.resolve();
+  assert.equal(typeof releaseTdp,'function');now+=600;holdTdp=false;releaseTdp();await pending;
+  assert.deepEqual(tdpWrites.map(w=>w.requested),[30]);assert.equal(parameterWrites.length,0);
+  assert.equal(runtime.getFloatInfo().protection,undefined);
+ }finally{holdTdp=false;releaseTdp?.();await pending;}
+}));
+await check('浮动保护: 回落完成后恢复原有节能试降',()=>withGuard(async()=>{
+ await step();fps=low=60;
+ for(let n=0;n<20;n++)await step();
+ assert.deepEqual(parameterWrites.map(p=>p.acFreq),[3800,3300,2800,2300,2200]);
+ assert.equal(runtime.__test.state().trial?.axis,'both');assert.equal(runtime.getFloatInfo().protection,undefined);
+}));
+await check('浮动保护: 持续高压每5秒续约，跨多轮不重写，停摆后不续旧证据',()=>withGuard(async({writes})=>{
+ const t=now+1000;
+ for(let i=0;i<=120;++i)await step();
+ assert.deepEqual(writes.map(w=>[w.at-t,w.max]),[[0,3800]]);
+ assert.equal(runtime.__test.state().protection.reviewedAt,t+120000);
+ now+=28000;await step();assert.deepEqual(writes.map(w=>w.max),[3800,2300]);
+}));
+await check('浮动保护: 回落后压力反弹再升档，饱和不续保',()=>withGuard(async({writes,input})=>{
+ await step();fps=low=60;
+ for(let i=0;i<5;i++)await step();
+ fps=43;low=32;for(let i=0;i<5;i++)await step();
+ assert.equal(runtime.getFloatInfo().protection.returning,false);
+ input.top.gpuUsagePct=99;for(let i=0;i<15;i++)await step();
+ assert.deepEqual(writes.map(w=>w.max),[3800,3300,3800,3300,2800,2300]);
+}));
+await check('浮动保护: 复核瞬间单次低压不降，持续低压分档释放',()=>withGuard(async({writes,input})=>{
+ await step();
+ for(let i=1;i<=15;i++){input.top.coreUsage=[i===5?40:78];await step();}
+ assert.deepEqual(writes.map(w=>w.max),[3800]);
+ input.top.coreUsage=[45];for(let i=0;i<15;i++)await step();
+ assert.deepEqual(writes.map(w=>w.max),[3800,3300,2800,2300]);
+}));
+await check('浮动保护: 联合试探撤回，回到原预算而不是设定文件的较大值',()=>withGuard(async()=>{
+ fps=low=60;gpu=55;
+ for(let n=0;n<8&&!runtime.__test.state().trial;n++)await step();
+ assert.equal(runtime.__test.state().trial?.axis,'both');
+ fps=43;low=32;await step();
+ const state=runtime.__test.state();
+ assert.equal(state.trial,null);assert.equal(state.frequencyMHz,3800);assert.equal(state.watts,30);
+ assert(tdpWrites.length>=2&&tdpWrites.every(w=>w.requested<=30));assert.equal(state.savingBackoff,true);
+}));
+await check('浮动保护: 显式关闭、不限、无增量和日常低压力不抬升',async()=>{
+ for(const options of [{enabled:false},{bias:0},{bias:5},{noGame:true}]){
+  await withGuard(async()=>{
+   await step();assert.equal(runtime.getFloatInfo().protection,undefined);
+   assert.equal(parameterWrites.length,0);
+  },options);
+ }
+});
+await check('浮动保护: 无浮动也保护游戏，GPU 偏好 100 上限 1200→2700，禁用节能试探',()=>withGuard(async()=>{
+ await step();assert.equal(runtime.getFloatInfo().protection?.limitMHz,2700);
+ fps=low=60;for(let i=0;i<35;i++)await step();
+ assert.deepEqual(parameterWrites.map(w=>w.acFreq),[2700,2200,1700,1200]);
+ assert(parameterWrites.every(w=>!w.acTurbo));assert.equal(tdpWrites.length,0);
+},{bias:100,saving:'none'}));
+for(const [noGame,target,saving] of [[true,0,'none'],[true,60,'none'],[true,60,'large'],[false,0,'none']])
+ await check('浮动保护: 不依赖帧率或游戏 '+[noGame,target,saving],async()=>{
+  const rtss=rtssWrites.length;
+  await start(100,30,saving,true,120,undefined,noGame,true,target);
+  assert.equal(runtime.getFloatInfo().enabled,true);
+  if(noGame)assert.equal(lastDemand.fps,false);
+  if(saving==='none')assert.equal(rtssWrites.length,rtss);
+  let peak=87,stamp=null,hot=false;
+  monitorRead=()=>{
+   const view=ordinaryMonitorSample();view.fps=null;view.fpsActive=false;
+   Object.assign(view.top,{displayedFramerate:null,coreUsage:[peak,4],coreUsageTs:stamp??now,cpuUsageTs:stamp??now,
+    thermalThrottleFound:true,thermalThrottleNow:hot?1:0});
+   return view;
+  };
+  try{
+   stamp=now+1000;await step();await step();assert.equal(parameterWrites.length,0);
+   stamp=null;await step();assert.equal(runtime.getFloatInfo().protection?.limitMHz,2700);
+   peak=20;for(let i=0;i<31;i++)await step();
+   assert.deepEqual(parameterWrites.map(w=>w.acFreq),[2700,2200,1700,1200]);assert.equal(tdpWrites.length,0);
+   peak=98;hot=true;await step();assert.equal(parameterWrites.length,4);
+   hot=false;await step();assert.equal(parameterWrites.at(-1).acFreq,2700);
+   monitorRead=()=>null;
+   for(let n=1;n<5;n++){await step();assert.equal(parameterWrites.at(-1).acFreq,2700);}
+   await step();assert.equal(parameterWrites.at(-1).acFreq,1200);
+  }finally{monitorRead=null;await runtime.disableFloat();}
+ });
+await check('浮动保护: 不误判 GPU 满载、遥测无效、插帧、外部帧源、低忙核和温控',()=>withGuard(async({input})=>{
+ const invalid=[
+  {top:{gpuUsagePct:90}},{top:{gpuSelectionPresent:false}},{top:{coreUsage:[35.9,8]}},
+  {top:{coreUsage:[99,null]}},{top:{coreUsage:[]}},{top:{coreUsageTs:now-4000}},{top:{cpuUsageValid:false}},
+  {top:{thermalThrottleFound:true,thermalThrottleNow:1}},{hardware:{hardwareObservedAt:now-3000}},
+  {frame:{losslessActive:true}},{frame:{source:'rtss-game-frames'}},{frame:{source:'hwinfo-displayed'}},
+  {frame:{fps:57}},{frame:{fps:60,fps1:null}},{frame:{pid:102}},{frame:{processCreated:'234567'}},
+ ];
+ for(const row of invalid){
+  input.top=row.top??{};input.frame=row.frame??{};input.hardware=row.hardware??{};await step();
+  assert.equal(runtime.getFloatInfo().protection,undefined,JSON.stringify(row));
+ }
+ assert(!parameterWrites.some(p=>!p.acFreq||p.acFreq>2300));
+}));
+await check('浮动保护: 真实掉帧缺 Low 也能抬升，缺 Low 的达标帧不试降',()=>withGuard(async({input})=>{
+ input.frame.fps1=null;fps=60;
+ for(let n=0;n<5;n++)await step();
+ assert.equal(tdpWrites.length,0);assert.equal(parameterWrites.length,0);
+ fps=43;await step();assert.equal(runtime.getFloatInfo().protection?.limitMHz,3800);
+}));
+await check('浮动保护: 热节流、切目标、插帧、PID 换代仍立即撤回',async()=>{
+ for(const reason of ['target','thermal','generated','foreign']){
+  await withGuard(async({input})=>{
+   await step();assert.equal(runtime.getFloatInfo().protection?.limitMHz,3800);
+   if(reason==='target')await runtime.setFloatTarget(0,'runtime');
+   if(reason==='thermal')Object.assign(input.top,{thermalThrottleFound:true,thermalThrottleNow:1});
+   if(reason==='generated')input.frame.losslessActive=true;
+   if(reason==='foreign')input.frame.processCreated='834569';
+   await step();assert.deepEqual(parameterWrites.map(p=>p.acFreq),[3800,2300],reason);
+   assert.equal(runtime.getFloatInfo().protection,undefined);
+  });
+ }
+});
+await check('后台原生推送: 浮动保护第3秒断档不撤回，不补读，长断帧仅续保底',async()=>{
+ for(const reason of ['lost','low','gpu','gpuAge','core','stale','fps','cpu','periodic','continuous']){
+  await withGuard(async({input,writes})=>{
+   const reads=monitorReads,demands=monitorDemandOwners,read=monitorRead,t=now+1000;
+   let n=0;
+   monitorRead=()=>{
+    const view=read();
+    if(n===3||reason==='periodic'&&n>0&&n%3===0||reason==='continuous'&&n>0){
+     if(reason==='lost')return null;
+     if(reason==='low')view.top.displayedFramerate.fps1=null;
+     if(reason==='gpu')view.top.gpuUsagePct=null;
+     if(reason==='gpuAge'||reason==='periodic')view.fps.hardwareObservedAt=now-2100;
+     if(reason==='core')view.top.coreUsage=[];
+     if(reason==='cpu')view.top.cpuUsageValid=false;
+     if(reason==='stale')Object.assign(view.top.displayedFramerate,{observedAt:now-3000,validUntil:now-500});
+     if(reason==='fps'||reason==='continuous')view.top.displayedFramerate=null;
+    }
+    return view;
+   };
+   for(;n<=22;n++)await publishMonitor();
+   assert.deepEqual(writes.map(w=>w.max),reason==='continuous'?[2700,2200]:[2700],reason);
+   assert.equal(writes[0].at,t);
+   if(reason==='continuous')assert(writes[1].at-t>=5000);
+   fps=low=60;monitorRead=read;
+   for(let i=0;i<18;i++,n++)await publishMonitor();
+   assert.deepEqual(writes.map(w=>w.max),[2700,2200,1700,1200],reason);
+   assert.equal(monitorReads,reads);assert.equal(monitorDemandOwners,demands);
+   assert.equal(runtime.getFloatInfo().protection,undefined);
+  },{bias:100});
+ }
+});
+await check('浮动保护: CPU 超时与持续超功耗校对同拍时优先撤回，后续校对不丢失',()=>withGuard(async({input,writes})=>{
+ input.top.tdpW=50;
+ await step();await step();
+ input.top.coreUsage=[];
+ for(let n=0;n<5;n++)await step();
+ assert.deepEqual(writes.map(w=>w.max),[3800,2300]);
+ assert.equal(tdpWrites.length,0);
+ await step();assert.equal(tdpWrites.at(-1)?.requested,30);
+}));
+await check('浮动保护: 连续缺 CPU 或重复旧时间戳满5秒撤回，FPS 不得续期',async()=>{
+ for(const kind of ['null','stale','cores','total']){
+  await withGuard(async({input})=>{
+   await step();const first=now;
+   if(kind==='null')monitorRead=()=>null;
+   if(kind==='cores')input.top.coreUsage=[];
+   if(kind==='total')input.top.cpuUsageValid=false;
+   if(kind==='stale')Object.assign(input.top,{cpuUsageTs:first,coreUsageTs:first});
+   for(let n=1;n<5;n++){await step();assert.equal(runtime.getFloatInfo().protection.limitMHz,3800);}
+   await step();assert.deepEqual(parameterWrites.map(p=>p.acFreq),[3800,2300]);
+   assert.match(floatCpuReceipts.at(-1).detail.note,/cpu-timeout/);
+  });
+ }
+});
+await check('浮动保护: 低上限断帧或GPU断档，四次独立CPU中三次繁忙先加500，持续高压再加500，不加TDP',async()=>{
+ for(const [bias,base] of [[100,1200],[75,1900],[70,2100]])for(const kind of ['fps','gpu','gpuAge']){
+  const first=base+500,second=base+1000;
+  await withGuard(async({input,writes})=>{
+   const read=monitorRead;
+   monitorRead=()=>{
+    const view=read();
+    if(kind==='fps')view.top.displayedFramerate=null;
+    if(kind==='gpu')view.top.gpuUsagePct=null;
+    if(kind==='gpuAge')view.fps.hardwareObservedAt=now-2100;
+    return view;
+   };
+   runtime.__test.force({watts:24});
+   for(const value of [77,44,81]){input.top.coreUsage=[value,3];await step();}
+   assert.equal(writes.length,0);
+   Object.assign(input.top,{cpuUsageTs:now,coreUsageTs:now});await step();assert.equal(writes.length,0);
+   // Valid low FPS restores the admitted TDP before any floor decision.
+   // Missing FPS cannot do that. Neither path may raise TDP on the floor itself.
+   assert.deepEqual(tdpWrites.map(w=>w.requested),kind==='fps'?[]:[30],kind);
+   const beforeFloor=tdpWrites.length;
+   delete input.top.cpuUsageTs;delete input.top.coreUsageTs;await step();
+   assert.equal(runtime.getFloatInfo().protection?.limitMHz,first);
+   assert.equal(runtime.getFloatInfo().protection?.returning,false);
+   assert.match(floatCpuReceipts.at(-1).detail.note,/reason=floor/);
+   for(let n=0;n<4;n++)await step();
+   assert.deepEqual(writes.map(w=>w.max),[first]);
+   await step();assert.deepEqual(writes.map(w=>w.max),[first,second]);
+   for(let n=0;n<60;n++)await step();
+   assert.deepEqual(writes.map(w=>w.max),[first,second]);
+   input.top.coreUsage=[33,9];for(let n=0;n<10;n++)await step();
+   assert.deepEqual(writes.map(w=>w.max),[first,second,first,base]);assert.equal(tdpWrites.length,beforeFloor);
+  },{bias});
+ }
+});
+await check('浮动保护: 达标、低压力、范围外、GPU饱和、插帧、温控、外部来源和旧包均不保底',async()=>{
+ for(const kind of ['healthy','oneGap','cool','highCap','gpu','ls','heat','foreign','external','duplicate','disabled']){
+  await withGuard(async({input})=>{
+   const read=monitorRead,stamp=now+1000;
+   monitorRead=()=>{
+    const view=read(),top=view.top;
+    if(kind==='oneGap'&&now===stamp+4000)top.displayedFramerate=null;
+    else if(kind==='healthy'||kind==='oneGap'){top.gpuUsagePct=null;top.displayedFramerate.fps=60;}
+    else if(kind==='ls')top.displayedFramerate.losslessActive=true;
+    else if(kind==='foreign')top.displayedFramerate.pid=222;
+    else if(kind==='external')top.displayedFramerate.source='hwinfo-displayed';
+    else top.displayedFramerate=null;
+    if(kind==='cool')top.coreUsage=[30,74];
+    if(kind==='gpu')top.gpuUsagePct=90;
+    if(kind==='heat')Object.assign(top,{thermalThrottleFound:true,thermalThrottleNow:1});
+    if(kind==='duplicate')top.cpuUsageTs=top.coreUsageTs=stamp;
+    return view;
+   };
+   for(let n=0;n<8;n++)await step();
+   assert(!parameterWrites.some(p=>p.acFreq>(kind==='highCap'?2300:1200)),kind);
+  },{bias:kind==='highCap'?65:100,enabled:kind!=='disabled',saving:'none'});
+ }
+});
+// Drop only the game receipt, not its identity, the underlying CPU samples,
+// the selected GPU or the independent HUD in the existing monitor fixture.
+function guardFrameGap(){
+ const read=monitorRead;let gap=true;
+ monitorRead=()=>{const view=read();if(gap)view.top.displayedFramerate=null;return view;};
+ return value=>{gap=value;};
+}
+await check('后台原生推送: 浮动保护保底不因孤立达标反复启停，重新连续两轮达标才撤回',()=>withGuard(async({writes})=>{
+ const missing=guardFrameGap(),reads=monitorReads,demands=monitorDemandOwners;
+ fps=low=60;
+ for(let n=0;n<4;n++)await publishMonitor();
+ const start=now;
+ for(let n=1;n<=25;n++){missing(n%5!==0);await publishMonitor();}
+ assert.deepEqual(writes.map(w=>w.max),[1700]);
+ missing(true);await publishMonitor();missing(false);
+ for(let n=0;n<8;n++)await publishMonitor();
+ assert.deepEqual(writes.map(w=>w.max),[1700]);
+ await publishMonitor();
+ assert.deepEqual(writes.map(w=>[w.max,w.at-start]),[[1700,0],[1200,35000]]);
+ assert.match(floatCpuReceipts.at(-1).detail.note,/reason=recovered/);
+ assert.equal(tdpWrites.length,0);assert.equal(monitorReads,reads);assert.equal(monitorDemandOwners,demands);
+}, {bias:100}));
+await check('浮动保护: 保底达标确认中低压、饱和、温控和 CPU 丢失不受延迟，重复帧不算新确认',async()=>{
+ for(const reason of ['cpu-low','gpu-busy','thermal','cpu-timeout','duplicate','rebound','gap-no-cpu'])await withGuard(async({input})=>{
+  const missing=guardFrameGap();fps=low=60;
+  for(let n=0;n<4;n++)await step();
+  missing(false);for(let n=0;n<5;n++)await step();
+  assert.equal(parameterWrites.length,1);
+  if(reason==='cpu-low')input.top.coreUsage=[33];
+  if(reason==='gpu-busy')gpu=91;
+  if(reason==='thermal')Object.assign(input.top,{thermalThrottleFound:true,thermalThrottleNow:1});
+  if(reason==='cpu-timeout')input.top.coreUsage=[];
+  if(reason==='duplicate')frameAt=now;
+  if(reason==='rebound'){fps=43;low=32;await step();fps=low=60;}
+  if(reason==='gap-no-cpu'){input.top.coreUsage=[];missing(true);await step();missing(false);input.top.coreUsage=[78];}
+  const ticks=reason==='thermal'?1:['rebound','gap-no-cpu'].includes(reason)?4:5;
+  for(let n=0;n<ticks;n++)await step();
+  if(reason==='duplicate'||reason==='rebound'||reason==='gap-no-cpu'){assert.deepEqual(parameterWrites.map(p=>p.acFreq),[1700]);return;}
+  assert.deepEqual(parameterWrites.map(p=>p.acFreq),[1700,1200],reason);
+  assert(floatCpuReceipts.at(-1).detail.note.includes('reason='+reason));
+ },{bias:100});
+});
+await check('后台原生推送: 浮动保护中频四取三只补一档，按倾向调积极性，不强拉最低状态或加 TDP',async()=>{
+ for(const [bias,base,lifted,watts,saving,min] of [[65,2300,2800,30,'aggressive',10],[50,2900,3400,30,'aggressive',10],
+   [45,3100,3400,15,'small',30],[40,3300,3600,55,'aggressive',10],[35,3500,3800,30,'medium',30],[40,3300,3600,30,'none',100]]){
+  await withGuard(async({input,bank})=>{
+   guardFrameGap();gpu=42;input.top.gpuName='iGPU [#0]: AMD Radeon';const reads=monitorReads,demands=monitorDemandOwners;
+   for(const peak of [80,65,82]){input.top.coreUsage=[2,peak];await publishMonitor();}
+   assert.equal(parameterWrites.length,0);
+   input.top.coreUsage=[99,1];await publishMonitor();
+   const state=runtime.__test.state(),g=state.protection;
+   assert.equal(g?.baseMHz,base);assert.equal(g.floor,true);assert.equal(g.level,1);
+   assert.equal(controls.floatProtectionMHz(bank,g,now),lifted);
+   for(const bad of [{level:2},{floorGpuName:undefined},{floorGpuAt:undefined},{floorGpuAt:now-5000},{floorGpuAt:now+1}])
+    assert.equal(controls.floatProtectionMHz(bank,{...g,...bad},now),null);
+   const expected=controls.guardedCpuResponse(bank,lifted);
+   gpu=79;for(let n=0;n<35;n++)await publishMonitor();
+   assert.deepEqual(parameterWrites.map(p=>[p.acFreq,p.acAggr,p.acMinState,p.acTurbo]),[[lifted,expected.aggressiveness,min,expected.turbo]]);
+   assert.equal(runtime.__test.state().protection.reviewedAt,now);assert.equal(tdpWrites.length,0);
+   assert.equal(monitorReads,reads);assert.equal(monitorDemandOwners,demands);
+   gpu=80;for(let n=0;n<5;n++)await publishMonitor();
+   assert.deepEqual(parameterWrites.map(p=>p.acFreq),[lifted,base]);
+   assert.match(floatCpuReceipts.at(-1).detail.note,/reason=gpu-busy/);
+  },{bias,watts,saving});
+ }
+});
+await check('浮动保护: 保底提速后的忙核自然回落不造成自激循环，持续真低压仍按五秒释放',async()=>{
+ // Synthetic feedback, not an inference about the actual Win5 clock.
+ for(const [bias,base,lift,settled] of [[100,1200,1700,59],[65,2300,2800,67],[50,2900,3400,71],[40,3300,3600,74]])
+  await withGuard(async({input,writes})=>{
+   guardFrameGap();input.top.gpuName='iGPU [#0]: AMD';gpu=42;
+   for(let n=0;n<64;n++){
+    input.top.coreUsage=[runtime.getFloatInfo().protection?settled:83,8];await step();
+   }
+   assert.deepEqual(writes.map(w=>w.max),[lift]);
+   input.top.coreUsage=[33,8];
+   for(let n=0;n<5;n++)await step();
+   assert.deepEqual(writes.map(w=>w.max),[lift,base]);assert.equal(tdpWrites.length,0);
+   assert.match(floatCpuReceipts.at(-1).detail.note,/reason=cpu-low/);
+  },{bias});
+});
+await check('浮动保护: 中频无确认余量、压力不足、跨窗口或高于3500不保底',async()=>{
+ for(const reason of ['busy','unselected','stale','no-gpu','deficit-no-gpu','cool','repeat','lost','switch','higher','other','thermal','off']){
+  await withGuard(async({input,bank})=>{
+   if(reason!=='deficit-no-gpu'&&reason!=='other')guardFrameGap();
+   const base=controls.automaticCpuControls(bank).maxMHz;
+   input.top.coreUsage=[reason==='cool'?79.9:96,1];
+   if(reason==='busy')gpu=75;
+   if(reason==='unselected')input.top.gpuSelectionPresent=false;
+   if(reason==='stale')input.hardware.hardwareObservedAt=now-2000;
+   if(reason==='no-gpu'||reason==='deficit-no-gpu')input.top.gpuUsagePct=null;
+   if(reason==='repeat')input.top.coreUsageTs=input.top.cpuUsageTs=now+1000;
+   if(reason==='other')input.frame.source='hwinfo-displayed';
+   if(reason==='thermal')Object.assign(input.top,{thermalThrottleFound:true,thermalThrottleNow:1});
+   for(let n=0;n<9;n++){
+    if(reason==='lost')input.top.gpuUsagePct=n%4===3?null:50;
+    if(reason==='switch')input.top.gpuName='iGPU [#'+(n%2)+']: AMD';
+    await step();
+   }
+   assert.equal(runtime.getFloatInfo().protection,undefined,reason);assert(!parameterWrites.some(p=>p.acFreq>base),reason);
+  },{bias:reason==='higher'?30:50,enabled:reason!=='off',saving:'none'});
+ }
+});
+await check('浮动保护: 中频保底丢一次 GPU 不退，五秒失联或持续低压恢复，旧证据不续约',async()=>{
+ for(const reason of ['gpu-timeout','cpu-low'])await withGuard(async({input})=>{
+  guardFrameGap();input.top.coreUsage=[91];input.top.gpuName='iGPU [#0]: AMD';
+  for(let n=0;n<8;n++)await step();
+  input.top.gpuUsagePct=null;await step();delete input.top.gpuUsagePct;await step();
+  assert.deepEqual(parameterWrites.map(p=>p.acFreq),[3400]);
+  if(reason==='gpu-timeout')input.hardware.hardwareObservedAt=now;
+  else input.top.coreUsage=[64];
+  for(let n=0;n<4;n++)await step();
+  assert.equal(parameterWrites.length,1);
+  await step();assert.equal(parameterWrites.at(-1).acFreq,2900);
+  assert(floatCpuReceipts.at(-1).detail.note.includes('reason='+reason));
+ },{bias:50});
+});
+await check('浮动保护: 中频不跨 TDP 编辑借三票，末次负载已低不抢升，切换选中显卡即还原',()=>withGuard(async({input})=>{
+ guardFrameGap();input.top.gpuName='iGPU [#0]: A';input.top.coreUsage=[85];
+ for(let n=0;n<3;n++)await step();
+ const edit=await runtime.pauseContinuousFloatForTdpEdit(25);assert(edit);edit.accept(25,25);edit.release();
+ for(let n=0;n<3;n++)await step();
+ input.top.coreUsage=[45];await step();assert.equal(parameterWrites.length,0);
+ // The original six-second missing-data correction is due BEFORE this
+ // guard. It must use the edited target, with no extra write on lift/exit.
+ assert.deepEqual(tdpWrites.map(w=>[w.requested,w.at]),[[25,now]]);
+ input.top.coreUsage=[80];await step();
+ assert.deepEqual(parameterWrites.map(p=>p.acFreq),[3600]);
+ input.top.gpuName='iGPU [#1]: B';await step();
+ assert.deepEqual(parameterWrites.map(p=>p.acFreq),[3600,3300]);assert.deepEqual(tdpWrites.map(w=>w.requested),[25]);
+},{bias:40}));
+await check('浮动保护: 中频保底无真实压力不借切档加码，足够的原帧证据仍可升满，回落重验小档',async()=>{
+ for(const watts of [15,55])await withGuard(async({input})=>{
+  const missing=guardFrameGap();input.top.coreUsage=[92];input.top.gpuName='iGPU [#0]: AMD';
+  for(let n=0;n<4;n++)await step();missing(false);
+  for(let n=0;n<5;n++){input.top.coreUsage=[n===4?74:82];await step();}
+  assert.deepEqual(parameterWrites.map(p=>p.acFreq),[3600]);
+  input.top.coreUsage=[84];gpu=watts===15?85:50;
+  for(let n=0;n<5;n++)await step();
+  assert.equal(parameterWrites.at(-1).acFreq,watts===15?3800:4800);
+  assert.equal(floatCpuReceipts.at(-1).detail.action,'protect-cpu');
+  missing(true);gpu=45;
+  for(let n=0;n<16;n++)await step();
+  assert.deepEqual(parameterWrites.map(p=>p.acFreq),watts===15?[3600,3800,3600]:[3600,4800,4300,3600]);
+  assert.equal(parameterWrites.at(-1).acMinState,10);assert.equal(tdpWrites.length,0);
+  assert.equal(runtime.__test.state().protection.floor,true);
+ },{bias:40,watts});
+});
+await check('浮动保护: 只走原生当前方案刷新，保留供电和批次身份，按命令分段记时',()=>withGuard(async()=>{
+ const read=yeman.getActiveScheme,calls=[];let reads=0;
+ try{
+  yeman.getActiveScheme=async()=>{reads++;return 'unexpected';};
+  holdCpu=()=>{now+=31;};
+  yeman.setActiveSchemeForPowerScope=async(guid,scope,revision,refresh,id)=>{calls.push([guid,revision,refresh,id]);now+=1094;};
+  await step();
+  assert.deepEqual(calls,[['fixture',floatPower.publicationRevision,true,345]]);assert.equal(reads,0);
+  assert.equal(runtime.getFloatInfo().protection.limitMHz,3800);
+  assert.match(floatCpuReceipts.at(-1).detail.note,/cmdMs\(batch\/refresh\)=31\/1094$/);
+  assert.equal(runtime.__test.state().protection.changedAt,now);
+ }finally{yeman.getActiveScheme=read;}
+}));
+await check('浮动保护: 激活未确认不冒成功，不重试越限，五秒后只恢复基线',()=>withGuard(async()=>{
+ const activate=yeman.setActiveSchemeForPowerScope;
+ yeman.setActiveSchemeForPowerScope=async()=>{throw Error('not acknowledged')};
+ await step();assert.equal(runtime.getFloatInfo().protection,undefined);
+ assert.equal(floatCpuReceipts.at(-1).detail.activationReceipt,'unconfirmed');
+ for(let n=0;n<4;n++)await step();assert.equal(parameterWrites.length,1);
+ await step();assert.equal(parameterWrites.at(-1).acFreq,2300);
+ yeman.setActiveSchemeForPowerScope=activate;
+ for(let n=0;n<6;n++)await step();assert.deepEqual(parameterWrites.map(p=>p.acFreq),[3800,2300,2300]);
+ assert.equal(runtime.getFloatInfo().protection,undefined);
+}));
+await check('浮动保护: 同 PID 换代和挂起期间撤权，不发布成功或晚到激活',async()=>{
+ for(const reason of ['birth','power','off'])await withGuard(async()=>{
+  const count=activationPublications.length;
+  let current;
+  holdCpu=admission=>{
+   if(reason==='birth')game={...game,processCreated:'different'};
+   if(reason==='power')floatPower={...floatPower,notificationPending:true,publicationRevision:floatPower.publicationRevision+1};
+   if(reason==='off')ownerValid=false;
+   current=admission.isCurrent();
+  };
+  await step();assert.equal(current,false);assert.equal(activationPublications.length,count);
+  assert.equal(runtime.getFloatInfo().protection,undefined);await runtime.disableFloat();await step();assert.equal(parameterWrites.length,1);
+ });
+});
+await check('浮动保护: 不改变原睿频选择，有限上限和无效级别在派发前再次验证',async()=>{
+ for(const bias of [10,65,85,100])await withGuard(async({bank})=>{
+  const cpu=controls.automaticCpuControls(bank);await step();const g=runtime.__test.state().protection;
+  assert(g);assert.equal(parameterWrites[0].acTurbo,cpu.turbo);assert(parameterWrites[0].acFreq>cpu.maxMHz&&parameterWrites[0].acFreq<=Math.min(5000,cpu.maxMHz+1500));
+  for(const bad of [{level:4},{level:1.5},{baseMHz:0},{target:0},{triggerUntil:NaN},{triggerUntil:now+2001},{startedAt:now-25000},{changedAt:now+1}])
+   assert.equal(controls.floatProtectionMHz(bank,{...g,...bad},now),null);
+  for(const changed of [{mode:'manual'},{cpuValid:false},{tdpValid:false},{auto:{...bank.auto,floatProtection:false}}])
+   assert.equal(controls.floatProtectionMHz({...bank,...changed},g,now),null);
+ },{bias});
 });
 await runtime.disableFloat();
 const record={pass:cases.length>0&&cases.every(c=>c.pass),count:cases.length,cases,markerCost,selection:filter??'all',notRun,scope:'Actual controller and resident tick; virtual clock and memory-only hardware; no现场 changes'};

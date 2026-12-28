@@ -30,7 +30,7 @@ import {
   type FanState,
 } from './fanApi';
 import { fanDiagnosticLog, fanDiagnosticLogLazy, fanDiagnosticLoggingEnabled, fanLifecycleEvidence, getFanDiagnosticLoggingEpoch, setFanDiagnosticPowerGeneration } from './fanDiagnostics';
-import { IpcTimeoutError, isNativeRuntime } from './ipc';
+import { IpcRemoteError, IpcTimeoutError, isNativeRuntime } from './ipc';
 import { FanCoordinatorGate, type FanCoordinatorPowerEvent } from './hardwareCoordinator';
 import { parseAiFanMockSession, aiFanMockArguments, aiFanMockHandshakeAllowed, aiFanMockStateAllowed, aiFanRuntimeEvidence, type AiFanMockSession } from './aiFanMock';
 
@@ -318,6 +318,39 @@ export interface FanHostProcess {
 }
 
 type FanHostLaunchGuard = (stage?: 'spawn') => void | Promise<void>;
+
+// The native census is intentionally nonblocking and may be busy at boot.
+// Retry only an explicit incomplete-census reply, never a timeout, a failed
+// launch or a write. An unknown result must never authorize a second Host.
+async function readFanStartupResident(config: FanHostConfig, guard?: FanHostLaunchGuard) {
+  const path = config.hostExecutable;
+  // An explicit busy reply can arrive late during boot. Give the first
+  // refusal its own short retry window, never renewed by later replies.
+  // Cap retry admission from entry; the existing IPC timeout is unchanged.
+  const retryCutoff = monotonicNowMs() + 4000;
+  let deadline = retryCutoff;
+  for (let attempt = 0; ; ++attempt) {
+    let resident: Awaited<ReturnType<typeof proc.findExact>>;
+    try {
+      resident = await proc.findExact(path);
+    } catch (error) {
+      if (!(error instanceof IpcRemoteError) || error.message !== 'PROCESS_INVENTORY_UNAVAILABLE' ||
+          attempt >= 2) throw error;
+      const refusedAt = monotonicNowMs();
+      if (attempt === 0) deadline = Math.min(retryCutoff, refusedAt + 750);
+      if (refusedAt >= deadline) throw error;
+      await sleepMs(attempt === 0 ? 60 : 180);
+      await guard?.();
+      if (config.hostExecutable !== path || monotonicNowMs() >= deadline) throw error;
+      continue;
+    }
+    if (attempt > 0) {
+      await guard?.();
+      if (config.hostExecutable !== path) throw new Error('FAN_STARTUP_TARGET_CHANGED');
+    }
+    return resident;
+  }
+}
 type FanTimeoutRecovery = { credential?: { path: string; token: string } };
 
 export interface FanHostLauncher {
@@ -501,7 +534,7 @@ export class NativeFanHostLauncher implements FanHostLauncher {
       // 在这里生成新令牌会覆盖运行中的 Host 已加载的 sidecar ⇒ native 发新值而 Host 仍持
       // 旧值 ⇒ /api/parent-exit 必然 401（§2 C2）。换代必须先让旧 owner 结算；否则
       // fail-closed，把它保留为唯一恢复 owner（不杀进程、不重写 sidecar、不起第二 owner）。
-      const residentBeforeRotate = await proc.findExact(config.hostExecutable);
+      const residentBeforeRotate = await readFanStartupResident(config, assertCurrent);
       if (residentBeforeRotate.found) {
         fanDiagnosticLog('lifecycle.credential-rotation-refused', {
           pid: residentBeforeRotate.pid,
@@ -729,7 +762,7 @@ export class NativeFanHostLauncher implements FanHostLauncher {
    * unauthenticated compatibility close.
    */
   private async recoverPreviousHostBeforePayloadMutation(config: FanHostConfig, assertCurrent?: () => void | Promise<void>): Promise<void> {
-    const resident = await proc.findExact(config.hostExecutable);
+    const resident = await readFanStartupResident(config, assertCurrent);
     if (!resident.found) return;
     if (config.sessionToken) {
       await this.recoverPreviousHost(config, assertCurrent);
@@ -6953,6 +6986,14 @@ export class FanHostLifecycle {
         renewed.leaseId === attempt.leaseId;
       this.lease = renewed;
       this.finishHeartbeatFailure(sameFailedScope ? 'renewed' : 'scope-changed');
+      // Do not await a successor on the same FIFO. The exact lease, receipt,
+      // current curve and publication are rechecked again inside that queue.
+      const hint = renewed.temperatureRecoveryId;
+      if (typeof hint === 'string' && /^[a-f0-9]{32}$/.test(hint) && hint !== this.lastTemperatureReplay
+          && renewed.leaseId === attempt.leaseId && this.isHeartbeatResultCurrent(attempt)) {
+        const permit = this.temperaturePermit();
+        if (permit) void this.recheckTemperatureSafetyHandoff(permit, () => this.isHeartbeatResultCurrent(attempt), hint);
+      }
       if (fromTimer) return this.logTimerHeartbeatSuccess(attempt, renewed.generation);
       fanDiagnosticLogLazy('lifecycle.heartbeat-success', this.heartbeatSuccessDetails);
       return { ...this.lease };
@@ -7228,9 +7269,12 @@ export class FanHostLifecycle {
     return true;
   }
 
+  private readonly temperaturePermit = captureSharedPowerPublicationPermit;
+  private lastTemperatureReplay?: string;
   async recheckTemperatureSafetyHandoff(
     permit: NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>,
     viewCurrent: () => boolean,
+    heartbeatHint?: string,
   ): Promise<boolean> {
     const { process, sessionGeneration, powerGeneration, heartbeatEpoch } = this;
     const revision = this.controlIntentRevisionValue;
@@ -7247,6 +7291,18 @@ export class FanHostLifecycle {
         if (!current()) return false;
         const remote = await this.adapter.getState(1500);
         const handoff = remote.temperatureSafetyHandoff;
+        const applied = this.activeCurveReceipt;
+        if (heartbeatHint !== undefined && (!applied || applied.curve !== this.activeCurve
+            || applied.revision !== revision || applied.session !== sessionGeneration || applied.process !== process
+            || applied.generation !== powerGeneration || applied.leaseId !== lease?.leaseId
+            || applied.leaseGeneration !== lease?.generation || remote.controlAccepting !== true
+            || remote.openCalled !== true || remote.openEventsCalled !== true
+            || heartbeatHint !== handoff?.receiptId
+            || heartbeatHint === this.lastTemperatureReplay || remote.state !== 'Ready'
+            || remote.unknownState !== false || remote.hardwareWritesEnabled !== false
+            || remote.oemRestoreConfirmed !== true || remote.recoveryReadbackRequired !== false
+            || remote.hcCloseCleanupPending !== false || remote.closeCalled !== false
+            || (remote.activeCurve != null && (!Array.isArray(remote.activeCurve) || remote.activeCurve.length > 0)))) return false;
         const curve = this.activeCurve;
         if (!current() || !curve?.length || !handoff ||
             typeof handoff.receiptId !== 'string' || !/^[a-f0-9]{32}$/.test(handoff.receiptId) ||
@@ -7260,7 +7316,9 @@ export class FanHostLifecycle {
         };
         await this.applyMutation(cloneFanNodes(curve), revision, undefined, undefined, requireCurrent,
           { receiptId: handoff.receiptId, power: permit.wire });
-        fanDiagnosticLog('lifecycle.temperature-handoff-reapplied', { powerGeneration, leaseGeneration: handoff.leaseGeneration });
+        this.lastTemperatureReplay = handoff.receiptId;
+        fanDiagnosticLog('lifecycle.temperature-handoff-reapplied', { powerGeneration, leaseGeneration: handoff.leaseGeneration,
+          source: heartbeatHint === undefined ? 'display' : 'fresh-temperature-heartbeat' });
         return true;
       });
     } catch (error) {
@@ -8234,7 +8292,9 @@ export class FanHostLifecycle {
       this.resumeCurve = null;
       fanLifecycleEvidence('lifecycle.resume-curve-restored', { state: this.state, generation,
         intentRevision, reason: 'current-control-write-receipt',
+        action: publishedWake ? 'published-wake-replay' : 'resume-replay',
         detail: writeEvidence === 'transported' || writeEvidence === 'compat-route-callback-returned-no-scope'
+          || writeEvidence === 'partial-channel-evidence-not-success'
           ? writeEvidence : 'not-observed', ok: true });
       return;
     }

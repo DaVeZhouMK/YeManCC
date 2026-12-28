@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
+import {testSlot} from './test-slot.mjs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {captureSnapshotNodeToolGraph} from '../../ymcc_sim/global/snapshot-node-tools.mjs';
@@ -9,8 +9,7 @@ import {resolveSnapshotNodeTools,mapBoundNodeRows,validateBoundNodeDeclaration,n
 const hash=p=>createHash('sha256').update(fs.readFileSync(p)).digest('hex');
 const digest=x=>createHash('sha256').update(x).digest('hex');
 function fixture(t,{sharedToolRoot=false}={}){
- const root=fs.mkdtempSync(path.join(os.tmpdir(),'ymcc-ui-node-binding-'));
- t.after(()=>{assert.equal(path.dirname(path.resolve(root)),path.resolve(os.tmpdir()));assert.ok(path.basename(root).startsWith('ymcc-ui-node-binding-'));assert.equal(fs.realpathSync(root).toLowerCase(),path.resolve(root).toLowerCase());fs.rmSync(root,{recursive:true,force:true});});
+ const root=testSlot(t,'binding');
  const primary=path.join(root,'primary'),repo=path.join(root,'snapshot'),manifestFile=path.join(repo,'.ymcc-source-snapshot/manifest.json'),bindingManifestFile=path.join(repo,'.ymcc-source-snapshot/node-tools-binding.json');
  const put=(p,text)=>{fs.mkdirSync(path.dirname(p),{recursive:true});fs.writeFileSync(p,text);};const json=(p,x)=>put(p,JSON.stringify(x));
  json(path.join(primary,'package.json'),{name:'local-contract-only'});

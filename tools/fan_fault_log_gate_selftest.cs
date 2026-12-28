@@ -32,6 +32,57 @@ internal static class FaultGateChecks
             var free=((IEnumerable)LogType.GetField("GateFreeFaultEvents",All)!.GetValue(null)!).Cast<string>().ToArray();Assert(free.Length>20,"fixture must cover actual production responsibility whitelist");
             Check("missing/disabled flag keeps ordinary logs off and both responsibility forms durable",()=>{foreach(var value in new string?[]{null,"disabled"}){var log=Log(value is null?"absent":"disabled",value);var calls=0;Emit(log,"hc-operation.begin");Emit(log,"auth.rejected");EmitLazy(log,"parent-exit-handoff.accepted",()=>{calls++;return new {phase="fixture"};});Assert(calls==1&&Rows(Runtime(log)).Count==0&&Rows(Fault(log)).Count==2,"ordinary gate or fault exemption changed");}});
             Check("enabled flag keeps runtime and responsibility evidence with identical row",()=>{var log=Log("enabled","enabled");Emit(log,"hc-operation.begin");Emit(log,"auth.rejected");EmitLazy(log,"parent-exit-handoff.accepted",()=>new {phase="fixture"});var runtime=Rows(Runtime(log));var fault=Rows(Fault(log));Assert(runtime.Count==3&&fault.Count==2,"enabled row counts changed");Assert(JsonElement.DeepEquals(runtime[1],fault[0])&&JsonElement.DeepEquals(runtime[2],fault[1]),"fault/runtime content diverged");});
+            Check("oversized flag rejects ordinary rows but retains both fault forms",()=>{
+                var log=Log("oversize",new string(' ',4090)+"enabled");
+                var calls=0;
+                EmitLazy(log,"hc-operation.begin",()=>{calls++;return new {};});
+                Emit(log,"auth.rejected");
+                EmitLazy(log,"parent-exit-handoff.accepted",()=>new {phase="fixture"});
+                Assert(calls==0 && Rows(Runtime(log)).Count==0,"4097-byte padded token enabled runtime");
+                Assert(Rows(Fault(log)).Count==2,"oversized flag lost responsibility evidence");
+                Assert(new FileInfo(Flag(log)).Length==4097,"reader changed the flag");
+            });
+            Check("bounded flag respects BOM and never accepts a valid truncated prefix",()=>{
+                var log=Log("bounded");
+                var read=LogType.GetMethod("IsRuntimeGateEnabled",All)!;
+                bool Current()=>(bool)read.Invoke(log,null)!;
+                var path=Flag(log);
+                File.WriteAllText(path,new string(' ',4089)+"enabled");
+                Assert(Current(),"4096-byte token refused");
+                File.WriteAllText(path,"enabled"+new string(' ',4089)+"x");
+                Assert(!Current(),"truncated prefix accepted");
+                foreach(var encoding in new System.Text.Encoding[]{System.Text.Encoding.UTF8,System.Text.Encoding.Unicode,
+                    System.Text.Encoding.BigEndianUnicode,System.Text.Encoding.UTF32,new System.Text.UTF32Encoding(true,true)})
+                {
+                    File.WriteAllText(path,"\tEnAbLeD\r\n",encoding);
+                    Assert(Current(),"BOM token refused: "+encoding.WebName);
+                    File.WriteAllText(path," 1 ",encoding);
+                    Assert(Current(),"legacy token refused: "+encoding.WebName);
+                }
+                File.WriteAllText(path,new string(' ',131072)+"enabled");
+                Assert(!Current(),"large padded token enabled runtime");
+                File.WriteAllText(path,"enabled");
+                Assert(Current(),"valid repair not read");
+            });
+            Check("held production flag reader permits refresh and deletion",()=>{
+                var log=Log("shared-reader","disabled");
+                var path=Flag(log);
+                var open=LogType.GetMethod("OpenGateFlagUnlocked",All)!;
+                using(var reader=(FileStream)open.Invoke(log,null)!)
+                {
+                    Assert(reader.CanRead && !reader.CanWrite,"reader access changed");
+                    using var writer=File.Open(path,FileMode.Open,FileAccess.Write,FileShare.Read);
+                    writer.SetLength(0);
+                    writer.Write("enabled"u8);
+                }
+                Emit(log,"hc-operation.begin");
+                Assert(Rows(Runtime(log)).Count==1,"explicit refresh was missed");
+                using(var reader=(FileStream)open.Invoke(log,null)!)File.Delete(path);
+                Emit(log,"hc-operation.begin");
+                Emit(log,"auth.rejected");
+                Assert(!File.Exists(path)&&Rows(Runtime(log)).Count==1&&Rows(Fault(log)).Count==1,
+                    "delete did not close the next runtime read or suppressed the fault ledger");
+            });
             Check("typed polling replies compact without moving or dropping other receipts",()=>{
                 var method=LogType.GetMethod("WriteApiRequestSuccess",All)!;
                 var off=Log("poll-off");

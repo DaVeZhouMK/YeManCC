@@ -96,8 +96,8 @@ if (process.argv.includes('--queued-save-only')) {
   const result={suite:'decky_sidebar_frame_touchpad_selftest',selection:'queued-save',option:'--queued-save-only',selected:selected.length,passed:selected.filter(row=>row.status==='PASS').length,failed:selected.filter(row=>row.status==='FAIL').length,cases:selected,sourceBindings,actualCurrentFrameAction:true,actualCompleteOriginalStore:true,fullOriginalSuiteExecuted:false,hostRelayTopologyExecuted:false,identityClosureComplete:false,realConfigWrites:0,hardwareWrites:0};
   if(process.argv.includes('--stdout'))console.log(JSON.stringify(selected.filter(row=>row.status==='FAIL')));
   else {
-    const {validation}=await import('./fixtures/decky_task_paths.mjs');
-    fs.writeFileSync(path.join(validation,'FRAME-QUEUED-SAVE.json'),JSON.stringify(result,null,2)+'\n');
+    const {validation,writeValidation}=await import('./fixtures/decky_task_paths.mjs');
+    writeValidation(path.join(validation,'FRAME-QUEUED-SAVE.json'),JSON.stringify(result,null,2)+'\n');
   }
   console.log(JSON.stringify({suite:result.suite,selection:result.selection,passed:result.passed,failed:result.failed}));
   if(result.failed)process.exitCode=1;
@@ -444,10 +444,39 @@ await check('touchpad sender does not replace the supplied Ready permit',async()
  await assert.rejects(owner.screenTouchpadsSet({summonPosition:'same'},'steamdeck',permit),/电源状态已变化/);
  assert.deepEqual(sent,[['screenTouchpads.set',{persona:'steamdeck',config:{summonPosition:'same',summonPlacementVersion:1},...wire}]]);
 });
+for(const boundary of ['touchpadBeforeSave','touchpadAfterSave']){
+ await check('touchpad stale permit across two complete suspend cycles: '+boundary,async()=>{
+  let owner,invoked=0;
+  const f=await fixture(undefined,{readHooks:{[boundary]:()=>{
+   ++invoked;
+   const p=owner.state.power;
+   for(let cycle=0;cycle<2;cycle++)for(const ready of [false,true]){
+    if(!ready)++p.suspendSerial;
+    ++p.observedNotificationSequence;++p.publicationRevision;
+    p.phase=ready?'ready':'suspended';p.hardwareWritesAllowed=ready;
+    owner.powerChanged();
+   }
+  }}});
+  owner=f;
+  try{
+   const initial=structuredClone(f.state.touchpads);
+   const r=await f.edit('touchpad.setField','layout','off');
+   assert.equal(invoked,1);assert.equal(f.state.power.phase,'ready');
+   if(boundary==='touchpadBeforeSave'){
+    assert.equal(r?.ok,false);assert.equal(f.counts.touchpadSaves,0);
+    assert.deepEqual(f.state.touchpads,initial);
+   }else{
+    assert.equal(r?.result?.saved,true);assert.equal(r.result.applied,false);
+    assert.equal(r.result.pending,true);assert.equal(f.counts.touchpadSaves,1);
+    assert.equal(f.state.touchpads.layout,'off');
+   }
+  }finally{f.stop();}
+ });
+}
 assert(!requestedCases.size||cases.length===requestedCases.size,'Unknown original frame case selection');
 if(!process.argv.includes('--stdout')){
-  const {validation}=await import('./fixtures/decky_task_paths.mjs');
-  fs.writeFileSync(path.join(validation,'MAINLINE23-FRAME-TOUCHPAD.json'),JSON.stringify({selection:[...requestedCases],notRun,fullOriginalSuiteExecuted:!requestedCases.size,cases:cases.length,results:cases,productionHostRelayAdapters:true,originalStore:true,independentFrameModel:true,touchpadsGlobalOnly:true,realConfigWrites:0,hardwareWrites:0},null,2));
+  const {validation,writeValidation}=await import('./fixtures/decky_task_paths.mjs');
+  writeValidation(path.join(validation,'MAINLINE23-FRAME-TOUCHPAD.json'),JSON.stringify({selection:[...requestedCases],notRun,fullOriginalSuiteExecuted:!requestedCases.size,cases:cases.length,results:cases,productionHostRelayAdapters:true,originalStore:true,independentFrameModel:true,touchpadsGlobalOnly:true,realConfigWrites:0,hardwareWrites:0},null,2));
 }
 console.log('Frame/touchpad '+(requestedCases.size?'SELECTED ':'')+'PASS '+cases.length);
 

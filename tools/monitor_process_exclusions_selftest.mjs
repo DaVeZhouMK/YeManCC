@@ -6,6 +6,9 @@ import fs from 'node:fs';import path from 'node:path';import crypto from 'node:c
 import {withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
 import {bootFixtureChildEnvironment} from './boot_modes_fixture/harness.mjs';
 const root=process.cwd();
+const systemRules=fs.readFileSync('PowerControl/Sleep/system-blacklist.txt','utf8').split(/\r?\n/).map(s=>s.trim().toLowerCase());
+for(const name of ['gpdkeyboardtools.exe','gpd.keyboardsrv.exe','gpdtool.exe','gpdtoolservice.exe'])
+ assert.equal(systemRules.filter(rule=>rule===name).length,1,'Win5 system exclusion: '+name);
 await withHwinfoFixtureOutput(process.env.YMCC_MONITOR_REPAIR_OUT,'process-exclusions',(out)=>{
  if(fs.readdirSync(out).length||/[%"\r\n]/.test(out))throw Error('Fresh ordinary fixture output required');
  const env=bootFixtureChildEnvironment(out);
@@ -31,7 +34,7 @@ assert.equal(thresholds.length,2);
 const functions=['sgBaseName','sgNormalizeGameRule','sgExcludesFromText','sgExcludes','nativeIsConfiguredGameExe','nativeValveTargetStillValid','nativeValveReadCurrentTarget'];
 const bodies=functions.map(symbol=>extractNative(source,symbol));
 const structs=['NativeDetectedGame','NativeGameValveSnapshot'].map(symbol=>extractNative(source,symbol,'struct'));
-const policyFiles=['native/game_application_catalog.h','native/game_detection_blacklist_entries.h','native/game_library_blacklist_entries.h','native/monitor_identity.h','native/game_process_inventory.h','native/process_inventory.h'];
+const policyFiles=['PowerControl/Sleep/system-blacklist.txt','native/game_application_catalog.h','native/game_detection_blacklist_entries.h','native/game_library_blacklist_entries.h','native/monitor_identity.h','native/game_process_inventory.h','native/process_inventory.h'];
 const policyPins=Object.fromEntries(policyFiles.map(p=>[p,crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex')]));
 const nativeRoot=path.join(root,'native').split(path.sep).join('/');
 const workingSetBodies=['nativeGameDiscoveryReadWorkingSet','nativeGameDiscoveryWorkingSetHint','nativeGameDiscoveryWorkingSetBatch'].map(symbol=>extractNative(source,symbol));
@@ -256,7 +259,7 @@ static void checkShortlist(){
  assert(lengths.possible(L"AB.eXe"));
  assert(lengths.possible(std::wstring(66,L'y'))); // mask collision never authorizes
  assert(!nativeIsConfiguredGameExe(std::wstring(66,L'y'),names));
- const std::vector<std::wstring> whitelist{L"yes",L"steam",L"msi center *",L"externalcontroller*",L"commandcenter"}, configuredGameExes{L"cfg",L"ban",L"steam"}, userExcludes{L"ban",L"yes"};
+ const std::vector<std::wstring> whitelist{L"yes",L"steam",L"msi center *",L"externalcontroller*",L"commandcenter",L"gpd*"}, configuredGameExes{L"cfg",L"ban",L"steam"}, userExcludes{L"ban",L"yes"};
  const RuleKeyView rules{userExcludes,whitelist,configuredGameExes};
  Memo memo;
  const auto add=[&](DWORD id,const wchar_t* name,SIZE_T ws){memo.rows.push_back({id,name,ws,id+100ULL,id+200ULL});};
@@ -275,6 +278,10 @@ static void checkShortlist(){
  add(70013,L"ArmouryCrateSE.exe",SG_MIN_WS*10);
  add(70015,L"ExternalControllerHelper.exe",SG_MIN_WS*10);
  add(70014,L"CommandCenter.exe",SG_MIN_WS*10);
+ add(70016,L"GPDKeyboardTools.EXE",SG_MIN_WS*10);
+ add(70017,L"GPD.KeyboardSrv.exe",SG_MIN_WS*10);
+ add(70018,L"GPDTool.exe",SG_MIN_WS*10);
+ add(70019,L"GPDToolService.exe",SG_MIN_WS*10);
  auto verify=[&](){
  {
  Candidates candidates;
@@ -385,6 +392,28 @@ static json storePauseAdmissions(){
  }
  publishSyntheticTarget(L"D:/Games/HongGuo-Racing.exe");
  check("unrelated game with a similar prefix remains eligible",fakeOs::nativeValveReadCurrentTarget());
+ for(const auto* image:{L"C:/Program Files (x86)/GamePad Digital/GPDKeyboardAssistantTool/GPDKeyboardTools.EXE",
+                        L"GPD.KeyboardSrv.exe",L"GPDTool.exe",L"GPDToolService.exe"}){
+    publishSyntheticTarget(image);
+    const auto stem=sgBaseName(image);
+    explicitWhitelist.clear();
+    check("Win5 utility has both exact built-in exclusions",nativeMonitorExcluded(stem)&&
+       std::count(std::begin(SG_BLACKLIST),std::end(SG_BLACKLIST),stem)==1&&!fakeOs::nativeValveReadCurrentTarget());
+    explicitWhitelist={stem};
+    check("Win5 saved helper whitelist cannot capture FPS",!fakeOs::nativeValveReadCurrentTarget());
+    auto saved=g_gameValveTarget;
+    saved.game.customConfigured=saved.game.whitelisted=true;
+    saved.game.whitelistRule=stem;
+    check("Win5 retained custom plus whitelisted utility is revoked",
+       !fakeOs::nativeValveTargetStillValid(saved,{},explicitWhitelist,{stem}));
+    explicitWhitelist={L"gpd*"};
+    check("Win5 wildcard cannot restore helper",!fakeOs::nativeValveReadCurrentTarget());
+ }
+ publishSyntheticTarget(L"D:/Games/GPDKeyboardTools-Racing.exe");
+ check("GPD lookalike game remains eligible",fakeOs::nativeValveReadCurrentTarget());
+ explicitWhitelist={L"zenlesszonezero",L"gpdkeyboardtools"};
+ publishSyntheticTarget(L"D:/Games/ZenlessZoneZero.exe");
+ check("Win5 real game can still own the target",fakeOs::nativeValveReadCurrentTarget());
  publishSyntheticTarget(L"C:/Program Files/360/360Safe/safemon/360Tray.EXE");
  explicitWhitelist.clear();
  check("tray is not a game even with no rule file",!fakeOs::nativeValveReadCurrentTarget());

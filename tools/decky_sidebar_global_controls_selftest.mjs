@@ -1,6 +1,6 @@
 // Complete production host/relay/global adapter with memory-only IO owners.
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';
-import {createMirrorHostFixture} from './fixtures/decky_mirror_host_fixture.mjs';import {task} from './fixtures/decky_task_paths.mjs';
+import {createMirrorHostFixture} from './fixtures/decky_mirror_host_fixture.mjs';import {task,writeValidation} from './fixtures/decky_task_paths.mjs';
 const runId='a'.repeat(32),peer={connection:'1',runId},cases=[];let sequence=0;const flush=async()=>{for(let i=0;i<120;i++)await Promise.resolve();};
 const selected=new Set();
 for(let i=2;i<process.argv.length;i+=2){const name=process.argv[i+1];assert(process.argv[i]==='--case'&&name&&!selected.has(name),'Use --case with a unique exact name');selected.add(name);}
@@ -43,7 +43,16 @@ await check('malformed and legacy values never reach original owners',async()=>{
 
 await check('global virtual-controller dropdown matches exactly the four reachable primary YMCC choices',async()=>{const f=await fixture(),s=await f.read();assert.deepEqual(s.global.fields.padPersona.choices.map(o=>o.data),['disabled','steamdeck','dualsense-edge','elite']);assert.deepEqual(s.global.fields.padPersona.choices.map(o=>o.label),['关闭虚拟手柄','SteamDeck','PS5','Xbox']);for(const value of ['dualsense','dualshock4','xbox360'])assert.equal((await f.edit('padPersona',value)).ok,false);assert.equal(f.counts.inputSaves,0);f.stop();});
 await check('no-game global gyro exposes ON switch and exactly the four original preset IDs',async()=>{const f=await fixture(),s=await f.read();assert.equal(s.global.fields.gyroEnabled.supported,true);assert.deepEqual(s.global.fields.gyroPreset.choices.map(o=>o.data),['fps','racing','custom','steam']);assert.equal((await f.edit('gyroEnabled','on')).ok,true);assert.equal(f.state.input.outputTarget.gyroEnabled,true);assert.equal(f.state.input.gyroMotion.enabled,true);assert.equal(f.state.input.gyroMotion.outputMode,'virtual-stick');assert.equal(f.counts.saves,0);f.stop();});
-await check('global gyro preset expands the existing selected preset memory rather than inventing params or changing persona',async()=>{const f=await fixture();Object.assign(f.state.input.outputTarget,{gyroEnabled:true});Object.assign(f.state.input.gyroMotion,{enabled:true,preset:'fps',presets:{racing:{motionMode:'suppress',motionTrigger:'LT',gyroMultiplier:77,outputStick:'left',outputAxis:'x'}}});const target=structuredClone(f.state.input.outputTarget),memories=structuredClone(f.state.input.gyroMotion.presets);assert.equal((await f.edit('gyroPreset','racing')).ok,true);assert.equal(f.state.input.gyroMotion.preset,'racing');assert.equal(f.state.input.gyroMotion.activePreset,'racing');assert.equal(f.state.input.gyroMotion.motionMode,'on');assert.equal(f.state.input.gyroMotion.motionTrigger,'LT');assert.equal(f.state.input.gyroMotion.gyroMultiplier,77);assert.deepEqual(f.state.input.gyroMotion.presets,memories);assert.deepEqual(f.state.input.outputTarget,target);assert.equal(f.counts.saves,0);f.stop();});
+await check('global gyro preset expands the existing selected preset memory rather than inventing params or changing persona',async()=>{const f=await fixture();Object.assign(f.state.input.outputTarget,{gyroEnabled:true});Object.assign(f.state.input.gyroMotion,{enabled:true,preset:'fps',presets:{racing:{motionMode:'suppress',motionTrigger:'LT',gyroMultiplier:77,outputStick:'left',outputAxis:'x'}}});const target=structuredClone(f.state.input.outputTarget),memories=structuredClone(f.state.input.gyroMotion.presets);assert.equal((await f.edit('gyroPreset','racing')).ok,true);assert.equal(f.state.input.gyroMotion.preset,'racing');assert.equal(f.state.input.gyroMotion.activePreset,'racing');assert.equal(f.state.input.gyroMotion.motionMode,'on');assert.equal(f.state.input.gyroMotion.motionTrigger,'LT');assert.equal(f.state.input.gyroMotion.gyroMultiplier,77);// Explicit switches hydrate the target bank; only the five stored overrides
+// are carried forward. The outgoing empty FPS bank contains no device fields.
+assert.deepEqual(f.state.input.gyroMotion.presets,{fps:{},racing:{
+ motionInput:'joystick-steering',steeringAxis:'roll',accelerometerMultiplier:1,
+ motionSensitivityX:1.5,motionSensitivityY:1.5,velocityMode:'default',velocityScale:1,
+ innerDeadzone:1,outerDeadzone:0,antiDeadzone:20,gyroWeight:1.8,outputShape:'circle',
+ invertHorizontal:false,invertVertical:false,steeringMaxAngle:30,steeringPower:1,steeringDeadzone:0.5,
+ aimingSightsMultiplier:0.3,aimingSightsTrigger:'',autoCalibrate:true,responseCurvePoints:null,
+ motionSensitivityArray:Array.from({length:49},(_,i)=>[i/48,i/48]),...memories.racing
+}});assert.deepEqual(f.state.input.outputTarget,target);assert.equal(f.counts.saves,0);f.stop();});
 await check('global gyro OFF keeps selected preset and its memories; ON restores original virtual-stick mode',async()=>{const f=await fixture();f.state.input.outputTarget.gyroEnabled=true;f.state.input.gyroMotion={enabled:true,preset:'steam',activePreset:'steam',virtualPadLink:false,presets:{steam:{motionSensitivityX:42}}};const keep=structuredClone(f.state.input.gyroMotion);assert.equal((await f.edit('gyroEnabled','off')).ok,true);assert.deepEqual({...f.state.input.gyroMotion,enabled:false}, {...keep,enabled:false});assert.equal((await f.edit('gyroEnabled','on')).ok,true);assert.equal(f.state.input.gyroMotion.preset,'steam');assert.equal(f.state.input.gyroMotion.virtualPadLink,false);f.stop();});
 await check('disabled virtual target and stale global gyro source are not bypassed',async()=>{for(const disabled of [true,false]){const f=await fixture();if(disabled)f.state.input.outputTarget.persona='disabled';const s=await f.read();if(!disabled)f.state.input.revision++;assert.equal((await f.edit('gyroEnabled','on',s)).ok,false);assert.equal(f.counts.inputSaves,0);f.stop();}});
 
@@ -120,20 +129,65 @@ await check('identical controller telemetry does not invalidate snapshots at inp
  try{
   f.setControllerFrame({virtualOutput:activeController()});await f.read();push();await flush();
   const before=views().length;
-  measuring=true;
-  for(let i=0;i<120;i++){f.state.gamepadState.virtualOutput.sampledAt=i;push();}
-  measuring=false;await flush();
-  assert.equal(views().length,before);assert.equal(f.controllerTimerCount(),0);
+  async function observe(mode){
+   const baseline=views().length,initialSaves=f.counts.inputSaves;
+   let samples=0;
+   hostStringifies=clockReads=0;measuring=true;
+   try{
+    for(let i=0;i<120;i++){
+     if(mode!=='burst')f.setControllerFrame({virtualOutput:activeController()});
+     f.state.gamepadState.virtualOutput.sampledAt=i;push();samples++;
+     if(mode!=='burst')await flush();
+    }
+    await flush();
+   }finally{measuring=false;}
+   const result={samples,hostStringifies,clockReads,extraSnapshots:views().length-baseline,
+                 inputSaves:f.counts.inputSaves-initialSaves,timers:f.controllerTimerCount()};
+   assert.equal(result.extraSnapshots,0,mode);
+   assert.equal(result.inputSaves,0,mode);assert.equal(result.timers,0,mode);
+   assert.equal(hostStringifies,0,'Unchanged input samples must not serialize the Decky presentation');
+   assert.equal(clockReads,samples,'Each unchanged sample reuses its startup-lock observation');
+   return result;
+  }
+  const burst=await observe('burst'),fresh=await observe('fresh');
   const policy={steamDeckSelfOutputBlocked:true,reason:'physical-steamdeck-self-output-blocked'};
   f.state.virtualPolicy=policy;push();await flush();assert.equal(views().length,before+1);assert.equal(views().at(-1).message.snapshot.virtualController.tone,'warning');
+  const blocked=await observe('blocked');
   push();await flush();assert.equal(views().length,before+1);
   policy.steamDeckSelfOutputBlocked=false;policy.reason='';push();await flush();assert.equal(views().length,before+2);assert.equal(views().at(-1).message.snapshot.virtualController.tone,'on');
   f.state.gamepadState.virtualOutput.sourceLive=false;push();await flush();assert.equal(views().length,before+3);assert.equal(views().at(-1).message.snapshot.virtualController.tone,'pending');
   assert.equal(f.counts.inputSaves,0);assert.equal(f.controllerTimerCount(),0);
-  console.log(JSON.stringify({controllerPresentationMeasurements:{samples:120,hostStringifies,clockReads,extraSnapshots:0,realEdges:3,inputSaves:0}}));
-  assert.equal(hostStringifies,0,'Unchanged input samples must not serialize the Decky presentation');
-  assert.equal(clockReads,120,'Each unchanged sample reuses its startup-lock observation');
+  const realEdges=views().length-before;
+  console.log(JSON.stringify({controllerPresentationMeasurements:{...burst,realEdges,
+    inputSaves:f.counts.inputSaves,fresh,blocked}}));
  }finally{f.stop();assert.equal(f.controllerTimerCount(),0);}
+});
+await check('duplicate controller telemetry never extends or reallocates the active startup and settling timers',async()=>{
+ const f=await fixture();
+ const push=async phase=>{
+  const lease=protection(71,phase);
+  // Keep wall time out of the exact monotonic boundary assertions.
+  delete lease.expiresAtUnixMs;
+  f.setControllerFrame({virtualOutput:{...activeController(),state:phase==='pending'?'starting':'active',startProtection:lease}});
+  f.emit('gamepad.state',f.state.gamepadState);await flush();
+ };
+ try{
+  await f.read();await push('pending');
+  const initial=f.controllerTimerAudit();
+  assert.deepEqual(initial.deadlines,[30000]);
+  for(let n=0;n<120;n++){f.advanceController(100);await push('pending');}
+  assert.deepEqual(f.controllerTimerAudit(),initial);
+  await push('success');
+  const settling=f.controllerTimerAudit();
+  assert.deepEqual(settling,{created:initial.created+1,deadlines:[22000]});
+  for(let n=0;n<120;n++){f.advanceController(80);await push(n%2?'pending':'success');}
+  assert.deepEqual(f.controllerTimerAudit(),settling);
+  f.advanceController(399);assert.equal((await f.read()).virtualController.locked,true);
+  f.advanceController(1);await flush();await push('success');
+  assert.equal((await f.read()).virtualController.locked,false);
+  assert.deepEqual(f.controllerTimerAudit(),{created:settling.created,deadlines:[]});
+  assert.equal(f.counts.inputSaves,0);
+ }finally{f.stop();}
 });
 await check('closing sidebar releases its request-scoped controller deadline timer and never issues a retry',async()=>{
  const f=await fixture();f.setControllerFrame({virtualOutput:{state:'starting',requestedPersona:'steamdeck',startProtection:protection(11)}});await f.read();assert.equal(f.controllerTimerCount(),1);
@@ -237,5 +291,71 @@ await check('gyro controls reject conditional fields, invalid steps, stale input
   assert.equal((await f.edit('gyro.motionInput','player-space')).ok,false);assert.equal(f.counts.inputSaves,0);
  }finally{f.stop();}
 });
+await check('two suspensions retire previous virtual controller locks despite late high request ids',async()=>{
+ const f=await fixture();
+ const p=f.state.power;
+ const frame=id=>({virtualOutput:{...activeController(),state:'starting',startProtection:protection(id)},
+  inputReceiptPowerScope:[p.generation,p.suspendSerial,p.observedNotificationSequence],
+  inputReceiptPowerPublicationRevision:p.publicationRevision});
+ const push=async raw=>{f.state.gamepadState=raw;f.emit('gamepad.state',raw);await flush();};
+ const publish=async ready=>{
+  if(!ready)++p.suspendSerial;
+  ++p.publicationRevision;++p.observedNotificationSequence;
+  p.phase=ready?'ready':'suspended';p.hardwareWritesAllowed=ready;
+  f.emit('power.lifecycleChanged',structuredClone(p));await flush();
+ };
+ try{
+  await f.read();
+  const old=[];
+  for(let cycle=0;cycle<2;cycle++){
+   old.push(frame(900+cycle));
+   await push(frame(10+cycle));
+   assert.equal((await f.read()).virtualController.locked,true);
+   assert.equal(f.controllerTimerCount(),1);
+   await publish(false);await publish(true);
+   for(const stale of [...old].reverse())await push(stale);
+   assert.equal((await f.read()).virtualController.locked,false);
+   assert.equal(f.controllerTimerCount(),0);
+  }
+  await push(frame(12));
+  for(const stale of old)await push(stale);
+  assert.equal((await f.read()).virtualController.locked,true);
+  assert.equal(f.controllerTimerCount(),1);
+  assert.equal(f.counts.inputSaves,0);
+ }finally{f.stop();}
+ assert.equal(f.controllerTimerCount(),0);
+});
+await check('controller delivery latency and wall rollback cannot renew expired protection',async()=>{
+ const start=1800000000000;let wall=start;
+ const f=await fixture({readHooks:{controllerWallNow:()=>wall}});
+ const push=async(id,phase,expires)=>{
+  const lease={...protection(id,phase),expiresAtUnixMs:expires};
+  f.setControllerFrame({virtualOutput:{...activeController(),state:phase==='pending'?'starting':'active',startProtection:lease}});
+  f.emit('gamepad.state',f.state.gamepadState);await flush();
+ };
+ try{
+  await f.read();
+  await push(80,'pending',start-1);
+  assert.equal((await f.read()).virtualController.locked,false);
+  assert.equal(f.controllerTimerCount(),0);
+  let elapsed=0,id=80;
+  for(const phase of ['pending','success','failure','cancelled']){
+   ++id;wall=start+elapsed;
+   const expiry=wall+375;
+   await push(id,phase,expiry);
+   const armed=f.controllerTimerAudit();
+   assert.deepEqual(armed.deadlines,[elapsed+375]);
+   f.advanceController(374);wall-=60000;
+   await push(id,phase,expiry);
+   assert.equal((await f.read()).virtualController.locked,true);
+   assert.deepEqual(f.controllerTimerAudit(),armed);
+   f.advanceController(1);await flush();elapsed+=375;
+   await push(id,phase,expiry+90000);
+   assert.equal((await f.read()).virtualController.locked,false);
+   assert.deepEqual(f.controllerTimerAudit(),{created:armed.created,deadlines:[]});
+  }
+  assert.equal(f.counts.inputSaves,0);
+ }finally{f.stop();assert.equal(f.controllerTimerCount(),0);}
+});
 assert(cases.length>0&&[...selected].every(name=>cases.includes(name)),'Unknown global controls case');
-fs.writeFileSync(path.join(task,'validation/GLOBAL-CONTROLS.json'),JSON.stringify({pass:true,cases:cases.length,results:cases,...(selected.size?{selection:'exact-case',selectedCases:[...selected]}:{}),actualProductionHostRelayAdapter:true,memoryIoBoundaries:true,physicalHardwareWrites:0,realConfigWrites:0},null,2));console.log('Global controls PASS '+cases.length);
+writeValidation(path.join(task,'validation/GLOBAL-CONTROLS.json'),JSON.stringify({pass:true,cases:cases.length,results:cases,...(selected.size?{selection:'exact-case',selectedCases:[...selected]}:{}),actualProductionHostRelayAdapter:true,memoryIoBoundaries:true,physicalHardwareWrites:0,realConfigWrites:0},null,2));console.log('Global controls PASS '+cases.length);

@@ -70,10 +70,52 @@ Reader with(Node n){Reader r;r.nodes.push_back(std::move(n));return r;}
 Node hw(std::wstring value,std::wstring id=L"ROOT\\DIFFERENT_EPOCH\\NEW",DEVINST devinst=1){Node n;n.id=std::move(id);n.devinst=devinst;n.propertyResult=CR_SUCCESS;n.hardware=multi({std::move(value)});return n;}
 const std::string oldId="ROOT\\HIDMAESTRO\\OLD_EPOCH";
 void absent(Reader& r,unsigned count){expect(proof::verify({oldId},r),proof::State::Absent,proof::Reason::CompleteAbsence,count);shape(r);check(r.enums==count+1,"absence requires explicit normal end after every inspected node");check(r.closes==1,"absence closes its only set");}
+namespace deckBus {
+unsigned calls=0,failAt=0;
+std::wstring hubId,busId;
+CONFIGRET CM_Get_Parent(PDEVINST out,DEVINST child,ULONG flags){
+    ++calls;
+    if(calls==failAt||flags||!out||(child!=1&&child!=2))return CR_FAILURE;
+    *out=child+1;return CR_SUCCESS;
+}
+CONFIGRET CM_Get_Device_IDW(DEVINST node,PWSTR out,ULONG size,ULONG flags){
+    ++calls;
+    if(calls==failAt||flags||!out||size!=MAX_DEVICE_ID_LEN||(node!=2&&node!=3))return CR_FAILURE;
+    return wcscpy_s(out,size,(node==2?hubId:busId).c_str())==0?CR_SUCCESS:CR_FAILURE;
+}
+// Only ASCII device IDs are supplied in this controlled replay.
+std::string W2U(const wchar_t* text){
+    std::string result;while(*text)result.push_back(static_cast<char>(*text++));return result;
+}
+std::string hidHideUpper(std::string text){
+    for(auto& c:text)if(c>='a'&&c<='z')c=static_cast<char>(c-'a'+'A');
+    return text;
+}
+const auto local=+
+#include "deck-bus.inc"
+;
+}
 int main(int argc,char** argv){
     if(argc!=2&&argc!=3)return 2;
     filtered=argc==3;if(filtered)caseFilter=argv[2];
     run("absence/empty-current-set",[]{Reader r;absent(r,0);});
+    run("neptune/production-bus-predicate",[]{
+        const std::string local="USB\\VID_28DE&PID_1205\\DECK";
+        const auto pad=hw(L"USB\\VID_28DE&PID_1205",L"USB\\VID_28DE&PID_1205\\DECK",1);
+        for(unsigned scenario=0;scenario<8;++scenario){
+            deckBus::calls=0;deckBus::failAt=scenario<=4?scenario:0;
+            deckBus::hubId=scenario==5?L"USB\\VID_1234&PID_5678\\HUB":L"usb\\root_hub30\\A";
+            deckBus::busId=scenario==6?L"ACPI\\BUS":L"pci\\VEN_1022&DEV_0001";
+            auto r=with(pad);
+            const auto result=proof::verifyWithPolicy({},r,proof::FamilyPolicy::AllSupported,
+                scenario==7?"USB\\VID_28DE&PID_1205\\SECOND":local,deckBus::local);
+            check(result.state==(scenario==0?proof::State::Absent:proof::State::Present),
+                  "only verified local USB hub and PCI ancestry may exclude the composite");
+            const unsigned expected=scenario==7?0u:scenario==5?2u:deckBus::failAt?deckBus::failAt:4u;
+            check(deckBus::calls==expected,"parent traversal stops on first failed or mismatched leaf");
+            shape(r);
+        }
+    });
     run("neptune/only-exact-local-composite-can-be-excluded",[]{
         const std::string local="USB\\VID_28DE&PID_1205\\DECK";
         const auto pad=hw(L"USB\\VID_28DE&PID_1205",L"USB\\VID_28DE&PID_1205\\DECK",1);

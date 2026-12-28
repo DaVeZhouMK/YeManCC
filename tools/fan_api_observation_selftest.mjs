@@ -21,17 +21,17 @@ for(let i=0;i<args.length;i+=2){
 }
 const evidence=out===undefined?null:checkedFanFixtureOutput(out);
 const require=createRequire(path.join(repo,'package.json')),ts=require('typescript'),vue=require('vue');
-const files={fanApi:apiSource??path.join(repo,'src/bridge/fanApi.ts'),fanDiagnostics:path.join(repo,'src/bridge/fanDiagnostics.ts')};
+const files={maintenance:path.join(repo,'src/bridge/diagnosticLogMaintenance.ts'),fanApi:apiSource??path.join(repo,'src/bridge/fanApi.ts'),fanDiagnostics:path.join(repo,'src/bridge/fanDiagnostics.ts')};
 const digest=b=>crypto.createHash('sha256').update(b).digest('hex');
 const source=Object.fromEntries(Object.entries(files).map(([k,p])=>[k,fs.readFileSync(p)]));
 const bindings=Object.fromEntries(Object.entries(files).map(([k,p])=>[k,{path:p,sha256:digest(source[k])}]));
-const rows=[],httpCalls=[];let reply,error,diagnosticFailure=false;
+let clearPort,writePort;const rows=[],httpCalls=[];let reply,error,diagnosticFailure=false;
 const context=vm.createContext({console,Date,Error,TypeError,RangeError,Promise,structuredClone,URL,Number,String,Object,Array,Boolean,Math,JSON}, {codeGeneration:{strings:false,wasm:false}});
 const cache=new Map();
 function load(name){if(cache.has(name))return cache.get(name).exports;const m={exports:{}};cache.set(name,m);
  const text=ts.transpileModule(source[name].toString('utf8'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS},fileName:files[name]}).outputText;
  const req=id=>{if(id==='vue')return vue;if(id==='./api')return {http:{request:async(url,options)=>{httpCalls.push({url,options});if(error)throw error;return reply;}}};
-  if(id==='./ipc')return {isNativeRuntime:true,invoke:async(command,args)=>{assert.equal(command,'fanLog.write');if(diagnosticFailure)throw Error('fixture diagnostic IPC');rows.push(JSON.parse(JSON.stringify(args)));return {ok:true};}};
+  if(id==='./ipc')return {IpcTimeoutError:class extends Error{},isNativeRuntime:true,invoke:async(command,args)=>{if(command==='fanLog.clear' && clearPort)return clearPort();assert.equal(command,'fanLog.write');if(diagnosticFailure)throw Error('fixture diagnostic IPC');rows.push(JSON.parse(JSON.stringify(args)));return writePort?writePort():true;}};
   if(id==='../bug-report/availability')return {BUG_REPORTING_AVAILABLE:false};
   if(id==='./powerLifecycleState')return {captureSharedPowerPublicationPermit:()=>{throw Error('unexpected log setting change');}};
   if(id==='../bug-report/client')return {observeFanFault:()=>{throw Error('fixture bug reporting is disabled');}};
@@ -41,7 +41,7 @@ function load(name){if(cache.has(name))return cache.get(name).exports;const m={e
 const api=load('fanApi'),diag=load('fanDiagnostics');const adapter=new api.HttpFanApiAdapter('http://fixture.invalid','SECRET_SESSION_VALUE');
 const checks=[],failures=[],syntheticRows=[];async function check(name,fn){try{await fn();checks.push({name,pass:true});if(out)for(const r of rows)syntheticRows.push({time:'2026-10-19T12:00:00.000',...r,fixtureCase:name,evidenceScope:'synthetic-memory-ports-not-field-observation'});}catch(e){checks.push({name,pass:false,error:e.message});failures.push(name);}}
 const ready={state:'Ready',openCalled:true,openEventsCalled:true,hardwareWritesEnabled:true};
-function reset(body={ok:true,state:ready},status=200){rows.length=0;httpCalls.length=0;error=null;diagnosticFailure=false;reply={status,body:JSON.stringify(body),headers:'X-YeMan-Fan-Request-Id: fixture-request-1',bodyComplete:true};diag.adoptFanDiagnosticLoggingState(true);}
+function reset(body={ok:true,state:ready},status=200){rows.length=0;httpCalls.length=0;error=null;diagnosticFailure=false;writePort=undefined;reply={status,body:JSON.stringify(body),headers:'X-YeMan-Fan-Request-Id: fixture-request-1',bodyComplete:true};diag.adoptFanDiagnosticLoggingState(true);}
 function row(event){const r=rows.find(r=>r.event===event);assert(r,'Missing '+event);return r.details;}
 const unavailable={ok:true,supported:false,protocolVersion:2,hostMode:'real-hc-unavailable',hardwareCapable:false,hardwareWritesEnabled:false,hardwareWritesObserved:false,mockZeroHardwareEvidence:false};
 await check('unavailable-handshake-preserves-supported-false',async()=>{reset(unavailable);const r=await adapter.handshake();assert.equal(r.supported,false);const d=row('api.response');assert.equal(d.response.supported,false);assert.equal(d.receipt.supported,false);assert.equal(d.response.hardwareCapable,false);assert.equal(d.receiptValid,true);assert.equal(d.observationSchemaVersion,2);assert.equal(httpCalls.length,1);});
@@ -130,6 +130,64 @@ const telemetryRead=(id,state=telemetryState,source='page-telemetry')=>{
   reply.headers=`X-YeMan-Fan-Request-Id: ${id.toString(16).padStart(32,'0')}`;
   return adapter.getState(undefined,source);
 };
+for(const all of [false,true])for(const uncertain of [false,true])await check(
+  'clear breaks telemetry baseline all='+all+' uncertain='+uncertain,async()=>{
+    reset();adapter.setSessionToken('fixture-clear-'+all+uncertain);
+    await telemetryRead(401);await telemetryRead(402);
+    assert.equal(rows.at(-1).details.stateSnapshot.kind,'unchanged');
+    let settle,calls=0;
+    const permit={current:()=>true,wire:{}};
+    const gates={gyro:true,virtual:true};
+    const success=all?{protocol:'ymcc.current-diagnostic-logs.v4',ok:true,busy:false,captured:true,
+      pauseAcknowledged:true,deleteAttempted:true,restored:true,originalGates:gates,restoredGates:gates,
+      pauseError:'',deleteError:'',restoreError:'',files:load('maintenance').CURRENT_DIAGNOSTIC_LOG_FILES.map(
+        name=>({name,state:name==='fan-api.log'?'deleted':'missing',error:''}))}:{ok:true,cleared:1};
+    clearPort=()=>new Promise((resolve,reject)=>{++calls;settle=()=>uncertain?reject(Error('uncertain')):resolve(success);});
+    const task=all?load('maintenance').deleteCurrentDiagnosticLogs(permit,clearPort):diag.clearFanDiagnosticLogs(permit);
+    assert.equal(calls,1);
+    await telemetryRead(403);
+    settle();const outcome=await task.catch(()=>({ok:false}));
+    assert.equal(outcome.ok,!uncertain);
+    await telemetryRead(404);await telemetryRead(405);
+    assert.equal(calls,1);
+    for(const i of [2,3])assert.equal(rows[i].details.stateSnapshot.kind,'full');
+    assert.equal(rows[4].details.stateSnapshot.baselineRequestId,rows[3].details.requestId);
+    assert.equal(diag.fanDiagnosticLoggingEnabled.value,true);
+    clearPort=undefined;
+  });
+for(const failure of ['rejected','false','malformed','pending'])await check(
+  'page telemetry never references unconfirmed full record '+failure,async()=>{
+    reset();adapter.setSessionToken('fixture-unconfirmed-'+failure);
+    let finish;
+    writePort=()=>{
+      if(failure==='rejected')throw Error('fixture rejection');
+      if(failure==='pending')return new Promise(resolve=>{finish=resolve;});
+      return failure==='false'?false:{ok:true};
+    };
+    await telemetryRead(501);
+    writePort=undefined;
+    await telemetryRead(502);
+    if(finish)finish(true);
+    await Promise.resolve();
+    await telemetryRead(503);
+    assert.equal(httpCalls.length,3);assert.equal(rows.length,3);
+    assert.equal(rows[0].details.stateSnapshot.kind,'full');
+    assert.equal(rows[1].details.stateSnapshot.kind,'full');
+    assert.equal(rows[2].details.stateSnapshot.baselineRequestId,rows[1].details.requestId);
+  });
+await check('stale successful reply cannot qualify a newer rejected full record',async()=>{
+  reset();adapter.setSessionToken('fixture-delayed-success');
+  let finish;
+  writePort=()=>new Promise(resolve=>{finish=resolve;});
+  await telemetryRead(511);
+  writePort=()=>false;
+  await telemetryRead(512,{...telemetryState,lastTemperatureC:55});
+  finish(true);await Promise.resolve();await Promise.resolve();
+  writePort=undefined;
+  await telemetryRead(513,{...telemetryState,lastTemperatureC:55});
+  assert.equal(rows[2].details.stateSnapshot.kind,'full');
+  assert.equal(httpCalls.length,3);
+});
 await check('page-only stable state retains each receipt and refreshes the full snapshot',async()=>{
   reset();adapter.setSessionToken('fixture-first');
   for(let id=1;id<=17;id++){

@@ -41,7 +41,7 @@ import { equalSettingsDocuments } from './settingsBaseline';
 import { computeInputConfigHash } from './inputConfigHash';
 import {bootStartupReceiptOwner, projectBootPreferenceExtensions, rememberOrdinaryPerformancePreferences, retireBootHudBankTiming, startupMarkerKeys, type BootStartupReceiptOwner, type BootPreferenceWrite} from './bootModeGlobalPreferences';
 import { readSteamLinkedConfig } from './steamLinkedConfig';
-import { readGamingHomeConfiguration, writeGamingHomeStartup, steamMasterSet, STEAM_ADDONS, fxExists, getTdpExecutionCapability, detectPerformanceTemplate, cachedPerformanceTemplate } from './yeman';
+import { readGamingHomeConfiguration, writeGamingHomeStartup, steamMasterSet, STEAM_ADDONS, fxExists, getTdpExecutionCapability, detectPerformanceTemplate, cachedPerformanceTemplate, cachedInitialTdpWatts } from './yeman';
 const PERSONAS = ['disabled', 'elite', 'steamdeck', 'dualsense-edge'] as const;
 const MODULE_KEY = 'bootModes';
 const object = (value: unknown): Record<string, any> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, any> : {};
@@ -2796,7 +2796,8 @@ async function applyBootModeInQueue(id: BootModeId, document: BootModeDocument, 
         // Both mirrors must describe that same pre-edit pair.
         if (object(previous.schedule).templateDefaults === true && latest.performanceSchedule.controls !== undefined) {
             const template = cachedPerformanceTemplate();
-            const controls = normalizeBootConfig({ version: 1, ac: defaultContinuousBank('ac', template), dc: defaultContinuousBank('dc', template) });
+            const initialWatts = cachedInitialTdpWatts();
+            const controls = normalizeBootConfig({ version: 1, ac: defaultContinuousBank('ac', template, initialWatts), dc: defaultContinuousBank('dc', template, initialWatts) });
             const stored = object(latest.performanceSchedule.controls);
             if (!stored.ac || !stored.dc || (!equalSettingsDocuments(controls.ac, stored.ac) &&
                 !equalSettingsDocuments(controls.dc, stored.dc))) return false;

@@ -48,14 +48,14 @@ class ReceiptHost extends NoIoHost{
  override async restoreOem(){this.active=null;this.writes=false;return super.restoreOem();}
  override async close(){this.writes=false;this.active=null;return super.close();}
 }
-async function setup(family='ROGAlly'){
+async function setup(family='ROGAlly',cold=false){
  const h=new ReceiptHost();h.factoryType='HandheldCompanion.Devices.'+family;h.completeResume=true;let generation=1,starts=0,stops=0;
  let observeState: ((state: string) => void) | undefined;
  const l=new FanHostLifecycle({enabled:true,adapter:h,heartbeatIntervalMs:0,resumeWaitDeadlineMs:500,readNativeActivity:async()=>null,readNativePowerState:async()=>({generation,phase:'ready',resumeReady:true,inputReady:true,hardwareWritesAllowed:true,hibernateAvailable:true}),onState:state=>observeState?.(state),launcher:{start:async()=>{starts++;return{pid:1064,executable:'inert.exe'};},stop:async()=>{stops++;}}});
  l.setPowerGeneration(1);l.observePowerBoundary('resume-ready',1);await l.start();await l.apply(curve);
  const publishReady=async(g:number)=>{generation=g;l.setPowerGeneration(g);l.observePowerBoundary('suspending',g);await h.suspend();await h.resume({generation:g});l.observePowerBoundary('resuming',g);l.observePowerBoundary('resume-ready',g);};
  const wake=async(g:number,entry:'resume'|'committed'='resume')=>{generation=g;l.setPowerGeneration(g);l.observePowerBoundary('suspending',g);await h.suspend();await l.suspend();await h.resume({generation:g});l.observePowerBoundary('resuming',g);l.observePowerBoundary('resume-ready',g);if(entry==='committed')await l.resumeAfterCommittedPowerWake(g);else await l.resume();};
- await wake(2);return{h,l,wake,publishReady,observeState:(fn?: (state: string) => void)=>{observeState=fn;},count:()=>h.calls.filter(c=>c==='enable').length,counts:()=>({starts,stops})};
+ if(!cold)await wake(2);return{h,l,wake,publishReady,observeState:(fn?: (state: string) => void)=>{observeState=fn;},count:()=>h.calls.filter(c=>c==='enable').length,counts:()=>({starts,stops})};
 }
 const cases:{name:string,ok:boolean,error?:string,evidence?:unknown}[]=[];async function check(name:string,run:()=>Promise<unknown>){try{const evidence=await run();cases.push({name,ok:true,evidence});}catch(e){cases.push({name,ok:false,error:String(e)});}}
 await check('Native Ready returns false after the replay state observer advances power', async()=>{
@@ -210,6 +210,44 @@ await check('new authorized wake waits for a submitted write receipt before disp
    return {oldOutcome,outcome,writtenGenerations:f.h.writtenGenerations};
  }finally{receipt.release();await old;await next?.catch(()=>{});await f.l.close().catch(()=>{});}
 });
+// Win5 2026-12-27 18:23:15: no wake edge, live lease, OEM restored.
+for (const edge of ['fresh','no-hint','wrong-receipt','no-permit','pending','off','changed-generation','unknown','writes-active','staged-before','old-session','pending-close'] as const) {
+ await check('same-awake temperature heartbeat '+edge,async()=>{
+  const f=await setup('GPDWin5',true),owner=f.l as any;
+  f.h.generation=0;f.h.attempt=0;f.h.powerState='Unknown';
+  if(edge==='staged-before')f.l.stagePendingControlCurve(newer);
+  if(edge==='old-session')owner.activeCurveReceipt.session--;
+  const before=f.count(),lease=f.h.lease!,id='a'.repeat(32);
+  const wire={powerScope:[1,0,0] as const,powerPublicationRevision:4};
+  const gate=makeReplyGate();
+  let current=true, reads=0, issued=0;
+  owner.temperaturePermit=()=>edge==='no-permit'?null:{wire,current:()=>current};
+  const read=f.h.getState.bind(f.h),enable=f.h.enable.bind(f.h);
+  f.h.heartbeat=async()=>({...lease,temperatureRecoveryId:edge==='no-hint'?undefined:id});
+  f.h.getState=async()=>{
+   const state=await read();reads++;
+   if(edge==='pending'||edge==='off'){gate.entered=true;await gate.pending;}
+   return {...state,state:'Ready',resumePhase:'Ready',controlAccepting:true,hcCloseCleanupPending:edge==='pending-close',hardwareWritesEnabled:edge==='writes-active',hardwareWrites:false,activeCurve:null,
+    unknownState:edge==='unknown',oemRestoreConfirmed:true,recoveryReadbackRequired:false,
+    temperatureSafetyHandoff:{receiptId:edge==='wrong-receipt'?'b'.repeat(32):id,
+     leaseGeneration:lease.generation!,powerOperationGeneration:edge==='changed-generation'?7:0}};
+  };
+  (f.h as import('../src/bridge/fanApi').FanApiAdapter).enable=async(nodes,key,replay)=>{
+   issued++;assert.deepEqual(replay,{receiptId:id,power:wire});assert.deepEqual(nodes,curve);return enable(nodes,key);
+  };
+  try{
+   await f.l.heartbeat();await new Promise<void>(resolve=>setImmediate(resolve));
+   let stop:Promise<unknown>|undefined;
+   if(edge==='pending'||edge==='off'){
+    assert(gate.entered);if(edge==='pending')current=false;else stop=f.l.disable();gate.release();
+   }
+   await stop;await owner.enqueue(async()=>{});
+   if(edge==='fresh'){await f.l.heartbeat();await owner.enqueue(async()=>{});}
+   assert.equal(issued,edge==='fresh'?1:0);assert.equal(f.count(),before+issued);
+   if(edge==='no-hint'||edge==='no-permit')assert.equal(reads,0);
+  }finally{gate.release();await f.l.close();}
+ });
+}
 for (const mode of ['matched', 'missing-receipt', 'old-lease', 'old-host-power', 'revoked', 'new-curve', 'manual-off', 'retired-at-host'] as const) {
  await check(`Win5 temperature handoff ${mode}`, async () => {
   const f = await setup('GPDWin5');

@@ -272,6 +272,16 @@ int wmain(int argc,wchar_t** argv){
     }
     if(argc!=2)return 80;
     const std::filesystem::path resultPath(argv[1]);
+    J terminalRows=J::array();
+    const auto terminal=[&](const char* role,HANDLE handle,const tr::ProcessIdentity& expected){
+        DWORD code=0;
+        if(!handle||::WaitForSingleObject(handle,0)!=WAIT_OBJECT_0||!::GetExitCodeProcess(handle,&code))
+            throw std::runtime_error("private process terminal state missing");
+        const auto observed=actualIdentity(handle);
+        if(observed.pid!=expected.pid||observed.creationTime!=expected.creationTime)
+            throw std::runtime_error("private process terminal identity changed");
+        terminalRows.push_back({{"role",role},{"pid",observed.pid},{"birth100ns",observed.creationTime},{"exitCode",code}});
+    };
     try{
         Handle ready=event(),stop=event();Child child;
         start(child,L"--child "+handleArg(ready.value)+L" "+handleArg(stop.value));
@@ -310,6 +320,12 @@ int wmain(int argc,wchar_t** argv){
             expect(proc::probeRecordedOwnerHandle(id),test.state,test.reason,test.error);
             singleOpen(test.opened);
             check(leafTest::modules==0&&leafTest::queries==0,"original handle helper never invokes census");
+            // Keep a failed ownership assertion, but isolate the second probe
+            // from intentionally leaked handles in the negative build.
+            if(!leafTest::outstanding.empty()){
+                check(false,"direct handle probe leaked before census");
+                leafTest::reclaimFaultLeaks();
+            }
             leafTest::reset(test.fault);
             const auto got=proc::probeRecordedOwner(id);
             if(test.state==proc::State::Unknown)
@@ -479,6 +495,7 @@ int wmain(int argc,wchar_t** argv){
             const auto parentId=actualIdentity(parent.process.value);
             if(::WaitForSingleObject(parent.process.value,5000)!=WAIT_OBJECT_0)throw std::runtime_error("private parent did not exit");
             DWORD exitCode=0;check(::GetExitCodeProcess(parent.process.value,&exitCode)&&exitCode==0,"private parent completed normally");
+            terminal("parent",parent.process.value,parentId);
             J saved;{std::ifstream file(infoPath,std::ios::binary);file>>saved;}
             const tr::ProcessIdentity workerId{saved.at("pid").get<DWORD>(),saved.at("creationTime").get<std::string>()};
             Handle worker(::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,workerId.pid));
@@ -487,13 +504,15 @@ int wmain(int argc,wchar_t** argv){
             observations.push_back({{"basis","real-win32"},{"role","private-worker-outlives-parent"},{"parentPid",parentId.pid},{"workerPid",workerId.pid}});
             check(::SetEvent(treeStop.value)!=0,"private worker asked to exit by its own event");
             check(worker.value&&::WaitForSingleObject(worker.value,5000)==WAIT_OBJECT_0,"private worker exit reaped independently");
+            terminal("worker",worker.value,workerId);
             expect(proc::probeRecordedOwner(workerId),proc::State::Dead,proc::Reason::MatchingExited,ERROR_SUCCESS);
         });
         run("real/capture-exited-process","real-win32",[&]{check(::SetEvent(stop.value)!=0,"private child stop signal");check(::WaitForSingleObject(child.process.value,5000)==WAIT_OBJECT_0,"private child exit independently observed");DWORD code=0;check(::GetExitCodeProcess(child.process.value,&code)&&code==17,"child exits with its expected private code");const auto got=proc::capture(child.process.value);check(got&&got->pid==id.pid&&got->creationTime==id.creationTime,"identity can still be captured from held exited process");check(leafTest::closes==0,"exited borrowed handle still not consumed");});
+        terminal("child",child.process.value,id);
         run("real/probe-exited","real-win32",[&]{const auto got=proc::probeRecordedOwner(id);expect(got,proc::State::Dead,proc::Reason::MatchingExited,ERROR_SUCCESS);noCensus(got);singleOpen(true);check(leafTest::waits==1&&leafTest::lastTimeout==0,"terminal result comes from nonblocking real process wait");});
         run("diagnostics/names","pure-diagnostic",[]{check(std::string(proc::stateName(proc::State::Alive))=="alive","stable alive diagnostic");check(std::string(proc::stateName(proc::State::Dead))=="dead","stable dead diagnostic");check(std::string(proc::stateName(proc::State::Unknown))=="unknown","stable unknown diagnostic");check(std::string(proc::reasonName(proc::Reason::PidReused))=="pid-reused","distinct reuse reason");check(std::string(proc::reasonName(proc::Reason::OpenFailed))=="open-failed","distinct open reason");});
     }catch(const std::exception& error){failures.push_back({{"case","fixture/setup-or-cleanup"},{"exception",error.what()}});}
-    J result={{"pass",failures.empty()},{"caseCount",cases.size()},{"assertions",assertions},{"cases",cases},{"failures",failures},{"observations",observations},{"realPrivateChildProcesses",true},{"syntheticCasesExplicitlyMarked",true},{"productRuntimeIntegrated",false},{"deviceOperations",0},{"productOrSteamRun",false}};
+    J result={{"fixturePid",::GetCurrentProcessId()},{"terminalRows",terminalRows},{"pass",failures.empty()},{"caseCount",cases.size()},{"assertions",assertions},{"cases",cases},{"failures",failures},{"observations",observations},{"realPrivateChildProcesses",true},{"syntheticCasesExplicitlyMarked",true},{"productRuntimeIntegrated",false},{"deviceOperations",0},{"productOrSteamRun",false}};
     std::ofstream out(resultPath,std::ios::binary);out<<result.dump(2)<<"\n";
     std::cout<<J({{"pass",failures.empty()},{"caseCount",cases.size()},{"assertions",assertions},{"failures",failures}}).dump()<<"\n";
     return failures.empty()?0:1;

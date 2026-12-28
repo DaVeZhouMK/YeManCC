@@ -663,7 +663,8 @@ static void actualFocusBeginReturnToPreviousWindow(ULONGLONG);
 static void actualBringToFront(HWND,bool,std::optional<bool>);
 static void focusClearSession(bool retainFloatingPresentation=false);
 static bool focusLightIsolationCurrent(bool* deferred=nullptr);
-static bool deckLightKeepConfirmedOn(const std::shared_ptr<const FocusLightIsolationTicket>&){return false;}
+static struct {int family=1;} g_machineIdentity;
+static bool focusLightKeepConfirmedOn(const std::shared_ptr<const FocusLightIsolationTicket>&){return false;}
 static bool focusLightMayRefocus(ULONGLONG);
 static bool msiNativeForegroundUiEligible();
 static std::atomic<bool> g_msiNativeForegroundObserverActive{true};
@@ -796,7 +797,7 @@ static void resetVirtualPorts(){
 }
 namespace ymcc::deckymirror {static std::string randomHex(unsigned){return std::string(32,'a');}}
 struct FixtureSteamSession {DWORD pid=123,account=456;ULONGLONG created=101;std::wstring root=L"C:\\Steam";bool operator==(const FixtureSteamSession&)const=default;};
-static struct FixtureSteamObserver {FixtureSteamSession sessionSnapshot()const{return fake::steamInstanceAvailable?FixtureSteamSession{}:FixtureSteamSession{0,0,0,L""};}} g_steamSettingsObserver;
+static struct FixtureSteamObserver {bool requestIdentityRefresh(){return true;}FixtureSteamSession sessionSnapshot()const{return fake::steamInstanceAvailable?FixtureSteamSession{}:FixtureSteamSession{0,0,0,L""};}} g_steamSettingsObserver;
 static bool deckLightFixture=false;
 static bool deckLightSteamSessionReady(){return deckLightFixture && fake::steamInstanceAvailable;}
 static bool sleepSteamLiveProcessMatches(const json&,const std::wstring&){return fake::steamInstanceAvailable;}

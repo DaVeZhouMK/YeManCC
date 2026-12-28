@@ -20,7 +20,7 @@ class RogFieldTest(unittest.TestCase):
         native = marker.encode() + b'\0'
         operation = dict(schema=1, id='37-400-1', writerPid=37, writerProcessCreation100ns='10',
                          ordinal='1', startedTickMs='400', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
-        with fixture_temporary_directory(source.parents[1], prefix='ymcc-rog-field-') as tmp:
+        with fixture_temporary_directory(source.parents[1], prefix='ymcc-rog-field-', single_slot=True) as tmp:
             folder = Path(tmp)
             package = folder / 'YeManCC.zip'
             members = {'fanHostSha256': 'YeManFanHost.dll', 'fanBackendSha256': 'YeManFanBackend.dll',

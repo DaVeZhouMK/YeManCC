@@ -1,15 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
+import {testSlot} from './test-slot.mjs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {mergeCurrentSourceArtifact} from './contract.mjs';
 const hash=p=>createHash('sha256').update(fs.readFileSync(p)).digest('hex');
 const key=p=>path.resolve(p).toLowerCase();
 function fixture(t,relative='tools/ymcc_sim/global/source-snapshot.mjs'){
- const root=fs.mkdtempSync(path.join(os.tmpdir(),'ymcc-source-authority-'));
- t.after(()=>{assert.equal(path.dirname(path.resolve(root)),path.resolve(os.tmpdir()));assert(path.basename(root).startsWith('ymcc-source-authority-'));assert.equal(key(fs.realpathSync(root)),key(root));fs.rmSync(root,{recursive:true,force:true});});
+ const root=testSlot(t,'source');
  const file=path.join(root,relative);fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,'actual-owned-test-source\n');
  const row={path:file,sha256:hash(file),role:'verified tool authority metadata'};
  return {root,file,relative,row,authority:{metadata:[{...row}]}};

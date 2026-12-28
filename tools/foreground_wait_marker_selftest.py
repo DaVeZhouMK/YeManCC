@@ -18,7 +18,7 @@ class ForegroundWaitMarkerTest(unittest.TestCase):
         rows = [dict(wait, helperPending=True), dict(wait, helperPending=False),
                 dict(wait, helperPending=0), dict(wait, helperPending=None), wait]
         member = 'native-lifecycle.log'
-        with fixture_temporary_directory(PROJECT, prefix='ymcc-foreground-wait-') as directory:
+        with fixture_temporary_directory(PROJECT, prefix='ymcc-foreground-wait-', single_slot=True) as directory:
             path = Path(directory) / 'fixture.zip'
             with ZipFile(path, 'w') as z:
                 z.writestr(member, ''.join(json.dumps(row) + '\n' for row in rows))
@@ -46,7 +46,7 @@ class ForegroundWaitMarkerTest(unittest.TestCase):
         member = 'native-lifecycle.log.1'
         rows = [(json.dumps(row) + sep).encode() for row, sep in
                 ((complete, '\r\n'), (complete, '\n'), (failed, '\r\n'), (created, '\n'), (invalid, ''))]
-        with fixture_temporary_directory(PROJECT, prefix='ymcc-foreground-wait-') as directory:
+        with fixture_temporary_directory(PROJECT, prefix='ymcc-foreground-wait-', single_slot=True) as directory:
             path = Path(directory) / 'fixture.zip'
             with ZipFile(path, 'w') as z:
                 z.writestr(member, b''.join(rows))
@@ -82,7 +82,7 @@ class ForegroundWaitMarkerTest(unittest.TestCase):
         def wire(*rows):
             return b''.join((json.dumps(row) + '\r\n').encode() for row in rows)
 
-        with fixture_temporary_directory(PROJECT, prefix='ymcc-foreground-wait-') as directory:
+        with fixture_temporary_directory(PROJECT, prefix='ymcc-foreground-wait-', single_slot=True) as directory:
             path = Path(directory) / 'fixture.zip'
             with ZipFile(path, 'w') as z:
                 z.writestr('native-lifecycle.log', wire(wait))

@@ -3,6 +3,17 @@
 namespace ymcc::manualdebug {
 struct WakePlatform {
     HANDLE timer=nullptr;
+    // Read the existing owner only. Do not sample or publish from the pipe.
+    static ULONGLONG acRevision() noexcept {
+        try {
+            const auto s=ymcc::powerSource::snapshot();
+            return s.readable&&s.known&&s.ac==1?s.revision:0;
+        } catch(...) {return 0;}
+    }
+    static bool onAc(){
+        SYSTEM_POWER_STATUS status{};
+        return GetSystemPowerStatus(&status)&&status.ACLineStatus==1;
+    }
     static bool writable(){return hardwareWriteAllowed();}
     static int active(){
         GUID* scheme=nullptr;

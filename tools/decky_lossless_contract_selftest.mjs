@@ -114,6 +114,36 @@ await check('Decky start recovers on a fresh idle receipt, or reports the specif
   }finally{host.stop();}
  }
 });
+await check('Steam unreadable resident needs a second explicit start in both Y and Decky',async()=>{
+ for(const decky of [false,true]){
+  let now=1000,started=false;
+  const root='S:\\Steam',exe=root+'\\steamapps\\common\\Lossless Scaling\\LosslessScaling.exe';
+  const f=createOriginalLosslessMemoryOwner({initialRunning:true,withProfile:false,expectedExe:exe,
+   clock:{setTimeout:fn=>queueMicrotask(fn),Date:{now:()=>now}},
+   initialization({api,files}){
+    files.set(root+'\\steamapps\\appmanifest_993090.acf','"appid" "993090" "StateFlags" "4" "installdir" "Lossless Scaling"');
+    api.steamInformation={installationRoots:async()=>[root]};
+    const rt=api.losslessRuntime,detect=rt.detect,launch=rt.ensureRunning;
+    rt.detect=async()=>{const r=await detect();return started||!r.running?r:unknownButton(r)};
+    rt.observe=async()=>({ok:false,button:'',status:''});
+    rt.ensureRunning=async p=>{assert.equal(p,exe);started=true;return launch(p)};
+   }});
+  const ui=decky?await hostFixture({losslessOwner:f,steamRecovery:true}):createLosslessTopActions(f,{...target,name:'Game'});
+  try{
+   if(decky)assert.match((await ui.set('on',await ui.read())).error,/30 秒.*重启/);
+   else {
+    await ui.refresh();ui.find('lossless-scaling').props.onClick();await flush();await ui.refresh();
+    assert.ok(ui.events.some(e=>e[0]==='status'&&/30 秒.*重启/.test(e[1].error)));
+   }
+   assert.deepEqual(f.stats().events,[]);assert.equal(f.stats().memoryProfileWrites,0);
+   now+=2000;
+   if(decky)assert.equal((await ui.set('on',await ui.read())).result.applied,true);
+   else {ui.find('lossless-scaling').props.onClick();await flush();await ui.refresh();}
+   assert.deepEqual(f.stats().events,['original-normal-close','original-launch','native-ensure-scaling']);
+   assert.equal(f.stats().memoryProfileWrites,1);assertInert(f);
+  }finally{ui.stop();}
+ }
+});
 await check('unknown runtime without current owner proof refuses to close or write',async()=>{
  const f=createOriginalLosslessMemoryOwner({initialRunning:true,uiReadable:false});
  await assert.rejects(f.owner.setLosslessScalingEnabled(gamePath,false),/状态|未确认|不可读/);
@@ -139,7 +169,7 @@ async function hostFixture(options={}){
  host.read=async()=>{host.emit('deckySidebar.mirrorRequest',{...peer,request:{command:'snapshot',runId}});await flush();return host.replies.filter(r=>r.message.type==='snapshot').at(-1)?.message.snapshot;};
  host.set=async(value,snapshot)=>{sequence++;const before=host.replies.length,s=snapshot??await host.read();
   host.emit('deckySidebar.mirrorRequest',{...peer,request:{command:'game.setField',runId,id:'lossless:'+sequence,clientId:'lossless',sequence,generation:s.generation,revision:s.revision,identity:s.game.identity,args:{field:'losslessScaling',value}}});
-  await flush();return host.replies.slice(before).find(r=>r.message.type==='reply')?.message;
+  await flush();if(options.steamRecovery)await flush();return host.replies.slice(before).find(r=>r.message.type==='reply')?.message;
  };return host;
 }
 await check('production host success reply and field agree while actual runtime stays unknown',async()=>{

@@ -15,6 +15,20 @@
 
 namespace ymcc::logging {
 using SnapshotJson = nlohmann::json;
+
+// Sticky process evidence only. No logging, allocation or lock acquisition
+// in an observer's exception path; never a receipt for an individual write.
+namespace gateObserver {
+enum Fault : unsigned { timeline=1, monitor=2, flush=4, lifecycle=8, fanEvent=16 };
+inline std::atomic<unsigned> caught{0};
+inline void note(Fault fault) noexcept {
+    caught.fetch_or(fault,std::memory_order_relaxed);
+}
+inline void addEvidence(SnapshotJson& availability) noexcept {
+    try { availability.emplace("domainGateObserverFaultsV1",caught.load(std::memory_order_relaxed)); }
+    catch (...) { /* Optional even on the export path. */ }
+}
+} // namespace gateObserver
 inline constexpr const char* xinputAnalogFields[]{"leftTrigger","rightTrigger","leftX","leftY","rightX","rightY"};
 inline void compactXinputAnalogZeros(std::string_view event,SnapshotJson& row) {
     constexpr auto marker="xinputAnalogZeroMaskV1";
@@ -265,6 +279,52 @@ inline void compactWin5GuideReadWindow(SnapshotJson& row) {
 inline constexpr char commonFrameCopiesField[]="frameCopiesV1";
 inline constexpr unsigned commonFrameEqualReadTicks=1, commonFrameEqualReceiptSequence=2;
 
+inline constexpr char inactiveFrameDefaultsField[]="inactiveFrameDefaultsV1";
+
+// Sink only: preserve transitions, recovery, topology samples and every
+// timing/identity field. The marker replaces three exact false literals.
+inline void compactInactiveFrameDefaults(SnapshotJson& row) {
+    const auto source=row.find("source");
+    if(source==row.end() || !source->is_object())return;
+    const auto& s=*source;
+    const auto matches=[](const SnapshotJson& obj,const char* name,const auto& value) {
+        const auto it=obj.find(name);
+        return it!=obj.end() && *it==value;
+    };
+    const auto textIs=[](const SnapshotJson& obj,const char* name,std::string_view expected) {
+        const auto it=obj.find(name);
+        return it!=obj.end() && it->is_string() &&
+            std::string_view(it->get_ref<const SnapshotJson::string_t&>())==expected;
+    };
+    const auto positive=[&](const char* name) {
+        const auto it=s.find(name);
+        return it!=s.end() && it->is_number_integer() && *it>0;
+    };
+    if(!matches(s,"inactiveWithoutSource",true) || s.contains("inactiveTopologySample") ||
+       row.contains(inactiveFrameDefaultsField) || !virtualPeriodicFrame(row) ||
+       row.contains("ok") || row.contains("success") ||
+       !matches(row,"hostActive",false) || !textIs(row,"hostSubmission","publication-suppressed") ||
+       !textIs(row,"publicationReason","virtual-target-disabled") ||
+       !matches(row,"physicalIdentityCache",nullptr) || !matches(row,"steamConsumptionProven",false) ||
+       !matches(row,"physicalIdentitySampleBindingProven",false) ||
+       !row.contains("frameProof") || !row.at("frameProof").is_object() || !row.at("frameProof").empty() ||
+       !matches(s,"snapshotKnown",true) || !matches(s,"live",false) || !matches(s,"readContextStable",true) ||
+       !textIs(s,"inputSource","none") || !matches(s,"hardwarePacketAgeKnown",false) ||
+       !matches(s,"steamConsumptionProven",false) || !matches(s,"admittedMask",0) ||
+       !s.at("admittedMask").is_number_integer() || !positive("powerGeneration") || !positive("topologyGeneration") ||
+       s.contains("physicalReader") || s.contains("hidReport") || s.contains("neptuneReadV1"))return;
+    // Save iterators before the only insertion. Map insert preserves them;
+    // no temporary string construction after the marker has been published.
+    const auto binding=row.find("physicalIdentitySampleBindingProven");
+    const auto age=source->find("hardwarePacketAgeKnown");
+    const auto steam=source->find("steamConsumptionProven");
+    try {row.emplace(inactiveFrameDefaultsField,1);}
+    catch(const std::bad_alloc&){return;}
+    row.erase(binding);
+    source->erase(age);
+    source->erase(steam);
+}
+
 inline void compactCommonFrameCopies(SnapshotJson& row) {
     if (!row.is_object() || row.contains(commonFrameCopiesField)) return;
     const auto equalUnsigned=[](const SnapshotJson& a, const SnapshotJson& b) {
@@ -274,23 +334,36 @@ inline void compactCommonFrameCopies(SnapshotJson& row) {
         return valid(a) && valid(b) && a.get<unsigned long long>() == b.get<unsigned long long>();
     };
     unsigned mask=0;
+    SnapshotJson::iterator readEnd,receiptSample;
+    SnapshotJson* receipt=nullptr;
     const auto source=row.find("source");
     if (source!=row.end() && source->is_object()) {
         const auto begin=source->find("readStartedTick"), end=source->find("readCompletedTick");
-        if (begin!=source->end() && end!=source->end() && equalUnsigned(*begin,*end)) mask|=commonFrameEqualReadTicks;
+        if (begin!=source->end() && end!=source->end() && equalUnsigned(*begin,*end)) {
+            mask|=commonFrameEqualReadTicks;
+            readEnd=end;
+        }
     }
     const auto proof=row.find("frameProof");
     if (proof!=row.end() && proof->is_object()) {
         const auto sample=proof->find("sampleSequence"), ack=proof->find("hostReceipt");
         if (sample!=proof->end() && ack!=proof->end() && ack->is_object()) {
             const auto acknowledged=ack->find("sampleSequence");
-            if (acknowledged!=ack->end() && equalUnsigned(*sample,*acknowledged)) mask|=commonFrameEqualReceiptSequence;
+            if (acknowledged!=ack->end() && equalUnsigned(*sample,*acknowledged)) {
+                mask|=commonFrameEqualReceiptSequence;
+                receipt=&*ack;
+                receiptSample=acknowledged;
+            }
         }
     }
     if (!mask) return;
-    row.emplace(commonFrameCopiesField,mask);
-    if (mask & commonFrameEqualReadTicks) row["source"].erase("readCompletedTick");
-    if (mask & commonFrameEqualReceiptSequence) row["frameProof"]["hostReceipt"].erase("sampleSequence");
+    // Compaction is optional: retain both inline values if insertion
+    // fails. Erase only by saved iterator after the marker is published.
+    try {row.emplace(commonFrameCopiesField,mask);}
+    catch(const std::bad_alloc&){return;}
+    if (mask & commonFrameEqualReadTicks) source->erase(readEnd);
+    if (receipt) receipt->erase(receiptSample);
+    if (mask==commonFrameEqualReadTicks) compactInactiveFrameDefaults(row);
 }
 
 // Classify only bounded exact strings already returned by the HTTP command.
@@ -600,21 +673,44 @@ inline DeckyLogFailureEvidence& deckyLogFailureEvidence(){static DeckyLogFailure
 
 // The existing bounded failure recorder is reused by a separate Fan instance.
 // No Fan failure can advance Native recovery or alter Decky observations.
-struct FanLogFailureEvidence : DeckyLogFailureEvidence {
+struct FanCloseFailureEvidence : DeckyLogFailureEvidence {
+    unsigned long long closeFailed=0,closeThrew=0;
+    void recordClose(bool threw) noexcept {
+        try {
+            std::lock_guard<std::mutex> lock(mutex);
+            auto& count=threw ? closeThrew : closeFailed;
+            if (count!=~0ULL) ++count;
+        } catch (...) {}
+    }
+    SnapshotJson closeSnapshot() const {
+        unsigned long long failed,threw;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            failed=closeFailed;
+            threw=closeThrew;
+        }
+        return {{"failed",failed},{"threw",threw}};
+    }
+};
+
+struct FanLogFailureEvidence : FanCloseFailureEvidence {
     SnapshotJson snapshot() const {
         auto value=DeckyLogFailureEvidence::snapshot();
         value["scope"]="current-Native-Fan-lifecycle-failure-observations";
         value["scopeExcludes"]="by-value-argument-preparation,destructor-close,rotation-internals,Fan-detail,other-processes,termination,unentered-calls";
+        value["closeAfterFlushV1"]=closeSnapshot();
         return value;
     }
 };
 inline FanLogFailureEvidence& fanLifecycleLogFailureEvidence(){static FanLogFailureEvidence value;return value;}
 
-// Detailed fan-api writer only;original destructor flushing is not instrumented.
-struct FanDetailLogFailureEvidence : DeckyLogFailureEvidence {
+// Detailed fan-api only. Close after a good insertion is not a separate
+// explicit flush. Keep the legacy flush slots unobserved.
+struct FanDetailLogFailureEvidence : FanCloseFailureEvidence {
     SnapshotJson snapshot() const {
         auto value=DeckyLogFailureEvidence::snapshot();
         value["scope"]="current-Native-Fan-api-detail-failure-observations";
+        value["closeAfterWriteV1"]=closeSnapshot();
         value["explicitFlushPerformed"]=false;
         value["openBoundaryRepairPerformed"]=false;
         value["scopeExcludes"]="disabled-or-empty-path,arguments-before-entry,destructor-flush-close,rotation-internals,coordinator-rewrite,FanHost,other-processes,termination,unentered-calls";

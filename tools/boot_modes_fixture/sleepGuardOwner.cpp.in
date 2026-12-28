@@ -16,10 +16,24 @@
 #include "settings_baseline.h"
 #include "boot_mode_preferences.h"
 #include "sleep_steam_preferences.h"
+#include "sleep_deck_s3.h"
+#include "sleep_drain_budget.h"
+#include <powrprof.h>
+// No OS capability probe in the sleep settings fixture.
+#define GetPwrCapabilities(caps) FALSE
 using json=nlohmann::json;
 static json document;
+static std::atomic<ULONGLONG> g_sgFailureS4Since{0};
+namespace sleepBatteryHistory { static std::atomic<ULONGLONG> budgetStamp{0}; }
+static json deckReceiptLog;
+static void sgRecordFact(const char* name,const json& details){
+ if(std::string(name)=="sleep-deck-s3-preference")deckReceiptLog=details;
+}
+static bool omitCommittedDeckRead=false;
 static std::timed_mutex settingsMx;
+#include "manual_debug_sleep_journal.h"
 static std::timed_mutex g_sgConfigWriteMx;
+static std::uint64_t g_sgConfigRevision=1; // guarded by g_sgConfigWriteMx
 static const std::wstring YM_SETTINGS_FILE=L"owned-memory/sleep-guard.json",SG_DIR=L"owned-memory/sleep";
 struct SettingsFileGuard {std::lock_guard<std::timed_mutex> lock{settingsMx};};
 static std::atomic<unsigned> ownerReads{0};
@@ -46,7 +60,7 @@ static std::atomic<bool> g_sgFactMonitorEnabled{false},g_sleepRecoveryAutoEnable
 static struct {bool isolated=false;} g_aiFanMockSession;
 enum class SgRetryKind{None,SleepTimeout,UnexpectedWake};
 static struct {SgRetryKind retryKind=SgRetryKind::UnexpectedWake;bool unexpectedWakeConsumed=false;} g_sgTask;
-static std::atomic<ULONGLONG> g_sgResleepEnabledAfter{0},g_sgObservedNonUserWakeFileTime{0};
+static std::atomic<ULONGLONG> g_sgDisplayEnabledAfter{0},g_sgTimeoutEnabledAfter{0},g_sgResleepEnabledAfter{0},g_sgObservedNonUserWakeFileTime{0};
 static ULONGLONG g_sgIgnoredEarlyWakeFileTime=0,fixtureFileTime=500;
 static bool g_sgNonUserWakeObserved=false;
 static ULONGLONG sgNowFileTime(){return fixtureFileTime;}
@@ -81,7 +95,7 @@ struct ObservedOwnerLock {
  template<class Rep,class Period> bool try_lock_for(const std::chrono::duration<Rep,Period>& duration){if(lock.try_lock())return true;++contentionCount;if(onContention)onContention();return lock.try_lock_for(duration);}
 };
 // ORIGINAL_OWNER
-static json ymSettingsSection(const char* name){if(std::string(name)!="sleep")throw std::runtime_error("Unexpected section");json result;{SettingsFileGuard held;result=document["sleep"];}boundary("section-read");return result;}
+static json ymSettingsSection(const char* name){if(std::string(name)!="sleep")throw std::runtime_error("Unexpected section");json result;{SettingsFileGuard held;result=document["sleep"];if(omitCommittedDeckRead)result.erase("deckS3Shelf");}boundary("section-read");return result;}
 static bool ymSettingsWriteSection(const char* name,const json& value,const std::function<bool(json&,json&)>& prepare,
                                    const std::function<bool()>& commitCurrent={}){
  if(std::string(name)!="sleep")throw std::runtime_error("Unexpected write section");boundary("save-prepare");if(beforePrepare)beforePrepare();bool saved=false;
@@ -119,9 +133,13 @@ static bool sgWriteFileAtomicFlags(const std::wstring& file,const std::string& c
  if(prepare)prepare();return sgWriteFileAtomic(file,content);
 }
 // ORIGINAL_CONFIG_PREDICATES
+static std::atomic<bool> g_sofEnabled{false},g_wakePasswordPreference{false};
+static std::string sgReadFile(const std::wstring&){return {};}
+static bool ymSettingsPatchSection(const char*,const json&){throw std::runtime_error("Unexpected legacy patch");}
 // ORIGINAL_SAVE_AND_MIRROR
 static std::map<std::string,std::function<json(const json&)>> handlers;
 static void ipc_on(const std::string& name,std::function<json(const json&)> callback){handlers[name]=std::move(callback);}
+#include "manual_debug_sleep_owner.inc"
 // ORIGINAL_REGISTRATION
 static void need(bool value,const std::string& message){if(!value)throw std::runtime_error(message);}
 static json patch(bool enable){return {{"mode",enable?"custom":"off"},{"pauseGameOnSleep",enable},{"retryOnEntryFailure",enable},{"retryOnSleepTimeout",enable},{"retryOnNonUserWake",enable}};}
@@ -167,21 +185,44 @@ int main(int argc,char** argv){
   if(!before&&!mutexOnly&&!mirrorOnly&&!mirrorNegative){
    reset(defaults,wire["modes"][0],true);
    {
+    const auto savedSleep=document["sleep"];
+    document["sleep"]=json::object();sgLoadConfig(true);
+    need(g_sgDeckS3Preference.load()==1,"Clean Deck default must be on");
+    sgLoadConfig(false);need(!g_sgDeckS3Preference.load(),"Non-Deck default must stay off");
+    document["sleep"]={{"mode","off"}};sgLoadConfig(true);
+    need(!sgConfigWantsGuard(),"Deck default cannot reactivate a disabled guard");
+    document["sleep"]={{"deckS3Shelf",true},{"deckS3LongSleep",false}};sgLoadConfig(true);
+    need(g_sgDeckS3Preference.load()==1,"Legacy opt-in was lost");
+    document["sleep"]={{"deckS3Shelf",false},{"deckS3LongSleep",true}};sgLoadConfig(true);
+    need(!g_sgDeckS3Preference.load(),"Legacy range cannot override an explicit off");
+    document["sleep"]=savedSleep;reset(defaults,wire["modes"][0],true);
     auto shelf=wire["interactive"];shelf["mode"]="custom";shelf["deckS3Shelf"]=true;
     const auto start=g_sgDeckS3Preference.load();
     need(!(start&1),"S3 shelf must be off initially");
     bool refused=false;try{invoke({{"deckS3Shelf",true}});}catch(...){refused=true;}
     need(refused&&g_sgDeckS3Preference.load()==start,"Unscoped S3 activation");
     failSave=true;refused=false;try{invoke(shelf);}catch(...){refused=true;}
-    need(refused&&g_sgDeckS3Preference.load()==start,"Failed S3 activation changed preference");
+    need(refused&&g_sgDeckS3Preference.load()==start&&deckReceiptLog["stage"]=="save-failed","Failed S3 activation changed preference");
     failSave=false;
     need(invoke(shelf)==true&&document["sleep"]["deckS3Shelf"]==true&&
-         g_sgDeckS3Preference.load()==start+1,"S3 activation not durable");
+         g_sgDeckS3Preference.load()==start+1&&deckReceiptLog["stage"]=="confirmed"&&
+         deckReceiptLog["runtime"]==true&&deckReceiptLog["stored"]==true,"S3 activation not durable");
     need(invoke({{"pauseGameOnSleep",false}})==true&&document["sleep"]["deckS3Shelf"]==true&&
          g_sgDeckS3Preference.load()==start+1,"Unrelated edit lost S3 setting");
     shelf["deckS3Shelf"]=false;
     need(invoke(shelf)==true&&document["sleep"]["deckS3Shelf"]==false&&
-         g_sgDeckS3Preference.load()==start+2,"S3 deactivation did not revoke the original watch");
+         g_sgDeckS3Preference.load()==start+2&&deckReceiptLog["stage"]=="confirmed"&&
+         deckReceiptLog["stored"]==false,"S3 deactivation did not revoke the original watch");
+    auto retired=shelf;retired["deckS3LongSleep"]=true;
+    refused=false;try{invoke(retired);}catch(...){refused=true;}
+    need(refused&&g_sgDeckS3Preference.load()==start+2,"Retired S3 range accepted");
+    omitCommittedDeckRead=true;refused=false;shelf["deckS3Shelf"]=true;
+    try{invoke(shelf);}catch(...){refused=true;}
+    omitCommittedDeckRead=false;
+    need(refused&&deckReceiptLog["stage"]=="unconfirmed"&&deckReceiptLog["stored"].is_null(),
+         "Missing S3 readback cannot confirm a write");
+    shelf["deckS3Shelf"]=false;
+    need(invoke(shelf)==true&&g_sgDeckS3Preference.load()==start+4,"S3 preference reset failed");
     reset(defaults,wire["modes"][0],true);
    }
    failSave=true;bool refusedEnable=false;
@@ -214,6 +255,94 @@ int main(int argc,char** argv){
    reset(defaults,wire["modes"][0],false);scoped=wire["modes"][0]["request"];scoped.update(patch(false));std::string busy;
    {std::unique_lock<std::timed_mutex> held(g_sgConfigWriteMx);std::thread worker([&]{try{invoke(scoped);}catch(const std::exception& e){busy=e.what();}});worker.join();}
    need(busy=="Sleep guard configuration is busy"&&effects.empty(),"Busy configuration gate did not refuse without side effects");need(invoke(scoped)==true,"Explicit new request did not recover released gate");controls.push_back({{"name","bounded-busy-gate-and-explicit-recovery"}});
+   {
+    reset(defaults,wire["modes"][0],true);
+    const auto initial=g_sgConfigRevision;
+    const auto prior=document.at("sleep");
+    json draft={{"retryOnSleepTimeout",false}};
+    bool observed=false;
+    auto compare=[&](const json& runtime,const json& saved,std::uint64_t rev){
+     observed=true;
+     return rev==initial&&saved==prior&&runtime.contains("retryOnSleepTimeout");
+    };
+    sgSaveConfig(false,json(),&draft,nullptr,nullptr,nullptr,compare);
+    need(observed&&writes==1&&g_sgConfigRevision==initial+1&&!g_sgRetrySleepTimeout,"study compare and publish");
+    bool conflict=false;observed=false;
+    try{sgSaveConfig(false,json(),&draft,nullptr,nullptr,nullptr,compare);}catch(...){conflict=true;}
+    need(observed&&conflict&&writes==1&&g_sgConfigRevision==initial+1,"study stale replay");
+   }
+   {
+    using namespace ymcc::manualdebug;
+    reset(defaults,wire["modes"][0],false);
+    document["sleep"]["sleepBluetooth"]=sleepBluetoothName();
+    const auto original=document.at("sleep");
+    bool active=true,awake=true;
+    std::uint64_t now=1;
+    auto port=std::make_shared<GuardStudyPort>(11,22,99,[&]{return now;},[&]{return active;},[&]{return awake;});
+    SleepStudyChannel channel(port);
+    json query={{"op","study.read"},{"key","fixture"}};
+    const auto snapshot=channel.request(query);
+    need(snapshot.at("ok")==true,"study read");
+    json set={{"op","study.set"},{"key","fixture"},{"grant","22"},{"revision",snapshot.at("revision")},
+       {"patch",{{"retryOnSleepTimeout",false},{"retryOnEntryFailure",false}}}};
+    const auto result=channel.request(set);
+    need(result.at("pendingRestore")==true&&!g_sgRetrySleepTimeout&&!g_sgRetryEntryFailure&&writes==1,"study publish");
+    const auto interrupted=document.at("sleep");
+    need(interrupted.contains(StudyJournal::key),"missing durable undo");
+    now=100;
+    json rollback={{"op","study.restore"},{"key","fixture"},{"grant","22"},{"revision",result.at("revision")}};
+    const auto returned=channel.request(rollback);
+    need(returned.at("pendingRestore")==false&&g_sgRetrySleepTimeout&&g_sgRetryEntryFailure&&
+         writes==2&&mirrorWrites==2&&returned.at("settings")==snapshot.at("settings"),"study return");
+    need(!document.at("sleep").contains(StudyJournal::key),"live restore did not retire journal");
+    need(!channel.request(set).at("ok").get<bool>(),"study expired");
+    now=1;
+    const auto prior=port->read();
+    document["sleep"]["retryOnSleepTimeout"]=false;
+    bool failed=false;
+    try{port->apply(prior,set.at("patch"),false);}catch(...){failed=true;}
+    need(failed&&writes==2&&g_sgRetrySleepTimeout,"study disk changed");
+    document["sleep"]=original;
+    active=false;
+    need(!channel.request(query).at("ok").get<bool>(),"study revoked");
+
+    document["sleep"]=interrupted;
+    auto manual=interrupted;manual.erase(StudyJournal::key);
+    StudyJournal::carry(interrupted,manual,json{{"retryOnEntryFailure",false}});
+    document["sleep"]=manual;
+    need(!recoverStudyAtStartup(interrupted)&&writes==2,"startup stale compare");
+    failSave=true;
+    need(!recoverStudyAtStartup(manual)&&document.at("sleep")==manual,"failed recovery lost journal");
+    failSave=false;
+    need(recoverStudyAtStartup(manual)&&writes==3&&document["sleep"]["retryOnSleepTimeout"]==true&&
+         document["sleep"]["retryOnEntryFailure"]==false&&!document["sleep"].contains(StudyJournal::key),"manual edit lost");
+    auto invalid=interrupted;
+    invalid[StudyJournal::key]["before"]["mode"]="hibernate";
+    need(!recoverStudyAtStartup(invalid)&&writes==3,"invalid undo");
+    document["sleep"]=interrupted;
+    need(recoverStudyAtStartup(interrupted)&&writes==4&&document["sleep"]["retryOnEntryFailure"]==true&&
+         document["sleep"]["retryOnSleepTimeout"]==true,"crash recovery");
+    for(int scenario=0;scenario<4;++scenario){
+        reset(defaults,wire["modes"][0],false);
+        document["sleep"]["sleepBluetooth"]=sleepBluetoothName();
+        awake=active=true;
+        {
+            SleepStudyChannel test(port);
+            set["revision"]=test.request(query).at("revision");
+            failMirror=scenario==1;
+            bool interruptedWrite=false;
+            try{test.request(set);}catch(...){interruptedWrite=true;}
+            need(interruptedWrite==(scenario==1)&&writes==1,"unexpected commit result");
+            failMirror=false;
+            active=false;
+            if(scenario==2)awake=false;
+            if(scenario==3)document["sleep"][StudyJournal::key]["grant"]="999";
+        }
+        if(scenario<2)need(writes==2&&g_sgRetrySleepTimeout&&g_sgRetryEntryFailure&&
+            !document["sleep"].contains(StudyJournal::key),"retire lost inverse");
+        else need(writes==1&&document["sleep"].contains(StudyJournal::key),"unsafe retire");
+    }
+   }
    reset(defaults,wire["modes"][0],true);sgSaveConfig();need(writes==1&&ownerReads==0&&effects==std::vector<std::string>{"timeout-stop","timeout-cancel","entry-stop","entry-monitor-stop","entry-cancel","settings-write"},"Non-editor save changed legacy cleanup ordering");controls.push_back({{"name","non-editor-save-retains-original-cleanup-order"}});
    reset(defaults,wire["modes"][0],true);failSave=true;refused=false;try{sgSaveConfig();}catch(...){refused=true;}need(refused&&writes==0&&effects==std::vector<std::string>{"timeout-stop","timeout-cancel","entry-stop","entry-monitor-stop","entry-cancel"},"Non-editor failed save skipped original cleanup");controls.push_back({{"name","non-editor-failed-save-retains-cleanup"}});
   }

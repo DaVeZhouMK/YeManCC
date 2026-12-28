@@ -49,7 +49,15 @@ inline bool permit(bool detailed, int index=-1) noexcept {
     return reject(index<0 ? (detailed ? detailLane : residentLane) :
                   static_cast<unsigned>(index)<domainCount ? static_cast<unsigned>(index) : appLane+1);
 }
-inline void retireDetail() noexcept { detail.fetch_add(1,std::memory_order_release); }
+// Fan API and coordinator writers share one file lock. Capture this serial
+// before the fast gate check and compare it again under that lock. Fan-only
+// clearing must not retire the other detail streams or resident evidence.
+inline std::atomic<Serial> fanDetail{0};
+inline void retireFanDetail() noexcept { fanDetail.fetch_add(1,std::memory_order_release); }
+inline void retireDetail() noexcept {
+    detail.fetch_add(1,std::memory_order_release);
+    retireFanDetail();
+}
 inline void retireDomain(int index) noexcept {
     if(static_cast<unsigned>(index)<domainCount)domains[index].fetch_add(1,std::memory_order_release);
 }
@@ -59,6 +67,7 @@ inline bool permitApp() noexcept {
 }
 inline void retireApp() noexcept { app.fetch_add(1,std::memory_order_release); }
 inline void retireAll(bool standardAppLog) noexcept {
+    retireFanDetail();
     all.fetch_add(1,std::memory_order_release);
     if(standardAppLog)retireApp();
 }

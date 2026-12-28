@@ -76,7 +76,7 @@ class UiActionRepeatHidTest(unittest.TestCase):
         rows = [emitted, dict(emitted, repeat=False), dict(child, repeat=True),
                 dict(child, repeat=1), dict(blocked, repeat=True), blocked]
         lines = [json.dumps(row).encode() + b'\r\n' for row in rows[:-1]] + [json.dumps(rows[-1]).encode()]
-        with fixture_temporary_directory(PROJECT, prefix='ymcc-action-repeat-') as folder:
+        with fixture_temporary_directory(PROJECT, prefix='ymcc-action-repeat-', single_slot=True) as folder:
             path = Path(folder) / 'routes.zip'
             with ZipFile(path, 'w') as archive:
                 archive.writestr('native-detail.log.1', b''.join(lines))
@@ -106,7 +106,7 @@ class UiActionRepeatHidTest(unittest.TestCase):
         frontend = dict(event='frontend-trace', where='gamepad-admission', writerEnvelopeSchema=1,
                         writerPid=7, writerProcessCreation100ns='10',
                         trace=dict(stage='exec-run', action='nav-up', uiActionLink=link))
-        with fixture_temporary_directory(PROJECT, prefix='ymcc-action-repeat-') as folder, warnings.catch_warnings():
+        with fixture_temporary_directory(PROJECT, prefix='ymcc-action-repeat-', single_slot=True) as folder, warnings.catch_warnings():
             warnings.filterwarnings('ignore', message='Duplicate name:', category=UserWarning)
             path = Path(folder) / 'fixture.zip'
             with ZipFile(path, 'w') as z:

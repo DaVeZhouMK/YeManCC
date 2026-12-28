@@ -42,7 +42,7 @@ def line(d, ending=b'\n'):
 
 class NativeForegroundAdmissionTests(unittest.TestCase):
     def run_zip(self, members, *, report_identity=True, action_window=None, operator_clock=()):
-        with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='ymcc-native-foreground-') as directory:
+        with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='ymcc-native-foreground-', single_slot=True) as directory:
             path = Path(directory) / 'admission.zip'
             with warnings.catch_warnings(), zipfile.ZipFile(path, 'w') as z:
                 warnings.simplefilter('ignore', UserWarning)
@@ -67,7 +67,7 @@ class NativeForegroundAdmissionTests(unittest.TestCase):
                    verificationScope='config-and-cycle-command-only', externalInputBlocked='unverified',
                    admissionBlocker='no-native-game-source', nativeSourceDiscoveryCompleteV1=True,
                    nativeSourceEvaluationV1='same-edge-rescan')
-        with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='ymcc-source-replay-') as directory:
+        with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='ymcc-source-replay-', single_slot=True) as directory:
             path = Path(directory) / 'source.zip'
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('YeManCC-export-manifest.txt',
@@ -1205,7 +1205,7 @@ class NativeForegroundAdmissionTests(unittest.TestCase):
                              ({5:dict(rows[5],time=day+'12:34:01.100+08:00')},'edge-time-coverage-incomplete')):
             _, mutant=self.run_zip([('native-lifecycle.log',payload([update.get(i,x) for i,x in enumerate(rows)]))])
             self.assertEqual(admission_local_window(mutant,start,end)['state'],state)
-        with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='ymcc-native-foreground-') as directory:
+        with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='ymcc-native-foreground-', single_slot=True) as directory:
             root=Path(directory); build='a'*64; marker=NATIVE_BUILD_MARKER+build
             exe=b'\0'.join(s.encode() for s in (marker,ADMISSION_EVENT,'overlay-edge','worker-decision',''))
             native=hashlib.sha256(exe).hexdigest(); package=root/'YeManCC.zip'; field=root/'field.zip'

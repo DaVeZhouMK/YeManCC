@@ -38,6 +38,33 @@ int wmain(int argc,wchar_t** argv){
  test("explicit-unknown-wait-never-force",[]{Child child;HANDLE owner=child.process;auto stamp=er::identity(owner);Port port(owner);port.unexpected=true;bool spent=false;auto r=er::retire(owner,stamp,allowed(),spent,2000,port);need(!spent&&!r.forceAttempted&&port.forceCalls==0&&owner==child.process&&port.closeCalls==0,"unknown wait forced");child.finish();return observe(r);});
  test("accepted-force-without-exit-retains-owner-and-never-renews-budget",[]{Child child;HANDLE owner=child.process;auto stamp=er::identity(owner);Port port(owner);port.acceptWithoutExit=true;bool spent=false;auto r=er::retire(owner,stamp,allowed(),spent,9000,port);need(r.forceAccepted&&spent&&r.waitBudgetMs==2000&&!r.process.exitConfirmed&&!r.process.handleClosed&&owner==child.process&&port.forceCalls==1,"accepted-only force fabricated exit/close");const auto waits=port.waits.size();for(unsigned n=0;n<3;++n){auto again=er::retire(owner,stamp,allowed(),spent,9000,port);need(!again.forceAttempted&&again.waitBudgetMs==0&&owner==child.process,"spent budget renewed");}need(port.forceCalls==1&&port.waits.size()==waits+3&&port.waits[waits]==0&&port.closeCalls==0,"later calls added wait/force");child.finish();return json{{"first",observe(r)},{"forceCalls",port.forceCalls},{"waits",port.waits},{"port","explicit accepted-without-exit; private child remains real/live until fixture event cleanup"}};});
  test("rejected-force-spends-once-and-rechecks-with-zero-budget",[]{Child child;HANDLE owner=child.process;Port port(owner);port.rejectForce=true;auto stamp=er::identity(owner);bool spent=false;auto r=er::retire(owner,stamp,allowed(),spent,2000,port);need(r.forceAttempted&&!r.forceAccepted&&spent&&r.waitBudgetMs==0&&port.waits.size()==2&&port.waits[1]==0&&owner==child.process,"rejected force renewed wait or lost owner");auto again=er::retire(owner,stamp,allowed(),spent,2000,port);need(!again.forceAttempted&&port.forceCalls==1,"rejected force retried");child.finish();return observe(r);});
+ test("rejected-force-racing-natural-exit-closes-only-after-zero-wait",[]{
+  Child child;HANDLE owner=child.process;auto stamp=er::identity(owner);bool spent=false;
+  struct RacePort : Port {
+   Child& target;
+   explicit RacePort(Child& c):Port(c.process),target(c){}
+   er::ForceResult force(HANDLE h){
+    need(h==expected,"same owner on simulated rejection");++forceCalls;
+    target.naturalExit();return {false,ERROR_ACCESS_DENIED};
+   }
+  } port(child);
+  auto r=er::retire(owner,stamp,allowed(),spent,2000,port);
+  need(spent&&r.forceAttempted&&!r.forceAccepted&&r.forceError==ERROR_ACCESS_DENIED,"lost rejected request");
+  need(port.waits==std::vector<DWORD>{0,0}&&port.closeCalls==1&&port.forceCalls==1,"missing zero-time recheck");
+  need(r.process.exitConfirmed&&r.process.handleClosed&&!owner,"natural exit not retired");
+  child.finish(true);return observe(r);
+ });
+ test("accepted-without-exit-late-natural-return-spends-no-second-budget",[]{
+  Child child;HANDLE owner=child.process;auto stamp=er::identity(owner);bool spent=false;
+  Port port(owner);port.acceptWithoutExit=true;
+  auto first=er::retire(owner,stamp,allowed(),spent,0,port);
+  need(first.forceAccepted&&spent&&!first.process.exitConfirmed&&owner==child.process&&port.closeCalls==0,"accepted-only request released live owner");
+  child.naturalExit();
+  auto late=er::retire(owner,stamp,allowed(),spent,2000,port);
+  need(late.process.exitConfirmed&&late.process.handleClosed&&!owner&&!late.forceAttempted,"late exit retirement failed");
+  need(port.waits==std::vector<DWORD>{0,0,0}&&port.inspectCalls==1&&port.forceCalls==1&&port.closeCalls==1,"force budget renewed");
+  child.finish(true);return json{{"first",observe(first)},{"late",observe(late)}};
+ });
  test("real-process-close-failure-after-force-retains-owner-then-closes-without-force",[]{Child child;HANDLE owner=child.process;auto stamp=er::identity(owner);need(SetHandleInformation(owner,HANDLE_FLAG_PROTECT_FROM_CLOSE,HANDLE_FLAG_PROTECT_FROM_CLOSE)!=FALSE,"protect process owner");bool spent=false;Port port(owner);auto first=er::retire(owner,stamp,allowed(),spent,2000,port);need(first.forceAccepted&&first.process.exitConfirmed&&!first.process.handleClosed&&first.process.closeError!=0&&owner==child.process&&spent,"failed close discarded exited owner");need(SetHandleInformation(owner,HANDLE_FLAG_PROTECT_FROM_CLOSE,0)!=FALSE,"unprotect owner");auto retry=er::retire(owner,stamp,allowed(),spent,2000,port);need(retry.process.handleClosed&&!owner&&!retry.forceAttempted&&retry.waitBudgetMs==0&&port.forceCalls==1,"close retry re-forced or lost owner");child.finish(true);return json{{"failedClose",observe(first)},{"retry",observe(retry)},{"forceCalls",port.forceCalls}};});
  std::cout<<json{{"failures",failures},{"rows",rows},{"realHostSdkOrPipeExecuted",false},{"permanentOsBlockStatus","UNKNOWN"}}.dump()<<"\n";return failures?2:0;
 }

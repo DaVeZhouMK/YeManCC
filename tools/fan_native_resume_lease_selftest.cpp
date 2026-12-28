@@ -14,6 +14,8 @@
 #include "fan_resume_evidence.h"
 #include "fan_resume_owner.h"
 #include "fan_response_contract.h"
+static ULONGLONG sgNowFileTime(){return 140;} // fixture close at 110
+#include "fan_return_history.h"
 #pragma comment(lib,"winhttp.lib")
 using json=nlohmann::json;
 INTERNET_PORT fixturePort=0;

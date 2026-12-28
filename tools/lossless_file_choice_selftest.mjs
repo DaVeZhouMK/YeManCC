@@ -114,3 +114,71 @@ await run('choice changed during read',{change:true,reject:true,withProfile:fals
   console.log('PASS executable choice reset '+mode);
  }
 }
+
+// Steam already resident, new EXE, no usable WPF receipt.
+for(const variant of ['idle','confirm','changed','busy','denied','manifest','expired','double']){
+ let now=1000,started=false,button='',probes=0;
+ const f=createOriginalLosslessMemoryOwner({initialRunning:true,withProfile:false,expectedExe:steam,
+  clock:{setTimeout:fn=>queueMicrotask(fn),Date:{now:()=>now}},
+  initialization({api,files}){
+   if(variant!=='manifest')files.set(root+'\\steamapps\\appmanifest_993090.acf','"appid" "993090" "StateFlags" "4" "installdir" "Lossless Scaling"');
+   api.steamInformation={installationRoots:async()=>[root]};
+   const rt=api.losslessRuntime,detect=rt.detect,launch=rt.ensureRunning;
+   rt.detect=async()=>{const r=await detect();return started||!r.running?r:{...r,readable:false,button:'',status:'',reason:'scaling-state-unavailable'}};
+   rt.observe=async id=>{assert.equal(id.exe,steam);probes++;return {ok:!!button,button,status:''}};
+   rt.ensureRunning=async p=>{assert.equal(p,steam);started=true;return launch(p)};
+  }});
+ const start=()=>f.owner.setLosslessScalingEnabled(game,true,()=>{},{pid:101,path:game,processCreated:'1234'});
+ if(variant==='idle')button='Scale';
+ else {
+  await assert.rejects(start(),e=>e.code===(variant==='manifest'?'LOSSLESS_PROFILE_UNREADABLE':'LOSSLESS_STEAM_RESTART_CONFIRM'));
+  assert.deepEqual(f.stats().events,[]);assert.equal(f.stats().memoryProfileWrites,0);
+  now+=variant==='expired'?31000:variant==='double'?50:2000;
+  if(variant==='changed')f.replaceProcess({processCreated:'999'});
+  if(variant==='busy')button='3';
+  if(variant==='denied')f.setCloseDenied(true);
+ }
+ if(['idle','confirm'].includes(variant)){
+  assert.equal((await start()).confirmed,true);
+  assert.equal(f.stats().memoryProfileWrites,1);assert.ok(probes>=2);
+  assert.deepEqual(f.stats().events,['original-normal-close','original-launch','native-ensure-scaling']);
+ }else{
+  await assert.rejects(start());assert.equal(f.stats().memoryProfileWrites,0);
+  assert.deepEqual(f.stats().events,variant==='denied'?['original-normal-close']:[]);
+ }
+ console.log('Steam resident recovery',variant,'PASS');
+}
+
+// The program light is not a receipt. Exercise cold start and a stale
+// discovery racing with exit before, during and after the UIA retries.
+for(const variant of ['cold','exit-first','exit-last','restart','unknown','stale','late-start']){
+ let reads=0,launched=false;
+ const f=createOriginalLosslessMemoryOwner({initialRunning:false,withProfile:false,expectedExe:steam,
+  clock:{setTimeout:fn=>queueMicrotask(fn)},
+  initialization({api,files}){
+   files.set(root+'\\steamapps\\appmanifest_993090.acf','"appid" "993090" "StateFlags" "4" "installdir" "Lossless Scaling"');
+   api.steamInformation={installationRoots:async()=>[root]};
+   const rt=api.losslessRuntime,detect=rt.detect,launch=rt.ensureRunning;
+   rt.ensureRunning=async p=>{assert.equal(p,steam);launched=true;return launch(p)};
+   rt.observe=async()=>({ok:false,button:'',status:''});
+   rt.detect=async()=>{
+    if(launched)return detect();
+    reads++;
+    const gone={known:true,running:false,readable:false,pid:0,path:'',processCreated:'0',button:'',status:'',reason:'',configRevision:0};
+    const old={...gone,running:true,path:steam,pid:71,processCreated:'123',reason:'scaling-state-unavailable'};
+    if(variant==='late-start')return reads===1?gone:old;
+    if(variant==='cold')return gone;
+    if(reads<=(variant==='exit-first'?1:3)||variant==='stale')return old;
+    if(variant==='restart'&&reads>=5)return {...old,pid:72};
+    return variant==='unknown'?{...gone,known:false}:gone;
+   };
+  }});
+ const start=()=>f.owner.setLosslessScalingEnabled(game,true,()=>{},{pid:101,path:game,processCreated:'1234'});
+ if(['cold','exit-first','exit-last'].includes(variant)){
+  assert.equal((await start()).confirmed,true);assert.equal(f.stats().memoryProfileWrites,1);
+  assert.deepEqual(f.stats().events,['original-launch','native-ensure-scaling']);
+ }else{
+  await assert.rejects(start());assert.deepEqual(f.stats().events,[]);assert.equal(f.stats().memoryProfileWrites,0);
+ }
+ console.log('Steam no active program',variant,'PASS');
+}

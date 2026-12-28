@@ -1,6 +1,6 @@
 // Exact production trailing-edge queue with a deterministic virtual clock.
 import assert from 'node:assert/strict';import fs from 'node:fs';import path from 'node:path';
-import {root,task} from './fixtures/decky_task_paths.mjs';import {load} from './fixtures/decky_game_memory_store.mjs';
+import {root,task,writeValidation} from './fixtures/decky_task_paths.mjs';import {load} from './fixtures/decky_game_memory_store.mjs';
 const {PowerChoiceDebounce,POWER_CHOICE_DELAY_MS}=load(fs.readFileSync(path.join(root,'decky-plugin/src/powerChoiceDebounce.ts'),'utf8'));
 const cases=[];const check=(name,fn)=>{fn();cases.push(name);};
 function fixture(){let now=0,id=0;const timers=new Map(),sent=[];const choices=['eco','balanced','performance','extreme'].map(data=>({data,label:data}));
@@ -19,4 +19,4 @@ check('unrelated newer snapshot keeps the existing deadline and publishes agains
 check('final tick rebases a harmless revision even when observe was not delivered',()=>{const f=fixture();f.choose('performance');f.state.snapshot.revision=2;f.advance(2000);assert.equal(f.sent.length,1);assert.equal(f.sent[0].snapshot.revision,2);});
 for(const changed of ['value','choices','inherited','older-revision'])check('real target change cancels pending: '+changed,()=>{const f=fixture();f.choose('performance');f.state.snapshot=structuredClone(f.state.snapshot);f.state.snapshot.revision=2;if(changed==='value')f.state.snapshot.game.fields.acMode.value='eco';if(changed==='choices')f.state.snapshot.game.fields.acMode.choices[0].label='Changed watts';if(changed==='inherited')f.state.snapshot.game.fields.acMode.inherited=true;if(changed==='older-revision')f.state.snapshot.revision=0;f.queue.observe(f.state);f.advance(2000);assert.equal(f.sent.length,0);assert.equal(f.timers.size,0);});
 check('explicit close/dispose cancels ownership and listeners',()=>{const f=fixture();let updates=0;f.queue.subscribe(()=>updates++);f.choose('performance');f.queue.dispose();f.advance(2000);assert.equal(f.sent.length,0);assert.equal(f.timers.size,0);assert.equal(updates,2);});
-fs.writeFileSync(path.join(task,'validation/MAINLINE22-POWER-DEBOUNCE.json'),JSON.stringify({cases:cases.length,results:cases,virtualClock:true,hardwareWrites:0},null,2));console.log('Power debounce PASS '+cases.length);
+writeValidation(path.join(task,'validation/MAINLINE22-POWER-DEBOUNCE.json'),JSON.stringify({cases:cases.length,results:cases,virtualClock:true,hardwareWrites:0},null,2));console.log('Power debounce PASS '+cases.length);

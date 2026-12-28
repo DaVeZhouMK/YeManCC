@@ -94,6 +94,34 @@ inline ClassicResume107 reportedClassicResume107(const std::string& xml) noexcep
     } catch (...) {}
     return ClassicResume107::Unknown;
 }
+// Live diagnostic only. No action, duration or wake-source authority.
+struct ClassicPairObserver {
+    struct Edge { std::uint64_t rid=0, at=0, generation=0; };
+    Edge pending{};
+    std::uint64_t high=0;
+    Edge observe(int id,const std::string& xml,std::uint64_t at,std::uint64_t generation) {
+        const auto previous=pending;
+        pending={};
+        constexpr std::string_view tag="<EventRecordID>";
+        const auto pos=xml.find(tag),end=xml.find("</EventRecordID>");
+        if(pos==std::string::npos || end==std::string::npos || end<=pos+tag.size() ||
+           xml.find(tag,pos+1)!=std::string::npos)return {};
+        const auto rid=unsignedValue(xml.substr(pos+tag.size(),end-pos-tag.size())).value_or(0);
+        if(rid<=high)return {};
+        high=rid;
+        if(!at||!generation||(id!=42&&id!=107))return {};
+        const auto data=readEventData(xml);
+        const auto state=[&](const char* key){
+            const auto i=data.values.find(key);
+            return i!=data.values.end()&&!data.duplicates.count(key)&&unsignedValue(i->second)==4;
+        };
+        if(data.truncated||!state("TargetState")||!state("EffectiveState"))return {};
+        if(id==42){pending={rid,at,generation};return {};}
+        if(previous.generation!=generation||previous.at>=at||
+           reportedClassicResume107(xml)!=ClassicResume107::S3)return {};
+        return previous;
+    }
+};
 inline bool isHibernateResume107(const std::string& xml) noexcept {
     return reportedClassicResume107(xml) == ClassicResume107::S4;
 }

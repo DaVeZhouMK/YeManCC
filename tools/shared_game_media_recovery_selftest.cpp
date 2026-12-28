@@ -51,15 +51,15 @@ static void cachedSummaryUpgrade(const fs::path& base,const Json& legacy){
   {"active",{{"durable",activeDurable},{"progress",progress},{"visible",activeVisible},{"repaired",activeRepaired},{"stored",activeStored},{"saved",activeSaved},{"again",activeAgain},{"stable",activeStable},{"configuredBefore",configuredBefore},{"configured",configured},{"resourceBefore",resourceBefore},{"resourceOk",resourceOk},{"resource",resource},{"foreignVisible",foreignVisible},{"foreignRepaired",foreignRepaired},{"resumed",resumed}}}});
  check(visible.value("total",0)==1&&visible.value("remaining",1)==0&&visible.value("nextDueAt",int64_t{0})==-1,"old same-revision cache must not retain excluded totals or a runnable deadline");
  check(readOnly,"cache upgrade snapshot rebuilds derived state without writing");
- check(repaired&&stored.value("summaryPolicyVersion",0)==3&&stored.value("total",0)==1,"existing recheck repairs old summary policy once");
+ check(repaired&&stored.value("summaryPolicyVersion",0)==4&&stored.value("total",0)==1,"existing recheck repairs old summary policy once");
  check(!again&&idleStable&&saved["jobs"]==durable["jobs"],"healthy cache recheck stays write-idle and preserves all historical jobs");
  check(progress.value("bytes",uint64_t{0})>activeDurable.value("bytes",uint64_t{0}),"active fixture has newer live bytes than its durable checkpoint");
  const auto retained=[&](const Json& j){return j.value("bytes",uint64_t{0})==321&&j.value("totalBytes",uint64_t{0})==1024&&j.value("resumedBytes",uint64_t{0})==128&&j["active"]["steam-570"].value("bytes",uint64_t{0})==321;};
  check(activeVisible.value("total",0)==1&&activeVisible.value("remaining",0)==1&&activeVisible.value("nextDueAt",int64_t{0})==-1&&retained(activeVisible),"old cache counts are rebuilt while valid owner progress remains visible");
- check(activeRepaired&&activeStored.value("summaryPolicyVersion",0)==3&&retained(activeStored)&&retained(activeSaved),"repair preserves newer bytes and resumed progress for the same owner");
+ check(activeRepaired&&activeStored.value("summaryPolicyVersion",0)==4&&retained(activeStored)&&retained(activeSaved),"repair preserves newer bytes and resumed progress for the same owner");
  check(!activeAgain&&activeStable,"repaired active owner does not cause repeated writes");
- check(configured.value("summaryPolicyVersion",0)==3&&configured.value("total",0)==1&&retained(configured)&&configured.value("statusRevision",uint64_t{0})>configuredBefore.value("statusRevision",uint64_t{0}),"unchanged configure upgrades old cached summary without losing progress");
- check(resourceOk&&resource.value("summaryPolicyVersion",0)==3&&resource.value("total",0)==1&&retained(resource)&&resource.value("statusRevision",uint64_t{0})>resourceBefore.value("statusRevision",uint64_t{0}),"healthy resource receipt upgrades old cached summary without losing progress");
+ check(configured.value("summaryPolicyVersion",0)==4&&configured.value("total",0)==1&&retained(configured)&&configured.value("statusRevision",uint64_t{0})>configuredBefore.value("statusRevision",uint64_t{0}),"unchanged configure upgrades old cached summary without losing progress");
+ check(resourceOk&&resource.value("summaryPolicyVersion",0)==4&&resource.value("total",0)==1&&retained(resource)&&resource.value("statusRevision",uint64_t{0})>resourceBefore.value("statusRevision",uint64_t{0}),"healthy resource receipt upgrades old cached summary without losing progress");
  check(foreignVisible.value("bytes",uint64_t{0})==321&&foreignRepaired&&resumed==128,"summary upgrade never imports foreign-owner progress");
 
  Queue waiting(base/L"cache-upgrade-network");

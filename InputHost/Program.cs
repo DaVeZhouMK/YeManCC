@@ -3507,14 +3507,8 @@ internal static partial class Program
 
         private static bool CostLoggingRequestedByFlag()
         {
-            try
-            {
-                var flag = Path.Combine(CostStateDir, "input-host-cost-enabled.flag");
-                if (!File.Exists(flag)) return false;
-                var value = File.ReadAllText(flag).Trim();
-                return value.Equals("enabled", StringComparison.OrdinalIgnoreCase) || value == "1";
-            }
-            catch { return false; }
+            try { return MsiCostWindowDiagnostics.ReadFlag(CostStateDir); }
+            catch { return false; } // Resolving the state directory is also optional.
         }
 
         internal bool CostEnabledForRead => _costFlagEnabled;
@@ -3729,6 +3723,7 @@ internal static partial class Program
                     _tuple?.Persona, _tuple?.ProfileIdentity, _lastSequence,
                     diagnostic.ControllerGeneration, controller, reader, _assetVerified)
                 {
+                    PadCaptureGate = _costFlagEnabled,
                     SteamDeckPadSubmissions = _costFlagEnabled && _tuple?.Persona == "steamdeck"
                         ? ScreenPadSubmissionEvidence.Capture() : null,
                     GameMotorOutput = _costFlagEnabled ? _gameOutputObservation.CaptureMotorTrace(_controller) : null

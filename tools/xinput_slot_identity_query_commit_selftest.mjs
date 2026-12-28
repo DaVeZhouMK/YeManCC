@@ -1,3 +1,4 @@
+import {claimXinputRun,xinputEnvironment} from './fixtures/xinput-evidence-slot.mjs';
 // Source-exact offline regression for the slot path-query commit boundary.
 // Only inert path API/clock/feedback/Host counters are linked. Production slices
 // are inserted unchanged; --baseline must be an actual captured old main.cpp.
@@ -41,8 +42,7 @@ function extractSource(s){
  const parts={IDENTITY_POLICY:policy,CONSTANTS:['kXInputSlotReprobeBackoffMs','kInputStickCenterDeadzone','kXInputPermissiveAnyConnectedInput'].map(constant).join('\n')+'\nstatic constexpr int XINPUT_GAMEPAD_TRIGGER_THRESHOLD=30;',IDENTITY_ENUM:type('XInputSlotIdentity'),METHODS:methodNames.map(fn).join('\n'),READ_PREFIX:fragment('read discovery flag consumption','    const auto diagnosticReadPower=currentPowerGeneration();','    // 发现轮次',r),CLASSIFICATION:classification,ADMISSION:fragment('physical source admission','    const DWORD physicalMask = xinputPhysicalConnectedMask();','    // R10-R2 M3',r),SELECTION:selection,MSI_FALLBACK:msi,LIVE_OR_NEUTRAL:arg,FEEDBACK_TARGET:type('PhysicalFeedbackTarget'),FEEDBACK_METHODS:['physicalFeedbackSlotCurrent','physicalFeedbackStopTarget','physicalFeedbackFinish','nativePhysicalFeedbackReady'].map(fn).join('\n'),FEEDBACK_TICKET:fn('nativeRunTouchHapticTicket')};
  return {parts,ranges,hasRefresh:/if \(edgeProbe \|\| reprobeRequested \|\| unknownBefore \|\| dirtyDiscovery \|\| boundaryFullScan\)/.test(classification)};
 }
-fs.mkdirSync(opts.out,{recursive:true});
-const run=path.join(opts.out,'runs',new Date().toISOString().replace(/[:.]/g,'-')+'-'+process.pid);fs.mkdirSync(run,{recursive:true});
+const run=claimXinputRun(opts.out);
 const writeJson=(name,value)=>fs.writeFileSync(path.join(run,name),JSON.stringify(value,null,2)+'\n');
 const sourceInputs={current:load(opts.current)};if(opts.baseline)sourceInputs.baseline=load(opts.baseline);
 const extracted=Object.fromEntries(Object.entries(sourceInputs).map(([name,s])=>[name,extractSource(s)]));
@@ -54,7 +54,7 @@ for(const [variant,x]of Object.entries(extracted))for(const r of x.ranges)fs.wri
 writeJson('source-ranges.json',{sources:Object.fromEntries(Object.entries(sourceInputs).map(([name,s])=>[name,{file:s.file,sha256:s.sha256,ranges:extracted[name].ranges.map(({code,...r})=>r)}])),fixture:{file:template.file,sha256:template.sha256},dependencies:deps.map(({file,sha256})=>({file,sha256})),sourceSubstitutions:[],scope:'Exact identity classification, feedback observation, source admission/selection and publication predicate; real path API/clock/Host/feedback writes are inert. Not the full main.cpp, Win32 transport, Host or consumer.'});
 const vcvars=process.env.YMCC_VCVARS64??'C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat';assert(fs.existsSync(vcvars),'Set YMCC_VCVARS64 to vcvars64.bat');
 const q=s=>{assert(!/["\r\n]/.test(s));return '"'+s+'"';};
-function command(label,exe,args,cwd,expected){const result=spawnSync(exe,args,{cwd,encoding:'utf8',timeout:60000});fs.writeFileSync(path.join(cwd,label+'.stdout.log'),result.stdout??'');fs.writeFileSync(path.join(cwd,label+'.stderr.log'),result.stderr??'');writeJson(label+'-'+path.basename(cwd)+'.command.json',{exe,args,cwd,expected,status:result.status,error:result.error?String(result.error):null});assert(!result.error&&result.status===expected,label+' unexpected status '+result.status+'; see '+cwd);return result.stdout;}
+function command(label,exe,args,cwd,expected){const result=spawnSync(exe,args,{cwd,env:xinputEnvironment(run),windowsHide:true,encoding:'utf8',timeout:60000});fs.writeFileSync(path.join(cwd,label+'.stdout.log'),result.stdout??'');fs.writeFileSync(path.join(cwd,label+'.stderr.log'),result.stderr??'');writeJson(label+'-'+path.basename(cwd)+'.command.json',{exe,args,cwd,expected,status:result.status,error:result.error?String(result.error):null});assert(!result.error&&result.status===expected,label+' unexpected status '+result.status+'; see '+cwd);return result.stdout;}
 const results={};
 for(const [variant,x]of Object.entries(extracted))for(const diagnostic of [false,true]){
  const label=variant+(diagnostic?'-diagnostic-on':'-diagnostic-off'),dir=path.join(run,label);fs.mkdirSync(dir,{recursive:true});
@@ -71,4 +71,4 @@ for(const [variant,x]of Object.entries(extracted))for(const diagnostic of [false
 }
 const scopeStability={};for(const [variant,s]of Object.entries(sourceInputs)){const end=load(s.file),x=extractSource(end),changed=extracted[variant].ranges.filter(r=>!x.ranges.some(v=>v.name===r.name&&v.sha256===r.sha256));scopeStability[variant]={fullFileChanged:end.sha256!==s.sha256,changedRelatedNames:changed.map(x=>x.name),relatedSlicesStable:changed.length===0};assert(changed.length===0,'Related source changed during regression: '+changed.map(r=>r.name));}
 const summary={passed:true,run,profiles:Object.fromEntries(Object.entries(results).map(([label,r])=>[label,{cases:r.caseCount,checks:r.checks,failedCases:r.failedCases,blockedQueries:r.blockedQueries,expectedRegression:r.expectedRegression}])),scopeStability,sourceExact:true,sourceCodeRewrittenByHarness:false,productionModifiedByHarness:false,productionHostOrDeviceExecuted:false,claim:'Only the path-query-to-identity-mask commit boundary is validated. No full Host submission concurrency, field root cause, device feature or external consumer acceptance.'};
-writeJson('summary.json',summary);fs.writeFileSync(path.join(opts.out,'summary.json'),JSON.stringify(summary,null,2)+'\n');console.log(JSON.stringify(summary,null,2));
+writeJson('summary.json',summary);fs.writeFileSync(path.join(opts.out,'summary.json'),JSON.stringify(summary,null,2)+'\n',{flag:'wx'});console.log(JSON.stringify(summary,null,2));

@@ -12,6 +12,9 @@ let listener: (event: {data: any}) => void = () => {};
 const calls: {id:number;cmd:string;args:any}[] = [];
 const sha = 'A'.repeat(64);
 let injectedDownloadFailure = false;
+const savedNetwork = process.argv.includes('--saved-network-failure');
+const oldReset = 'Official download round exhausted: HTTP request failed (WinHTTP 12030, phase=send)';
+let zipError = '';
 let manifestFailure = '';
 let injectedInstallFailure = '';
 let seenResumeBytes = 0;
@@ -45,6 +48,11 @@ win.chrome = {webview:{
       if(request.cmd === 'power.lifecycle') listener({data:{id:request.id,result:powerFact}});
       else if((accelGetCase || accelWakeCase) && request.cmd === 'updateAccel.get') accelReads.push(request.id);
       else if(settingsCase && request.cmd === 'app.updateState') heldReads.push(request.id);
+      else if(savedNetwork && request.cmd === 'app.updateState') listener({data:{id:request.id,result:{
+        phase:'failed',stage:'download',operationId:'old-zip',version:fixtureUpdateVersion,sha256:sha,
+        error:oldReset,message:'下载失败：'+oldReset,
+      }}});
+      else if(savedNetwork && request.cmd === 'app.checkUpdate') return; // lost refresh must never hold the ZIP
       else if(request.cmd === 'app.updateState' && process.argv.includes('--saved-archive-failure')) listener({data:{id:request.id,result:{
         phase:'failed',stage:'install',operationId:'old-install',version:fixtureUpdateVersion,sha256:sha,
         error:'Update package archive entries are unsafe',message:'无法安全读取更新包目录',
@@ -58,7 +66,8 @@ win.chrome = {webview:{
         listener({data:{event:'update.progress',data:{operationId:request.args.operationId,phase:'downloading',
           stage:'download',downloadedBytes:6144,totalBytes:8192,resumedBytes:4096,speedBps:2048}}});
         seenResumeBytes = (win.manager?.updateSnapshot.resumedBytes || 0);
-        if(injectedDownloadFailure) listener({data:{id:request.id,error:'fixture download failure'}});
+        if(zipError) listener({data:{id:request.id,error:zipError}});
+        else if(injectedDownloadFailure) listener({data:{id:request.id,error:'fixture download failure'}});
         else listener({data:{id:request.id,result:'INERT VERIFIED ZIP PATH'}});
       } else if(request.cmd === 'app.installUpdate') {
         listener({data:injectedInstallFailure ? {id:request.id,error:injectedInstallFailure} : {id:request.id,result:true}});
@@ -319,6 +328,42 @@ if (settingsCase) {
   process.exit(0);
 }
 await manager.ensureUpdateManager();
+if(savedNetwork){
+  check('old persisted reset shows a retry action without claiming a successful switch',()=>{
+    assert.equal(manager.updateSnapshot.phase,'failed');
+    assert.match(manager.updateSnapshot.error,/连接中断.*12030.*继续下载/);
+    assert.doesNotMatch(manager.updateSnapshot.error,/round exhausted|切换网络|清理缓存/);
+    assert.equal(manager.updateInfo.value?.sha256,sha);
+  });
+  manager.setBackgroundGamePaused(true);
+  zipError='Official download round exhausted: HTTP request failed (WinHTTP 12002, phase=headers)';
+  const first=calls.length;
+  await manager.downloadAndInstall();
+  check('manual ZIP retries while optional cold manifest refresh is silent and background is held',()=>{
+    const requests=calls.slice(first);
+    assert.deepEqual(requests.map(x=>x.cmd).sort(),['app.checkUpdate','app.downloadUpdate']);
+    assert.ok(requests.every(x=>!x.args.background&&x.args.powerPublicationRevision===powerFact.publicationRevision));
+    assert.equal(manager.updateSnapshot.phase,'failed');
+    assert.match(manager.updateSnapshot.error,/连接超时.*12002.*继续下载/);
+    assert.equal(manager.updateInfo.value?.sha256,sha);
+  });
+  zipError='Official download round exhausted: Checksum mismatch';
+  await manager.downloadAndInstall();
+  check('integrity errors cannot become connection failures or launch installation',()=>{
+    assert.match(manager.updateSnapshot.error,/Checksum mismatch/);
+    assert(!calls.some(x=>x.cmd==='app.installUpdate'));
+  });
+  zipError='';
+  // Writable legacy progress can carry a malformed, non-string lastError.
+  Object.assign(manager.updateSnapshot,{lastError:{corrupt:true}});
+  const before=calls.length;
+  await manager.downloadAndInstall();
+  check('a manual retry retains the target and installs only after ZIP success',()=>{
+    assert.deepEqual(calls.slice(before).map(x=>x.cmd),['app.downloadUpdate','app.installUpdate']);
+    assert.ok(calls.slice(before).every(x=>x.args.sha256===sha&&x.args.version===fixtureUpdateVersion));
+  });
+  console.log('UPDATER_SAVED_NETWORK_RETRY_OK');process.exit(0);
+}
 if(process.argv.includes('--policy-hint-race')){
   const future={version:versionParts.slice(0,2).concat(versionParts[2]+20).join('.'),sha256:'F'.repeat(64)};
   manager.setBackgroundGamePaused(true);
